@@ -717,20 +717,65 @@ pub fn mount_cancellable(
         Err(MountSyscallErr::CleanupFailed(e) | MountSyscallErr::TimedOut(e)) => return Err(e),
         Err(MountSyscallErr::Cancelled) => bail!("mount cancelled"),
     }
-    let on_path_ok = mounted_at(&on_path).is_some_and(|m| m.is_ours(port_file));
-    let dir_ok = mounted_at(dir).is_some_and(|m| m.is_ours(port_file));
+    verify_mounted_or_cleanup(dir, &on_path, port_file, &before_ours)?;
+    Ok(t.elapsed())
+}
+
+fn verify_mounted_or_cleanup(
+    dir: &Path,
+    on_path: &Path,
+    port_file: &Path,
+    before_ours: &[String],
+) -> anyhow::Result<()> {
+    verify_mounted_or_cleanup_with(
+        dir,
+        on_path,
+        port_file,
+        before_ours,
+        mounted_at,
+        mounts,
+        unmount_exact,
+    )
+}
+
+fn verify_mounted_or_cleanup_with<FA, FM, FU>(
+    dir: &Path,
+    on_path: &Path,
+    port_file: &Path,
+    before_ours: &[String],
+    mounted_at_fn: FA,
+    mounts_fn: FM,
+    unmount_fn: FU,
+) -> anyhow::Result<()>
+where
+    FA: Fn(&Path) -> Option<Mounted>,
+    FM: Fn() -> Vec<(String, Mounted)>,
+    FU: Fn(&Path, bool) -> anyhow::Result<()>,
+{
+    let on_path_ok = mounted_at_fn(on_path).is_some_and(|m| m.is_ours(port_file));
+    let dir_ok = mounted_at_fn(dir).is_some_and(|m| m.is_ours(port_file));
     if !on_path_ok || !dir_ok {
         let mut cleanup_errs = Vec::new();
-        if let Err(e) = unmount_exact(&on_path, true) {
-            cleanup_errs.push(format!("{e:#}"));
+        let mut attempted_on_path = false;
+        if mounted_at_fn(on_path).is_some_and(|m| m.is_ours(port_file)) {
+            attempted_on_path = true;
+            if let Err(e) = unmount_fn(on_path, true) {
+                cleanup_errs.push(format!("{e:#}"));
+            }
         }
-        for (on, m) in mounts() {
+        let on_path_s = on_path.to_string_lossy();
+        let on_path_trimmed = on_path_s.trim_end_matches('/');
+        for (on, m) in mounts_fn() {
             if m.is_ours(port_file)
+                && !(attempted_on_path
+                    && on
+                        .trim_end_matches('/')
+                        .eq_ignore_ascii_case(on_path_trimmed))
                 && !before_ours.iter().any(|b| {
                     b.trim_end_matches('/')
                         .eq_ignore_ascii_case(on.trim_end_matches('/'))
                 })
-                && let Err(e) = unmount_exact(Path::new(&on), true)
+                && let Err(e) = unmount_fn(Path::new(&on), true)
             {
                 cleanup_errs.push(format!("{e:#}"));
             }
@@ -750,7 +795,7 @@ pub fn mount_cancellable(
             );
         }
     }
-    Ok(t.elapsed())
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -2034,5 +2079,186 @@ mod tests {
             finish_shutdown_cleanup(Path::new("rel/kat"), port_file, Duration::from_millis(10))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn post_mount_cleanup_never_unmounts_foreign_mount_on_path() {
+        use std::cell::RefCell;
+
+        let dir = Path::new("/Users/me/Katamaran");
+        let on_path = Path::new("/Users/me/Katamaran");
+        let port_file = Path::new("/Users/me/.katamaran/run/nfs/nfs.port");
+        let foreign = Mounted {
+            fstype: "smbfs".into(),
+            from: "//fileserver/share".into(),
+        };
+        let ours = Mounted {
+            fstype: "nfs".into(),
+            from: source(),
+        };
+
+        // Case 1: Foreign mount sits on `on_path` (and an unrelated pre-existing
+        // Katamaran mount exists in `before_ours`, while a stray new mount of
+        // ours appeared at `/Users/me/Redirected`). Must fail verification and
+        // MUST NOT unmount `on_path` or `before_ours`, only `/Users/me/Redirected`.
+        let table = RefCell::new(vec![
+            (on_path.display().to_string(), foreign.clone()),
+            ("/Users/me/Existing".to_string(), ours.clone()),
+            ("/Users/me/Redirected".to_string(), ours.clone()),
+        ]);
+        let unmounted = RefCell::new(Vec::<(PathBuf, bool)>::new());
+        let before_ours = vec!["/Users/me/Existing".to_string()];
+
+        let lookup = |p: &Path| -> Option<Mounted> {
+            let want = p.to_string_lossy();
+            let want = want.trim_end_matches('/');
+            table
+                .borrow()
+                .iter()
+                .find(|(on, _)| on.trim_end_matches('/').eq_ignore_ascii_case(want))
+                .map(|(_, m)| m.clone())
+        };
+        let list = || table.borrow().clone();
+        let do_unmount = |p: &Path, force: bool| -> anyhow::Result<()> {
+            unmounted.borrow_mut().push((p.to_path_buf(), force));
+            let want = p.to_string_lossy();
+            let want = want.trim_end_matches('/');
+            table
+                .borrow_mut()
+                .retain(|(on, _)| !on.trim_end_matches('/').eq_ignore_ascii_case(want));
+            Ok(())
+        };
+
+        let err = verify_mounted_or_cleanup_with(
+            dir,
+            on_path,
+            port_file,
+            &before_ours,
+            lookup,
+            list,
+            do_unmount,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("is not ours"), "{msg}");
+        assert!(
+            !msg.contains("cleanup errors"),
+            "unexpected cleanup error when foreign mount skipped: {msg}"
+        );
+        assert_eq!(
+            *unmounted.borrow(),
+            vec![(PathBuf::from("/Users/me/Redirected"), true)]
+        );
+        assert_eq!(
+            *table.borrow(),
+            vec![
+                ("/Users/me/Katamaran".to_string(), foreign),
+                ("/Users/me/Existing".to_string(), ours.clone()),
+            ]
+        );
+
+        // Case 2: Nothing is mounted at `on_path` (`None`) -> must not call
+        // `unmount_fn(on_path, true)` or emit spurious cleanup errors.
+        let unmounted_none = RefCell::new(Vec::<(PathBuf, bool)>::new());
+        let err_none = verify_mounted_or_cleanup_with(
+            dir,
+            on_path,
+            port_file,
+            &[],
+            |_| None,
+            Vec::new,
+            |p, force| {
+                unmounted_none.borrow_mut().push((p.to_path_buf(), force));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        let msg_none = format!("{err_none:#}");
+        assert!(msg_none.contains("is not ours"), "{msg_none}");
+        assert!(
+            !msg_none.contains("cleanup errors"),
+            "unexpected cleanup error when nothing mounted: {msg_none}"
+        );
+        assert!(unmounted_none.borrow().is_empty());
+
+        // Case 3: `on_path` holds OUR mount while `dir` resolves elsewhere
+        // (`on_path_ok == true`, `dir_ok == false`). `on_path` MUST be force-unmounted.
+        let redirected_dir = Path::new("/Users/me/SwappedLink");
+        let table2 = RefCell::new(vec![(on_path.display().to_string(), ours.clone())]);
+        let unmounted2 = RefCell::new(Vec::<(PathBuf, bool)>::new());
+        let err2 = verify_mounted_or_cleanup_with(
+            redirected_dir,
+            on_path,
+            port_file,
+            &[],
+            |p| {
+                let want = p.to_string_lossy();
+                let want = want.trim_end_matches('/');
+                table2
+                    .borrow()
+                    .iter()
+                    .find(|(on, _)| on.trim_end_matches('/').eq_ignore_ascii_case(want))
+                    .map(|(_, m)| m.clone())
+            },
+            || table2.borrow().clone(),
+            |p, force| {
+                unmounted2.borrow_mut().push((p.to_path_buf(), force));
+                let want = p.to_string_lossy();
+                let want = want.trim_end_matches('/');
+                table2
+                    .borrow_mut()
+                    .retain(|(on, _)| !on.trim_end_matches('/').eq_ignore_ascii_case(want));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err2:#}").contains("is not ours"));
+        assert_eq!(*unmounted2.borrow(), vec![(on_path.to_path_buf(), true)]);
+        assert!(table2.borrow().is_empty());
+
+        // Case 4: If `unmount_fn(on_path, true)` fails, `mounts_fn()` fallback
+        // must not retry `on_path` and duplicate the error.
+        let table3 = vec![(on_path.display().to_string(), ours.clone())];
+        let unmounted3_attempts = RefCell::new(Vec::<PathBuf>::new());
+        let err3 = verify_mounted_or_cleanup_with(
+            redirected_dir,
+            on_path,
+            port_file,
+            &[],
+            |p| {
+                let want = p.to_string_lossy();
+                let want = want.trim_end_matches('/');
+                table3
+                    .iter()
+                    .find(|(on, _)| on.trim_end_matches('/').eq_ignore_ascii_case(want))
+                    .map(|(_, m)| m.clone())
+            },
+            || table3.clone(),
+            |p, _force| {
+                unmounted3_attempts.borrow_mut().push(p.to_path_buf());
+                bail!("device busy");
+            },
+        )
+        .unwrap_err();
+        assert_eq!(*unmounted3_attempts.borrow(), vec![on_path.to_path_buf()]);
+        let msg3 = format!("{err3:#}");
+        assert_eq!(msg3.matches("device busy").count(), 1, "{msg3}");
+
+        // Case 5: Both `on_path` and `dir` hold our mount -> succeeds with zero unmounts.
+        let unmounted4 = RefCell::new(Vec::<(PathBuf, bool)>::new());
+        verify_mounted_or_cleanup_with(
+            dir,
+            on_path,
+            port_file,
+            &[],
+            |_| Some(ours.clone()),
+            Vec::new,
+            |p, force| {
+                unmounted4.borrow_mut().push((p.to_path_buf(), force));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(unmounted4.borrow().is_empty());
     }
 }
