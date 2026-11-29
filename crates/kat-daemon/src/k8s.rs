@@ -544,7 +544,7 @@ where
     {
         return Ok(path);
     }
-    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    crate::ensure_private_dir(parent)?;
     let expected = if pinned {
         K3S_ARM64_SHA256.to_string()
     } else {
@@ -729,6 +729,10 @@ impl RestProxy {
                             continue;
                         }
                     };
+                    if !crate::peer_is_current_user(&client) {
+                        eprintln!("katamaran: k8s rest: rejecting peer with mismatched UID");
+                        continue;
+                    }
                     let Some(guard) = ConnGuard::try_acquire(&active, MAX_CONNS) else {
                         eprintln!("katamaran: k8s rest: connection limit ({MAX_CONNS}) reached");
                         continue;

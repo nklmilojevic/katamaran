@@ -158,3 +158,191 @@ pub fn state_dir() -> anyhow::Result<PathBuf> {
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is not set"))?;
     Ok(PathBuf::from(home).join(".katamaran"))
 }
+
+/// Ensure the Katamaran state root directory exists, is owned by the current
+/// effective user, and has no group/other permissions (`0o700`). Allows an
+/// intentional user-owned symlink (e.g., `~/.katamaran` relocated to another
+/// volume) while rejecting symlinks owned by other users.
+pub fn ensure_private_state_dir(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let euid = unsafe { libc::geteuid() };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                meta.uid() == euid,
+                "{} belongs to another user",
+                path.display()
+            );
+            if meta.file_type().is_symlink() {
+                let target_meta = std::fs::metadata(path)
+                    .with_context(|| format!("inspect {}", path.display()))?;
+                anyhow::ensure!(
+                    target_meta.is_dir(),
+                    "{} is not a directory",
+                    path.display()
+                );
+                anyhow::ensure!(
+                    target_meta.uid() == euid,
+                    "{} target belongs to another user",
+                    path.display()
+                );
+                if (target_meta.mode() & 0o077) != 0 {
+                    let tightened = target_meta.mode() & 0o700;
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(tightened))
+                        .with_context(|| format!("chmod {tightened:04o} {}", path.display()))?;
+                }
+                return Ok(());
+            }
+            anyhow::ensure!(
+                meta.file_type().is_dir(),
+                "{} is not a directory",
+                path.display()
+            );
+            if (meta.mode() & 0o077) != 0 {
+                let tightened = meta.mode() & 0o700;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(tightened))
+                    .with_context(|| format!("chmod {tightened:04o} {}", path.display()))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            if let Err(err) = builder.create(path)
+                && err.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(err).with_context(|| format!("create {}", path.display()));
+            }
+            let meta = std::fs::symlink_metadata(path)
+                .with_context(|| format!("inspect {}", path.display()))?;
+            anyhow::ensure!(
+                meta.file_type().is_dir(),
+                "{} is not a directory",
+                path.display()
+            );
+            anyhow::ensure!(
+                meta.uid() == euid,
+                "{} belongs to another user",
+                path.display()
+            );
+            if (meta.mode() & 0o077) != 0 {
+                let tightened = meta.mode() & 0o700;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(tightened))
+                    .with_context(|| format!("chmod {tightened:04o} {}", path.display()))?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+/// Atomically create a private (`0o700`) directory (rejecting symlinks and
+/// non-directories, verifying ownership by `geteuid()`, and tightening mode).
+pub fn ensure_private_dir(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    if let Err(e) = builder.create(path)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e).with_context(|| format!("create {}", path.display()));
+    }
+    let meta =
+        std::fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    anyhow::ensure!(
+        meta.file_type().is_dir(),
+        "{} is not a directory",
+        path.display()
+    );
+    let euid = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        meta.uid() == euid,
+        "{} belongs to another user",
+        path.display()
+    );
+    if (meta.mode() & 0o077) != 0 {
+        let tightened = meta.mode() & 0o700;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(tightened))
+            .with_context(|| format!("chmod {tightened:04o} {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Verify via `getpeereid` that a host Unix domain socket peer runs as the
+/// current effective UID.
+pub fn peer_is_current_user(conn: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    peer_is_uid(conn.as_raw_fd(), unsafe { libc::geteuid() })
+}
+
+fn peer_is_uid(fd: std::os::fd::RawFd, expected_uid: libc::uid_t) -> bool {
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+    rc == 0 && uid == expected_uid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn ensure_private_dir_creates_0700_tightens_existing_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!("kat-priv-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let nested = base.join("run/debug-boot-1");
+        ensure_private_dir(&nested).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&base)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Tightens overly permissive existing directory.
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&nested).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Rejects symlink for strict private dir, while state dir allows user-owned symlink.
+        let link = base.join("link");
+        symlink(&nested, &link).unwrap();
+        assert!(ensure_private_dir(&link).is_err());
+        ensure_private_state_dir(&link).unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn peer_is_current_user_accepts_same_uid_and_rejects_mismatch() {
+        use std::os::fd::AsRawFd;
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert!(peer_is_current_user(&a));
+        let euid = unsafe { libc::geteuid() };
+        assert!(!peer_is_uid(a.as_raw_fd(), euid.wrapping_add(1)));
+        assert!(!peer_is_uid(-1, euid));
+    }
+}

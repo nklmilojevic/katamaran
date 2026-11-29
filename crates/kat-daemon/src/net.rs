@@ -1698,18 +1698,20 @@ fn bind_darwin_lo0(ip: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
         return Err(io::Error::last_os_error());
     }
 
-    let one: libc::c_int = 1;
-    if unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_REUSEADDR,
-            (&one as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
+    if !ip.is_unspecified() {
+        let one: libc::c_int = 1;
+        if unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
 
     let if_idx: libc::c_uint = lo0;
@@ -4541,5 +4543,29 @@ mod tests {
         drop(api);
         drop(fake);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bind_darwin_lo0_wildcard_fallback_disables_so_reuseaddr() {
+        let (port, first) = try_test_low_port(|p| bind_darwin_lo0(Ipv4Addr::UNSPECIFIED, p));
+        let mut reuse: libc::c_int = -1;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                first.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEADDR,
+                (&mut reuse as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(reuse, 0, "SO_REUSEADDR must be 0 on wildcard fallback");
+
+        // Second wildcard bind on the same port must fail with AddrInUse.
+        let err = bind_darwin_lo0(Ipv4Addr::UNSPECIFIED, port).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        drop(first);
     }
 }

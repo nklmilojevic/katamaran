@@ -10,6 +10,10 @@ use std::io::{self, Read, Write};
 pub const FRAME_MAX: usize = 1 << 20;
 /// `struct kat_fsn_event` without its name.
 pub const RECORD_HEADER: usize = 24;
+/// Magic bytes sent by the guest agent at the start of an fscache connection.
+pub const HANDSHAKE_MAGIC: [u8; 4] = *b"KATF";
+/// Version of the fscache ready handshake.
+pub const HANDSHAKE_VERSION: u32 = 1;
 
 const OP_SHARE: u16 = 16;
 const OP_INVAL_INODE: u16 = 17;
@@ -76,6 +80,30 @@ pub fn share_record(index: u32, fd: u64) -> Vec<u8> {
     let mut r = Vec::new();
     record(&mut r, u64::from(index), fd, 0, OP_SHARE, 0, b"");
     r
+}
+
+/// Write the guest-ready handshake after shares are registered with `/dev/kat_fsnotify`.
+pub fn write_ready(w: &mut impl Write) -> io::Result<()> {
+    let mut buf = [0u8; 8];
+    buf[..4].copy_from_slice(&HANDSHAKE_MAGIC);
+    buf[4..].copy_from_slice(&HANDSHAKE_VERSION.to_le_bytes());
+    w.write_all(&buf)?;
+    w.flush()
+}
+
+/// Read and verify the guest-ready handshake from the agent.
+pub fn read_ready(r: &mut impl Read) -> io::Result<()> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)?;
+    if buf[..4] != HANDSHAKE_MAGIC
+        || u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) != HANDSHAKE_VERSION
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid fscache ready handshake",
+        ));
+    }
+    Ok(())
 }
 
 /// Send one chunk as a frame.
@@ -191,5 +219,31 @@ mod tests {
         let err = write_frame(&mut out, &big).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn ready_handshake_round_trips_and_rejects_invalid_headers() {
+        let mut wire = Vec::new();
+        write_ready(&mut wire).unwrap();
+        assert_eq!(wire.len(), 8);
+        read_ready(&mut wire.as_slice()).unwrap();
+
+        // Truncated EOF
+        for n in 0..8 {
+            let err = read_ready(&mut &wire[..n]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "len {n}");
+        }
+
+        // Wrong magic
+        let mut bad_magic = wire.clone();
+        bad_magic[0] = b'X';
+        let err = read_ready(&mut bad_magic.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Wrong version
+        let mut bad_ver = wire;
+        bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
+        let err = read_ready(&mut bad_ver.as_slice()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

@@ -35,7 +35,7 @@ use super::machines::cmd::{pipe, run_status as run_reaped};
 use super::service::{
     CONTAINERD_SOCKET, DOCKER_SOCKET, DockerStack, Notifier, Reaper, describe_status,
 };
-use super::sys;
+use super::sys::{self, ConnGuard};
 use crate::containerd_grpc;
 use crate::oci_rewrite;
 
@@ -134,6 +134,7 @@ const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const IMAGE_GC_LEASE_PREFIX: &str = "katamaran-k8s-reset-gc";
 const IMAGE_GC_LEASE_EXPIRES: &str = "5m";
 const MAX_K8S_CONNS: usize = 256;
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Internal k3s/Kubernetes control-plane ports that must not be auto-forwarded
 /// to the Mac's `127.0.0.1` by `ports::watch` (`6443` has its own dedicated
@@ -218,25 +219,6 @@ fn ensure_no_unreaped_k3s() -> Result<(), String> {
          restart the VM (`kat restart`) before starting, installing, marking, or resetting Kubernetes",
         unreaped.pid
     ))
-}
-
-struct ConnGuard(Arc<AtomicUsize>);
-
-impl ConnGuard {
-    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
-        active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| ConnGuard(Arc::clone(active)))
-    }
-}
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
 }
 
 /// Wrapper around `UnixStream` that checks `SHUTTING_DOWN` on socket read
@@ -353,7 +335,7 @@ pub fn start_service(
     let active = Arc::new(AtomicUsize::new(0));
     thread::Builder::new().name("k8s".into()).spawn(move || {
         loop {
-            match sys::accept(&listener) {
+            match sys::vsock_accept_host(&listener) {
                 Ok(fd) => {
                     let Some(guard) = ConnGuard::try_acquire(&active, MAX_K8S_CONNS) else {
                         log(&format!(
@@ -2162,13 +2144,24 @@ fn strip_cri_from_disabled_plugins(text: &str) -> Option<String> {
 }
 
 impl K8s {
-    fn serve(self: &Arc<Self>, mut conn: UnixStream) {
-        let req = match k8s::read(&mut conn) {
-            Ok(Some(m)) => m,
-            Ok(None) => return,
-            Err(e) => {
-                log(&format!("read request: {e}"));
-                return;
+    fn serve(self: &Arc<Self>, conn: UnixStream) {
+        self.serve_with_timeout(conn, FIRST_FRAME_TIMEOUT);
+    }
+
+    fn serve_with_timeout(self: &Arc<Self>, mut conn: UnixStream, first_frame_timeout: Duration) {
+        let req = {
+            let mut ds = sys::DeadlineStream::new(
+                &mut conn,
+                Instant::now() + first_frame_timeout,
+                "k8s handshake",
+            );
+            match k8s::read(&mut ds) {
+                Ok(Some(m)) => m,
+                Ok(None) => return,
+                Err(e) => {
+                    log(&format!("read request: {e}"));
+                    return;
+                }
             }
         };
         let reply = match req {
@@ -11777,5 +11770,26 @@ LoadBalancer TCP:8080:31080 TCP:6443:31443
             !base.exists(),
             "disposable containerd temp dir was not cleaned up"
         );
+    }
+
+    #[test]
+    fn silent_peer_times_out_during_initial_k8s_handshake() {
+        let svc = Arc::new(K8s {
+            reaper: Reaper::shared_for_tests(),
+            notifier: Notifier(Arc::new(Mutex::new(File::open("/dev/null").unwrap()))),
+            docker: DockerStack::default(),
+            op_lock: Mutex::new(()),
+            state: Mutex::new(State {
+                generation: 0,
+                phase: "stopped".into(),
+                api_ready: false,
+                error: String::new(),
+                running: None,
+            }),
+        });
+        let (_client, server) = UnixStream::pair().unwrap();
+        let t = Instant::now();
+        svc.serve_with_timeout(server, Duration::from_millis(25));
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 }

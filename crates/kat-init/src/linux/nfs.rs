@@ -14,6 +14,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -26,6 +27,8 @@ use super::sys;
 /// The listening socket's descriptor in the server process.
 const LISTEN_FD: i32 = 3;
 const LOG: &str = "/var/log/nfsd.log";
+const MAX_CONNS: usize = 64;
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct NfsState {
     stopping: bool,
@@ -151,22 +154,42 @@ pub fn main() -> ! {
     unsafe { libc::umask(0) };
     let listener = unsafe { OwnedFd::from_raw_fd(LISTEN_FD) };
     let server = Arc::new(kat_nfs::Server::new(kat_nfs::Layout::docker()));
+    let active = Arc::new(AtomicUsize::new(0));
     kat_nfs::stats::report_on_sigusr1();
     eprintln!("nfsd: serving on vsock port {NFS_PORT}");
     loop {
-        match sys::accept(&listener) {
+        match sys::vsock_accept_host(&listener) {
             Ok(conn) => {
+                let Some(guard) = sys::ConnGuard::try_acquire(&active, MAX_CONNS) else {
+                    eprintln!("nfsd: connection limit ({MAX_CONNS}) reached");
+                    continue;
+                };
                 if let Err(e) = widen_window(&conn) {
                     eprintln!("nfsd: vsock buffer size: {e}");
                 }
                 let server = server.clone();
-                let _ = thread::Builder::new()
+                if let Err(e) = thread::Builder::new()
                     .name("nfs-conn".into())
                     .spawn(move || {
+                        let _guard = guard;
+                        match sys::poll_readable(conn.as_raw_fd(), FIRST_FRAME_TIMEOUT) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                eprintln!("nfsd: initial RPC timeout");
+                                return;
+                            }
+                            Err(e) => {
+                                eprintln!("nfsd: poll initial RPC: {e}");
+                                return;
+                            }
+                        }
                         if let Err(e) = kat_nfs::serve(server, UnixStream::from(conn)) {
                             eprintln!("nfsd: connection: {e}");
                         }
-                    });
+                    })
+                {
+                    eprintln!("nfsd: spawn nfs-conn: {e}");
+                }
             }
             Err(e) => {
                 eprintln!("nfsd: accept: {e}");

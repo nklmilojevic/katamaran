@@ -23,7 +23,7 @@ new file mode 100644
 index 0000000..ebf48fa
 --- /dev/null
 +++ b/pkg/services/forwarder/listen_darwin.go
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,234 @@
 +//go:build darwin
 +
 +package forwarder
@@ -45,8 +45,9 @@ index 0000000..ebf48fa
 +// unprivileged binds to ports < 1024 on specific addresses such as 127.0.0.1,
 +// while permitting wildcard binds (0.0.0.0 / ::). When a loopback bind on a
 +// low port fails with EACCES, fall back to a wildcard socket scoped to lo0
-+// via IP_BOUND_IF/IPV6_BOUND_IF and drop any accepted connection whose local
-+// or remote endpoint is not loopback.
++// via IP_BOUND_IF/IPV6_BOUND_IF (with SO_REUSEADDR cleared) and drop any
++// accepted connection whose local endpoint does not match boundIP or whose
++// remote endpoint is not loopback.
 +func listenLoopbackTCP(network, laddr string) (net.Listener, error) {
 +	ln, err := net.Listen(network, laddr)
 +	if err == nil || !errors.Is(err, syscall.EACCES) {
@@ -61,13 +62,17 @@ index 0000000..ebf48fa
 +		return nil, err
 +	}
 +	isV4 := ip.To4() != nil
++	boundIP := ip.To4()
++	if !isV4 {
++		boundIP = ip.To16()
++	}
 +	bindNet, bindAddr, ctrl := loopbackBindSpec(isV4, true, port, lo.Index)
 +	lc := net.ListenConfig{Control: ctrl}
 +	rawLn, bindErr := lc.Listen(context.Background(), bindNet, bindAddr)
 +	if bindErr != nil {
 +		return nil, bindErr
 +	}
-+	return &loopbackOnlyListener{Listener: rawLn, isV4: isV4}, nil
++	return &loopbackOnlyListener{Listener: rawLn, isV4: isV4, boundIP: boundIP}, nil
 +}
 +
 +// listenLoopbackUDP binds a UDP listener on addr, applying the same macOS
@@ -88,13 +93,22 @@ index 0000000..ebf48fa
 +		return nil, err
 +	}
 +	isV4 := addr.IP.To4() != nil
++	boundIP := addr.IP.To4()
++	if !isV4 {
++		boundIP = addr.IP.To16()
++	}
 +	bindNet, bindAddr, ctrl := loopbackBindSpec(isV4, false, addr.Port, lo.Index)
 +	lc := net.ListenConfig{Control: ctrl}
 +	pc, bindErr := lc.ListenPacket(context.Background(), bindNet, bindAddr)
 +	if bindErr != nil {
 +		return nil, bindErr
 +	}
-+	return &loopbackUDPConn{PacketConn: pc, isV4: isV4}, nil
++	uc, ok := pc.(*net.UDPConn)
++	if !ok {
++		_ = pc.Close()
++		return nil, fmt.Errorf("unexpected UDP listener type %T", pc)
++	}
++	return &loopbackUDPConn{UDPConn: uc, isV4: isV4, boundIP: boundIP}, nil
 +}
 +
 +func privilegedLoopbackHostPort(laddr string) (net.IP, int, bool) {
@@ -133,12 +147,31 @@ index 0000000..ebf48fa
 +	ctrl := func(_, _ string, c syscall.RawConn) error {
 +		var sockErr error
 +		if err := c.Control(func(fd uintptr) {
++			// Go's net.ListenConfig sets SO_REUSEADDR=1 before calling Control;
++			// clear it so a wildcard fallback cannot shadow or co-bind an
++			// existing listener on 127.0.0.1:<port>.
++			if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 0); err != nil {
++				sockErr = err
++				return
++			}
 +			if isV4 {
++				if !isTCP {
++					if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_RECVDSTADDR, 1); err != nil {
++						sockErr = err
++						return
++					}
++				}
 +				sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, ifIndex)
 +			} else {
 +				if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_V6ONLY, 1); err != nil {
 +					sockErr = err
 +					return
++				}
++				if !isTCP {
++					if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1); err != nil {
++						sockErr = err
++						return
++					}
 +				}
 +				sockErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF, ifIndex)
 +			}
@@ -160,15 +193,16 @@ index 0000000..ebf48fa
 +	return ip.To4() == nil
 +}
 +
-+func isLoopbackTCPAddrs(local, remote net.Addr, isV4 bool) bool {
++func isLoopbackTCPAddrs(local, remote net.Addr, isV4 bool, boundIP net.IP) bool {
 +	la, ok1 := local.(*net.TCPAddr)
 +	ra, ok2 := remote.(*net.TCPAddr)
-+	return ok1 && ok2 && isLoopbackIPForFamily(la.IP, isV4) && isLoopbackIPForFamily(ra.IP, isV4)
++	return ok1 && ok2 && isLoopbackIPForFamily(la.IP, isV4) && la.IP.Equal(boundIP) && isLoopbackIPForFamily(ra.IP, isV4)
 +}
 +
 +type loopbackOnlyListener struct {
 +	net.Listener
-+	isV4 bool
++	isV4    bool
++	boundIP net.IP
 +}
 +
 +func (l *loopbackOnlyListener) Accept() (net.Conn, error) {
@@ -177,7 +211,7 @@ index 0000000..ebf48fa
 +		if err != nil {
 +			return nil, err
 +		}
-+		if isLoopbackTCPAddrs(c.LocalAddr(), c.RemoteAddr(), l.isV4) {
++		if isLoopbackTCPAddrs(c.LocalAddr(), c.RemoteAddr(), l.isV4, l.boundIP) {
 +			return c, nil
 +		}
 +		_ = c.Close()
@@ -185,18 +219,42 @@ index 0000000..ebf48fa
 +}
 +
 +type loopbackUDPConn struct {
-+	net.PacketConn
-+	isV4 bool
++	*net.UDPConn
++	isV4    bool
++	boundIP net.IP
++}
++
++func extractUDPDstIP(oob []byte, isV4 bool) net.IP {
++	msgs, err := syscall.ParseSocketControlMessage(oob)
++	if err != nil {
++		return nil
++	}
++	for _, m := range msgs {
++		if isV4 {
++			if m.Header.Level == unix.IPPROTO_IP && m.Header.Type == unix.IP_RECVDSTADDR && len(m.Data) >= 4 {
++				return net.IP(m.Data[:4]).To4()
++			}
++		} else {
++			if m.Header.Level == unix.IPPROTO_IPV6 && m.Header.Type == unix.IPV6_PKTINFO && len(m.Data) >= 16 {
++				return net.IP(m.Data[:16]).To16()
++			}
++		}
++	}
++	return nil
 +}
 +
 +func (u *loopbackUDPConn) ReadFrom(b []byte) (int, net.Addr, error) {
++	var oob [128]byte
 +	for {
-+		n, from, err := u.PacketConn.ReadFrom(b)
++		n, oobn, _, from, err := u.UDPConn.ReadMsgUDP(b, oob[:])
 +		if err != nil {
 +			return 0, nil, err
 +		}
-+		if ua, ok := from.(*net.UDPAddr); ok && isLoopbackIPForFamily(ua.IP, u.isV4) {
-+			return n, from, nil
++		if from != nil && isLoopbackIPForFamily(from.IP, u.isV4) {
++			dst := extractUDPDstIP(oob[:oobn], u.isV4)
++			if dst != nil && dst.Equal(u.boundIP) {
++				return n, from, nil
++			}
 +		}
 +	}
 +}
@@ -205,17 +263,22 @@ new file mode 100644
 index 0000000..b4a7f7a
 --- /dev/null
 +++ b/pkg/services/forwarder/listen_darwin_test.go
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,299 @@
 +//go:build darwin
 +
 +package forwarder
 +
 +import (
++	"context"
++	"errors"
 +	"fmt"
 +	"io"
 +	"net"
++	"os"
 +	"testing"
 +	"time"
++
++	"golang.org/x/sys/unix"
 +)
 +
 +func bindFreeLowTCP(t *testing.T, host string) (net.Listener, int) {
@@ -233,6 +296,29 @@ index 0000000..b4a7f7a
 +func TestListenLoopbackTCPPrivilegedPortIPv4(t *testing.T) {
 +	ln, port := bindFreeLowTCP(t, "127.0.0.1")
 +	defer ln.Close()
++
++	// SO_REUSEADDR must be disabled on the wildcard fallback socket.
++	if wrapper, ok := ln.(*loopbackOnlyListener); ok {
++		if tcpLn, ok := wrapper.Listener.(*net.TCPListener); ok {
++			rc, err := tcpLn.SyscallConn()
++			if err != nil {
++				t.Fatal(err)
++			}
++			var reuse int
++			var sockErr error
++			if err := rc.Control(func(fd uintptr) {
++				reuse, sockErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR)
++			}); err != nil {
++				t.Fatal(err)
++			}
++			if sockErr != nil {
++				t.Fatal(sockErr)
++			}
++			if reuse != 0 {
++				t.Fatalf("expected SO_REUSEADDR=0 on wildcard fallback, got %d", reuse)
++			}
++		}
++	}
 +
 +	// Duplicate bind on the same port must fail.
 +	if dup, err := listenLoopbackTCP("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
@@ -322,6 +408,27 @@ index 0000000..b4a7f7a
 +	}
 +	defer srv.Close()
 +
++	// SO_REUSEADDR must be disabled on the UDP wildcard fallback socket too.
++	if wrapper, ok := srv.(*loopbackUDPConn); ok {
++		rc, err := wrapper.SyscallConn()
++		if err != nil {
++			t.Fatal(err)
++		}
++		var reuse int
++		var sockErr error
++		if err := rc.Control(func(fd uintptr) {
++			reuse, sockErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR)
++		}); err != nil {
++			t.Fatal(err)
++		}
++		if sockErr != nil {
++			t.Fatal(sockErr)
++		}
++		if reuse != 0 {
++			t.Fatalf("expected SO_REUSEADDR=0 on UDP wildcard fallback, got %d", reuse)
++		}
++	}
++
 +	done := make(chan error, 1)
 +	go func() {
 +		buf := make([]byte, 64)
@@ -354,26 +461,106 @@ index 0000000..b4a7f7a
 +	}
 +}
 +
++func TestLoopbackUDPDropsOtherDestinationIP(t *testing.T) {
++	lo, err := net.InterfaceByName("lo0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	_, _, ctrl := loopbackBindSpec(true, false, 0, lo.Index)
++	lc := net.ListenConfig{Control: ctrl}
++	pc, err := lc.ListenPacket(context.Background(), "udp4", "0.0.0.0:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer pc.Close()
++	uc := pc.(*net.UDPConn)
++	// Require destination IP 127.0.0.2, while sending to 127.0.0.1.
++	srv := &loopbackUDPConn{
++		UDPConn: uc,
++		isV4:    true,
++		boundIP: net.IPv4(127, 0, 0, 2).To4(),
++	}
++	addr := uc.LocalAddr().(*net.UDPAddr)
++	cli, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: addr.Port})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cli.Close()
++	if _, err := cli.Write([]byte("wrong-dst")); err != nil {
++		t.Fatal(err)
++	}
++	_ = srv.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
++	buf := make([]byte, 64)
++	_, _, err = srv.ReadFrom(buf)
++	if !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("expected deadline exceeded after dropping wrong-destination datagram, got %v", err)
++	}
++}
++
++func TestLoopbackTCPRejectsWrongDestinationAlias(t *testing.T) {
++	rawLn, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer rawLn.Close()
++
++	// Expect 127.0.0.2 so connections arriving at 127.0.0.1 are closed.
++	ln := &loopbackOnlyListener{
++		Listener: rawLn,
++		isV4:     true,
++		boundIP:  net.IPv4(127, 0, 0, 2).To4(),
++	}
++
++	accepted := make(chan error, 1)
++	go func() {
++		_, err := ln.Accept()
++		accepted <- err
++	}()
++
++	c, err := net.DialTimeout("tcp4", rawLn.Addr().String(), 2*time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++
++	// The listener must close the mismatched connection and return ErrClosed when rawLn closes.
++	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
++	var one [1]byte
++	if _, err := c.Read(one[:]); !errors.Is(err, io.EOF) {
++		t.Fatalf("expected EOF on rejected connection, got %v", err)
++	}
++	_ = ln.Close()
++	if err := <-accepted; !errors.Is(err, net.ErrClosed) {
++		t.Fatalf("expected net.ErrClosed after closing listener, got %v", err)
++	}
++}
++
 +func TestLoopbackAddrFiltering(t *testing.T) {
++	v4Bound := net.IPv4(127, 0, 0, 1).To4()
++	v6Bound := net.IPv6loopback.To16()
 +	v4Loop := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 80}
++	v4OtherLoop := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 80}
 +	v4Peer := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
 +	v4Lan := &net.TCPAddr{IP: net.IPv4(192, 168, 1, 10), Port: 80}
 +	v6Loop := &net.TCPAddr{IP: net.IPv6loopback, Port: 80}
 +
-+	if !isLoopbackTCPAddrs(v4Loop, v4Peer, true) {
-+		t.Fatal("expected IPv4 loopback pair to be accepted")
++	if !isLoopbackTCPAddrs(v4Loop, v4Peer, true, v4Bound) {
++		t.Fatal("expected IPv4 loopback pair matching boundIP to be accepted")
 +	}
-+	if isLoopbackTCPAddrs(v4Lan, v4Peer, true) {
++	if isLoopbackTCPAddrs(v4OtherLoop, v4Peer, true, v4Bound) {
++		t.Fatal("expected mismatched loopback local IP (127.0.0.2 vs 127.0.0.1) to be rejected")
++	}
++	if isLoopbackTCPAddrs(v4Lan, v4Peer, true, v4Bound) {
 +		t.Fatal("expected non-loopback local addr to be rejected")
 +	}
-+	if isLoopbackTCPAddrs(v4Loop, v4Lan, true) {
++	if isLoopbackTCPAddrs(v4Loop, v4Lan, true, v4Bound) {
 +		t.Fatal("expected non-loopback remote addr to be rejected")
 +	}
-+	if isLoopbackTCPAddrs(v6Loop, v6Loop, true) {
++	if isLoopbackTCPAddrs(v6Loop, v6Loop, true, v4Bound) {
 +		t.Fatal("expected IPv6 loopback on IPv4 listener to be rejected")
 +	}
-+	if !isLoopbackTCPAddrs(v6Loop, v6Loop, false) {
-+		t.Fatal("expected IPv6 loopback pair to be accepted")
++	if !isLoopbackTCPAddrs(v6Loop, v6Loop, false, v6Bound) {
++		t.Fatal("expected IPv6 loopback pair matching boundIP to be accepted")
 +	}
 +}
 diff --git a/pkg/services/forwarder/listen_other.go b/pkg/services/forwarder/listen_other.go

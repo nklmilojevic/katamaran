@@ -2,10 +2,14 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::mem;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 pub fn mount(
     src: &str,
@@ -205,18 +209,39 @@ pub fn vsock_listen(port: u32) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-pub fn accept(listener: &OwnedFd) -> io::Result<OwnedFd> {
+/// Returns `true` when `accept4` on an `AF_VSOCK` listener populated a valid
+/// `sockaddr_vm` whose peer CID is [`libc::VMADDR_CID_HOST`] (`2`).
+pub fn vsock_peer_is_host(addr: &libc::sockaddr_vm, len: libc::socklen_t) -> bool {
+    len as usize == mem::size_of::<libc::sockaddr_vm>()
+        && addr.svm_family == libc::AF_VSOCK as libc::sa_family_t
+        && addr.svm_cid == libc::VMADDR_CID_HOST
+}
+
+/// Accept a vsock connection with `SOCK_CLOEXEC`, rejecting any peer whose
+/// `svm_family != AF_VSOCK` or `svm_cid != VMADDR_CID_HOST`.
+pub fn vsock_accept_host(listener: &OwnedFd) -> io::Result<OwnedFd> {
     loop {
+        let mut addr: libc::sockaddr_vm = unsafe { mem::zeroed() };
+        let mut len = mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
         let fd = unsafe {
             libc::accept4(
                 listener.as_raw_fd(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                (&mut addr as *mut libc::sockaddr_vm).cast::<libc::sockaddr>(),
+                &mut len,
                 libc::SOCK_CLOEXEC,
             )
         };
         if fd >= 0 {
-            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+            let conn = unsafe { OwnedFd::from_raw_fd(fd) };
+            if vsock_peer_is_host(&addr, len) {
+                return Ok(conn);
+            }
+            eprintln!(
+                "kat-init: rejecting non-host vsock peer (family={}, cid={}, len={len})",
+                addr.svm_family, addr.svm_cid
+            );
+            drop(conn);
+            continue;
         }
         let e = io::Error::last_os_error();
         if matches!(
@@ -232,36 +257,189 @@ pub fn accept(listener: &OwnedFd) -> io::Result<OwnedFd> {
     }
 }
 
-/// Accept a vsock connection with `SOCK_CLOEXEC`, returning the socket,
-/// the peer `sockaddr_vm`, and the address length populated by the kernel.
-pub fn vsock_accept(
-    listener: &OwnedFd,
-) -> io::Result<(OwnedFd, libc::sockaddr_vm, libc::socklen_t)> {
+/// CAS-bounded active connection counter guard.
+pub struct ConnGuard(Arc<AtomicUsize>);
+
+impl ConnGuard {
+    pub fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = active.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(active))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Wait up to `timeout` for `fd` to become readable without setting persistent
+/// socket timeouts (`SO_RCVTIMEO`). Returns `Ok(true)` if readable/hangup/error
+/// is signaled, `Ok(false)` on timeout.
+pub fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
     loop {
-        let mut addr: libc::sockaddr_vm = unsafe { mem::zeroed() };
-        let mut len = mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
-        let fd = unsafe {
-            libc::accept4(
-                listener.as_raw_fd(),
-                (&mut addr as *mut libc::sockaddr_vm).cast::<libc::sockaddr>(),
-                &mut len,
-                libc::SOCK_CLOEXEC,
-            )
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        let timeout_ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
-        if fd >= 0 {
-            return Ok((unsafe { OwnedFd::from_raw_fd(fd) }, addr, len));
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return Ok(true);
+        }
+        if rc == 0 {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            continue;
         }
         let e = io::Error::last_os_error();
-        if matches!(
-            e.kind(),
-            io::ErrorKind::Interrupted
-                | io::ErrorKind::WouldBlock
-                | io::ErrorKind::ConnectionAborted
-        ) || e.raw_os_error() == Some(libc::EPROTO)
-        {
+        if e.kind() == io::ErrorKind::Interrupted {
             continue;
         }
         return Err(e);
+    }
+}
+
+/// Enforces a single wall-clock `deadline` across every read/write syscall on
+/// `conn` using `poll` + `MSG_DONTWAIT`, so an idle or trickling peer cannot
+/// retain a connection slot past the handshake budget and no persistent socket
+/// timeouts remain on the descriptor once the session starts.
+pub struct DeadlineStream<'a> {
+    conn: &'a mut UnixStream,
+    deadline: Instant,
+    label: &'static str,
+}
+
+impl<'a> DeadlineStream<'a> {
+    pub fn new(conn: &'a mut UnixStream, deadline: Instant, label: &'static str) -> Self {
+        Self {
+            conn,
+            deadline,
+            label,
+        }
+    }
+
+    fn remaining_ms(&self) -> io::Result<i32> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{} timed out", self.label),
+            ))
+        } else {
+            Ok(left.as_millis().clamp(1, i32::MAX as u128) as i32)
+        }
+    }
+
+    fn poll_ready(&self, events: libc::c_short) -> io::Result<()> {
+        loop {
+            let timeout_ms = self.remaining_ms()?;
+            let mut pfd = libc::pollfd {
+                fd: self.conn.as_raw_fd(),
+                events,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                return Ok(());
+            }
+            if rc == 0 {
+                if Instant::now() >= self.deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{} timed out", self.label),
+                    ));
+                }
+                continue;
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+    }
+}
+
+impl Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            self.remaining_ms()?;
+            return Ok(0);
+        }
+        loop {
+            self.poll_ready(libc::POLLIN)?;
+            let rc = unsafe {
+                libc::recv(
+                    self.conn.as_raw_fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if rc >= 0 {
+                return Ok(rc as usize);
+            }
+            let e = io::Error::last_os_error();
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            return Err(e);
+        }
+    }
+}
+
+impl Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            self.remaining_ms()?;
+            return Ok(0);
+        }
+        loop {
+            self.poll_ready(libc::POLLOUT)?;
+            let rc = unsafe {
+                libc::send(
+                    self.conn.as_raw_fd(),
+                    buf.as_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            };
+            if rc >= 0 {
+                return Ok(rc as usize);
+            }
+            let e = io::Error::last_os_error();
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            return Err(e);
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.remaining_ms()?;
+        Ok(())
     }
 }
 
@@ -331,5 +509,90 @@ pub fn power_off() -> ! {
     }
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vsock_peer_is_host_accepts_only_host_cid() {
+        let len = mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+        let make = |family: i32, cid: u32| {
+            let mut addr: libc::sockaddr_vm = unsafe { mem::zeroed() };
+            addr.svm_family = family as libc::sa_family_t;
+            addr.svm_cid = cid;
+            addr
+        };
+        assert!(vsock_peer_is_host(
+            &make(libc::AF_VSOCK, libc::VMADDR_CID_HOST),
+            len
+        ));
+        assert!(!vsock_peer_is_host(
+            &make(libc::AF_VSOCK, libc::VMADDR_CID_LOCAL),
+            len
+        ));
+        assert!(!vsock_peer_is_host(&make(libc::AF_VSOCK, 3), len));
+        assert!(!vsock_peer_is_host(
+            &make(libc::AF_VSOCK, libc::VMADDR_CID_HYPERVISOR),
+            len
+        ));
+        assert!(!vsock_peer_is_host(
+            &make(libc::AF_VSOCK, libc::VMADDR_CID_ANY),
+            len
+        ));
+        assert!(!vsock_peer_is_host(
+            &make(libc::AF_UNIX, libc::VMADDR_CID_HOST),
+            len
+        ));
+        assert!(!vsock_peer_is_host(&make(0, libc::VMADDR_CID_HOST), len));
+        assert!(!vsock_peer_is_host(
+            &make(libc::AF_VSOCK, libc::VMADDR_CID_HOST),
+            0
+        ));
+        assert!(!vsock_peer_is_host(
+            &make(libc::AF_VSOCK, libc::VMADDR_CID_HOST),
+            len - 1
+        ));
+        assert!(!vsock_peer_is_host(
+            &make(libc::AF_VSOCK, libc::VMADDR_CID_HOST),
+            len + 1
+        ));
+    }
+
+    #[test]
+    fn conn_guard_caps_and_releases() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let g1 = ConnGuard::try_acquire(&active, 2).unwrap();
+        let g2 = ConnGuard::try_acquire(&active, 2).unwrap();
+        assert!(ConnGuard::try_acquire(&active, 2).is_none());
+        drop(g1);
+        assert!(ConnGuard::try_acquire(&active, 2).is_some());
+        drop(g2);
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn deadline_stream_times_out_silent_peer_without_modifying_socket_timeouts() {
+        let (_peer, mut local) = UnixStream::pair().unwrap();
+        let mut ds = DeadlineStream::new(
+            &mut local,
+            Instant::now() + Duration::from_millis(25),
+            "test handshake",
+        );
+        let mut buf = [0u8; 4];
+        let err = ds.read_exact(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(local.read_timeout().unwrap().is_none());
+        assert!(local.write_timeout().unwrap().is_none());
+    }
+
+    #[test]
+    fn poll_readable_detects_data_and_timeout() {
+        let (mut peer, local) = UnixStream::pair().unwrap();
+        assert!(!poll_readable(local.as_raw_fd(), Duration::from_millis(15)).unwrap());
+        peer.write_all(b"x").unwrap();
+        assert!(poll_readable(local.as_raw_fd(), Duration::from_millis(100)).unwrap());
     }
 }

@@ -28,7 +28,8 @@ use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -225,16 +226,7 @@ pub fn mount_args(port: u16) -> Vec<u8> {
 /// directory only this user can enter.
 pub fn port_file(run_dir: &Path) -> anyhow::Result<PathBuf> {
     let dir = run_dir.join("nfs");
-    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let meta =
-        std::fs::symlink_metadata(&dir).with_context(|| format!("inspect {}", dir.display()))?;
-    if !meta.is_dir() {
-        bail!("{} is not a directory", dir.display());
-    }
-    if meta.uid() != unsafe { libc::getuid() } {
-        bail!("{} belongs to another user", dir.display());
-    }
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    crate::ensure_private_dir(&dir)?;
     Ok(dir.join("nfs.port"))
 }
 
@@ -247,7 +239,7 @@ fn read_port(port_file: &Path) -> anyhow::Result<u16> {
 }
 
 fn valid_abs_path(p: &Path) -> bool {
-    !p.as_os_str().is_empty() && p.is_absolute()
+    crate::config::validate_mount_path(p).is_ok()
 }
 
 fn mount_point_from(
@@ -375,10 +367,7 @@ pub fn mounted_at(dir: &Path) -> Option<Mounted> {
 }
 
 fn ensure_abs_dir(dir: &Path) -> anyhow::Result<()> {
-    if !dir.is_absolute() {
-        bail!("mount path {} must be absolute", dir.display());
-    }
-    Ok(())
+    crate::config::validate_mount_path(dir)
 }
 
 /// Remove a mount of ours left on `dir` by a daemon that crashed: forced,

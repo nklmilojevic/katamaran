@@ -4,8 +4,10 @@
 //! guest's machine service over `<home>/run/machine.sock` (see
 //! [`kat_proto::machine`]).
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +17,7 @@ use std::time::Instant;
 use anyhow::{Context, bail};
 use kat_proto::machine::{self, CHUNK, CreateSpec, MachineInfo, MachineMsg};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const SOCKET_NAME: &str = "machine.sock";
 const IMAGES: &str = "https://images.linuxcontainers.org";
@@ -227,13 +230,20 @@ const DEFAULT_RELEASES: [(&str, &str); 3] = [
     ("archlinux", "current"),
 ];
 
+/// Allowlist for remote `index-system` fields and path segments.
+fn valid_index_field(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
 /// Validate an image directory path from the remote index.
 pub fn valid_image_path(path: &str) -> bool {
     path.starts_with("/images/")
         && path.ends_with('/')
-        && !path.contains("..")
-        && !path.contains('@')
-        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
+        && path.trim_matches('/').split('/').all(valid_index_field)
 }
 
 /// Pick an image from the server's `index-system`
@@ -247,6 +257,9 @@ pub fn pick(index: &str, distro: &str, release: Option<&str>) -> Result<Image, S
                 && f[0] == distro
                 && f[2] == ARCH
                 && f[3] == VARIANT
+                && valid_index_field(f[0])
+                && valid_index_field(f[1])
+                && valid_index_field(f[4])
                 && valid_image_path(f[5]))
             .then(|| Image {
                 distro: f[0].into(),
@@ -260,7 +273,7 @@ pub fn pick(index: &str, distro: &str, release: Option<&str>) -> Result<Image, S
         let mut distros: Vec<&str> = index
             .lines()
             .filter_map(|l| l.split(';').next())
-            .filter(|d| !d.is_empty())
+            .filter(|d| valid_index_field(d))
             .collect();
         distros.sort();
         distros.dedup();
@@ -303,7 +316,10 @@ fn newest_numbered(all: &[Image]) -> Option<String> {
 pub fn sha256_of(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|l| {
         let (hash, file) = l.split_once(char::is_whitespace)?;
-        (file.trim().trim_start_matches('*') == name && hash.len() == 64).then(|| hash.into())
+        (file.trim().trim_start_matches('*') == name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
     })
 }
 
@@ -316,6 +332,12 @@ pub(crate) fn curl(url: &str, out: &Path) -> anyhow::Result<()> {
     let status = Command::new("/usr/bin/curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--globoff",
             "--retry",
             "3",
             "--connect-timeout",
@@ -327,6 +349,7 @@ pub(crate) fn curl(url: &str, out: &Path) -> anyhow::Result<()> {
             "-o",
         ])
         .arg(out)
+        .arg("--")
         .arg(url)
         .status()
         .context("run curl")?;
@@ -340,6 +363,12 @@ pub(crate) fn curl_text(url: &str) -> anyhow::Result<String> {
     let out = Command::new("/usr/bin/curl")
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--globoff",
             "--retry",
             "3",
             "--connect-timeout",
@@ -348,6 +377,7 @@ pub(crate) fn curl_text(url: &str) -> anyhow::Result<String> {
             "30",
             "--speed-limit",
             "1",
+            "--",
             url,
         ])
         .output()
@@ -362,28 +392,50 @@ pub(crate) fn curl_text(url: &str) -> anyhow::Result<String> {
 }
 
 pub(crate) fn sha256_file(path: &Path) -> anyhow::Result<String> {
-    let out = Command::new("/usr/bin/shasum")
-        .args(["-a", "256"])
-        .arg(path)
-        .output()
-        .context("run shasum")?;
-    if !out.status.success() {
-        bail!(
-            "shasum failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 << 10];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        }
     }
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .map(str::to_string)
-        .context("shasum printed nothing")
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 pub fn resolve(distro: &str, release: Option<&str>) -> anyhow::Result<Image> {
     let index = curl_text(&format!("{IMAGES}/meta/1.0/index-system"))?;
     pick(&index, distro, release).map_err(anyhow::Error::msg)
+}
+
+fn lock_cache(cache: &Path) -> anyhow::Result<File> {
+    let lock_path = cache.join(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("lock {}", lock_path.display()));
+    }
 }
 
 /// The image's root filesystem tarball, from the cache or the server.
@@ -393,33 +445,78 @@ pub fn fetch(
     image: &Image,
     progress: &mut dyn FnMut(&str),
 ) -> anyhow::Result<PathBuf> {
-    if !valid_image_path(&image.path) {
-        bail!("invalid image path {:?}", image.path);
+    fetch_with(cache, image, progress, curl_text, curl)
+}
+
+fn fetch_with<FText, FBin>(
+    cache: &Path,
+    image: &Image,
+    progress: &mut dyn FnMut(&str),
+    mut fetch_text: FText,
+    mut fetch_bin: FBin,
+) -> anyhow::Result<PathBuf>
+where
+    FText: FnMut(&str) -> anyhow::Result<String>,
+    FBin: FnMut(&str, &Path) -> anyhow::Result<()>,
+{
+    if !valid_image_path(&image.path)
+        || !valid_index_field(&image.distro)
+        || !valid_index_field(&image.release)
+        || !valid_index_field(&image.serial)
+    {
+        bail!("invalid image metadata {:?}", image.path);
     }
-    fs::create_dir_all(cache)?;
+    crate::ensure_private_dir(cache)?;
+    let _lock = lock_cache(cache)?;
+
     let file = cache.join(cache_name(image));
-    if file.is_file() {
-        progress("using the cached image");
-        return Ok(file);
-    }
     let base = format!("{IMAGES}{}", image.path.replace(':', "%3A"));
-    let sums = curl_text(&format!("{base}SHA256SUMS"))?;
+    let sums = fetch_text(&format!("{base}SHA256SUMS"))?;
     let want = sha256_of(&sums, "rootfs.tar.xz").context("rootfs.tar.xz is not in SHA256SUMS")?;
+
+    if file.is_file() {
+        match sha256_file(&file) {
+            Ok(got) if got == want => {
+                progress("using the cached image");
+                return Ok(file);
+            }
+            _ => {
+                let _ = fs::remove_file(&file);
+            }
+        }
+    }
+
     progress(&format!("downloading {} {}", image.distro, image.release));
     let t = Instant::now();
-    let n = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = cache.join(format!(
-        "{}.part.{}.{n}",
-        cache_name(image),
-        std::process::id()
-    ));
+    let tmp = loop {
+        let n = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = cache.join(format!(
+            "{}.part.{}.{n}",
+            cache_name(image),
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .open(&candidate)
+        {
+            Ok(_) => break candidate,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", candidate.display())),
+        }
+    };
     let download = (|| -> anyhow::Result<()> {
-        curl(&format!("{base}rootfs.tar.xz"), &tmp)?;
+        fetch_bin(&format!("{base}rootfs.tar.xz"), &tmp)?;
         let got = sha256_file(&tmp)?;
         if got != want {
             bail!("rootfs.tar.xz checksum mismatch: {got}, expected {want}");
         }
-        let size = fs::metadata(&tmp)?.len();
+        let f = File::open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
+        let size = f.metadata()?.len();
+        f.sync_all()
+            .with_context(|| format!("sync {}", tmp.display()))?;
+        drop(f);
         progress(&format!(
             "downloaded {:.1} MB in {:.1} s",
             size as f64 / 1e6,
@@ -527,7 +624,14 @@ archlinux;current;arm64;default;20261118_04:18;/images/archlinux/current/arm64/d
             "images/alpine/",
             "/images/alpine/3.24/arm64/default/20261117_13:01",
             "/images/alpine/../etc/",
+            "/images/alpine/./etc/",
+            "/images/alpine//etc/",
             "/images/alpine@evil.com/",
+            "/images/alpine/3.24?x=1/",
+            "/images/alpine/3.24#frag/",
+            "/images/alpine/%2e%2e/",
+            "/images/alpine/3.24&x/",
+            "/images/alpine/3.24;x/",
             "/images/alpine/3.24 /",
             "/images/alpine/\n/",
             "/images/alpine/\0/",
@@ -535,5 +639,108 @@ archlinux;current;arm64;default;20261118_04:18;/images/archlinux/current/arm64/d
             assert!(!valid_image_path(bad), "{bad:?}");
         }
         assert!(sha256_file(Path::new("/nonexistent/katamaran-sha-test")).is_err());
+    }
+
+    #[test]
+    fn sha256_file_and_sha256_of_validate_hex_and_digest() {
+        let dir = std::env::temp_dir().join(format!("kat-sha-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("abc");
+        fs::write(&f, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Uppercase normalized; non-hex rejected.
+        let upper =
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  rootfs.tar.xz\n";
+        assert_eq!(
+            sha256_of(upper, "rootfs.tar.xz").unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let non_hex =
+            "zzzz16bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  rootfs.tar.xz\n";
+        assert_eq!(sha256_of(non_hex, "rootfs.tar.xz"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_rejects_unsafe_index_fields() {
+        let bad_index = "\
+alpine;3.24/../evil;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/20261117_13:01/
+alpine;3.24;arm64;default;20261117\n13:01;/images/alpine/3.24/arm64/default/20261117_13:01/
+alpine/bad;3.24;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/20261117_13:01/
+";
+        let err = pick(bad_index, "alpine", None).unwrap_err();
+        assert!(!err.contains("alpine/bad"), "{err}");
+    }
+
+    #[test]
+    fn fetch_verifies_cached_tarballs_and_redownloads_on_tamper() {
+        let cache = std::env::temp_dir().join(format!("kat-img-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache);
+        let img = Image {
+            distro: "alpine".into(),
+            release: "3.24".into(),
+            serial: "20261117_13:01".into(),
+            path: "/images/alpine/3.24/arm64/default/20261117_13:01/".into(),
+        };
+        let payload = b"genuine rootfs tar xz";
+        let probe = cache.join("probe");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(&probe, payload).unwrap();
+        let want = sha256_file(&probe).unwrap();
+        fs::remove_file(&probe).unwrap();
+
+        let sums = format!("{want}  rootfs.tar.xz\n");
+        let mut downloads = 0usize;
+        let mut msgs = Vec::new();
+        let path = fetch_with(
+            &cache,
+            &img,
+            &mut |m| msgs.push(m.to_string()),
+            |_| Ok(sums.clone()),
+            |_, out| {
+                downloads += 1;
+                fs::write(out, payload)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(downloads, 1);
+        assert_eq!(fs::read(&path).unwrap(), payload);
+
+        // Cache hit verifies checksum and skips download.
+        let path2 = fetch_with(
+            &cache,
+            &img,
+            &mut |m| msgs.push(m.to_string()),
+            |_| Ok(sums.clone()),
+            |_, _| panic!("unexpected download on verified cache hit"),
+        )
+        .unwrap();
+        assert_eq!(path2, path);
+        assert!(msgs.iter().any(|m| m == "using the cached image"));
+
+        // Corrupt cached tarball -> detected and re-downloaded.
+        fs::write(&path, b"tampered cache bytes").unwrap();
+        let mut redownloads = 0usize;
+        fetch_with(
+            &cache,
+            &img,
+            &mut |_| {},
+            |_| Ok(sums.clone()),
+            |_, out| {
+                redownloads += 1;
+                fs::write(out, payload)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(redownloads, 1);
+        assert_eq!(fs::read(&path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&cache);
     }
 }

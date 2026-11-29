@@ -49,7 +49,7 @@ pub fn watch(notifier: Notifier, mut auto: Option<AutoForward>) {
             auto_changes
                 .added
                 .retain(|p| !super::k8s::is_internal_port(*p));
-            for m in autofwd::messages(&auto_changes.removed, false) {
+            for m in autofwd::change_messages(&auto_changes, false) {
                 notifier.send(&m);
             }
             for port in added {
@@ -64,7 +64,7 @@ pub fn watch(notifier: Notifier, mut auto: Option<AutoForward>) {
                     port,
                 });
             }
-            for m in autofwd::messages(&auto_changes.added, true) {
+            for m in autofwd::change_messages(&auto_changes, true) {
                 notifier.send(&m);
             }
             known = now;

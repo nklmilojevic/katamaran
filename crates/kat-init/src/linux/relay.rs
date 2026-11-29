@@ -1,37 +1,19 @@
 //! Serves a guest Unix socket on a vsock port. libkrun listens on a Unix
 //! socket on the Mac and connects each client to this port.
 
-use super::sys;
+use super::sys::{self, ConnGuard};
 use std::io;
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::thread;
 use std::time::Duration;
 
 const MAX_CONNS: usize = 256;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
-
-struct ConnGuard(Arc<AtomicUsize>);
-
-impl ConnGuard {
-    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
-        active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_CONNS).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self(active.clone()))
-    }
-}
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn serve_vsock(
     port: u32,
@@ -43,9 +25,9 @@ fn serve_vsock(
     let active = Arc::new(AtomicUsize::new(0));
     thread::Builder::new().name(name).spawn(move || {
         loop {
-            match sys::accept(&listener) {
+            match sys::vsock_accept_host(&listener) {
                 Ok(conn) => {
-                    let Some(guard) = ConnGuard::try_acquire(&active) else {
+                    let Some(guard) = ConnGuard::try_acquire(&active, MAX_CONNS) else {
                         eprintln!("kat-init: relay {port}: connection limit ({MAX_CONNS}) reached");
                         continue;
                     };
@@ -105,7 +87,13 @@ pub fn serve_tcp_on_vsock(port: u32, target: &'static str) -> io::Result<()> {
 
 fn relay_tcp(conn: OwnedFd, target: &str) -> io::Result<()> {
     let client = UnixStream::from(conn);
-    let upstream = TcpStream::connect(target)?;
+    let addr = target.to_socket_addrs()?.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("no address for {target}"),
+        )
+    })?;
+    let upstream = TcpStream::connect_timeout(&addr, DIAL_TIMEOUT)?;
     let _ = upstream.set_nodelay(true);
     let (mut c_read, mut u_write) = (client.try_clone()?, upstream.try_clone()?);
     let up = thread::Builder::new()

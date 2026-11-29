@@ -9,11 +9,13 @@
 //! host key in `<home>/ssh` is pinned by the config's known_hosts file.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
@@ -40,44 +42,137 @@ pub fn ensure_files() -> anyhow::Result<SshFiles> {
     ensure_files_for(&id)
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn lock_ssh_dir(dir: &Path) -> anyhow::Result<File> {
+    let lock_path = dir.join(".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).with_context(|| format!("lock {}", lock_path.display()));
+    }
+}
+
+fn atomic_write_0600(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("missing parent for {}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("non-utf8 filename")?;
+    let tmp = loop {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{name}.tmp.{}.{n}", std::process::id()));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                let res = f
+                    .write_all(data)
+                    .and_then(|()| f.sync_all())
+                    .with_context(|| format!("write {}", candidate.display()));
+                drop(f);
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", candidate.display())),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
 /// Like [`ensure_files`], using an already-resolved [`crate::setup::Identity`].
 pub fn ensure_files_for(id: &crate::setup::Identity) -> anyhow::Result<SshFiles> {
     let home = crate::state_dir()?;
+    ensure_files_in(&home, id)
+}
+
+fn ensure_files_in(home: &Path, id: &crate::setup::Identity) -> anyhow::Result<SshFiles> {
     let host = id.context();
+    crate::ensure_private_state_dir(home)?;
     let dir = home.join("ssh");
-    fs::create_dir_all(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    crate::ensure_private_dir(&dir)?;
+    let _lock = lock_ssh_dir(&dir)?;
+
     let key = dir.join("host_ed25519");
-    if !key.exists() {
-        let out = Command::new("/usr/bin/ssh-keygen")
-            .args([
-                "-q",
-                "-t",
-                "ed25519",
-                "-N",
-                "",
-                "-C",
-                "katamaran host key",
-                "-f",
-            ])
-            .arg(&key)
-            .output()
-            .context("run ssh-keygen")?;
-        if !out.status.success() {
-            bail!(
-                "ssh-keygen: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+    let pub_key = key.with_extension("pub");
+    if !key.is_file() || !pub_key.is_file() {
+        let _ = fs::remove_file(&key);
+        let _ = fs::remove_file(&pub_key);
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_key = dir.join(format!("host_ed25519.tmp.{}.{n}", std::process::id()));
+        let tmp_pub = dir.join(format!("host_ed25519.tmp.{}.{n}.pub", std::process::id()));
+        let _ = fs::remove_file(&tmp_key);
+        let _ = fs::remove_file(&tmp_pub);
+        let gen_res = (|| -> anyhow::Result<()> {
+            let out = Command::new("/usr/bin/ssh-keygen")
+                .args([
+                    "-q",
+                    "-t",
+                    "ed25519",
+                    "-N",
+                    "",
+                    "-C",
+                    "katamaran host key",
+                    "-f",
+                ])
+                .arg(&tmp_key)
+                .stdin(Stdio::null())
+                .output()
+                .context("run ssh-keygen")?;
+            if !out.status.success() {
+                bail!(
+                    "ssh-keygen: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            fs::set_permissions(&tmp_key, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&tmp_pub, fs::Permissions::from_mode(0o644))?;
+            File::open(&tmp_key)?.sync_all()?;
+            File::open(&tmp_pub)?.sync_all()?;
+            fs::rename(&tmp_pub, &pub_key)?;
+            fs::rename(&tmp_key, &key)?;
+            Ok(())
+        })();
+        if let Err(e) = gen_res {
+            let _ = fs::remove_file(&tmp_key);
+            let _ = fs::remove_file(&tmp_pub);
+            return Err(e);
         }
     }
-    let public = fs::read_to_string(key.with_extension("pub"))
-        .with_context(|| format!("read {}.pub", key.display()))?;
+    let public =
+        fs::read_to_string(&pub_key).with_context(|| format!("read {}", pub_key.display()))?;
     let known_hosts = dir.join("known_hosts");
-    fs::write(&known_hosts, known_hosts_line(&host, &public))?;
+    atomic_write_0600(&known_hosts, known_hosts_line(&host, &public).as_bytes())?;
     let exe = std::env::current_exe()?.canonicalize()?;
-    let home_env = std::env::var_os("KATAMARAN_HOME").map(|_| home.as_path());
+    let home_env = std::env::var_os("KATAMARAN_HOME").map(|_| home);
     let config = dir.join("config");
-    fs::write(&config, config_text(&host, &exe, home_env, &known_hosts))?;
+    let cfg = config_text(&host, &exe, home_env, &known_hosts)?;
+    atomic_write_0600(&config, cfg.as_bytes())?;
     Ok(SshFiles { config, host })
 }
 
@@ -87,20 +182,52 @@ pub fn known_hosts_line(host: &str, public: &str) -> String {
     format!("{host} {alg} {key}\n")
 }
 
+fn validate_ssh_value(label: &str, s: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!s.is_empty(), "ssh {label} must not be empty");
+    anyhow::ensure!(
+        !s.chars().any(|c| matches!(c, '\n' | '\r' | '"' | '\0')),
+        "ssh {label} contains invalid characters"
+    );
+    Ok(())
+}
+
+fn escape_ssh_percent(s: &str) -> String {
+    s.replace('%', "%%")
+}
+
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-pub fn config_text(host: &str, exe: &Path, home: Option<&Path>, known_hosts: &Path) -> String {
+pub fn config_text(
+    host: &str,
+    exe: &Path,
+    home: Option<&Path>,
+    known_hosts: &Path,
+) -> anyhow::Result<String> {
+    validate_ssh_value("host", host)?;
+    let exe_str = exe.to_str().context("executable path is not utf-8")?;
+    validate_ssh_value("executable path", exe_str)?;
+    let kh_str = known_hosts
+        .to_str()
+        .context("known_hosts path is not utf-8")?;
+    validate_ssh_value("known_hosts path", kh_str)?;
+
     let mut proxy = String::new();
     if let Some(h) = home {
+        let h_str = h.to_str().context("KATAMARAN_HOME path is not utf-8")?;
+        validate_ssh_value("KATAMARAN_HOME", h_str)?;
         proxy.push_str(&format!(
             "/usr/bin/env KATAMARAN_HOME={} ",
-            sh_quote(&h.to_string_lossy())
+            sh_quote(&escape_ssh_percent(h_str))
         ));
     }
-    proxy.push_str(&format!("{} ssh-proxy", sh_quote(&exe.to_string_lossy())));
-    format!(
+    proxy.push_str(&format!(
+        "{} ssh-proxy",
+        sh_quote(&escape_ssh_percent(exe_str))
+    ));
+    let kh_escaped = escape_ssh_percent(kh_str);
+    Ok(format!(
         "# Written by katamaran; Include it from ~/.ssh/config.
 # ssh {host}                     the default machine, as your Mac user
 # ssh <machine>@{host}           a machine, as your Mac user
@@ -108,13 +235,12 @@ pub fn config_text(host: &str, exe: &Path, home: Option<&Path>, known_hosts: &Pa
 Host {host}
   User default
   ProxyCommand {proxy}
-  UserKnownHostsFile \"{kh}\"
+  UserKnownHostsFile \"{kh_escaped}\"
   StrictHostKeyChecking yes
   IdentitiesOnly yes
   ServerAliveInterval 0
-",
-        kh = known_hosts.display()
-    )
+"
+    ))
 }
 
 /// `default` (or nothing) → the default machine as the default user,
@@ -888,7 +1014,8 @@ mod tests {
             Path::new("/Applications/Kat a.app/katamaran"),
             Some(Path::new("/Users/me/.katamaran-p8")),
             Path::new("/Users/me/.katamaran-p8/ssh/known_hosts"),
-        );
+        )
+        .unwrap();
         assert!(c.contains("\nHost katamaran-p8\n"), "{c}");
         assert!(
             c.contains(
@@ -902,11 +1029,82 @@ mod tests {
             Path::new("/x/katamaran"),
             None,
             Path::new("/k"),
-        );
+        )
+        .unwrap();
         assert!(
             c.contains("  ProxyCommand '/x/katamaran' ssh-proxy\n"),
             "{c}"
         );
+
+        // Escapes `%` -> `%%` in ProxyCommand and UserKnownHostsFile.
+        let escaped = config_text(
+            "katamaran",
+            Path::new("/opt/100%bin/katamaran"),
+            Some(Path::new("/Users/me/%h/home")),
+            Path::new("/Users/me/%r/known_hosts"),
+        )
+        .unwrap();
+        assert!(
+            escaped.contains(
+                "KATAMARAN_HOME='/Users/me/%%h/home' '/opt/100%%bin/katamaran' ssh-proxy"
+            ),
+            "{escaped}"
+        );
+        assert!(
+            escaped.contains("UserKnownHostsFile \"/Users/me/%%r/known_hosts\""),
+            "{escaped}"
+        );
+
+        // Rejects newlines, carriage returns, double quotes, and NUL bytes.
+        for bad in ["a\nb", "a\rb", "a\"b", "a\0b"] {
+            assert!(config_text(bad, Path::new("/k"), None, Path::new("/kh")).is_err());
+            assert!(config_text("katamaran", Path::new(bad), None, Path::new("/kh")).is_err());
+            assert!(
+                config_text(
+                    "katamaran",
+                    Path::new("/k"),
+                    Some(Path::new(bad)),
+                    Path::new("/kh")
+                )
+                .is_err()
+            );
+            assert!(config_text("katamaran", Path::new("/k"), None, Path::new(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn ensure_files_in_writes_private_ssh_files_atomically_under_concurrency() {
+        let base = std::env::temp_dir().join(format!("kat-ssh-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let id = crate::setup::Identity {
+            suffix: Some("test".into()),
+        };
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let h = base.clone();
+                let id = crate::setup::Identity {
+                    suffix: id.suffix.clone(),
+                };
+                std::thread::spawn(move || ensure_files_in(&h, &id).unwrap())
+            })
+            .collect();
+        for h in handles {
+            let files = h.join().unwrap();
+            assert!(files.config.is_file());
+        }
+        let dir = base.join("ssh");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for name in ["host_ed25519", "known_hosts", "config"] {
+            assert_eq!(
+                fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{name} must be mode 0600"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

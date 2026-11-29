@@ -21,6 +21,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -33,6 +34,8 @@ use super::sys;
 
 const PORT_INTERVAL: Duration = Duration::from_millis(500);
 const FIRST_BOOT_TIMEOUT: Duration = Duration::from_secs(300);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONNS: usize = 64;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_TAR_OUTPUT: usize = 64 << 10;
 const MAX_ERROR_BYTES: usize = 64 << 10;
@@ -146,18 +149,29 @@ pub fn start(reaper: Reaper, dns: Option<Ipv4Addr>) -> io::Result<Arc<Machines>>
     });
     let _ = SERVICE.set(m.clone());
     let listener = sys::vsock_listen(MACHINE_PORT)?;
+    let active = Arc::new(AtomicUsize::new(0));
     {
         let m = m.clone();
         thread::Builder::new()
             .name("machines".into())
             .spawn(move || {
                 loop {
-                    match sys::accept(&listener) {
+                    match sys::vsock_accept_host(&listener) {
                         Ok(fd) => {
+                            let Some(guard) = sys::ConnGuard::try_acquire(&active, MAX_CONNS)
+                            else {
+                                log(&format!(
+                                    "connection limit ({MAX_CONNS}) reached on vsock {MACHINE_PORT}"
+                                ));
+                                continue;
+                            };
                             let m = m.clone();
-                            let spawned = thread::Builder::new()
-                                .name("machine-conn".into())
-                                .spawn(move || m.serve(UnixStream::from(fd)));
+                            let spawned = thread::Builder::new().name("machine-conn".into()).spawn(
+                                move || {
+                                    let _guard = guard;
+                                    m.serve(UnixStream::from(fd));
+                                },
+                            );
                             if let Err(e) = spawned {
                                 log(&format!("spawn connection handler: {e}"));
                             }
@@ -252,16 +266,26 @@ impl Machines {
         Ok(name.to_string())
     }
 
-    fn serve(self: Arc<Self>, mut conn: UnixStream) {
-        let req = match machine::read(&mut conn) {
-            Ok(Some(m)) => m,
-            Ok(None) => return,
-            Err(e) => {
-                let _ = machine::write(
-                    &mut conn,
-                    &MachineMsg::Error(truncate_error(&e.to_string())),
-                );
-                return;
+    fn serve(self: Arc<Self>, conn: UnixStream) {
+        self.serve_with_timeout(conn, FIRST_FRAME_TIMEOUT);
+    }
+
+    fn serve_with_timeout(self: Arc<Self>, mut conn: UnixStream, first_frame_timeout: Duration) {
+        let req = {
+            let mut ds = sys::DeadlineStream::new(
+                &mut conn,
+                Instant::now() + first_frame_timeout,
+                "machine handshake",
+            );
+            match machine::read(&mut ds) {
+                Ok(Some(m)) => m,
+                Ok(None) => return,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => return,
+                Err(e) => {
+                    let _ =
+                        machine::write(&mut ds, &MachineMsg::Error(truncate_error(&e.to_string())));
+                    return;
+                }
             }
         };
         let result: Result<Option<MachineMsg>, String> = match req {
@@ -896,5 +920,21 @@ mod tests {
         assert!(!create_user_ok("", 501));
         assert!(create_user_ok("me", 501));
         assert!(machine::user_ok("root"));
+    }
+
+    #[test]
+    fn silent_peer_times_out_during_initial_machine_handshake() {
+        let m = Arc::new(Machines {
+            reaper: Reaper::shared_for_tests(),
+            dns: None,
+            bridge: Mutex::new(None),
+            locks: Mutex::new(HashMap::new()),
+            alloc: Mutex::new(HashSet::new()),
+            running: Mutex::new(BTreeMap::new()),
+        });
+        let (_client, server) = UnixStream::pair().unwrap();
+        let t = Instant::now();
+        m.serve_with_timeout(server, Duration::from_millis(25));
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 }

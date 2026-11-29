@@ -366,12 +366,16 @@ pub mod run {
             .context("control socket path is not utf-8")?;
         vsock.add_unix_port(kat_proto::CONTROL_PORT, control, false);
         // Host changes to the shares, dropped from the guest's caches.
+        // Registered with `listen = true` so guest containers cannot dial
+        // `FSCACHE_PORT` or hijack host FSEvents; the host connects once the
+        // guest agent listens and sends its `KATF` ready handshake.
         let fscache = match crate::fscache::Timeouts::from_env() {
             Some(t) if !cfg.shares.is_empty() => {
-                let (path, listener) = crate::fscache::listen(&cfg.control_socket)?;
-                let path = path.to_str().context("fscache socket path is not utf-8")?;
-                vsock.add_unix_port(kat_proto::FSCACHE_PORT, path, false);
-                Some((t, listener, Vec::new()))
+                let sock = crate::fscache::socket_path(&cfg.control_socket);
+                let _ = std::fs::remove_file(&sock);
+                let path = sock.to_str().context("fscache socket path is not utf-8")?;
+                vsock.add_unix_port(kat_proto::FSCACHE_PORT, path, true);
+                Some((t, sock, Vec::new()))
             }
             _ => None,
         };
@@ -476,7 +480,7 @@ pub mod run {
             Payload::load_external(kernel, KernelFormat::Raw, Some(initramfs), &cfg.cmdline())
                 .map_err(err)?;
 
-        if let Some((_, listener, shares)) = fscache {
+        if let Some((_, sock, shares)) = fscache {
             let mut exclusions = Vec::new();
             if let Some(run_dir) = cfg.control_socket.parent()
                 && run_dir.file_name().is_some_and(|n| n == "run")
@@ -491,7 +495,7 @@ pub mod run {
                     exclusions.push(dir.to_path_buf());
                 }
             }
-            crate::fscache::start(shares, exclusions, listener).context("watch the shares")?;
+            crate::fscache::start(shares, exclusions, sock).context("watch the shares")?;
         }
 
         let vmm = VmmBuilder::new()

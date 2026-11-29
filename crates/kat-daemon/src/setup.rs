@@ -11,9 +11,12 @@
 //! `kickstart gui/<uid>/<label>` and `print gui/<uid>/<label>` (exit status
 //! only; its output is not an API).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -205,6 +208,48 @@ pub fn plist(
     )
 }
 
+static PLIST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write_plist(path: &Path, content: &str) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("missing parent for {}", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("non-utf8 plist filename")?;
+    let tmp = loop {
+        let n = PLIST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{name}.tmp.{}.{n}", std::process::id()));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                let res = f
+                    .write_all(content.as_bytes())
+                    .and_then(|()| f.sync_all())
+                    .with_context(|| format!("write {}", candidate.display()));
+                drop(f);
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", candidate.display())),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
 /// Point an installed LaunchAgent's RunAtLoad at `value`. launchd reads it
 /// at the next login, which is exactly when it matters.
 pub fn set_run_at_load(value: bool, label: Option<&str>) -> anyhow::Result<()> {
@@ -232,8 +277,7 @@ pub fn set_run_at_load(value: bool, label: Option<&str>) -> anyhow::Result<()> {
         )
     };
     if text.contains(from) {
-        fs::write(&path, text.replace(from, to))
-            .with_context(|| format!("write {}", path.display()))?;
+        atomic_write_plist(&path, &text.replace(from, to))?;
     }
     Ok(())
 }
@@ -310,16 +354,16 @@ pub fn restart_launchd_for_current_exe() -> anyhow::Result<bool> {
 
     guard_unsuffixed(&id, &exe)?;
     let home = crate::state_dir()?;
+    crate::ensure_private_state_dir(&home)?;
     let logs = home.join("logs");
-    fs::create_dir_all(&logs)?;
+    crate::ensure_private_dir(&logs)?;
     let cfg = Config::load(&home)?;
     fs::create_dir_all(plist_file.parent().unwrap())?;
     let home_env = std::env::var_os("KATAMARAN_HOME").map(|_| home.as_path());
-    fs::write(
+    atomic_write_plist(
         &plist_file,
-        plist(&label, &exe, home_env, &logs, cfg.launch_at_login),
-    )
-    .with_context(|| format!("write {}", plist_file.display()))?;
+        &plist(&label, &exe, home_env, &logs, cfg.launch_at_login),
+    )?;
     launchctl(&["bootout", &target])?;
     wait_unloaded(&label, Duration::from_secs(10))?;
     launchctl(&[
@@ -355,8 +399,9 @@ pub fn setup(args: SetupArgs) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     guard_unsuffixed(&id, &exe)?;
     let home = crate::state_dir()?;
+    crate::ensure_private_state_dir(&home)?;
     let logs = home.join("logs");
-    fs::create_dir_all(&logs)?;
+    crate::ensure_private_dir(&logs)?;
     let label = id.label();
     let cfg = Config::load(&home)?;
 
@@ -386,11 +431,10 @@ pub fn setup(args: SetupArgs) -> anyhow::Result<()> {
     let plist_file = plist_path(&label)?;
     fs::create_dir_all(plist_file.parent().unwrap())?;
     let home_env = std::env::var_os("KATAMARAN_HOME").map(|_| home.as_path());
-    fs::write(
+    atomic_write_plist(
         &plist_file,
-        plist(&label, &exe, home_env, &logs, cfg.launch_at_login),
-    )
-    .with_context(|| format!("write {}", plist_file.display()))?;
+        &plist(&label, &exe, home_env, &logs, cfg.launch_at_login),
+    )?;
     if is_loaded(&label) {
         launchctl(&["bootout", &service_target(&label)])?;
         wait_gone(&sock, running_pid, Duration::from_secs(70))?;
@@ -463,7 +507,8 @@ pub fn uninstall(args: UninstallArgs) -> anyhow::Result<()> {
     {
         println!("Kubernetes context {} not removed: {e:#}", id.context());
     }
-    if let Some(p) = unlink(&id.link_name())? {
+    let exe = std::env::current_exe()?.canonicalize()?;
+    if let Some(p) = unlink(&id.link_name(), &exe)? {
         println!("Removed {}", p.display());
     }
     println!(
@@ -571,8 +616,17 @@ fn docker_ok(args: &[&str]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn docker_context_endpoint(sock: &Path) -> anyhow::Result<String> {
+    let s = sock.to_str().context("docker socket path is not utf-8")?;
+    anyhow::ensure!(
+        !s.chars().any(|c| matches!(c, ',' | '\n' | '\r' | '\0')),
+        "docker socket path {s:?} contains characters not allowed in a Docker context endpoint"
+    );
+    Ok(format!("host=unix://{s}"))
+}
+
 fn docker_context(name: &str, sock: &Path, make_default: bool) -> anyhow::Result<String> {
-    let endpoint = format!("host=unix://{}", sock.display());
+    let endpoint = docker_context_endpoint(sock)?;
     let exists = docker(&["context", "inspect", name])?.status.success();
     let verb = if exists { "update" } else { "create" };
     docker_ok(&[
@@ -623,7 +677,7 @@ fn link(name: &str, exe: &Path) -> anyhow::Result<String> {
     }
     let path = dir.join(name);
     match fs::read_link(&path) {
-        Ok(target) if is_katamaran(&target) => fs::remove_file(&path)?,
+        Ok(target) if is_katamaran_link(&target, exe) => fs::remove_file(&path)?,
         Ok(target) => bail!(
             "{} already points to {}; leaving it alone",
             path.display(),
@@ -636,10 +690,10 @@ fn link(name: &str, exe: &Path) -> anyhow::Result<String> {
     Ok(format!("{} -> {}", path.display(), exe.display()))
 }
 
-fn unlink(name: &str) -> anyhow::Result<Option<PathBuf>> {
+fn unlink(name: &str, exe: &Path) -> anyhow::Result<Option<PathBuf>> {
     let path = bin_dir()?.join(name);
     match fs::read_link(&path) {
-        Ok(target) if is_katamaran(&target) => {
+        Ok(target) if is_katamaran_link(&target, exe) => {
             fs::remove_file(&path)?;
             Ok(Some(path))
         }
@@ -647,8 +701,8 @@ fn unlink(name: &str) -> anyhow::Result<Option<PathBuf>> {
     }
 }
 
-fn is_katamaran(target: &Path) -> bool {
-    target.file_name().is_some_and(|n| n == "katamaran")
+fn is_katamaran_link(target: &Path, exe: &Path) -> bool {
+    target == exe || fs::canonicalize(target).ok().as_deref() == Some(exe)
 }
 
 #[cfg(test)]
@@ -757,5 +811,45 @@ mod tests {
         // Non-existent socket with no PID returns immediately.
         let sock = std::env::temp_dir().join(format!("kat-missing-{}.sock", std::process::id()));
         wait_gone(&sock, None, Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn hardens_docker_context_plist_writes_and_symlink_identity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(
+            docker_context_endpoint(Path::new("/tmp/kat/run/docker.sock")).unwrap(),
+            "host=unix:///tmp/kat/run/docker.sock"
+        );
+        for bad in [
+            "/tmp/a,b/docker.sock",
+            "/tmp/a\nb/docker.sock",
+            "/tmp/a\rb/docker.sock",
+            "/tmp/a\0b/docker.sock",
+        ] {
+            assert!(docker_context_endpoint(Path::new(bad)).is_err(), "{bad:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("kat-setup-hardening-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let our_exe = dir.join("katamaran");
+        let other_dir = dir.join("other");
+        fs::create_dir_all(&other_dir).unwrap();
+        let other_exe = other_dir.join("katamaran");
+        fs::write(&our_exe, b"").unwrap();
+        fs::write(&other_exe, b"").unwrap();
+        let our_canon = our_exe.canonicalize().unwrap();
+        assert!(is_katamaran_link(&our_canon, &our_canon));
+        assert!(!is_katamaran_link(&other_exe, &our_canon));
+
+        let plist_path = dir.join("test.plist");
+        atomic_write_plist(&plist_path, "<plist/>").unwrap();
+        assert_eq!(
+            fs::metadata(&plist_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&plist_path).unwrap(), "<plist/>");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

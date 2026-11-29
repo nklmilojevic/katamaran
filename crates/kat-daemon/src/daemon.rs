@@ -90,13 +90,12 @@ macro_rules! dlog {
 
 pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
     let home = crate::state_dir()?;
+    crate::ensure_private_state_dir(&home)?;
     let run_dir = home.join("run");
     let logs = home.join("logs");
     for d in [&run_dir, &logs] {
-        fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+        crate::ensure_private_dir(d)?;
     }
-    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("chmod 0700 {}", run_dir.display()))?;
     let lock = run::lock(&run_dir.join("katamaran.lock"))?;
     if !args.no_log_file {
         redirect_output(&logs.join("daemon.log"))?;
@@ -166,6 +165,10 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
     for conn in listener.incoming() {
         match conn {
             Ok(conn) => {
+                if !crate::peer_is_current_user(&conn) {
+                    dlog!("rejecting client: peer UID mismatch");
+                    continue;
+                }
                 let Some(guard) = ClientGuard::try_acquire(&active_clients, MAX_CLIENTS) else {
                     dlog!("rejecting client: connection limit ({MAX_CLIENTS}) reached");
                     continue;

@@ -739,14 +739,60 @@ fn component_arg_key(value: &str) -> String {
     key.trim_end_matches(['+', '-']).replace('_', "-")
 }
 
+/// Known k3s flags that Katamaran intentionally rejects so error messages can
+/// name them without echoing arbitrary typoed flag names (which could carry
+/// mistyped credentials such as `--token:secret` or `-secret`).
+const KNOWN_UNSUPPORTED_K3S_FLAGS: &[&str] = &[
+    "advertise-address",
+    "advertise-port",
+    "bind-address",
+    "c",
+    "cluster-cidr",
+    "cluster-dns",
+    "config",
+    "container-runtime-endpoint",
+    "d",
+    "data-dir",
+    "datastore-cafile",
+    "datastore-certfile",
+    "datastore-endpoint",
+    "datastore-keyfile",
+    "disable-agent",
+    "disable-apiserver",
+    "disable-kube-proxy",
+    "disable-scheduler",
+    "embedded-registry",
+    "flannel-backend",
+    "https-listen-port",
+    "node-ip",
+    "node-name",
+    "o",
+    "resolv-conf",
+    "server",
+    "service-cidr",
+    "snapshotter",
+    "supervisor-port",
+    "vpn-auth",
+    "vpn-auth-file",
+    "with-node-id",
+    "write-kubeconfig",
+    "write-kubeconfig-mode",
+];
+
 /// Check one k3s setting (`name` without dashes; `values` are the values it
 /// is given) against the allowlist and the reserved component settings.
-/// Errors name the flag but never echo values.
+/// Errors name known flags but mask unrecognized flag names so secret typos
+/// are never echoed.
 fn check_k3s_setting(name: &str, values: &[&str], in_args: bool) -> Result<(), String> {
     let allowed = ALLOWED_K3S_FLAGS.contains(&name) || DATASTORE_K3S_FLAGS.contains(&name);
     if !allowed {
+        let display = if KNOWN_UNSUPPORTED_K3S_FLAGS.contains(&name) {
+            name
+        } else {
+            "<unsupported>"
+        };
         return Err(format!(
-            "--{name} is not supported: katamaran only passes k3s settings that cannot conflict with how it runs the guest cluster (see the Kubernetes docs for the list)"
+            "--{display} is not supported: katamaran only passes k3s settings that cannot conflict with how it runs the guest cluster (see the Kubernetes docs for the list)"
         ));
     }
     if in_args && CREDENTIAL_K3S_FLAGS.contains(&name) {
@@ -1317,5 +1363,32 @@ mod tests {
         let frame = not_started.encode();
         assert_eq!(u16::from_le_bytes([frame[4], frame[5]]), kind::ERROR);
         assert_eq!(read(frame.as_slice()).unwrap(), Some(not_started));
+    }
+
+    #[test]
+    fn unrecognized_flags_do_not_echo_secret_typos() {
+        let secret = "placeholder-secret-9917";
+        for bad in [
+            format!("--token:{secret}"),
+            format!("--token-{secret}"),
+            format!("--etcd-s3-secret-key/{secret}"),
+            format!("-{secret}"),
+        ] {
+            let err = validate_k3s_extra_args(std::slice::from_ref(&bad)).unwrap_err();
+            assert!(!err.contains(secret), "{bad} echoed secret: {err}");
+            assert!(err.contains("--<unsupported>"), "{bad}: {err}");
+        }
+        for key in [
+            format!("token:{secret}"),
+            format!("token-{secret}"),
+            format!("etcd-s3-secret-key/{secret}"),
+        ] {
+            let err = check_k3s_config_setting(&key, &["x"]).unwrap_err();
+            assert!(!err.contains(secret), "{key} echoed secret: {err}");
+            assert!(err.starts_with("--<unsupported>"), "{key}: {err}");
+        }
+        // Known rejected flags still identify themselves.
+        let bind_err = check_k3s_config_setting("bind-address", &["0.0.0.0"]).unwrap_err();
+        assert!(bind_err.contains("--bind-address"), "{bind_err}");
     }
 }

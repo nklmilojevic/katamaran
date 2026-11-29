@@ -3,7 +3,6 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -531,8 +530,10 @@ pub fn simulated_power(sig: i32) -> Option<PowerEvent> {
 /// `katamaran run`: the VM in the foreground until SIGINT or SIGTERM.
 pub fn run(args: RunArgs) -> anyhow::Result<()> {
     crate::config::validate_forward_addresses(&args.forward_addresses)?;
-    let run_dir = crate::state_dir()?.join("run");
-    fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
+    let state = crate::state_dir()?;
+    crate::ensure_private_state_dir(&state)?;
+    let run_dir = state.join("run");
+    crate::ensure_private_dir(&run_dir)?;
     let _lock = lock(&run_dir.join("katamaran.lock"))?;
     // Before any thread is spawned (gvproxy's watcher is one).
     let signals = block_and_watch_signals()?;
@@ -655,16 +656,13 @@ fn session(
     on_event: &mut dyn FnMut(Event),
 ) -> anyhow::Result<End> {
     let state = crate::state_dir()?;
+    crate::ensure_private_state_dir(&state)?;
     let run_dir = state.join("run");
     let logs = state.join("logs");
     let data_dir = state.join("data");
     for d in [&run_dir, &logs, &data_dir] {
-        fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+        crate::ensure_private_dir(d)?;
     }
-    // Restrict the run directory to the owning user before libkrun binds
-    // host-side vsock Unix sockets (docker.sock, machine.sock, k8s.sock, k8s-api.sock, vm-exec.sock).
-    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("chmod 0700 {}", run_dir.display()))?;
 
     let data_img = data_dir.join("data.img");
     let disk_bytes = {
@@ -1140,9 +1138,25 @@ fn serve_session_with(
                 auto_forwards.retry_unbound(on_event);
             }
             Ok(Input::Guest(_, Some(Msg::AutoForwardAdd { proto, port }))) => {
+                if port < 1024 {
+                    eprintln!(
+                        "katamaran: ignoring privileged auto-forward port {port}/{}; use explicit -p",
+                        proto.as_str()
+                    );
+                    continue;
+                }
                 auto_forwards.add(proto, port, on_event);
             }
-            Ok(Input::Guest(_, Some(Msg::AutoForwardRemove { proto, port }))) => {
+            Ok(Input::Guest(_, Some(Msg::LoopbackPortAdd { proto, port }))) => {
+                auto_forwards.add(proto, port, on_event);
+            }
+            Ok(Input::Guest(
+                _,
+                Some(
+                    Msg::AutoForwardRemove { proto, port }
+                    | Msg::LoopbackPortRemove { proto, port },
+                ),
+            )) => {
                 auto_forwards.remove(proto, port, on_event);
             }
             Ok(Input::Guest(
@@ -2614,6 +2628,108 @@ mod tests {
         assert_eq!(
             pause_calls,
             vec![(vm_pid as i32, true), (vm_pid as i32, false)]
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn host_rejects_privileged_auto_forward_while_allowing_loopback_publish() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let control = lifecycle::Control::new(&host).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let vm_pid = child.id();
+
+        let watcher = crate::fswatch::Watcher::start(vec![], control.clone());
+        let clock = ClockSync::start(control.clone()).unwrap();
+        let watchdog = Watchdog::start(control.clone()).unwrap();
+        let budget = crate::autofwd::RelayBudget::with_limits(16, 4);
+        let mut auto_forwards =
+            AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
+                crate::autofwd::Upstream::AutoForward(PathBuf::from("/nonexistent")),
+                &[Ipv4Addr::LOCALHOST],
+                crate::autofwd::ConnLimit::Shared(4),
+                None,
+                budget,
+            ));
+
+        let (tx, rx) = mpsc::channel();
+        // Pick two distinct free privileged ports so we verify AutoForwardAdd
+        // does not bind `free_low_auto` while LoopbackPortAdd binds `free_low_pub`.
+        let (free_low_auto, probe1) =
+            crate::net::try_test_low_port(crate::net::LoopbackTcpListener::bind);
+        let (free_low_pub, probe2) =
+            crate::net::try_test_low_port(crate::net::LoopbackTcpListener::bind);
+        drop(probe1);
+        drop(probe2);
+
+        tx.send(Input::Guest(
+            1,
+            Some(Msg::AutoForwardAdd {
+                proto: PortProto::Tcp,
+                port: free_low_auto,
+            }),
+        ))
+        .unwrap();
+        tx.send(Input::Guest(
+            1,
+            Some(Msg::LoopbackPortAdd {
+                proto: PortProto::Tcp,
+                port: free_low_pub,
+            }),
+        ))
+        .unwrap();
+        tx.send(Input::Control(Control::Shutdown)).unwrap();
+
+        let mut events = Vec::new();
+        let end = serve_session_with(
+            1,
+            vm_pid,
+            Instant::now(),
+            false,
+            &mut child,
+            control,
+            watcher,
+            clock,
+            watchdog,
+            &rx,
+            &tx,
+            None,
+            &mut auto_forwards,
+            None,
+            Path::new("/nonexistent/docker.sock"),
+            Path::new("/nonexistent/console.log"),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            |_, _| Ok(Duration::ZERO),
+            &mut |e| events.push(e),
+        );
+        assert!(matches!(end, End::Stopped));
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::PortAdd(_, _, p, _) | Event::PortFailed(_, _, p, _) if *p == free_low_auto
+            )),
+            "AutoForwardAdd must ignore privileged port {free_low_auto}: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::PortAdd(PortOrigin::Automatic, PortProto::Tcp, p, _) if *p == free_low_pub
+            )),
+            "LoopbackPortAdd must bind privileged port {free_low_pub}: {events:?}"
         );
         let _ = child.kill();
         let _ = child.wait();

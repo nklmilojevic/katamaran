@@ -26,18 +26,19 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kat_proto::{AUTO_FORWARD_PORT, Msg, PortProto};
 
-use super::sys;
+use super::sys::{self, ConnGuard};
 use crate::autofwd::{self, DiagEnd, Listener, Namespace, ROOT_NS, Route};
 
 const NETNS_DIRS: [&str; 2] = ["/var/run/docker/netns", "/run/netns"];
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNS: usize = 256;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 /// A namespace is scanned on every tick while it is new or its listeners
@@ -120,6 +121,8 @@ pub struct AutoForward {
 pub struct Changes {
     pub removed: Vec<u16>,
     pub added: Vec<u16>,
+    pub loopback_removed: BTreeSet<u16>,
+    pub loopback_added: BTreeSet<u16>,
 }
 
 impl AutoForward {
@@ -244,9 +247,19 @@ impl AutoForward {
         let loopback = autofwd::published_loopback(root, &self.loopback, &self.proxies.loopback);
         let next = autofwd::plan(root, &self.proxies.targets, &loopback, &input, &self.routes);
         let (removed, added) = autofwd::diff(&self.routes, &next);
+        let loopback_removed = removed
+            .iter()
+            .copied()
+            .filter(|p| self.routes.get(p).is_some_and(|r| r.ns == ROOT_NS))
+            .collect();
+        let loopback_added = added
+            .iter()
+            .copied()
+            .filter(|p| next.get(p).is_some_and(|r| r.ns == ROOT_NS))
+            .collect();
         let files: HashMap<u64, Arc<OwnedFd>> =
             order.iter().map(|n| (n.key, n.file.clone())).collect();
-        *self.shared.lock().unwrap() = next
+        *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = next
             .iter()
             .filter_map(|(p, r)| {
                 let ns = match r.ns {
@@ -263,7 +276,12 @@ impl AutoForward {
             })
             .collect();
         self.routes = next;
-        Changes { removed, added }
+        Changes {
+            removed,
+            added,
+            loopback_removed,
+            loopback_added,
+        }
     }
 
     /// Open new namespaces and forget vanished ones. True if any changed.
@@ -561,25 +579,6 @@ fn docker_proxies_in(proc_root: &Path, expected_exe: &Path, expected_uid: u32) -
     out
 }
 
-struct ConnGuard(Arc<AtomicUsize>);
-
-impl ConnGuard {
-    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
-        active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MAX_CONNS).then_some(n + 1)
-            })
-            .ok()
-            .map(|_| Self(active.clone()))
-    }
-}
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 fn serve(routes: Routes) -> io::Result<()> {
     let listener = sys::vsock_listen(AUTO_FORWARD_PORT)?;
     let active = Arc::new(AtomicUsize::new(0));
@@ -587,9 +586,9 @@ fn serve(routes: Routes) -> io::Result<()> {
         .name("autofwd".into())
         .spawn(move || {
             loop {
-                match sys::accept(&listener) {
+                match sys::vsock_accept_host(&listener) {
                     Ok(conn) => {
-                        let Some(guard) = ConnGuard::try_acquire(&active) else {
+                        let Some(guard) = ConnGuard::try_acquire(&active, MAX_CONNS) else {
                             eprintln!(
                                 "kat-init: auto-forward: connection limit ({MAX_CONNS}) reached"
                             );
@@ -621,13 +620,29 @@ fn serve(routes: Routes) -> io::Result<()> {
 /// the dial and ends with the connection, so it never runs anything else.
 /// A root namespace route dials from where the thread already is.
 fn relay(conn: OwnedFd, routes: &Routes) {
+    relay_with_timeout(conn, routes, FIRST_FRAME_TIMEOUT);
+}
+
+fn relay_with_timeout(conn: OwnedFd, routes: &Routes, first_frame_timeout: Duration) {
     let mut client = UnixStream::from(conn);
     let mut header = [0u8; 2];
-    if client.read_exact(&mut header).is_err() {
-        return;
+    {
+        let mut ds = sys::DeadlineStream::new(
+            &mut client,
+            Instant::now() + first_frame_timeout,
+            "auto-forward header",
+        );
+        if ds.read_exact(&mut header).is_err() {
+            return;
+        }
     }
     let port = u16::from_le_bytes(header);
-    let Some(Dial { ns: netns, target }) = routes.lock().unwrap().get(&port).cloned() else {
+    let Some(Dial { ns: netns, target }) = routes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&port)
+        .cloned()
+    else {
         return;
     };
     let joined = netns.as_deref().map_or(Ok(()), setns);
@@ -661,14 +676,24 @@ fn relay(conn: OwnedFd, routes: &Routes) {
     let _ = up.join();
 }
 
-/// The messages for a tick's changes.
-pub fn messages(ports: &[u16], add: bool) -> impl Iterator<Item = Msg> + '_ {
+/// The messages for a tick's changes. Ports published on the VM's loopback
+/// (`-p 127.0.0.1:...`) use [`Msg::LoopbackPortAdd`]/[`Msg::LoopbackPortRemove`]
+/// so the host allows explicit privileged ports (`< 1024`) while rejecting
+/// unpublished container auto-forwards below `1024`.
+pub fn change_messages(changes: &Changes, add: bool) -> impl Iterator<Item = Msg> + '_ {
+    let (ports, loopback) = if add {
+        (&changes.added, &changes.loopback_added)
+    } else {
+        (&changes.removed, &changes.loopback_removed)
+    };
     ports.iter().map(move |&port| {
         let proto = PortProto::Tcp;
-        if add {
-            Msg::AutoForwardAdd { proto, port }
-        } else {
-            Msg::AutoForwardRemove { proto, port }
+        let is_loopback = loopback.contains(&port);
+        match (add, is_loopback) {
+            (true, true) => Msg::LoopbackPortAdd { proto, port },
+            (true, false) => Msg::AutoForwardAdd { proto, port },
+            (false, true) => Msg::LoopbackPortRemove { proto, port },
+            (false, false) => Msg::AutoForwardRemove { proto, port },
         }
     })
 }
@@ -1178,5 +1203,52 @@ mod tests {
             .unwrap()
             .insert(18098, root_dial("127.0.0.1:1".parse().unwrap()));
         assert_closed(&routes, 18098);
+    }
+
+    #[test]
+    fn silent_peer_times_out_before_header() {
+        let routes = Routes::default();
+        let (_mac, guest) = UnixStream::pair().unwrap();
+        let t = Instant::now();
+        relay_with_timeout(OwnedFd::from(guest), &routes, Duration::from_millis(25));
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn change_messages_distinguish_loopback_published_ports() {
+        let changes = Changes {
+            added: vec![80, 8080],
+            removed: vec![443, 9000],
+            loopback_added: BTreeSet::from([80]),
+            loopback_removed: BTreeSet::from([443]),
+        };
+        let added: Vec<Msg> = change_messages(&changes, true).collect();
+        assert_eq!(
+            added,
+            vec![
+                Msg::LoopbackPortAdd {
+                    proto: PortProto::Tcp,
+                    port: 80
+                },
+                Msg::AutoForwardAdd {
+                    proto: PortProto::Tcp,
+                    port: 8080
+                },
+            ]
+        );
+        let removed: Vec<Msg> = change_messages(&changes, false).collect();
+        assert_eq!(
+            removed,
+            vec![
+                Msg::LoopbackPortRemove {
+                    proto: PortProto::Tcp,
+                    port: 443
+                },
+                Msg::AutoForwardRemove {
+                    proto: PortProto::Tcp,
+                    port: 9000
+                },
+            ]
+        );
     }
 }

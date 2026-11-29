@@ -149,7 +149,7 @@ pub fn plan(
     current: &BTreeMap<u16, Route>,
 ) -> BTreeMap<u16, Route> {
     let route = |ns: &Namespace, port: u16| -> Option<Route> {
-        if root.contains(&port) || loopback.contains_key(&port) {
+        if port < 1024 || root.contains(&port) || loopback.contains_key(&port) {
             return None;
         }
         let mapped = ns.addrs.iter().any(|a| published.contains(&(*a, port)))
@@ -416,6 +416,41 @@ mod tests {
                     Route {
                         ns: 2,
                         target: sa("[::1]:9000")
+                    }
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    fn skips_privileged_container_ports_while_keeping_published_loopback() {
+        let a = ns(
+            1,
+            "172.17.0.2",
+            &[
+                l("0.0.0.0", 80),
+                l("0.0.0.0", 443),
+                l("0.0.0.0", 1023),
+                l("0.0.0.0", 1024),
+            ],
+        );
+        let lo = BTreeMap::from([(80, root_route("172.17.0.9:80"))]);
+        let p = plan(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &lo,
+            &[a],
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            p,
+            BTreeMap::from([
+                (80, root_route("172.17.0.9:80")),
+                (
+                    1024,
+                    Route {
+                        ns: 1,
+                        target: sa("127.0.0.1:1024")
                     }
                 ),
             ])

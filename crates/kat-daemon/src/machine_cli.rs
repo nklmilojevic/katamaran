@@ -3,6 +3,7 @@
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -353,6 +354,16 @@ fn exec(conn: UnixStream, spec: ExecSpec, tty: bool) -> anyhow::Result<i32> {
     }
 }
 
+fn ssh_command_args(config: &Path, dest: &str, cmd: &[String]) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<std::ffi::OsString> = Vec::with_capacity(4 + cmd.len());
+    out.push("-F".into());
+    out.push(config.as_os_str().to_os_string());
+    out.push("--".into());
+    out.push(dest.into());
+    out.extend(cmd.iter().map(std::ffi::OsString::from));
+    out
+}
+
 /// `katamaran ssh [user@]machine [-- cmd]`: the system ssh through the
 /// katamaran SSH config.
 pub fn ssh(args: SshArgs) -> anyhow::Result<()> {
@@ -362,10 +373,7 @@ pub fn ssh(args: SshArgs) -> anyhow::Result<()> {
         Some(d) => format!("{d}@{}", files.host),
     };
     let err = std::process::Command::new("/usr/bin/ssh")
-        .arg("-F")
-        .arg(&files.config)
-        .arg(dest)
-        .args(&args.cmd)
+        .args(ssh_command_args(&files.config, &dest, &args.cmd))
         .exec();
     Err(err).context("run /usr/bin/ssh")
 }
@@ -483,5 +491,29 @@ mod tests {
         assert!(d.starts_with("dev (default)\n"), "{d}");
         assert!(d.contains("me (uid 501)"));
         assert!(d.contains("/Users/me/Katamaran/machines/dev"));
+    }
+
+    #[test]
+    fn ssh_command_args_inserts_end_of_options_before_dest() {
+        let args = ssh_command_args(
+            Path::new("/tmp/ssh/config"),
+            "-oProxyCommand=id@katamaran",
+            &["uname".into(), "-a".into()],
+        );
+        let strs: Vec<_> = args
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            strs,
+            [
+                "-F",
+                "/tmp/ssh/config",
+                "--",
+                "-oProxyCommand=id@katamaran",
+                "uname",
+                "-a",
+            ]
+        );
     }
 }

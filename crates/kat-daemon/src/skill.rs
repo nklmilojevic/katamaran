@@ -2,10 +2,16 @@
 //! Agents get a small stub skill that runs `kat skill show`, so the guide
 //! always matches the installed `katamaran` binary.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, bail};
 use clap::Subcommand;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// What `kat skill show` prints.
 pub const GUIDE: &str = include_str!("skill.md");
@@ -85,13 +91,34 @@ impl State {
     }
 }
 
+fn has_stub_frontmatter(text: &str) -> bool {
+    let rest = if let Some(r) = text.strip_prefix("---\n") {
+        r
+    } else if let Some(r) = text.strip_prefix("---\r\n") {
+        r
+    } else {
+        return false;
+    };
+    let mut found = false;
+    for line in rest.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed == "---" {
+            return found;
+        }
+        if trimmed.trim_start().starts_with("katamaran-stub:") {
+            found = true;
+        }
+    }
+    false
+}
+
 fn state(path: &Path) -> State {
-    if std::fs::symlink_metadata(path).is_err() {
+    if fs::symlink_metadata(path).is_err() {
         return State::Missing;
     }
-    match std::fs::read_to_string(path.join("SKILL.md")) {
+    match fs::read_to_string(path.join("SKILL.md")) {
         Ok(text) if text == STUB => State::Current,
-        Ok(text) if text.contains("katamaran-stub:") => State::Outdated,
+        Ok(text) if has_stub_frontmatter(&text) => State::Outdated,
         _ => State::Other,
     }
 }
@@ -100,6 +127,39 @@ fn state(path: &Path) -> State {
 enum Change {
     Unchanged,
     Changed,
+}
+
+fn atomic_write_skill(dir: &Path, file: &Path, content: &str) -> anyhow::Result<()> {
+    let tmp = loop {
+        let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = dir.join(format!("SKILL.md.tmp.{}.{n}", std::process::id()));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .open(&candidate)
+        {
+            Ok(mut f) => {
+                let res = f
+                    .write_all(content.as_bytes())
+                    .and_then(|()| f.sync_all())
+                    .with_context(|| format!("write {}", candidate.display()));
+                drop(f);
+                if let Err(e) = res {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                break candidate;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", candidate.display())),
+        }
+    };
+    if let Err(e) = fs::rename(&tmp, file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), file.display()));
+    }
+    Ok(())
 }
 
 fn install(path: &Path) -> anyhow::Result<Change> {
@@ -111,18 +171,23 @@ fn install(path: &Path) -> anyhow::Result<Change> {
                 path.display()
             );
         }
-        State::Outdated if std::fs::read_link(path).is_ok() => {
-            std::fs::remove_file(path)
-                .with_context(|| format!("remove link {}", path.display()))?;
+        State::Outdated if fs::read_link(path).is_ok() => {
+            fs::remove_file(path).with_context(|| format!("remove link {}", path.display()))?;
         }
         State::Outdated | State::Missing => {}
     }
     let file = path.join("SKILL.md");
-    if std::fs::read_link(&file).is_ok() {
-        std::fs::remove_file(&file).with_context(|| format!("remove link {}", file.display()))?;
+    if fs::read_link(&file).is_ok() {
+        fs::remove_file(&file).with_context(|| format!("remove link {}", file.display()))?;
     }
-    std::fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
-    std::fs::write(&file, STUB).with_context(|| format!("write {}", file.display()))?;
+    fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    let meta = fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    anyhow::ensure!(
+        meta.file_type().is_dir(),
+        "{} is not a directory",
+        path.display()
+    );
+    atomic_write_skill(path, &file, STUB)?;
     Ok(Change::Changed)
 }
 
@@ -144,10 +209,14 @@ fn remove(path: &Path) -> anyhow::Result<Change> {
     }
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("HOME")
+fn home_from(val: Option<&std::ffi::OsStr>) -> anyhow::Result<PathBuf> {
+    val.filter(|h| !h.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+        .context("HOME is not set")
+}
+
+fn home() -> anyhow::Result<PathBuf> {
+    home_from(std::env::var_os("HOME").as_deref())
 }
 
 pub fn run(cmd: SkillCmd) -> anyhow::Result<()> {
@@ -170,7 +239,7 @@ pub fn run(cmd: SkillCmd) -> anyhow::Result<()> {
     let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from);
-    let all = targets(&home(), claude_dir);
+    let all = targets(&home()?, claude_dir);
     let chosen: Vec<&Target> = match only.as_deref() {
         Some(k) => all.iter().filter(|t| t.kind == k).collect(),
         None => all
@@ -271,7 +340,7 @@ mod tests {
 
         std::fs::write(
             path.join("SKILL.md"),
-            "metadata:\n  katamaran-stub: \"0\"\n",
+            "---\nmetadata:\n  katamaran-stub: \"0\"\n---\n",
         )
         .unwrap();
         assert_eq!(state(&path), State::Outdated);
@@ -296,7 +365,27 @@ mod tests {
         assert!(install(&path).is_err());
         assert!(remove(&path).is_err());
 
+        // Prose mentioning `katamaran-stub:` outside YAML frontmatter stays State::Other.
+        std::fs::write(
+            path.join("SKILL.md"),
+            "---\nname: custom\n---\nNotes about katamaran-stub: \"1\"\n",
+        )
+        .unwrap();
+        assert_eq!(state(&path), State::Other);
+        assert!(install(&path).is_err());
+        assert!(remove(&path).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn home_errors_when_unset_or_empty() {
+        assert!(home_from(None).is_err());
+        assert!(home_from(Some(std::ffi::OsStr::new(""))).is_err());
+        assert_eq!(
+            home_from(Some(std::ffi::OsStr::new("/Users/alice"))).unwrap(),
+            PathBuf::from("/Users/alice")
+        );
     }
 
     #[test]

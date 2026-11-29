@@ -15,15 +15,16 @@ pub mod k8s;
 pub mod machine;
 pub mod vm_exec;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// vsock port the guest dials on the host (CID 2) for the control channel.
 pub const CONTROL_PORT: u32 = 1024;
 /// Guest vsock port where the agent serves the Docker API (relayed to
 /// `/run/docker.sock`). The host side is a Unix socket libkrun listens on.
 pub const DOCKER_PORT: u32 = 1025;
-/// The VM process sends the guest agent cache invalidations for the shares
-/// on this port: frames of `u32` little-endian length plus records for
-/// `/dev/kat_fsnotify` (see `kat_vmm::fscache`).
+/// Guest vsock port where the agent accepts host-initiated connections for
+/// share cache invalidations (see `kat_vmm::fscache`). The agent writes an
+/// 8-byte `KATF` ready handshake first; the host then sends frames of `u32`
+/// little-endian length plus records for `/dev/kat_fsnotify`.
 pub const FSCACHE_PORT: u32 = 1031;
 /// Guest vsock port where the agent relays auto-forwarded container ports and
 /// ports Docker published on the VM's loopback (`-p 127.0.0.1:...`).
@@ -88,16 +89,27 @@ pub enum Msg {
         proto: PortProto,
         port: u16,
     },
-    /// Guest → host: a container listens on `port` in its own network
-    /// namespace and nothing in the root namespace does, or Docker published
-    /// `port` on the VM's loopback (`-p 127.0.0.1:port:...`); forward the
+    /// Guest → host: a container listens on `port` (>= 1024) in its own
+    /// network namespace and nothing in the root namespace does; forward the
     /// Mac's `127.0.0.1:port` to it through [`AUTO_FORWARD_PORT`].
     AutoForwardAdd {
         proto: PortProto,
         port: u16,
     },
-    /// Guest → host: drop the vsock forward of `port`.
+    /// Guest → host: drop the vsock auto-forward of `port`.
     AutoForwardRemove {
+        proto: PortProto,
+        port: u16,
+    },
+    /// Guest → host: Docker published `port` on the VM's loopback
+    /// (`-p 127.0.0.1:port:...`); forward the Mac's `127.0.0.1:port` to it
+    /// through [`AUTO_FORWARD_PORT`] (privileged ports `< 1024` allowed).
+    LoopbackPortAdd {
+        proto: PortProto,
+        port: u16,
+    },
+    /// Guest → host: drop the vsock loopback-published forward of `port`.
+    LoopbackPortRemove {
         proto: PortProto,
         port: u16,
     },
@@ -282,6 +294,8 @@ mod kind {
     pub const TRIM_DONE: u16 = 0x502;
     pub const AUTO_FORWARD_ADD: u16 = 0x601;
     pub const AUTO_FORWARD_REMOVE: u16 = 0x602;
+    pub const LOOPBACK_PORT_ADD: u16 = 0x603;
+    pub const LOOPBACK_PORT_REMOVE: u16 = 0x604;
 }
 
 impl Msg {
@@ -339,6 +353,16 @@ impl Msg {
                 buf.push(proto.number());
                 buf.extend_from_slice(&port.to_le_bytes());
                 kind::AUTO_FORWARD_REMOVE
+            }
+            Msg::LoopbackPortAdd { proto, port } => {
+                buf.push(proto.number());
+                buf.extend_from_slice(&port.to_le_bytes());
+                kind::LOOPBACK_PORT_ADD
+            }
+            Msg::LoopbackPortRemove { proto, port } => {
+                buf.push(proto.number());
+                buf.extend_from_slice(&port.to_le_bytes());
+                kind::LOOPBACK_PORT_REMOVE
             }
             Msg::FsWatch { id, dir, path } => {
                 put_u64(&mut buf, *id);
@@ -421,6 +445,14 @@ impl Msg {
                 port: r.u16()?,
             },
             kind::AUTO_FORWARD_REMOVE => Msg::AutoForwardRemove {
+                proto: PortProto::from_number(r.u8()?)?,
+                port: r.u16()?,
+            },
+            kind::LOOPBACK_PORT_ADD => Msg::LoopbackPortAdd {
+                proto: PortProto::from_number(r.u8()?)?,
+                port: r.u16()?,
+            },
+            kind::LOOPBACK_PORT_REMOVE => Msg::LoopbackPortRemove {
                 proto: PortProto::from_number(r.u8()?)?,
                 port: r.u16()?,
             },
@@ -620,6 +652,14 @@ mod tests {
             Msg::AutoForwardRemove {
                 proto: PortProto::Tcp,
                 port: 1,
+            },
+            Msg::LoopbackPortAdd {
+                proto: PortProto::Tcp,
+                port: 80,
+            },
+            Msg::LoopbackPortRemove {
+                proto: PortProto::Tcp,
+                port: 80,
             },
             Msg::FsWatch {
                 id: 42,

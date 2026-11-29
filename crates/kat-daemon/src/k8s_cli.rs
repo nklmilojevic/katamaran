@@ -1,6 +1,11 @@
 //! `kat k8s`: manage the optional single-node Kubernetes (k3s) cluster.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -512,13 +517,20 @@ fn dns(cmd: DnsCmd) -> anyhow::Result<()> {
             let st = c.status()?;
             let port = dns_install_port(&st.k8s)?;
             let content = k8s::dns_resolver_content(port);
-            let script = format!(
-                "mkdir -p /etc/resolver && printf '%s' '{}' > {}",
-                content.replace('\'', "'\\''"),
-                k8s::RESOLVER_PATH
-            );
-            let status = Command::new("sudo")
-                .args(["sh", "-c", &script])
+            let tmp = ResolverTempFile::create(&content)?;
+            if !Path::new("/etc/resolver").is_dir() {
+                let mkdir_args = dns_mkdir_args();
+                let status = Command::new("/usr/bin/sudo")
+                    .args(mkdir_args)
+                    .status()
+                    .context("run sudo to create /etc/resolver")?;
+                if !status.success() {
+                    bail!("failed to create /etc/resolver");
+                }
+            }
+            let install_args = dns_install_args(&tmp.path);
+            let status = Command::new("/usr/bin/sudo")
+                .args(&install_args)
                 .status()
                 .context("run sudo to install /etc/resolver/k8s.kat.local")?;
             if !status.success() {
@@ -532,8 +544,9 @@ fn dns(cmd: DnsCmd) -> anyhow::Result<()> {
             Ok(())
         }
         DnsCmd::Uninstall => {
-            let status = Command::new("sudo")
-                .args(["rm", "-f", k8s::RESOLVER_PATH])
+            let uninstall_args = dns_uninstall_args();
+            let status = Command::new("/usr/bin/sudo")
+                .args(uninstall_args)
                 .status()
                 .context("run sudo to remove /etc/resolver/k8s.kat.local")?;
             if !status.success() {
@@ -543,6 +556,81 @@ fn dns(cmd: DnsCmd) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+static RESOLVER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct ResolverTempFile {
+    path: PathBuf,
+}
+
+impl ResolverTempFile {
+    fn create(content: &str) -> anyhow::Result<Self> {
+        let home = crate::state_dir()?;
+        crate::ensure_private_state_dir(&home)?;
+        let run_dir = home.join("run");
+        crate::ensure_private_dir(&run_dir)?;
+        let path = loop {
+            let n = RESOLVER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = run_dir.join(format!("resolver.tmp.{}.{n}", std::process::id()));
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    let res = f
+                        .write_all(content.as_bytes())
+                        .and_then(|()| f.sync_all())
+                        .with_context(|| format!("write {}", candidate.display()));
+                    drop(f);
+                    if let Err(e) = res {
+                        let _ = fs::remove_file(&candidate);
+                        return Err(e);
+                    }
+                    break candidate;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("create {}", candidate.display()));
+                }
+            }
+        };
+        Ok(Self { path })
+    }
+}
+
+impl Drop for ResolverTempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn dns_mkdir_args() -> [&'static str; 6] {
+    [
+        "--",
+        "/usr/bin/install",
+        "-d",
+        "-m",
+        "0755",
+        "/etc/resolver",
+    ]
+}
+
+fn dns_install_args(tmp: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        "--".into(),
+        "/usr/bin/install".into(),
+        "-m".into(),
+        "0644".into(),
+        tmp.as_os_str().to_os_string(),
+        k8s::RESOLVER_PATH.into(),
+    ]
+}
+
+fn dns_uninstall_args() -> [&'static str; 5] {
+    ["--", "/bin/rm", "-f", "--", k8s::RESOLVER_PATH]
 }
 
 fn parse_forward_target(target: &str) -> anyhow::Result<(String, u16)> {
@@ -1018,6 +1106,40 @@ mod tests {
         assert!(
             out.contains("Error: cluster data deleted, cleanup failed"),
             "terminal diagnostic lost after transient progress WouldBlock: {out:?}"
+        );
+    }
+
+    #[test]
+    fn dns_sudo_commands_use_absolute_paths_without_shell() {
+        assert_eq!(
+            dns_mkdir_args(),
+            [
+                "--",
+                "/usr/bin/install",
+                "-d",
+                "-m",
+                "0755",
+                "/etc/resolver"
+            ]
+        );
+        let install: Vec<_> = dns_install_args(Path::new("/tmp/resolver.tmp"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            install,
+            [
+                "--",
+                "/usr/bin/install",
+                "-m",
+                "0644",
+                "/tmp/resolver.tmp",
+                k8s::RESOLVER_PATH,
+            ]
+        );
+        assert_eq!(
+            dns_uninstall_args(),
+            ["--", "/bin/rm", "-f", "--", k8s::RESOLVER_PATH]
         );
     }
 }

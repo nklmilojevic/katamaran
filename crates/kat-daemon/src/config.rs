@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -332,7 +332,7 @@ impl Config {
 
     /// Write atomically, so a crash never leaves half a file.
     pub fn save(&self, home: &Path) -> anyhow::Result<()> {
-        fs::create_dir_all(home)?;
+        crate::ensure_private_state_dir(home)?;
         let path = Config::path(home);
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = home.join(format!("{FILE_NAME}.tmp.{}.{n}", std::process::id()));
@@ -408,10 +408,12 @@ impl Config {
             "disk_gib" | "disk" => next.disk_gib = Some(parse_gib(value)?),
             "mount" => next.mount = parse_bool(value)?,
             "mount_path" => {
-                next.mount_path = if value.is_empty() {
-                    None
+                if value.is_empty() {
+                    next.mount_path = None;
                 } else {
-                    Some(PathBuf::from(value))
+                    let p = PathBuf::from(value);
+                    validate_mount_path(&p)?;
+                    next.mount_path = Some(p);
                 }
             }
             "launch_at_login" => next.launch_at_login = parse_bool(value)?,
@@ -533,10 +535,8 @@ impl Config {
         {
             bail!("disk_gib must be between {MIN_DISK_GIB} and {MAX_DISK_GIB}");
         }
-        if let Some(p) = &self.mount_path
-            && !p.is_absolute()
-        {
-            bail!("mount_path must be absolute");
+        if let Some(p) = &self.mount_path {
+            validate_mount_path(p)?;
         }
         if !(MIN_NOFILE..=MAX_NOFILE).contains(&self.nofile) {
             bail!("nofile must be between {MIN_NOFILE} and {MAX_NOFILE}");
@@ -593,6 +593,27 @@ impl Config {
     }
 }
 
+pub(crate) fn validate_mount_path(p: &Path) -> anyhow::Result<()> {
+    if p.as_os_str().is_empty() || !p.is_absolute() {
+        bail!("mount_path must be absolute");
+    }
+    if p.as_os_str().as_encoded_bytes().contains(&0) {
+        bail!("mount_path must not contain NUL bytes");
+    }
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("mount_path must not contain `..`");
+    }
+    if !p
+        .components()
+        .any(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        bail!("mount_path must not be `/`");
+    }
+    Ok(())
+}
+
 /// The oldest Kubernetes minor the guest's k3s flags work with: kube-proxy's
 /// `NFTablesProxyMode` feature gate is enabled by default from 1.31, and the
 /// guest rootfs ships `nft` (Alpine's `nftables` package) so releases whose
@@ -627,7 +648,10 @@ pub(crate) fn validate_k8s_version(v: &str) -> anyhow::Result<()> {
         None => (kube, None),
     };
     if let Some(p) = pre
-        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
+        && (p.is_empty()
+            || p.contains("..")
+            || p.split('.').any(str::is_empty)
+            || !p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.'))
     {
         return Err(bad());
     }
@@ -787,10 +811,9 @@ pub const CONFIG_LOCK_NAME: &str = "config.lock";
 pub const DISK_LOCK_NAME: &str = "disk.lock";
 
 fn open_lock_file(home: &Path, name: &str) -> anyhow::Result<(PathBuf, File)> {
+    crate::ensure_private_state_dir(home)?;
     let run_dir = home.join("run");
-    fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
-    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("chmod 0700 {}", run_dir.display()))?;
+    crate::ensure_private_dir(&run_dir)?;
     let path = run_dir.join(name);
     let file = OpenOptions::new()
         .create(true)
@@ -1663,5 +1686,34 @@ mod tests {
         );
 
         fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn rejects_unsafe_mount_paths_and_k8s_version_dot_segments() {
+        let mut cfg = Config::default();
+        for bad in ["relative", "/", "///", "/tmp/../etc", "/tmp/a\0b"] {
+            assert!(
+                cfg.set("mount_path", bad, &HOST).is_err(),
+                "expected mount_path {bad:?} to be rejected"
+            );
+            assert!(
+                validate_mount_path(Path::new(bad)).is_err(),
+                "expected validate_mount_path {bad:?} to reject"
+            );
+        }
+        validate_mount_path(Path::new("/Users/me/Katamaran")).unwrap();
+
+        for bad_ver in [
+            "v1.32.5-..+k3s1",
+            "v1.32.5-a..b+k3s1",
+            "v1.32.5-.rc1+k3s1",
+            "v1.32.5-rc1.+k3s1",
+        ] {
+            assert!(
+                validate_k8s_version(bad_ver).is_err(),
+                "expected k8s_version {bad_ver:?} to be rejected"
+            );
+        }
+        validate_k8s_version("v1.32.5-rc.1+k3s1").unwrap();
     }
 }

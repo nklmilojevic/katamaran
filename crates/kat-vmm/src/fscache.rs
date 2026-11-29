@@ -36,11 +36,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -93,13 +93,10 @@ impl Timeouts {
     }
 }
 
-/// The socket the agent's connection to [`kat_proto::FSCACHE_PORT`] arrives
-/// on, next to the control socket.
-pub fn listen(control_socket: &Path) -> io::Result<(PathBuf, UnixListener)> {
-    let path = control_socket.with_file_name("fscache.sock");
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
-    Ok((path, listener))
+/// The host-side Unix socket libkrun binds for [`kat_proto::FSCACHE_PORT`],
+/// next to the control socket.
+pub fn socket_path(control_socket: &Path) -> PathBuf {
+    control_socket.with_file_name("fscache.sock")
 }
 
 /// FSEvents' latency: changes within it arrive together.
@@ -589,6 +586,12 @@ const QUEUE_BOUND: usize = 1024;
 const MAX_RECHECK_EVENTS: usize = 65_536;
 /// Write timeout on the guest socket so a stalled/paused guest does not wedge `serve`.
 const GUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Read timeout for the guest's `KATF` ready handshake on connect.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Backoff between connect/handshake retries while the guest is booting.
+const CONNECT_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+
+type NeedGuest = Arc<(Mutex<bool>, Condvar)>;
 
 enum Input {
     Guest(UnixStream),
@@ -622,15 +625,13 @@ impl CacheHooks for RealHooks<'_> {
 }
 
 /// Watch every share lazily and send what the guest must drop to the agent,
-/// which connects through `listener`. Runs for the life of the process.
-pub fn start(
-    shares: Vec<Share>,
-    extra_exclusions: Vec<PathBuf>,
-    listener: UnixListener,
-) -> io::Result<()> {
+/// connecting via `sock` once the guest agent is listening and sends its
+/// `KATF` ready handshake. Runs for the life of the process.
+pub fn start(shares: Vec<Share>, extra_exclusions: Vec<PathBuf>, sock: PathBuf) -> io::Result<()> {
     let (tx, rx) = mpsc::sync_channel(QUEUE_BOUND);
     let overflow = Arc::new(AtomicBool::new(false));
     let wake_pending = Arc::new(AtomicBool::new(false));
+    let need_guest: NeedGuest = Arc::new((Mutex::new(true), Condvar::new()));
     let roots: Vec<PathBuf> = shares
         .iter()
         .map(|s| std::fs::canonicalize(&s.root).unwrap_or_else(|_| s.root.clone()))
@@ -665,14 +666,26 @@ pub fn start(
         })
     };
 
+    let need_for_connect = Arc::clone(&need_guest);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_connect = Arc::clone(&stop);
     thread::Builder::new()
-        .name("fscache accept".into())
-        .spawn(move || accept(&listener, &tx))?;
+        .name("fscache connect".into())
+        .spawn(move || {
+            connect_loop(
+                &sock,
+                &tx,
+                &need_for_connect,
+                &stop_for_connect,
+                HANDSHAKE_TIMEOUT,
+                CONNECT_RETRY_BACKOFF,
+            );
+        })?;
     thread::Builder::new()
         .name("fscache".into())
         .spawn(move || {
             let hooks = RealHooks(&shares);
-            serve_with(
+            serve_with_disconnect(
                 &rx,
                 &overflow,
                 &wake_pending,
@@ -683,20 +696,58 @@ pub fn start(
                 start_stream,
                 RECHECK,
                 IDLE_STOP,
+                || {
+                    let (lock, cv) = &*need_guest;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_one();
+                },
             );
+            stop.store(true, Ordering::Release);
         })?;
     Ok(())
 }
 
-fn accept(listener: &UnixListener, tx: &SyncSender<Input>) {
-    for conn in listener.incoming() {
-        match conn {
-            Ok(c) => {
-                if tx.send(Input::Guest(c)).is_err() {
+fn connect_and_handshake(sock: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    let mut conn = UnixStream::connect(sock)?;
+    let _ = conn.set_read_timeout(Some(timeout));
+    kat_proto::fscache::read_ready(&mut conn)?;
+    let _ = conn.set_read_timeout(None);
+    Ok(conn)
+}
+
+fn connect_loop(
+    sock: &Path,
+    tx: &SyncSender<Input>,
+    need_guest: &NeedGuest,
+    stop: &AtomicBool,
+    handshake_timeout: Duration,
+    retry_backoff: Duration,
+) {
+    let (lock, cv) = &**need_guest;
+    while !stop.load(Ordering::Acquire) {
+        {
+            let mut needed = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*needed {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                needed = cv.wait(needed).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        match connect_and_handshake(sock, handshake_timeout) {
+            Ok(conn) => {
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                if tx.send(Input::Guest(conn)).is_err() {
                     return;
                 }
             }
-            Err(e) => log::warn!("fscache: accept: {e}"),
+            Err(e) => {
+                log::debug!("fscache: connect/ready handshake: {e}");
+                thread::sleep(retry_backoff);
+            }
         }
     }
 }
@@ -738,8 +789,37 @@ fn exclusion_accessed<N: Nodes>(
     false
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn serve_with<N: Nodes, S>(
+    rx: &Receiver<Input>,
+    overflow: &AtomicBool,
+    wake_pending: &AtomicBool,
+    roots: &[PathBuf],
+    all_exclusions: &[Exclusion],
+    view_of: impl Fn(usize) -> Option<N>,
+    hooks: &impl CacheHooks,
+    start_stream: impl FnMut(&[String], &[String]) -> io::Result<S>,
+    recheck: Duration,
+    idle_stop: Duration,
+) {
+    serve_with_disconnect(
+        rx,
+        overflow,
+        wake_pending,
+        roots,
+        all_exclusions,
+        view_of,
+        hooks,
+        start_stream,
+        recheck,
+        idle_stop,
+        || {},
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_with_disconnect<N: Nodes, S>(
     rx: &Receiver<Input>,
     overflow: &AtomicBool,
     wake_pending: &AtomicBool,
@@ -750,6 +830,7 @@ fn serve_with<N: Nodes, S>(
     mut start_stream: impl FnMut(&[String], &[String]) -> io::Result<S>,
     recheck: Duration,
     idle_stop: Duration,
+    mut on_disconnect: impl FnMut(),
 ) {
     let root_strings: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
     let n_shares = roots.len();
@@ -978,6 +1059,7 @@ fn serve_with<N: Nodes, S>(
                         && !send_invals(conn, &root_invals)
                     {
                         guest = None;
+                        on_disconnect();
                     }
                     stream = None;
                     stream_retry_at = None;
@@ -1162,6 +1244,7 @@ fn serve_with<N: Nodes, S>(
         }
         if !send_invals(conn, &invals) {
             guest = None;
+            on_disconnect();
             stream = None;
             stream_retry_at = None;
             active_exclusions.clear();
@@ -2308,5 +2391,126 @@ mod tests {
 
         drop(tx);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn connect_loop_retries_past_reset_and_bad_handshake_and_reconnects_on_disconnect() {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+
+        let (t, nodes) = setup("connect-loop");
+        let sock = socket_path(&t.0.join("control.sock"));
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (tx, rx) = mpsc::sync_channel(8);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let need_guest: NeedGuest = Arc::new((Mutex::new(true), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let tx_c = tx.clone();
+        let need_c = Arc::clone(&need_guest);
+        let stop_c = Arc::clone(&stop);
+        let sock_c = sock.clone();
+        let conn_thread = thread::spawn(move || {
+            connect_loop(
+                &sock_c,
+                &tx_c,
+                &need_c,
+                &stop_c,
+                Duration::from_millis(200),
+                Duration::from_millis(10),
+            );
+        });
+
+        // 1. Immediate close (simulates VSOCK_OP_RST before guest listens).
+        let (c1, _) = listener.accept().unwrap();
+        drop(c1);
+
+        // 2. Bad handshake magic (must be rejected and retried).
+        let (mut c2, _) = listener.accept().unwrap();
+        let _ = c2.write_all(b"NOPE\x01\0\0\0");
+        drop(c2);
+
+        // 3. Valid KATF ready handshake succeeds.
+        let (mut c3, _) = listener.accept().unwrap();
+        kat_proto::fscache::write_ready(&mut c3).unwrap();
+        c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let root = t.0.clone();
+        let nodes_bg = nodes.clone();
+        let overflow_bg = Arc::clone(&overflow);
+        let wake_bg = Arc::clone(&wake_pending);
+        let need_d = Arc::clone(&need_guest);
+        let stop_s = Arc::clone(&stop);
+        let serve_thread = thread::spawn(move || {
+            serve_with_disconnect(
+                &rx,
+                &overflow_bg,
+                &wake_bg,
+                &[root],
+                &[],
+                |_| Some(nodes_bg.clone()),
+                &nodes_bg,
+                |_, _| Ok(()),
+                Duration::from_millis(20),
+                Duration::from_secs(60),
+                move || {
+                    let (lock, cv) = &*need_d;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_one();
+                },
+            );
+            stop_s.store(true, Ordering::Release);
+        });
+
+        let mut buf = Vec::new();
+        assert!(
+            kat_proto::fscache::read_frame(&mut c3, &mut buf)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(buf, encode(&everything(&nodes, 0))[0]);
+
+        // 4. Drop c3 -> next send_invals fails, triggers on_disconnect -> connect_loop
+        //    reconnects and serve_with_disconnect sends a catch-up rescan.
+        drop(c3);
+        let mut c4_opt = None;
+        for _ in 0..10 {
+            let _ = tx.send(Input::Overflow);
+            listener.set_nonblocking(true).unwrap();
+            match listener.accept() {
+                Ok((c4, _)) => {
+                    c4_opt = Some(c4);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => panic!("unexpected accept error: {e}"),
+            }
+        }
+        let mut c4 = c4_opt.expect("fscache must reconnect after disconnect");
+        c4.set_nonblocking(false).unwrap();
+        kat_proto::fscache::write_ready(&mut c4).unwrap();
+        c4.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert!(
+            kat_proto::fscache::read_frame(&mut c4, &mut buf)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(buf, encode(&everything(&nodes, 0))[0]);
+
+        stop.store(true, Ordering::Release);
+        {
+            let (lock, cv) = &*need_guest;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        drop(tx);
+        drop(listener);
+        let _ = fs::remove_file(&sock);
+        serve_thread.join().unwrap();
+        conn_thread.join().unwrap();
     }
 }

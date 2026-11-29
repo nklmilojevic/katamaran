@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use kat_proto::{Hello, Msg, read_msg, write_msg};
 use kat_vmm::VmConfig;
 
@@ -35,10 +35,12 @@ pub struct BootArgs {
 }
 
 pub fn debug_boot(args: BootArgs) -> anyhow::Result<()> {
-    let run_dir = crate::state_dir()?
+    let home = crate::state_dir()?;
+    crate::ensure_private_state_dir(&home)?;
+    let run_dir = home
         .join("run")
         .join(format!("debug-boot-{}", std::process::id()));
-    fs::create_dir_all(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
+    crate::ensure_private_dir(&run_dir)?;
     let result = boot_once(&args, &run_dir);
     if result.is_err() {
         vm::print_tail("guest console", &run_dir.join("console.log"));

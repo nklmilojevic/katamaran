@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::{self, BufRead};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -38,6 +39,10 @@ pub fn start(cfg: &VmConfig, vm_bin: &Path, timeout: Duration) -> anyhow::Result
     let _ = fs::remove_file(&cfg.control_socket);
     let listener = UnixListener::bind(&cfg.control_socket)
         .with_context(|| format!("bind {}", cfg.control_socket.display()))?;
+    if let Err(e) = fs::set_permissions(&cfg.control_socket, fs::Permissions::from_mode(0o600)) {
+        let _ = fs::remove_file(&cfg.control_socket);
+        return Err(e).with_context(|| format!("chmod 0600 {}", cfg.control_socket.display()));
+    }
     listener.set_nonblocking(true)?;
 
     let vm_log = fs::File::create(dir.join("vm.log"))?;
@@ -307,6 +312,35 @@ impl Drop for RunningVm {
     }
 }
 
+fn peer_is_vm_child(conn: &UnixStream, expected_pid: u32) -> bool {
+    if !crate::peer_is_current_user(conn) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                conn.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast(),
+                &mut len,
+            )
+        };
+        rc == 0
+            && len == std::mem::size_of::<libc::pid_t>() as libc::socklen_t
+            && pid > 0
+            && pid as u32 == expected_pid
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = expected_pid;
+        true
+    }
+}
+
 fn accept_guest(
     listener: &UnixListener,
     child: &mut Child,
@@ -315,7 +349,17 @@ fn accept_guest(
 ) -> anyhow::Result<UnixStream> {
     loop {
         match listener.accept() {
-            Ok((conn, _)) => return Ok(conn),
+            Ok((conn, _)) => {
+                if peer_is_vm_child(&conn, child.id()) {
+                    return Ok(conn);
+                }
+                eprintln!(
+                    "katamaran: ignoring unexpected connection on control socket (expected vm pid {})",
+                    child.id()
+                );
+                drop(conn);
+                continue;
+            }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e).context("accept guest connection"),
         }
@@ -501,5 +545,43 @@ mod tests {
             vm.child.try_wait().unwrap().is_some(),
             "hung child process was not killed and reaped"
         );
+    }
+
+    #[test]
+    fn control_socket_rejects_non_child_peer_pid() {
+        let dir = std::env::temp_dir().join(format!("kat-vm-ctrl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        crate::ensure_private_dir(&dir).unwrap();
+        let sock = dir.join("control.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let (a, _b) = UnixStream::pair().unwrap();
+        assert!(peer_is_vm_child(&a, std::process::id()));
+        assert!(!peer_is_vm_child(&a, std::process::id().wrapping_add(1)));
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        // A rogue connection from the test process (pid != child.id()) must be
+        // dropped without being returned, causing accept_guest to time out.
+        let _rogue = UnixStream::connect(&sock).unwrap();
+        let timeout = Duration::from_millis(40);
+        let err =
+            accept_guest(&listener, &mut child, Instant::now() + timeout, timeout).unwrap_err();
+        assert!(
+            err.to_string().contains("guest did not connect"),
+            "expected timeout after dropping rogue peer, got: {err:#}"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

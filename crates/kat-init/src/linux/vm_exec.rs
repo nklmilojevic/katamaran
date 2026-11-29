@@ -9,7 +9,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(test)]
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use kat_proto::vm_exec::{self, CHUNK, ExecSpec, Tty, VmExecMsg};
 
 use super::machines::cmd;
 use super::service::{ChildTarget, PgrpTarget, Reaper, UnlockedSpawnSpec};
-use super::sys;
+use super::sys::{self, ConnGuard, DeadlineStream};
 
 const DEFAULT_SHELL: &str = "/bin/sh";
 const DEFAULT_HOME: &str = "/root";
@@ -114,148 +116,6 @@ impl Drop for SessionRegGuard {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.0);
-    }
-}
-
-struct ConnGuard(Arc<AtomicUsize>);
-
-impl ConnGuard {
-    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
-        let mut cur = active.load(Ordering::Acquire);
-        loop {
-            if cur >= limit {
-                return None;
-            }
-            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(ConnGuard(Arc::clone(active))),
-                Err(next) => cur = next,
-            }
-        }
-    }
-}
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// Enforces a single wall-clock `deadline` across every read/write syscall on
-/// `conn` using `poll` + `MSG_DONTWAIT`, so an idle or trickling peer cannot
-/// retain a connection slot past the handshake budget and no persistent socket
-/// timeouts remain on the descriptor once the session starts.
-struct DeadlineStream<'a> {
-    conn: &'a mut UnixStream,
-    deadline: Instant,
-}
-
-impl DeadlineStream<'_> {
-    fn remaining_ms(&self) -> io::Result<i32> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "VM exec handshake timed out",
-            ))
-        } else {
-            Ok(left.as_millis().clamp(1, i32::MAX as u128) as i32)
-        }
-    }
-
-    fn poll_ready(&self, events: libc::c_short) -> io::Result<()> {
-        loop {
-            let timeout_ms = self.remaining_ms()?;
-            let mut pfd = libc::pollfd {
-                fd: self.conn.as_raw_fd(),
-                events,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-            if rc > 0 {
-                return Ok(());
-            }
-            if rc == 0 {
-                if Instant::now() >= self.deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "VM exec handshake timed out",
-                    ));
-                }
-                continue;
-            }
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-    }
-}
-
-impl Read for DeadlineStream<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            self.remaining_ms()?;
-            return Ok(0);
-        }
-        loop {
-            self.poll_ready(libc::POLLIN)?;
-            let rc = unsafe {
-                libc::recv(
-                    self.conn.as_raw_fd(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    libc::MSG_DONTWAIT,
-                )
-            };
-            if rc >= 0 {
-                return Ok(rc as usize);
-            }
-            let e = io::Error::last_os_error();
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-            ) {
-                continue;
-            }
-            return Err(e);
-        }
-    }
-}
-
-impl Write for DeadlineStream<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            self.remaining_ms()?;
-            return Ok(0);
-        }
-        loop {
-            self.poll_ready(libc::POLLOUT)?;
-            let rc = unsafe {
-                libc::send(
-                    self.conn.as_raw_fd(),
-                    buf.as_ptr().cast(),
-                    buf.len(),
-                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                )
-            };
-            if rc >= 0 {
-                return Ok(rc as usize);
-            }
-            let e = io::Error::last_os_error();
-            if matches!(
-                e.kind(),
-                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-            ) {
-                continue;
-            }
-            return Err(e);
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.remaining_ms()?;
-        Ok(())
     }
 }
 
@@ -1213,16 +1073,12 @@ fn openpty(t: &Tty) -> io::Result<(OwnedFd, OwnedFd)> {
 ///   TSI hijacking disabled) and registers `VM_EXEC_PORT` exclusively as a
 ///   `listen = true` host Unix listener (`<home>/run/vm-exec.sock`, inside the
 ///   daemon's mode-0700 run directory).
-/// - A guest cannot loop back through libkrun to reach that listener or spoof
-///   `VMADDR_CID_HOST`: `vendor/libkrun/src/devices/src/virtio/vsock/muxer.rs`
-///   rejects guest `VSOCK_OP_REQUEST` on `listen == true` ports and
-///   `is_host_listener_id` packets with `MuxerRx::Reset`, and `muxer_rxq.rs`
-///   stamps `src_cid = VSOCK_HOST_CID` exclusively on host-originated frames
-///   accepted by `UnixAcceptorProxy`.
+///
+/// `sys::vsock_accept_host` enforces that the accepted `sockaddr_vm` has
+/// `svm_family == AF_VSOCK` and `svm_cid == VMADDR_CID_HOST`.
+#[cfg(test)]
 fn peer_is_host(addr: &libc::sockaddr_vm, len: libc::socklen_t) -> bool {
-    len as usize == std::mem::size_of::<libc::sockaddr_vm>()
-        && addr.svm_family == libc::AF_VSOCK as libc::sa_family_t
-        && addr.svm_cid == libc::VMADDR_CID_HOST
+    sys::vsock_peer_is_host(addr, len)
 }
 
 /// Tracks whether the Linux `n_tty` canonical input buffer holds an uncommitted
@@ -2033,16 +1889,8 @@ pub fn start(reaper: Reaper) -> io::Result<()> {
         .name("vm-exec".into())
         .spawn(move || {
             loop {
-                match sys::vsock_accept(&listener) {
-                    Ok((fd, peer, peer_len)) => {
-                        if !peer_is_host(&peer, peer_len) {
-                            log(&format!(
-                                "rejecting non-host vsock peer (family={}, cid={}, len={peer_len})",
-                                peer.svm_family, peer.svm_cid
-                            ));
-                            drop(fd);
-                            continue;
-                        }
+                match sys::vsock_accept_host(&listener) {
+                    Ok(fd) => {
                         let Some(pending_guard) =
                             ConnGuard::try_acquire(&pending, MAX_PENDING_HANDSHAKES)
                         else {
@@ -2111,10 +1959,7 @@ fn serve_with_timeouts(
 ) {
     let deadline = Instant::now() + first_frame_timeout;
     let spec = {
-        let mut ds = DeadlineStream {
-            conn: &mut conn,
-            deadline,
-        };
+        let mut ds = DeadlineStream::new(&mut conn, deadline, "VM exec handshake");
         let mut saw_ping = false;
         loop {
             match vm_exec::read(&mut ds) {
@@ -2171,10 +2016,11 @@ fn serve_with_timeouts(
     };
 
     let Some(_session_guard) = ConnGuard::try_acquire(active_sessions, MAX_CONNS) else {
-        let mut ds = DeadlineStream {
-            conn: &mut conn,
-            deadline: Instant::now() + first_frame_timeout,
-        };
+        let mut ds = DeadlineStream::new(
+            &mut conn,
+            Instant::now() + first_frame_timeout,
+            "VM exec handshake",
+        );
         let _ = vm_exec::write(
             &mut ds,
             &VmExecMsg::Error(format!(
@@ -2200,10 +2046,11 @@ fn serve_with_timeouts(
         backpressure_probe,
         cgroup_mode,
     ) {
-        let mut ds = DeadlineStream {
-            conn: &mut conn,
-            deadline: Instant::now() + first_frame_timeout,
-        };
+        let mut ds = DeadlineStream::new(
+            &mut conn,
+            Instant::now() + first_frame_timeout,
+            "VM exec handshake",
+        );
         let _ = vm_exec::write(&mut ds, &VmExecMsg::Error(truncate_error(&e)));
     }
 }
@@ -2500,10 +2347,11 @@ fn exec_with_timeouts(
     let host_disconnected = Arc::new(AtomicBool::new(false));
 
     {
-        let mut ds = DeadlineStream {
-            conn: &mut conn,
-            deadline: Instant::now() + first_frame_timeout,
-        };
+        let mut ds = DeadlineStream::new(
+            &mut conn,
+            Instant::now() + first_frame_timeout,
+            "VM exec handshake",
+        );
         if vm_exec::write(
             &mut ds,
             &VmExecMsg::Started {
