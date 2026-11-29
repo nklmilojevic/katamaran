@@ -26,16 +26,18 @@ notification), as mDNSResponder's own does.
 Needs cgo; without it, or on other systems, nothing changes.
 ---
  pkg/services/dns/dns.go               |   7 +-
- pkg/services/dns/dnssd_darwin.go      | 272 ++++++++++++++++++++++++++
- pkg/services/dns/dnssd_darwin_test.go | 113 +++++++++++
+ pkg/services/dns/dnssd_darwin.go      | 400 ++++++++++++++++++++++++++++++++++
+ pkg/services/dns/dnssd_darwin_test.go | 244 +++++++++++++++++++++
  pkg/services/dns/dnssd_other.go       |  10 +
- 4 files changed, 401 insertions(+), 1 deletion(-)
+ pkg/virtualnetwork/services.go        |  24 +-
+ pkg/virtualnetwork/virtualnetwork.go  |   8 +-
+ 6 files changed, 681 insertions(+), 12 deletions(-)
  create mode 100644 pkg/services/dns/dnssd_darwin.go
  create mode 100644 pkg/services/dns/dnssd_darwin_test.go
  create mode 100644 pkg/services/dns/dnssd_other.go
 
 diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
-index 2e2ae9a..ee2fb57 100644
+index 55f91b1..5607bad 100644
 --- a/pkg/services/dns/dns.go
 +++ b/pkg/services/dns/dns.go
 @@ -352,7 +352,12 @@ func New(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone) (*Serve
@@ -54,10 +56,10 @@ index 2e2ae9a..ee2fb57 100644
  func NewWithUpstreamResolver(udpConn net.PacketConn, tcpLn net.Listener, zones []types.Zone, upstream upstreamResolver) (*Server, error) {
 diff --git a/pkg/services/dns/dnssd_darwin.go b/pkg/services/dns/dnssd_darwin.go
 new file mode 100644
-index 0000000..f5d4b15
+index 0000000..b3bbec8
 --- /dev/null
 +++ b/pkg/services/dns/dnssd_darwin.go
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,400 @@
 +//go:build darwin && cgo
 +
 +package dns
@@ -89,6 +91,10 @@ index 0000000..f5d4b15
 +
 +// Blocks until fd is readable or closed; -1 on a poll error other than EINTR.
 +static inline int gvproxy_dnssd_wait(int fd) {
++	if (fd < 0) {
++		errno = EBADF;
++		return -1;
++	}
 +	struct pollfd p = { fd, POLLIN, 0 };
 +	for (;;) {
 +		int n = poll(&p, 1, -1);
@@ -122,32 +128,107 @@ index 0000000..f5d4b15
 +// and /etc/resolver, answers from its cache, and reports real TTLs. The
 +// cache in front of it is emptied when the DNS configuration changes.
 +func newSystemResolver() *cachingResolver {
-+	return newCachingResolver(systemDNS.query, defaultCacheConfig, dnsConfigurationWatch())
++	changed, closeWatch := dnsConfigurationWatch()
++	r := newCachingResolver(systemDNS.query, defaultCacheConfig, changed)
++	r.setCloseWatch(closeWatch)
++	return r
++}
++
++type notifyOps struct {
++	registerCheck func(name string) (int, bool)
++	check         func(token int) (bool, bool)
++	cancel        func(token int)
++}
++
++var cgoNotifyOps = notifyOps{
++	registerCheck: func(name string) (int, bool) {
++		key := C.CString(name)
++		defer C.free(unsafe.Pointer(key))
++		var token C.int
++		if C.notify_register_check(key, &token) != C.NOTIFY_STATUS_OK {
++			return 0, false
++		}
++		return int(token), true
++	},
++	check: func(token int) (bool, bool) {
++		var check C.int
++		if C.notify_check(C.int(token), &check) != C.NOTIFY_STATUS_OK {
++			return false, false
++		}
++		return check != 0, true
++	},
++	cancel: func(token int) {
++		C.notify_cancel(C.int(token))
++	},
++}
++
++type dnsConfigWatcher struct {
++	mu     sync.Mutex
++	token  int
++	closed bool
++	cancel func(int)
++}
++
++func (w *dnsConfigWatcher) close() {
++	w.mu.Lock()
++	if w.closed {
++		w.mu.Unlock()
++		return
++	}
++	w.closed = true
++	token := w.token
++	cancel := w.cancel
++	w.mu.Unlock()
++	if cancel != nil {
++		cancel(token)
++	}
 +}
 +
 +// dnsConfigurationWatch returns a function that reports whether the host's
-+// DNS configuration changed since it was last called, or nil if that
-+// cannot be watched.
-+func dnsConfigurationWatch() func() bool {
-+	key := C.CString(dnsConfigurationNotifyKey)
-+	defer C.free(unsafe.Pointer(key))
-+	var token C.int
-+	if C.notify_register_check(key, &token) != C.NOTIFY_STATUS_OK {
-+		return nil
++// DNS configuration changed since it was last called, and a close function
++// that cancels the underlying notify token (or nil, nil if watching failed).
++func dnsConfigurationWatch() (func() bool, func()) {
++	return newDNSConfigWatcher(cgoNotifyOps)
++}
++
++func newDNSConfigWatcher(ops notifyOps) (func() bool, func()) {
++	token, ok := ops.registerCheck(dnsConfigurationNotifyKey)
++	if !ok {
++		return nil, nil
++	}
++	w := &dnsConfigWatcher{token: token, cancel: ops.cancel}
++	// The first check always reports a change.
++	if _, ok := ops.check(token); !ok {
++		w.close()
++		return nil, nil
 +	}
 +	changed := func() bool {
-+		var check C.int
-+		return C.notify_check(token, &check) == C.NOTIFY_STATUS_OK && check != 0
++		w.mu.Lock()
++		defer w.mu.Unlock()
++		if w.closed {
++			return false
++		}
++		c, ok := ops.check(w.token)
++		return ok && c
 +	}
-+	changed() // the first check always reports a change
-+	return changed
++	return changed, w.close
 +}
++
++const (
++	dnssdFlagsMoreComing      = uint32(C.kDNSServiceFlagsMoreComing)
++	dnssdFlagsAdd             = uint32(C.kDNSServiceFlagsAdd)
++	dnssdErrNoSuchRecord      = int32(C.kDNSServiceErr_NoSuchRecord)
++	dnssdErrServiceNotRunning = int32(C.kDNSServiceErr_ServiceNotRunning)
++)
++
++const defaultMaxDNSSDConcurrent = 64
 +
 +// dnssdClient runs queries on one connection to mDNSResponder, shared by
 +// every query and read by one goroutine. mu serialises all dns_sd calls on
 +// it, which the library requires of a shared connection; replies are
 +// delivered from DNSServiceProcessResult, so with mu held.
 +type dnssdClient struct {
++	sem     chan struct{}
 +	mu      sync.Mutex
 +	main    C.DNSServiceRef
 +	gen     uint64 // connection generation; 0 while disconnected
@@ -173,7 +254,10 @@ index 0000000..f5d4b15
 +	done     chan struct{}
 +}
 +
-+var systemDNS = &dnssdClient{pending: make(map[uintptr]*dnssdQuery)}
++var systemDNS = &dnssdClient{
++	sem:     make(chan struct{}, defaultMaxDNSSDConcurrent),
++	pending: make(map[uintptr]*dnssdQuery),
++}
 +
 +type dnssdError C.DNSServiceErrorType
 +
@@ -188,7 +272,27 @@ index 0000000..f5d4b15
 +	}
 +}
 +
++func wrapDNSSDError(code C.DNSServiceErrorType) error {
++	err := dnssdError(code)
++	if code == C.kDNSServiceErr_ServiceNotRunning {
++		return fmt.Errorf("%w: %w", errResolverUnavailable, err)
++	}
++	return err
++}
++
++func dnssdWait(fd int) int {
++	return int(C.gvproxy_dnssd_wait(C.int(fd)))
++}
++
 +func (c *dnssdClient) query(ctx context.Context, q dns.Question) (*lookupResult, error) {
++	if c.sem != nil {
++		select {
++		case c.sem <- struct{}{}:
++			defer func() { <-c.sem }()
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
 +	name := C.CString(dns.Fqdn(q.Name))
 +	defer C.free(unsafe.Pointer(name))
 +	query := &dnssdQuery{qtype: q.Qtype, done: make(chan struct{})}
@@ -205,7 +309,7 @@ index 0000000..f5d4b15
 +	ref := c.main
 +	if e := C.gvproxy_dnssd_query(&ref, name, C.uint16_t(q.Qtype), C.uint16_t(q.Qclass), C.uintptr_t(id)); e != C.kDNSServiceErr_NoError {
 +		c.mu.Unlock()
-+		return nil, dnssdError(e)
++		return nil, wrapDNSSDError(e)
 +	}
 +	query.ref, query.gen = ref, c.gen
 +	c.pending[id] = query
@@ -223,6 +327,9 @@ index 0000000..f5d4b15
 +		C.DNSServiceRefDeallocate(query.ref)
 +	}
 +	finished, err := query.finished, query.err
++	if !query.finished {
++		query.finished = true
++	}
 +	c.mu.Unlock()
 +
 +	switch {
@@ -242,9 +349,14 @@ index 0000000..f5d4b15
 +	if e := C.DNSServiceCreateConnection(&main); e != C.kDNSServiceErr_NoError {
 +		return fmt.Errorf("%w: %w", errResolverUnavailable, dnssdError(e))
 +	}
++	fd := C.DNSServiceRefSockFD(main)
++	if fd < 0 {
++		C.DNSServiceRefDeallocate(main)
++		return fmt.Errorf("%w: %w", errResolverUnavailable, dnssdError(C.kDNSServiceErr_ServiceNotRunning))
++	}
 +	c.lastGen++
 +	c.main, c.gen = main, c.lastGen
-+	go c.read(main, c.gen, C.DNSServiceRefSockFD(main))
++	go c.read(main, c.gen, fd)
 +	return nil
 +}
 +
@@ -261,7 +373,7 @@ index 0000000..f5d4b15
 +		if e != C.kDNSServiceErr_NoError {
 +			for _, q := range c.pending {
 +				if q.gen == gen && !q.finished {
-+					q.err = dnssdError(e)
++					q.err = wrapDNSSDError(e)
 +					q.finish()
 +				}
 +			}
@@ -289,26 +401,44 @@ index 0000000..f5d4b15
 +
 +//export gvproxyDNSSDReply
 +func gvproxyDNSSDReply(flags C.uint32_t, code C.int32_t, fullname *C.char, rrtype, rrclass, rdlen C.uint16_t, rdata unsafe.Pointer, ttl C.uint32_t, id C.uintptr_t) {
-+	c := systemDNS // c.mu is held: this runs inside DNSServiceProcessResult
-+	q := c.pending[uintptr(id)]
++	var name string
++	if fullname != nil {
++		name = C.GoString(fullname)
++	}
++	var raw []byte
++	if rdlen > 0 && rdata != nil {
++		raw = C.GoBytes(rdata, C.int(rdlen))
++	}
++	// systemDNS.mu is held: this runs inside DNSServiceProcessResult.
++	systemDNS.handleReply(uint32(flags), int32(code), name, uint16(rrtype), uint16(rrclass), uint16(rdlen), raw, uint32(ttl), uintptr(id))
++}
++
++func (c *dnssdClient) handleReply(flags uint32, code int32, fullname string, rrtype, rrclass, rdlen uint16, rdata []byte, ttl uint32, id uintptr) {
++	q := c.pending[id]
 +	if q != nil && !q.finished {
 +		switch {
 +		case q.negative || q.err != nil:
++		case q.complete && (code != C.kDNSServiceErr_NoError || rdlen == 0 || flags&C.kDNSServiceFlagsAdd == 0):
 +		case code == C.kDNSServiceErr_NoSuchRecord || (code == C.kDNSServiceErr_NoError && rdlen == 0):
-+			q.negative, q.negTTL = true, uint32(ttl)
++			q.negative, q.negTTL = true, ttl
 +			q.markComplete(c)
 +		case code != C.kDNSServiceErr_NoError:
-+			q.err = dnssdError(code)
++			q.err = wrapDNSSDError(C.DNSServiceErrorType(code))
 +			q.markComplete(c)
 +		case flags&C.kDNSServiceFlagsAdd != 0:
-+			hdr := dns.RR_Header{
-+				Name:     dns.Fqdn(C.GoString(fullname)),
-+				Rrtype:   uint16(rrtype),
-+				Class:    uint16(rrclass) &^ mdnsCacheFlush,
-+				Ttl:      uint32(ttl),
-+				Rdlength: uint16(rdlen),
++			if fullname == "" || len(rdata) != int(rdlen) {
++				q.err = fmt.Errorf("dns_sd: invalid %s reply payload", dns.TypeToString[rrtype])
++				q.markComplete(c)
++				break
 +			}
-+			rr, _, err := dns.UnpackRRWithHeader(hdr, C.GoBytes(rdata, C.int(rdlen)), 0)
++			hdr := dns.RR_Header{
++				Name:     dns.Fqdn(fullname),
++				Rrtype:   rrtype,
++				Class:    rrclass &^ mdnsCacheFlush,
++				Ttl:      ttl,
++				Rdlength: rdlen,
++			}
++			rr, _, err := dns.UnpackRRWithHeader(hdr, rdata, 0)
 +			if err != nil {
 +				q.err = fmt.Errorf("dns_sd: %s record for %s: %w", dns.TypeToString[hdr.Rrtype], hdr.Name, err)
 +				q.markComplete(c)
@@ -332,10 +462,10 @@ index 0000000..f5d4b15
 +}
 diff --git a/pkg/services/dns/dnssd_darwin_test.go b/pkg/services/dns/dnssd_darwin_test.go
 new file mode 100644
-index 0000000..78c63ce
+index 0000000..bab0d54
 --- /dev/null
 +++ b/pkg/services/dns/dnssd_darwin_test.go
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,244 @@
 +//go:build darwin && cgo
 +
 +package dns
@@ -356,6 +486,7 @@ index 0000000..78c63ce
 +
 +func TestSystemResolverAnswersLocalNames(t *testing.T) {
 +	r := newSystemResolver()
++	defer r.Close()
 +	resolve := func(name string, qtype uint16) *lookupResult {
 +		t.Helper()
 +		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -391,7 +522,9 @@ index 0000000..78c63ce
 +	name := fmt.Sprintf("gvproxy-%d-%d.invalid.", os.Getpid(), time.Now().UnixNano())
 +	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 +	defer cancel()
-+	res, err := newSystemResolver().resolve(ctx, question(name, dns.TypeAAAA))
++	r := newSystemResolver()
++	defer r.Close()
++	res, err := r.resolve(ctx, question(name, dns.TypeAAAA))
 +	if err != nil {
 +		t.Skipf("no answer from the system resolver (offline?): %v", err)
 +	}
@@ -445,9 +578,137 @@ index 0000000..78c63ce
 +}
 +
 +func TestDNSConfigurationWatch(t *testing.T) {
-+	changed := dnsConfigurationWatch()
++	changed, closeWatch := dnsConfigurationWatch()
 +	require.NotNil(t, changed)
++	require.NotNil(t, closeWatch)
++	defer closeWatch()
 +	require.False(t, changed(), "no change right after registering")
++	closeWatch()
++	closeWatch()
++	require.False(t, changed(), "changed returns false after close")
++}
++
++func TestHandleReplyPreservesCompleteAnswerAcrossNoSuchRecord(t *testing.T) {
++	// Case 1: Positive A record with MoreComing=1 followed by NoSuchRecord with
++	// MoreComing=0 must preserve the A answer rather than turning it negative.
++	c := &dnssdClient{pending: make(map[uintptr]*dnssdQuery)}
++	q := &dnssdQuery{qtype: dns.TypeA, done: make(chan struct{})}
++	c.pending[1] = q
++
++	c.handleReply(dnssdFlagsAdd|dnssdFlagsMoreComing, 0, "multi.example.", dns.TypeA, dns.ClassINET, 4, []byte{192, 0, 2, 1}, 120, 1)
++	require.True(t, q.complete)
++	require.False(t, q.finished)
++
++	c.handleReply(0, dnssdErrNoSuchRecord, "multi.example.", dns.TypeA, dns.ClassINET, 0, nil, 30, 1)
++	require.True(t, q.finished)
++	require.False(t, q.negative)
++	require.NoError(t, q.err)
++	require.Len(t, q.answer, 1)
++	require.Equal(t, "192.0.2.1", q.answer[0].(*dns.A).A.String())
++
++	// Case 2: Intermediate CNAME with MoreComing=1 followed by NoSuchRecord must
++	// still mark negative=true while preserving the CNAME.
++	q2 := &dnssdQuery{qtype: dns.TypeAAAA, done: make(chan struct{})}
++	c.pending[2] = q2
++	cnameBuf := make([]byte, 64)
++	n, err := dns.PackDomainName("v4only.example.", cnameBuf, 0, nil, false)
++	require.NoError(t, err)
++	c.handleReply(dnssdFlagsAdd|dnssdFlagsMoreComing, 0, "alias.example.", dns.TypeCNAME, dns.ClassINET, uint16(n), cnameBuf[:n], 60, 2)
++	require.False(t, q2.complete)
++
++	c.handleReply(0, dnssdErrNoSuchRecord, "v4only.example.", dns.TypeAAAA, dns.ClassINET, 0, nil, 45, 2)
++	require.True(t, q2.finished)
++	require.True(t, q2.negative)
++	require.Equal(t, uint32(45), q2.negTTL)
++	require.Len(t, q2.answer, 1)
++	require.Equal(t, "v4only.example.", q2.answer[0].(*dns.CNAME).Target)
++}
++
++func TestHandleReplyPreservesMultiRecordAnswers(t *testing.T) {
++	c := &dnssdClient{pending: make(map[uintptr]*dnssdQuery)}
++	q := &dnssdQuery{qtype: dns.TypeA, done: make(chan struct{})}
++	c.pending[1] = q
++
++	c.handleReply(dnssdFlagsAdd|dnssdFlagsMoreComing, 0, "rrset.example.", dns.TypeA, dns.ClassINET, 4, []byte{192, 0, 2, 1}, 120, 1)
++	c.handleReply(dnssdFlagsAdd, 0, "rrset.example.", dns.TypeA, dns.ClassINET, 4, []byte{192, 0, 2, 2}, 120, 1)
++	require.True(t, q.finished)
++	require.NoError(t, q.err)
++	require.Len(t, q.answer, 2)
++	require.Equal(t, "192.0.2.1", q.answer[0].(*dns.A).A.String())
++	require.Equal(t, "192.0.2.2", q.answer[1].(*dns.A).A.String())
++}
++
++func TestHandleReplyHandlesNilPayloadAndServiceNotRunning(t *testing.T) {
++	c := &dnssdClient{pending: make(map[uintptr]*dnssdQuery)}
++
++	q1 := &dnssdQuery{qtype: dns.TypeA, done: make(chan struct{})}
++	c.pending[1] = q1
++	c.handleReply(dnssdFlagsAdd, 0, "", dns.TypeA, dns.ClassINET, 4, nil, 60, 1)
++	require.True(t, q1.finished)
++	require.Error(t, q1.err)
++
++	q2 := &dnssdQuery{qtype: dns.TypeA, done: make(chan struct{})}
++	c.pending[2] = q2
++	c.handleReply(0, dnssdErrServiceNotRunning, "", dns.TypeA, dns.ClassINET, 0, nil, 0, 2)
++	require.True(t, q2.finished)
++	require.ErrorIs(t, q2.err, errResolverUnavailable)
++}
++
++func TestDNSSDWaitRejectsNegativeFD(t *testing.T) {
++	done := make(chan int, 1)
++	go func() {
++		done <- dnssdWait(-1)
++	}()
++	select {
++	case n := <-done:
++		require.Equal(t, -1, n)
++	case <-time.After(time.Second):
++		t.Fatal("dnssdWait(-1) blocked in poll")
++	}
++}
++
++func TestDNSConfigurationWatchCancelsTokenOnCloseAndCheckError(t *testing.T) {
++	var canceled []int
++	opsFailCheck := notifyOps{
++		registerCheck: func(string) (int, bool) { return 42, true },
++		check:         func(int) (bool, bool) { return false, false },
++		cancel:        func(tok int) { canceled = append(canceled, tok) },
++	}
++	ch, closeFn := newDNSConfigWatcher(opsFailCheck)
++	require.Nil(t, ch)
++	require.Nil(t, closeFn)
++	require.Equal(t, []int{42}, canceled, "initial notify_check failure must cancel token")
++
++	canceled = nil
++	checkCalls := 0
++	opsOK := notifyOps{
++		registerCheck: func(string) (int, bool) { return 77, true },
++		check: func(int) (bool, bool) {
++			checkCalls++
++			return checkCalls == 2, true
++		},
++		cancel: func(tok int) { canceled = append(canceled, tok) },
++	}
++	ch, closeFn = newDNSConfigWatcher(opsOK)
++	require.NotNil(t, ch)
++	require.NotNil(t, closeFn)
++	require.True(t, ch())
++	closeFn()
++	closeFn()
++	require.False(t, ch())
++	require.Equal(t, []int{77}, canceled, "close must cancel token exactly once")
++}
++
++func TestCachingResolverCloseInvokesWatchCleanup(t *testing.T) {
++	closedCount := 0
++	up := newFakeUpstream(func(q dns.Question) (*lookupResult, error) {
++		return positive(mustRR(t, q.Name+" 60 IN A 192.0.2.1")), nil
++	})
++	r := newCachingResolver(up.lookup, testCacheConfig, func() bool { return false })
++	r.setCloseWatch(func() { closedCount++ })
++	require.NoError(t, r.Close())
++	require.NoError(t, r.Close())
++	require.Equal(t, 1, closedCount)
 +}
 diff --git a/pkg/services/dns/dnssd_other.go b/pkg/services/dns/dnssd_other.go
 new file mode 100644
@@ -465,3 +726,134 @@ index 0000000..63d5019
 +func newSystemResolver() *cachingResolver {
 +	return nil
 +}
+diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
+index 3ed9a99..066d54a 100644
+--- a/pkg/virtualnetwork/services.go
++++ b/pkg/virtualnetwork/services.go
+@@ -21,7 +21,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+ )
+ 
+-func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool, portsForwarder *forwarder.PortsForwarder) (http.Handler, error) {
++func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool, portsForwarder *forwarder.PortsForwarder) (http.Handler, *dns.Server, error) {
+ 	var natLock sync.Mutex
+ 	translation := parseNATTable(configuration)
+ 
+@@ -33,21 +33,22 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 	icmpForwarder := forwarder.ICMP(s, translation, &natLock)
+ 	s.SetTransportProtocolHandler(icmp.ProtocolNumber4, icmpForwarder.HandlePacket)
+ 
+-	dnsMux, err := dnsServer(configuration, s)
++	dnsSrv, dnsMux, err := dnsServer(configuration, s)
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 
+ 	dhcpMux, err := dhcpServer(configuration, s, ipPool)
+ 	if err != nil {
+-		return nil, err
++		_ = dnsSrv.Close()
++		return nil, nil, err
+ 	}
+ 
+ 	mux := http.NewServeMux()
+ 	mux.Handle("/forwarder/", http.StripPrefix("/forwarder", portsForwarder.Mux()))
+ 	mux.Handle("/dhcp/", http.StripPrefix("/dhcp", dhcpMux))
+ 	mux.Handle("/dns/", http.StripPrefix("/dns", dnsMux))
+-	return mux, nil
++	return mux, dnsSrv, nil
+ }
+ 
+ func parseNATTable(configuration *types.Configuration) map[tcpip.Address]tcpip.Address {
+@@ -58,14 +59,14 @@ func parseNATTable(configuration *types.Configuration) map[tcpip.Address]tcpip.A
+ 	return translation
+ }
+ 
+-func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler, error) {
++func dnsServer(configuration *types.Configuration, s *stack.Stack) (*dns.Server, http.Handler, error) {
+ 	udpConn, err := gonet.DialUDP(s, &tcpip.FullAddress{
+ 		NIC:  1,
+ 		Addr: tcpip.AddrFrom4Slice(net.ParseIP(configuration.GatewayIP).To4()),
+ 		Port: uint16(53),
+ 	}, nil, ipv4.ProtocolNumber)
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 
+ 	tcpLn, err := gonet.ListenTCP(s, tcpip.FullAddress{
+@@ -74,12 +75,15 @@ func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler
+ 		Port: uint16(53),
+ 	}, ipv4.ProtocolNumber)
+ 	if err != nil {
+-		return nil, err
++		_ = udpConn.Close()
++		return nil, nil, err
+ 	}
+ 
+ 	server, err := dns.New(udpConn, tcpLn, configuration.DNS)
+ 	if err != nil {
+-		return nil, err
++		_ = udpConn.Close()
++		_ = tcpLn.Close()
++		return nil, nil, err
+ 	}
+ 
+ 	go func() {
+@@ -92,7 +96,7 @@ func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler
+ 			log.Error(err)
+ 		}
+ 	}()
+-	return server.Mux(), nil
++	return server, server.Mux(), nil
+ }
+ 
+ func dhcpServer(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool) (http.Handler, error) {
+diff --git a/pkg/virtualnetwork/virtualnetwork.go b/pkg/virtualnetwork/virtualnetwork.go
+index e78e8ca..3c96d8b 100644
+--- a/pkg/virtualnetwork/virtualnetwork.go
++++ b/pkg/virtualnetwork/virtualnetwork.go
+@@ -10,6 +10,7 @@ import (
+ 	"strings"
+ 
+ 	"github.com/containers/gvisor-tap-vsock/pkg/notification"
++	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+@@ -30,6 +31,7 @@ type VirtualNetwork struct {
+ 	servicesMux    http.Handler
+ 	ipPool         *tap.IPPool
+ 	portsForwarder *forwarder.PortsForwarder
++	dnsServer      *dns.Server
+ 	apiToken       string // Bearer token for API authentication
+ }
+ 
+@@ -91,7 +93,7 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("cannot create ports forwarder: %w", err)
+ 	}
+-	mux, err := addServices(configuration, stack, ipPool, portsForwarder)
++	mux, dnsSrv, err := addServices(configuration, stack, ipPool, portsForwarder)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("cannot add network services: %w", err)
+ 	}
+@@ -103,6 +105,7 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ 		servicesMux:    mux,
+ 		ipPool:         ipPool,
+ 		portsForwarder: portsForwarder,
++		dnsServer:      dnsSrv,
+ 	}, nil
+ }
+ 
+@@ -111,6 +114,9 @@ func (n *VirtualNetwork) Close() error {
+ 	if n.portsForwarder != nil {
+ 		errs = append(errs, n.portsForwarder.Close())
+ 	}
++	if n.dnsServer != nil {
++		errs = append(errs, n.dnsServer.Close())
++	}
+ 	if n.networkSwitch != nil {
+ 		errs = append(errs, n.networkSwitch.Close())
+ 	}

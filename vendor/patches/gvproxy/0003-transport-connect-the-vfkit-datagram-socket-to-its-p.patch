@@ -6,29 +6,48 @@ Subject: [PATCH 3/6] transport: connect the vfkit datagram socket to its peer
 WriteTo with a path makes the kernel resolve the path and connect the
 socket for every frame. Connect once at accept and write(2) instead.
 ---
- pkg/transport/unixgram_unix.go      |  8 ++-
- pkg/transport/unixgram_unix_test.go | 85 +++++++++++++++++++++++++++++
- 2 files changed, 92 insertions(+), 1 deletion(-)
+ pkg/transport/unixgram_unix.go      |  21 +++++--
+ pkg/transport/unixgram_unix_test.go | 108 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 123 insertions(+), 6 deletions(-)
  create mode 100644 pkg/transport/unixgram_unix_test.go
 
 diff --git a/pkg/transport/unixgram_unix.go b/pkg/transport/unixgram_unix.go
-index dd43791..b5aebfb 100644
+index dd43791..b414a01 100644
 --- a/pkg/transport/unixgram_unix.go
 +++ b/pkg/transport/unixgram_unix.go
-@@ -23,6 +23,12 @@ func connectListeningUnixgramConn(conn *net.UnixConn, remoteAddr *net.UnixAddr)
+@@ -22,17 +22,26 @@ func connectListeningUnixgramConn(conn *net.UnixConn, remoteAddr *net.UnixAddr)
+ 	if err != nil {
  		return nil, err
  	}
- 	err = rawConn.Control(func(fd uintptr) {
+-	err = rawConn.Control(func(fd uintptr) {
+-		if err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1*1024*1024); err != nil { // #nosec G115 - fd always fits in int
++	var ctrlErr error
++	if err := rawConn.Control(func(fd uintptr) {
 +		// Connect to the peer so frames go out with write(2): sendto(2)
 +		// with a path resolves and connects the socket on every call,
 +		// which costs about as much as copying a 64 KiB frame.
-+		if err = syscall.Connect(int(fd), &syscall.SockaddrUnix{Name: remoteAddr.Name}); err != nil { // #nosec G115 - fd always fits in int
-+			return
-+		}
- 		if err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1*1024*1024); err != nil { // #nosec G115 - fd always fits in int
++		if ctrlErr = syscall.Connect(int(fd), &syscall.SockaddrUnix{Name: remoteAddr.Name}); ctrlErr != nil { // #nosec G115 - fd always fits in int
  			return
  		}
-@@ -45,7 +51,7 @@ func (conn *connectedUnixgramConn) RemoteAddr() net.Addr {
+-		if err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024); err != nil { // #nosec G115 - fd always fits in int
++		if ctrlErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1*1024*1024); ctrlErr != nil { // #nosec G115 - fd always fits in int
+ 			return
+ 		}
+-	})
+-	if err != nil {
++		if ctrlErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4*1024*1024); ctrlErr != nil { // #nosec G115 - fd always fits in int
++			return
++		}
++	}); err != nil {
+ 		return nil, err
+ 	}
++	if ctrlErr != nil {
++		return nil, ctrlErr
++	}
+ 
+ 	return &connectedUnixgramConn{
+ 		UnixConn:   conn,
+@@ -45,7 +54,7 @@ func (conn *connectedUnixgramConn) RemoteAddr() net.Addr {
  }
  
  func (conn *connectedUnixgramConn) Write(b []byte) (int, error) {
@@ -39,15 +58,16 @@ index dd43791..b5aebfb 100644
  func peekAddress(listeningConn *net.UnixConn) (*net.UnixAddr, error) {
 diff --git a/pkg/transport/unixgram_unix_test.go b/pkg/transport/unixgram_unix_test.go
 new file mode 100644
-index 0000000..3b65048
+index 0000000..9ac4248
 --- /dev/null
 +++ b/pkg/transport/unixgram_unix_test.go
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,108 @@
 +//go:build !windows
 +
 +package transport
 +
 +import (
++	"errors"
 +	"net"
 +	"os"
 +	"path/filepath"
@@ -118,13 +138,35 @@ index 0000000..3b65048
 +		t.Fatal(err)
 +	}
 +	var peerName syscall.Sockaddr
-+	_ = raw.Control(func(fd uintptr) {
-+		peerName, err = syscall.Getpeername(int(fd)) // #nosec G115
-+	})
-+	if err != nil {
-+		t.Fatalf("getpeername: %v", err)
++	var ctrlErr error
++	if err := raw.Control(func(fd uintptr) {
++		peerName, ctrlErr = syscall.Getpeername(int(fd)) // #nosec G115
++	}); err != nil {
++		t.Fatalf("control: %v", err)
++	}
++	if ctrlErr != nil {
++		t.Fatalf("getpeername: %v", ctrlErr)
 +	}
 +	if u, ok := peerName.(*syscall.SockaddrUnix); !ok || u.Name != peerAddr.Name {
 +		t.Fatalf("connected to %#v, want %s", peerName, peerAddr.Name)
++	}
++}
++
++func TestConnectListeningUnixgramConnPropagatesControlError(t *testing.T) {
++	dir, err := os.MkdirTemp("", "gvx")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	listenPath := filepath.Join(dir, "l.sock")
++	listener, err := ListenUnixgram("unixgram://" + listenPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++
++	missingPeer := &net.UnixAddr{Name: filepath.Join(dir, "missing.sock"), Net: "unixgram"}
++	if _, err := connectListeningUnixgramConn(listener, missingPeer); !errors.Is(err, syscall.ENOENT) {
++		t.Fatalf("connectListeningUnixgramConn error = %v, want ENOENT", err)
 +	}
 +}

@@ -27,24 +27,25 @@ IPv4-only name NODATA, which musl needs (an NXDOMAIN there fails the
 whole getaddrinfo), and the probe reuses the A answer the client asks
 for alongside.
 ---
- pkg/services/dns/cache.go      | 347 ++++++++++++++++++++++
- pkg/services/dns/cache_test.go | 517 +++++++++++++++++++++++++++++++++
- pkg/services/dns/dns.go        |  39 +++
- 3 files changed, 903 insertions(+)
+ pkg/services/dns/cache.go      | 448 +++++++++++++++++++++++++++
+ pkg/services/dns/cache_test.go | 675 +++++++++++++++++++++++++++++++++++++++++
+ pkg/services/dns/dns.go        |  56 ++++
+ 3 files changed, 1179 insertions(+)
  create mode 100644 pkg/services/dns/cache.go
  create mode 100644 pkg/services/dns/cache_test.go
 
 diff --git a/pkg/services/dns/cache.go b/pkg/services/dns/cache.go
 new file mode 100644
-index 0000000..b176c0d
+index 0000000..ac55ae1
 --- /dev/null
 +++ b/pkg/services/dns/cache.go
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,448 @@
 +package dns
 +
 +import (
 +	"container/list"
 +	"context"
++	"runtime"
 +	"strings"
 +	"sync"
 +	"time"
@@ -78,6 +79,8 @@ index 0000000..b176c0d
 +	// MaxEntries bounds the cache; the least recently used entry goes
 +	// first.
 +	MaxEntries int
++	// MaxInFlight bounds concurrent upstream lookups across cache misses.
++	MaxInFlight int
 +	// Timeout bounds one upstream lookup.
 +	Timeout time.Duration
 +}
@@ -88,6 +91,7 @@ index 0000000..b176c0d
 +	MinNegativeTTL: time.Second,
 +	MaxNegativeTTL: 5 * time.Minute,
 +	MaxEntries:     4096,
++	MaxInFlight:    64,
 +	Timeout:        5 * time.Second,
 +}
 +
@@ -107,6 +111,9 @@ index 0000000..b176c0d
 +// flight is one upstream lookup that every concurrent asker of the same
 +// question waits for.
 +type flight struct {
++	rawDone  chan struct{}
++	rawRes   *lookupResult
++	rawErr   error
 +	done     chan struct{}
 +	res      *lookupResult
 +	lifetime time.Duration
@@ -118,11 +125,13 @@ index 0000000..b176c0d
 +// sends each question upstream once however many ask it at the same time.
 +type answerCache struct {
 +	upstream lookupFunc
++	settle   func(ctx context.Context, q dns.Question, res *lookupResult) *lookupResult
 +	cfg      cacheConfig
 +	now      func() time.Time
 +	// changed, when set, reports whether the host's DNS configuration
 +	// changed since it was last called; the cache is then emptied.
 +	changed func() bool
++	sem     chan struct{}
 +
 +	mu      sync.Mutex
 +	entries map[cacheKey]*cacheEntry
@@ -132,11 +141,16 @@ index 0000000..b176c0d
 +}
 +
 +func newAnswerCache(upstream lookupFunc, cfg cacheConfig, changed func() bool) *answerCache {
++	maxInFlight := cfg.MaxInFlight
++	if maxInFlight <= 0 {
++		maxInFlight = defaultCacheConfig.MaxInFlight
++	}
 +	return &answerCache{
 +		upstream: upstream,
 +		cfg:      cfg,
 +		now:      time.Now,
 +		changed:  changed,
++		sem:      make(chan struct{}, maxInFlight),
 +		entries:  make(map[cacheKey]*cacheEntry),
 +		lru:      list.New(),
 +		flights:  make(map[cacheKey]*flight),
@@ -147,29 +161,10 @@ index 0000000..b176c0d
 +// is the caller's own copy, with TTLs counting down from when it was
 +// fetched.
 +func (c *answerCache) lookup(ctx context.Context, q dns.Question) (*lookupResult, error) {
-+	if c.changed != nil && c.changed() {
-+		c.flush()
++	f, res, err := c.startOrHit(q, true)
++	if res != nil || err != nil {
++		return res, err
 +	}
-+	key := cacheKey{strings.ToLower(dns.Fqdn(q.Name)), q.Qtype, q.Qclass}
-+	c.mu.Lock()
-+	if e, ok := c.entries[key]; ok {
-+		now := c.now()
-+		if now.Before(e.expires) {
-+			c.lru.MoveToFront(e.elem)
-+			res := e.res.copyAged(now.Sub(e.stored), e.expires.Sub(now))
-+			c.mu.Unlock()
-+			return res, nil
-+		}
-+		c.removeLocked(e)
-+	}
-+	f, ok := c.flights[key]
-+	if !ok {
-+		f = &flight{done: make(chan struct{})}
-+		c.flights[key] = f
-+		go c.fetch(key, q, f, c.gen)
-+	}
-+	f.waiters++
-+	c.mu.Unlock()
 +
 +	select {
 +	case <-f.done:
@@ -182,13 +177,83 @@ index 0000000..b176c0d
 +	return f.res.copyAged(0, f.lifetime), nil
 +}
 +
++// probe fetches or reuses the raw upstream answer for q without waiting for
++// ambiguous-negative settling, preventing circular waits between parallel A
++// and AAAA probes.
++func (c *answerCache) probe(ctx context.Context, q dns.Question) (*lookupResult, error) {
++	f, res, err := c.startOrHit(q, false)
++	if res != nil || err != nil {
++		return res, err
++	}
++
++	select {
++	case <-f.rawDone:
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	if f.rawErr != nil {
++		return nil, f.rawErr
++	}
++	return f.rawRes.copyAged(0, c.cfg.MaxTTL), nil
++}
++
++func (c *answerCache) startOrHit(q dns.Question, touchLRU bool) (*flight, *lookupResult, error) {
++	key := cacheKey{strings.ToLower(dns.Fqdn(q.Name)), q.Qtype, q.Qclass}
++	c.mu.Lock()
++	if c.changed != nil && c.changed() {
++		c.flushLocked()
++	}
++	if e, ok := c.entries[key]; ok {
++		now := c.now()
++		if now.Before(e.expires) {
++			if touchLRU {
++				c.lru.MoveToFront(e.elem)
++			}
++			res := e.res.copyAged(now.Sub(e.stored), e.expires.Sub(now))
++			c.mu.Unlock()
++			return nil, res, nil
++		}
++		c.removeLocked(e)
++	}
++	f, ok := c.flights[key]
++	if !ok {
++		f = &flight{
++			rawDone: make(chan struct{}),
++			done:    make(chan struct{}),
++		}
++		c.flights[key] = f
++		go c.fetch(key, q, f, c.gen)
++	}
++	f.waiters++
++	c.mu.Unlock()
++	return f, nil, nil
++}
++
 +// fetch runs one upstream lookup on behalf of everyone waiting on f. It is
 +// not tied to any one asker's context, so an asker giving up does not fail
 +// the others.
 +func (c *answerCache) fetch(key cacheKey, q dns.Question, f *flight, gen uint64) {
 +	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.Timeout)
-+	res, err := c.upstream(ctx, q)
++	var rawRes *lookupResult
++	var rawErr error
++	select {
++	case c.sem <- struct{}{}:
++		rawRes, rawErr = c.upstream(ctx, q)
++		<-c.sem
++	case <-ctx.Done():
++		rawErr = ctx.Err()
++	}
 +	cancel()
++
++	f.rawRes, f.rawErr = rawRes, rawErr
++	close(f.rawDone)
++
++	res, err := rawRes, rawErr
++	if err == nil && c.settle != nil && res.ambiguous && res.Rcode == dns.RcodeNameError {
++		settleCtx, settleCancel := context.WithTimeout(context.Background(), c.cfg.Timeout)
++		res = c.settle(settleCtx, q, res)
++		settleCancel()
++	}
 +
 +	c.mu.Lock()
 +	if c.flights[key] == f {
@@ -268,11 +333,15 @@ index 0000000..b176c0d
 +// gone to resolvers that no longer apply.
 +func (c *answerCache) flush() {
 +	c.mu.Lock()
++	c.flushLocked()
++	c.mu.Unlock()
++}
++
++func (c *answerCache) flushLocked() {
 +	c.entries = make(map[cacheKey]*cacheEntry)
 +	c.lru.Init()
 +	c.flights = make(map[cacheKey]*flight)
 +	c.gen++
-+	c.mu.Unlock()
 +}
 +
 +func (c *answerCache) len() int {
@@ -321,52 +390,84 @@ index 0000000..b176c0d
 +// rcode of ambiguous negative answers.
 +type cachingResolver struct {
 +	cache *answerCache
++
++	closeMu    sync.Mutex
++	closeWatch func()
++	closed     bool
++	cleanup    runtime.Cleanup
 +}
 +
 +func newCachingResolver(upstream lookupFunc, cfg cacheConfig, changed func() bool) *cachingResolver {
-+	return &cachingResolver{cache: newAnswerCache(upstream, cfg, changed)}
++	r := &cachingResolver{cache: newAnswerCache(upstream, cfg, changed)}
++	r.cache.settle = r.settle
++	return r
++}
++
++func (r *cachingResolver) setCloseWatch(fn func()) {
++	if fn == nil {
++		return
++	}
++	r.closeMu.Lock()
++	if !r.closed {
++		r.closeWatch = fn
++		r.cleanup = runtime.AddCleanup(r, func(f func()) { f() }, fn)
++	}
++	r.closeMu.Unlock()
++}
++
++func (r *cachingResolver) Close() error {
++	if r == nil {
++		return nil
++	}
++	r.closeMu.Lock()
++	if r.closed {
++		r.closeMu.Unlock()
++		return nil
++	}
++	r.closed = true
++	fn := r.closeWatch
++	r.closeWatch = nil
++	r.cleanup.Stop()
++	r.closeMu.Unlock()
++	if fn != nil {
++		fn()
++	}
++	return nil
 +}
 +
 +func (r *cachingResolver) resolve(ctx context.Context, q dns.Question) (*lookupResult, error) {
-+	res, err := r.cache.lookup(ctx, q)
-+	if err != nil {
-+		return nil, err
++	return r.cache.lookup(ctx, q)
++}
++
++func (r *cachingResolver) settle(ctx context.Context, q dns.Question, res *lookupResult) *lookupResult {
++	out := *res
++	out.ambiguous = false
++	if r.nameExists(ctx, q, lastName(q.Name, res.Answer)) {
++		out.Rcode = dns.RcodeSuccess
 +	}
-+	if res.ambiguous && res.Rcode == dns.RcodeNameError && r.nameExists(ctx, q, lastName(q.Name, res.Answer)) {
-+		res.Rcode = dns.RcodeSuccess
-+	}
-+	return res, nil
++	return &out
 +}
 +
 +// nameExists tells NODATA from NXDOMAIN for an ambiguous negative answer
 +// by asking for the name's other address types: a name with an A or AAAA
-+// record
-+// exists. This is right for the questions that matter (musl fails a whole
-+// getaddrinfo when AAAA says NXDOMAIN for a name with only an A record);
++// record exists. This is right for the questions that matter (musl fails a
++// whole getaddrinfo when AAAA says NXDOMAIN for a name with only an A record);
 +// names that only have other types read as NXDOMAIN. A failed probe counts
 +// as existing, since NODATA is the safer of the two answers. The probes
 +// share the cache, so the A query a client sends alongside AAAA is asked
 +// upstream once.
 +func (r *cachingResolver) nameExists(ctx context.Context, q dns.Question, name string) bool {
-+	var probes []uint16
 +	for _, t := range []uint16{dns.TypeA, dns.TypeAAAA} {
-+		if t != q.Qtype {
-+			probes = append(probes, t)
++		if t == q.Qtype {
++			continue
++		}
++		pq := dns.Question{Name: name, Qtype: t, Qclass: q.Qclass}
++		res, err := r.cache.probe(ctx, pq)
++		if err != nil || !res.negative(pq) {
++			return true
 +		}
 +	}
-+	found := make(chan bool, len(probes))
-+	for _, t := range probes {
-+		go func(t uint16) {
-+			pq := dns.Question{Name: name, Qtype: t, Qclass: q.Qclass}
-+			res, err := r.cache.lookup(ctx, pq)
-+			found <- err != nil || !res.negative(pq)
-+		}(t)
-+	}
-+	exists := false
-+	for range probes {
-+		exists = <-found || exists
-+	}
-+	return exists
++	return false
 +}
 +
 +// lastName follows the CNAME chain in answer from name to the name it
@@ -389,10 +490,10 @@ index 0000000..b176c0d
 +}
 diff --git a/pkg/services/dns/cache_test.go b/pkg/services/dns/cache_test.go
 new file mode 100644
-index 0000000..8567910
+index 0000000..7275d45
 --- /dev/null
 +++ b/pkg/services/dns/cache_test.go
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,675 @@
 +package dns
 +
 +import (
@@ -402,6 +503,7 @@ index 0000000..8567910
 +	"strconv"
 +	"strings"
 +	"sync"
++	"sync/atomic"
 +	"testing"
 +	"time"
 +
@@ -417,6 +519,7 @@ index 0000000..8567910
 +	MinNegativeTTL: time.Second,
 +	MaxNegativeTTL: 5 * time.Minute,
 +	MaxEntries:     100,
++	MaxInFlight:    64,
 +	Timeout:        5 * time.Second,
 +}
 +
@@ -910,8 +1013,164 @@ index 0000000..8567910
 +	}
 +	require.Equal(t, 1, up.count("www.example.org.", dns.TypeA))
 +}
++
++func TestCacheChangedCheckedUnderLock(t *testing.T) {
++	var version atomic.Int32
++	version.Store(1)
++	var changedMu sync.Mutex
++	changed := false
++
++	up := newFakeUpstream(func(q dns.Question) (*lookupResult, error) {
++		ip := "192.0.2.1"
++		if version.Load() == 2 {
++			ip = "192.0.2.2"
++		}
++		return positive(mustRR(t, q.Name+" 300 IN A "+ip)), nil
++	})
++
++	var c *answerCache
++	var sawUnlocked atomic.Bool
++	c, _ = newTestCache(up, func() bool {
++		if c.mu.TryLock() {
++			c.mu.Unlock()
++			sawUnlocked.Store(true)
++		}
++		changedMu.Lock()
++		defer changedMu.Unlock()
++		was := changed
++		changed = false
++		return was
++	})
++
++	q := question("vpn.example.", dns.TypeA)
++	res := lookupOK(t, c, q)
++	require.Equal(t, "192.0.2.1", res.Answer[0].(*dns.A).A.String())
++
++	changedMu.Lock()
++	version.Store(2)
++	changed = true
++	changedMu.Unlock()
++
++	var wg sync.WaitGroup
++	results := make([]string, 16)
++	for i := range 16 {
++		wg.Add(1)
++		go func(idx int) {
++			defer wg.Done()
++			r := lookupOK(t, c, q)
++			results[idx] = r.Answer[0].(*dns.A).A.String()
++		}(i)
++	}
++	wg.Wait()
++
++	require.False(t, sawUnlocked.Load(), "changed() must be invoked while holding answerCache.mu")
++	for i, ip := range results {
++		require.Equal(t, "192.0.2.2", ip, "caller %d saw stale pre-switch IP", i)
++	}
++}
++
++func TestCacheBoundsConcurrentUpstreamFlights(t *testing.T) {
++	var inFlight atomic.Int32
++	var maxSeen atomic.Int32
++	up := newFakeUpstream(func(q dns.Question) (*lookupResult, error) {
++		cur := inFlight.Add(1)
++		for {
++			prev := maxSeen.Load()
++			if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
++				break
++			}
++		}
++		time.Sleep(15 * time.Millisecond)
++		inFlight.Add(-1)
++		// Ambiguous negative exercises semaphore release before settle probes.
++		return &lookupResult{Rcode: dns.RcodeNameError, NegativeTTL: 10, ambiguous: true}, nil
++	})
++	cfg := testCacheConfig
++	cfg.MaxInFlight = 2
++	r := newCachingResolver(up.lookup, cfg, nil)
++	defer r.Close()
++
++	var wg sync.WaitGroup
++	errs := make(chan error, 12)
++	for i := range 12 {
++		wg.Add(1)
++		go func(idx int) {
++			defer wg.Done()
++			_, err := r.resolve(context.Background(), question("host"+strconv.Itoa(idx)+".example.", dns.TypeAAAA))
++			errs <- err
++		}(i)
++	}
++	wg.Wait()
++	close(errs)
++	for err := range errs {
++		require.NoError(t, err)
++	}
++	require.LessOrEqual(t, maxSeen.Load(), int32(2))
++}
++
++func TestResolverSettlesAmbiguousOnceAndBreaksCircularAAAAWait(t *testing.T) {
++	// Simulate musl getaddrinfo sending A and AAAA concurrently where both
++	// arrive at upstream together and return ambiguous negative answers.
++	entered := make(chan struct{}, 2)
++	release := make(chan struct{})
++	up := newFakeUpstream(func(q dns.Question) (*lookupResult, error) {
++		if q.Name == "nx-both.example." {
++			entered <- struct{}{}
++			<-release
++			return &lookupResult{Rcode: dns.RcodeNameError, NegativeTTL: 60, ambiguous: true}, nil
++		}
++		if q.Name == "v4-once.example." && q.Qtype == dns.TypeA {
++			return positive(mustRR(t, "v4-once.example. 300 IN A 192.0.2.10")), nil
++		}
++		return &lookupResult{Rcode: dns.RcodeNameError, NegativeTTL: 60, ambiguous: true}, nil
++	})
++
++	r := newCachingResolver(up.lookup, testCacheConfig, nil)
++	defer r.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++
++	var wg sync.WaitGroup
++	var resA, resAAAA *lookupResult
++	var errA, errAAAA error
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		resA, errA = r.resolve(ctx, question("nx-both.example.", dns.TypeA))
++	}()
++	go func() {
++		defer wg.Done()
++		resAAAA, errAAAA = r.resolve(ctx, question("nx-both.example.", dns.TypeAAAA))
++	}()
++	<-entered
++	<-entered
++	close(release)
++	wg.Wait()
++
++	require.NoError(t, errA)
++	require.NoError(t, errAAAA)
++	require.Equal(t, dns.RcodeNameError, resA.Rcode)
++	require.Equal(t, dns.RcodeNameError, resAAAA.Rcode)
++	require.Equal(t, 1, up.count("nx-both.example.", dns.TypeA))
++	require.Equal(t, 1, up.count("nx-both.example.", dns.TypeAAAA))
++
++	// Settled NODATA is cached as RcodeSuccess with ambiguous=false so cached
++	// reads never trigger extra nameExists probes.
++	res, err := r.resolve(ctx, question("v4-once.example.", dns.TypeAAAA))
++	require.NoError(t, err)
++	require.Equal(t, dns.RcodeSuccess, res.Rcode)
++	require.False(t, res.ambiguous)
++	require.Equal(t, 1, up.count("v4-once.example.", dns.TypeA))
++
++	res2, err := r.resolve(ctx, question("v4-once.example.", dns.TypeAAAA))
++	require.NoError(t, err)
++	require.Equal(t, dns.RcodeSuccess, res2.Rcode)
++	require.Equal(t, 1, up.count("v4-once.example.", dns.TypeA))
++	require.Equal(t, 1, up.count("v4-once.example.", dns.TypeAAAA))
++}
 diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
-index aeeb976..2e2ae9a 100644
+index aeeb976..55f91b1 100644
 --- a/pkg/services/dns/dns.go
 +++ b/pkg/services/dns/dns.go
 @@ -3,6 +3,7 @@ package dns
@@ -983,3 +1242,27 @@ index aeeb976..2e2ae9a 100644
  // addAnswersFromNameservers forwards the raw query q to the host's upstream
  // nameservers and copies the response back into m. It is used as the fallback
  // for record types that the typed net.Resolver cannot resolve.
+@@ -346,6 +385,23 @@ func (s *Server) ServeTCP() error {
+ 	return tcpSrv.ActivateAndServe()
+ }
+ 
++func (s *Server) Close() error {
++	if s == nil {
++		return nil
++	}
++	var errs []error
++	if s.handler != nil && s.handler.resolver != nil {
++		errs = append(errs, s.handler.resolver.Close())
++	}
++	if s.udpConn != nil {
++		errs = append(errs, s.udpConn.Close())
++	}
++	if s.tcpLn != nil {
++		errs = append(errs, s.tcpLn.Close())
++	}
++	return errors.Join(errs...)
++}
++
+ func (s *Server) Mux() http.Handler {
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("/all", func(w http.ResponseWriter, r *http.Request) {

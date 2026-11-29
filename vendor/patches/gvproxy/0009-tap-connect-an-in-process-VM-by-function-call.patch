@@ -11,18 +11,20 @@ side of it. Frames for the VM are written on the goroutine that made
 them, as slices with a virtio-net header, and the link offloads TCP and
 UDP checksums to the guest (NEEDS_CSUM with the pseudo-header sum).
 ---
- cmd/gvproxy/inproc.go          | 199 +++++++++++++++++++++++++++++++++
- cmd/gvproxy/inproc_hook.go     |   7 ++
- cmd/gvproxy/inproc_test.go     | 124 ++++++++++++++++++++++++
- cmd/gvproxy/main.go            |   4 +
- pkg/tap/callback.go            |  82 ++++++++++++++++
- pkg/tap/callback_test.go       | 138 +++++++++++++++++++++++++++
- pkg/tap/link.go                |  10 +-
- pkg/tap/switch.go              |  28 +++++-
- pkg/tap/txqueue.go             |   2 +-
- pkg/tap/vnethdr.go             |  66 +++++++++++++
- pkg/virtualnetwork/callback.go |   9 ++
- 11 files changed, 585 insertions(+), 6 deletions(-)
+ cmd/gvproxy/inproc.go                | 231 ++++++++++++++++++++++++++++++++++
+ cmd/gvproxy/inproc_hook.go           |  11 ++
+ cmd/gvproxy/inproc_test.go           | 237 +++++++++++++++++++++++++++++++++++
+ cmd/gvproxy/main.go                  |   4 +
+ pkg/tap/callback.go                  |  82 ++++++++++++
+ pkg/tap/callback_test.go             | 138 ++++++++++++++++++++
+ pkg/tap/link.go                      |  10 +-
+ pkg/tap/switch.go                    | 127 +++++++++++++++++--
+ pkg/tap/txqueue.go                   |  33 ++++-
+ pkg/tap/txqueue_test.go              |  82 ++++++++++++
+ pkg/tap/vnethdr.go                   |  66 ++++++++++
+ pkg/virtualnetwork/callback.go       |   9 ++
+ pkg/virtualnetwork/virtualnetwork.go |   9 +-
+ 13 files changed, 1024 insertions(+), 15 deletions(-)
  create mode 100644 cmd/gvproxy/inproc.go
  create mode 100644 cmd/gvproxy/inproc_hook.go
  create mode 100644 cmd/gvproxy/inproc_test.go
@@ -33,10 +35,10 @@ UDP checksums to the guest (NEEDS_CSUM with the pseudo-header sum).
 
 diff --git a/cmd/gvproxy/inproc.go b/cmd/gvproxy/inproc.go
 new file mode 100644
-index 0000000..aacba37
+index 0000000..7980183
 --- /dev/null
 +++ b/cmd/gvproxy/inproc.go
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,231 @@
 +//go:build cgo && (darwin || linux)
 +
 +package main
@@ -66,6 +68,7 @@ index 0000000..aacba37
 +	"errors"
 +	"flag"
 +	"runtime"
++	"sync"
 +	"sync/atomic"
 +	"syscall"
 +	"unsafe"
@@ -79,7 +82,11 @@ index 0000000..aacba37
 +	"gvisor.dev/gvisor/pkg/tcpip/header"
 +)
 +
-+var inprocLink atomic.Pointer[tap.CallbackLink]
++var (
++	inprocMu     sync.Mutex
++	inprocActive bool
++	inprocLink   atomic.Pointer[tap.CallbackLink]
++)
 +
 +const maxInprocFrameSize = 65550
 +
@@ -120,43 +127,70 @@ index 0000000..aacba37
 +// startInproc starts gvproxy as its command line would, with w in place of
 +// a vfkit socket, and returns once the VM is connected.
 +func startInproc(argv []string, w tap.PacketWriter) error {
-+	if inprocAttach != nil {
-+		return syscall.EBUSY
++	_, err := startInprocContext(context.Background(), argv, w)
++	return err
++}
++
++func startInprocContext(ctx context.Context, argv []string, w tap.PacketWriter) (<-chan struct{}, error) {
++	inprocMu.Lock()
++	if inprocActive {
++		inprocMu.Unlock()
++		return nil, syscall.EBUSY
 +	}
 +	var args GvproxyArgs
 +	var config GvproxyConfig
 +	if _, err := GvproxyArgParse(flag.NewFlagSet("gvproxy", flag.ContinueOnError), &args, argv); err != nil {
-+		return err
++		inprocMu.Unlock()
++		return nil, err
 +	}
 +	if args.vfkitSocket != "" || args.qemuSocket != "" || args.bessSocket != "" || args.vpnkitSocket != "" || args.stdioSocket != "" {
-+		return errors.New("in-process mode takes no VM socket")
++		inprocMu.Unlock()
++		return nil, errors.New("in-process mode takes no VM socket")
 +	}
 +	cfg, err := GvproxyConfigure(&config, &args, types.NewVersion("gvproxy").String())
 +	if err != nil {
-+		return err
++		inprocMu.Unlock()
++		return nil, err
 +	}
 +	log.Info(GvproxyVersion())
 +
++	inprocActive = true
 +	attached := make(chan struct{})
-+	inprocAttach = func(vn *virtualnetwork.VirtualNetwork) {
++	var attachOnce sync.Once
++	fn := func(vn *virtualnetwork.VirtualNetwork) {
 +		inprocLink.Store(vn.ConnectCallback(w))
-+		close(attached)
++		attachOnce.Do(func() { close(attached) })
 +	}
-+	g, ctx := errgroup.WithContext(context.Background())
++	inprocAttach.Store(&fn)
++	g, gctx := errgroup.WithContext(ctx)
 +	g.Go(func() error {
-+		return run(ctx, g, cfg)
++		return run(gctx, g, cfg)
 +	})
++	done := make(chan struct{})
 +	failed := make(chan error, 1)
 +	go func() {
++		defer close(done)
 +		err := g.Wait()
 +		log.Errorf("gvproxy stopped: %v", err)
++		inprocMu.Lock()
++		if link := inprocLink.Swap(nil); link != nil {
++			_ = link.Close()
++		}
++		inprocAttach.Store(nil)
++		inprocActive = false
++		inprocMu.Unlock()
 +		failed <- err
 +	}()
++	inprocMu.Unlock()
++
 +	select {
 +	case <-attached:
-+		return nil
++		return done, nil
 +	case err := <-failed:
-+		return err
++		if err == nil {
++			err = errors.New("gvproxy exited before attaching")
++		}
++		return done, err
 +	}
 +}
 +
@@ -238,32 +272,39 @@ index 0000000..aacba37
 +}
 diff --git a/cmd/gvproxy/inproc_hook.go b/cmd/gvproxy/inproc_hook.go
 new file mode 100644
-index 0000000..0c583e8
+index 0000000..2f8223f
 --- /dev/null
 +++ b/cmd/gvproxy/inproc_hook.go
-@@ -0,0 +1,7 @@
+@@ -0,0 +1,11 @@
 +package main
 +
-+import "github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
++import (
++	"sync/atomic"
++
++	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
++)
 +
 +// inprocAttach, when set (in-process mode, inproc.go), connects the VM to the
 +// network run creates.
-+var inprocAttach func(vn *virtualnetwork.VirtualNetwork)
++var inprocAttach atomic.Pointer[func(vn *virtualnetwork.VirtualNetwork)]
 diff --git a/cmd/gvproxy/inproc_test.go b/cmd/gvproxy/inproc_test.go
 new file mode 100644
-index 0000000..972db5f
+index 0000000..891963b
 --- /dev/null
 +++ b/cmd/gvproxy/inproc_test.go
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,237 @@
 +//go:build cgo && (darwin || linux)
 +
 +package main
 +
 +import (
 +	"bytes"
++	"context"
++	"errors"
 +	"net"
 +	"os"
 +	"path/filepath"
++	"sync"
 +	"syscall"
 +	"testing"
 +	"time"
@@ -289,7 +330,8 @@ index 0000000..972db5f
 +	}
 +	defer os.RemoveAll(dir)
 +	frames := make(chanWriter, 16)
-+	err = startInproc([]string{
++	ctx, cancel := context.WithCancel(context.Background())
++	done, err := startInprocContext(ctx, []string{
 +		"-services", "unix://" + filepath.Join(dir, "api.sock"),
 +		"-ssh-port", "-1",
 +		"-mtu", "65520",
@@ -299,13 +341,18 @@ index 0000000..972db5f
 +		"-log-file", filepath.Join(dir, "gvproxy.log"),
 +	}, frames)
 +	if err != nil {
++		cancel()
 +		t.Fatal(err)
 +	}
++	t.Cleanup(func() {
++		cancel()
++		<-done
++	})
 +	if _, err := os.Stat(filepath.Join(dir, "api.sock")); err != nil {
 +		t.Fatalf("services API: %v", err)
 +	}
-+	if err := startInproc(nil, frames); err == nil {
-+		t.Fatal("a second start succeeded")
++	if err := startInproc(nil, frames); !errors.Is(err, syscall.EBUSY) {
++		t.Fatalf("a second start returned %v, want EBUSY", err)
 +	}
 +
 +	guestMAC := net.HardwareAddr{0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee}
@@ -379,16 +426,120 @@ index 0000000..972db5f
 +		t.Fatalf("empty WritePacket returned %v, want nil", err)
 +	}
 +}
++
++func TestInprocStartCleanupAndSerialization(t *testing.T) {
++	dir, err := os.MkdirTemp("", "gvinproc-re")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	frames := make(chanWriter, 16)
++
++	// Failure in run() before attaching must clear inprocAttach/inprocActive.
++	badArgs := []string{
++		"-services", "unix://" + filepath.Join(dir, "missing", "api.sock"),
++		"-ssh-port", "-1",
++		"-mtu", "1500",
++		"-subnet", "192.168.127.0/24",
++		"-gatewayIP", "192.168.127.1",
++		"-deviceIP", "192.168.127.2",
++		"-log-file", filepath.Join(dir, "bad.log"),
++	}
++	if err := startInproc(badArgs, frames); err == nil {
++		t.Fatal("expected startInproc with invalid services path to fail")
++	}
++	if inprocAttach.Load() != nil {
++		t.Fatal("inprocAttach remained set after startup failure")
++	}
++	if inprocLink.Load() != nil {
++		t.Fatal("inprocLink remained set after startup failure")
++	}
++
++	validArgs := func(name string) []string {
++		return []string{
++			"-services", "unix://" + filepath.Join(dir, name+".sock"),
++			"-ssh-port", "-1",
++			"-mtu", "1500",
++			"-subnet", "192.168.127.0/24",
++			"-gatewayIP", "192.168.127.1",
++			"-deviceIP", "192.168.127.2",
++			"-log-file", filepath.Join(dir, name+".log"),
++		}
++	}
++
++	// Concurrent starts must serialize: one succeeds and the other gets EBUSY.
++	ctx, cancel := context.WithCancel(context.Background())
++	type startRes struct {
++		done <-chan struct{}
++		err  error
++	}
++	results := make(chan startRes, 2)
++	gate := make(chan struct{})
++	var wg sync.WaitGroup
++	for i := range 2 {
++		wg.Add(1)
++		go func(idx int) {
++			defer wg.Done()
++			<-gate
++			d, e := startInprocContext(ctx, validArgs(string(rune('a'+idx))), frames)
++			results <- startRes{done: d, err: e}
++		}(i)
++	}
++	close(gate)
++	wg.Wait()
++	close(results)
++
++	var okCount, busyCount int
++	var activeDone <-chan struct{}
++	for r := range results {
++		switch {
++		case r.err == nil:
++			okCount++
++			activeDone = r.done
++		case errors.Is(r.err, syscall.EBUSY):
++			busyCount++
++		default:
++			t.Fatalf("unexpected concurrent start error: %v", r.err)
++		}
++	}
++	if okCount != 1 || busyCount != 1 {
++		t.Fatalf("concurrent starts: ok=%d busy=%d, want 1/1", okCount, busyCount)
++	}
++
++	// Cancelling the context must clear inprocLink and inprocAttach and allow restart.
++	cancel()
++	<-activeDone
++	if inprocAttach.Load() != nil {
++		t.Fatal("inprocAttach remained set after exit")
++	}
++	if inprocLink.Load() != nil {
++		t.Fatal("inprocLink remained set after exit")
++	}
++	pkt := [64]byte{}
++	v := makeTestIovec(unsafe.Pointer(&pkt[0]), uintptr(len(pkt)))
++	if got := kat_gvproxy_tx(&v, 1); got != _Ctype_int(syscall.ENOTCONN) {
++		t.Fatalf("kat_gvproxy_tx after stop returned %d, want ENOTCONN", got)
++	}
++
++	ctx2, cancel2 := context.WithCancel(context.Background())
++	done2, err := startInprocContext(ctx2, validArgs("restart"), frames)
++	if err != nil {
++		cancel2()
++		t.Fatalf("restart failed: %v", err)
++	}
++	cancel2()
++	<-done2
++}
 diff --git a/cmd/gvproxy/main.go b/cmd/gvproxy/main.go
-index 21ab61e..05d2fb7 100644
+index 21ab61e..95641b3 100644
 --- a/cmd/gvproxy/main.go
 +++ b/cmd/gvproxy/main.go
 @@ -274,6 +274,10 @@ func run(ctx context.Context, g *errgroup.Group, config *GvproxyConfig) error {
  		})
  	}
  
-+	if inprocAttach != nil {
-+		inprocAttach(vn)
++	if attach := inprocAttach.Load(); attach != nil {
++		(*attach)(vn)
 +	}
 +
  	if config.Interfaces.Vfkit != "" {
@@ -396,7 +547,7 @@ index 21ab61e..05d2fb7 100644
  		if err != nil {
 diff --git a/pkg/tap/callback.go b/pkg/tap/callback.go
 new file mode 100644
-index 0000000..601ccee
+index 0000000..c50aff9
 --- /dev/null
 +++ b/pkg/tap/callback.go
 @@ -0,0 +1,82 @@
@@ -407,7 +558,6 @@ index 0000000..601ccee
 +	"net"
 +	"time"
 +
-+	"github.com/containers/gvisor-tap-vsock/pkg/types"
 +	"gvisor.dev/gvisor/pkg/buffer"
 +	"gvisor.dev/gvisor/pkg/tcpip/stack"
 +)
@@ -424,8 +574,9 @@ index 0000000..601ccee
 +
 +// CallbackLink connects an in-process VM to the switch.
 +type CallbackLink struct {
-+	sw *Switch
-+	id int
++	sw   *Switch
++	id   int
++	conn *callbackConn
 +}
 +
 +// ConnectCallback adds a VM whose frames go to w. Frames to it are written
@@ -433,15 +584,15 @@ index 0000000..601ccee
 +// checksums to the VM (virtio-net's NEEDS_CSUM), since nothing between them
 +// can corrupt a frame.
 +func (e *Switch) ConnectCallback(w PacketWriter) *CallbackLink {
-+	id, _ := e.connect(protocolConn{
-+		Conn:         &callbackConn{w: w},
-+		protocolImpl: protocolImplementation(types.VfkitProtocol),
-+	})
-+	if le, ok := e.gateway.(*LinkEndpoint); ok {
-+		le.txChecksumOffload.Store(true)
-+	}
-+	e.txInline.Store(true)
-+	return &CallbackLink{sw: e, id: id}
++	cb := &callbackConn{w: w}
++	id := e.connectCallback(cb)
++	return &CallbackLink{sw: e, id: id, conn: cb}
++}
++
++// Close disconnects the in-process VM from the switch.
++func (l *CallbackLink) Close() error {
++	l.sw.disconnect(l.id, l.conn)
++	return nil
 +}
 +
 +// Inject hands a frame from the VM to the switch. frame holds its bytes and
@@ -662,10 +813,10 @@ index 3735945..5a4b11c 100644
  
  func (e *LinkEndpoint) LinkAddress() tcpip.LinkAddress {
 diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
-index 128d651..a50f59c 100644
+index 128d651..1792363 100644
 --- a/pkg/tap/switch.go
 +++ b/pkg/tap/switch.go
-@@ -51,6 +51,9 @@ type Switch struct {
+@@ -51,21 +51,36 @@ type Switch struct {
  	txq chan *stack.PacketBuffer
  	// Frames handed to txLoop and not yet written.
  	txPending atomic.Int64
@@ -675,7 +826,68 @@ index 128d651..a50f59c 100644
  
  	gateway VirtualDevice
  
-@@ -126,8 +129,18 @@ type connTarget struct {
+ 	notificationSender *notification.NotificationSender
++
++	txOnce    sync.Once
++	txStop    chan struct{}
++	txDone    chan struct{}
++	txMu      sync.RWMutex
++	txSenders sync.WaitGroup
++	txClosed  bool
++	txStarted atomic.Bool
++	closed    atomic.Bool
++	hasInproc bool
++	inprocID  int
+ }
+ 
+ func NewSwitch(debug bool) *Switch {
+-	s := &Switch{
+-		debug: debug,
+-		conns: make(map[int]protocolConn),
+-		cam:   make(map[tcpip.LinkAddress]int),
+-		txq:   make(chan *stack.PacketBuffer, txQueueLen),
++	return &Switch{
++		debug:    debug,
++		conns:    make(map[int]protocolConn),
++		cam:      make(map[tcpip.LinkAddress]int),
++		txq:      make(chan *stack.PacketBuffer, txQueueLen),
++		txStop:   make(chan struct{}),
++		txDone:   make(chan struct{}),
++		inprocID: -1,
+ 	}
+-	go s.txLoop()
+-	return s
+ }
+ 
+ func (e *Switch) CAM() map[string]int {
+@@ -116,6 +131,26 @@ func (e *Switch) connect(conn protocolConn) (int, bool) {
+ 	return id, false
+ }
+ 
++func (e *Switch) connectCallback(conn *callbackConn) int {
++	e.connLock.Lock()
++	defer e.connLock.Unlock()
++
++	id := e.nextConnID
++	e.nextConnID++
++
++	e.conns[id] = protocolConn{
++		Conn:         conn,
++		protocolImpl: protocolImplementation(types.VfkitProtocol),
++	}
++	e.hasInproc = true
++	e.inprocID = id
++	if le, ok := e.gateway.(*LinkEndpoint); ok {
++		le.txChecksumOffload.Store(true)
++	}
++	e.txInline.Store(true)
++	return id
++}
++
+ func (e *Switch) tx(pkt *stack.PacketBuffer) error {
+ 	return e.txPkt(pkt)
+ }
+@@ -126,8 +161,18 @@ type connTarget struct {
  }
  
  func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
@@ -696,7 +908,7 @@ index 128d651..a50f59c 100644
  	dst := eth.DestinationAddress()
  	src := eth.SourceAddress()
  
-@@ -153,7 +166,7 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+@@ -153,7 +198,7 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
  		e.connLock.Unlock()
  
  		for _, t := range targets {
@@ -705,7 +917,7 @@ index 128d651..a50f59c 100644
  			if err != nil {
  				e.disconnect(t.id, t.conn)
  				return err
-@@ -176,7 +189,7 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+@@ -176,7 +221,7 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
  			return nil
  		}
  
@@ -714,7 +926,7 @@ index 128d651..a50f59c 100644
  		if err != nil {
  			e.disconnect(id, conn)
  			return err
-@@ -186,6 +199,13 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+@@ -186,6 +231,13 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
  	return nil
  }
  
@@ -728,19 +940,219 @@ index 128d651..a50f59c 100644
  func (e *Switch) txBuf(conn protocolConn, buf []byte) error {
  	e.writeLock.Lock()
  	defer e.writeLock.Unlock()
+@@ -229,6 +281,59 @@ func (e *Switch) disconnect(id int, conn net.Conn) {
+ 	}
+ 	_ = conn.Close()
+ 	delete(e.conns, id)
++	if e.hasInproc && e.inprocID == id {
++		e.hasInproc = false
++		e.inprocID = -1
++		e.txInline.Store(false)
++		if le, ok := e.gateway.(*LinkEndpoint); ok {
++			le.txChecksumOffload.Store(false)
++		}
++	}
++}
++
++func (e *Switch) Close() error {
++	e.closed.Store(true)
++	e.txMu.Lock()
++	if e.txClosed {
++		started := e.txStarted.Load()
++		e.txMu.Unlock()
++		if started {
++			<-e.txDone
++		}
++		return nil
++	}
++	e.txClosed = true
++	close(e.txStop)
++	started := e.txStarted.Load()
++	e.txMu.Unlock()
++
++	e.txSenders.Wait()
++	close(e.txq)
++
++	e.connLock.Lock()
++	e.camLock.Lock()
++	for id, conn := range e.conns {
++		_ = conn.Close()
++		delete(e.conns, id)
++	}
++	for addr := range e.cam {
++		delete(e.cam, addr)
++	}
++	if e.hasInproc {
++		e.hasInproc = false
++		e.inprocID = -1
++		e.txInline.Store(false)
++		if le, ok := e.gateway.(*LinkEndpoint); ok {
++			le.txChecksumOffload.Store(false)
++		}
++	}
++	e.camLock.Unlock()
++	e.connLock.Unlock()
++
++	if started {
++		<-e.txDone
++	}
++	return nil
+ }
+ 
+ func (e *Switch) rx(ctx context.Context, id int, conn protocolConn) error {
 diff --git a/pkg/tap/txqueue.go b/pkg/tap/txqueue.go
-index 7e51417..079d7e5 100644
+index 7e51417..ed957b6 100644
 --- a/pkg/tap/txqueue.go
 +++ b/pkg/tap/txqueue.go
-@@ -24,7 +24,7 @@ const txInlineMax = 4096
+@@ -24,20 +24,49 @@ const txInlineMax = 4096
  // A small frame is written inline if no frame is queued or being written:
  // those were produced earlier, so writing it now cannot overtake them.
  func (e *Switch) enqueue(pkt *stack.PacketBuffer) {
 -	if pkt.Size() <= txInlineMax && e.txPending.Load() == 0 {
++	if e.closed.Load() {
++		return
++	}
 +	if e.txInline.Load() || (pkt.Size() <= txInlineMax && e.txPending.Load() == 0) {
  		if err := e.tx(pkt); err != nil {
  			log.Error(err)
  		}
+ 		return
+ 	}
++	e.txMu.RLock()
++	if e.txClosed {
++		e.txMu.RUnlock()
++		return
++	}
++	e.txOnce.Do(func() {
++		e.txStarted.Store(true)
++		go e.txLoop()
++	})
++	e.txSenders.Add(1)
++	e.txMu.RUnlock()
++
+ 	e.txPending.Add(1)
+ 	pkt.IncRef()
+-	e.txq <- pkt
++	select {
++	case e.txq <- pkt:
++	case <-e.txStop:
++		e.txPending.Add(-1)
++		pkt.DecRef()
++	}
++	e.txSenders.Done()
+ }
+ 
+ // txLoop writes queued frames in order.
+ func (e *Switch) txLoop() {
++	defer close(e.txDone)
+ 	for pkt := range e.txq {
++		select {
++		case <-e.txStop:
++			e.txPending.Add(-1)
++			pkt.DecRef()
++			continue
++		default:
++		}
+ 		if err := e.tx(pkt); err != nil {
+ 			log.Error(err)
+ 		}
+diff --git a/pkg/tap/txqueue_test.go b/pkg/tap/txqueue_test.go
+index b844a2d..f930243 100644
+--- a/pkg/tap/txqueue_test.go
++++ b/pkg/tap/txqueue_test.go
+@@ -33,6 +33,7 @@ func pipeSwitch(t *testing.T) (*Switch, net.Conn) {
+ 	sw := NewSwitch(false)
+ 	vm, peer := net.Pipe()
+ 	t.Cleanup(func() {
++		_ = sw.Close()
+ 		vm.Close()
+ 		peer.Close()
+ 	})
+@@ -125,3 +126,84 @@ func TestSmallFramesDoNotOvertakeQueuedOnes(t *testing.T) {
+ 	readFrame(t, peer, frame(2))
+ 	<-done
+ }
++
++func TestSwitchLazyTxLoopAndClose(t *testing.T) {
++	le, err := NewLinkEndpoint(false, 1500, stackMAC.String(), stackIP.String(), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	le.Attach(&fakeDispatcher{})
++	sw := NewSwitch(false)
++	le.Connect(sw)
++	sw.Connect(le)
++
++	if sw.txStarted.Load() {
++		t.Fatal("NewSwitch started txLoop eagerly")
++	}
++
++	// Inline callback link frames must not start txLoop.
++	var rec frameRecorder
++	link := sw.ConnectCallback(&rec)
++	in := frame(1)
++	copy(in[0:6], stackMAC)
++	copy(in[6:12], guestMAC)
++	link.Inject(in, buffer.MakeWithData(in))
++	deliver(sw, sizedFrame(0, bulk))
++	if sw.txStarted.Load() {
++		t.Fatal("inline callback frame started txLoop")
++	}
++	if err := link.Close(); err != nil {
++		t.Fatalf("link.Close: %v", err)
++	}
++	if le.Capabilities()&stack.CapabilityTXChecksumOffload != 0 {
++		t.Fatal("txChecksumOffload remained set after link.Close")
++	}
++	if err := sw.Close(); err != nil {
++		t.Fatalf("sw.Close without txLoop: %v", err)
++	}
++
++	// Non-inline bulk frames start txLoop lazily and Close drains/unblocks cleanly.
++	sw2, _ := pipeSwitch(t)
++	blocked := make(chan struct{})
++	go func() {
++		defer close(blocked)
++		for i := range txQueueLen + 4 {
++			deliver(sw2, sizedFrame(i, bulk))
++		}
++	}()
++	// Wait until txLoop has started and senders fill/block.
++	deadline := time.After(5 * time.Second)
++	for !sw2.txStarted.Load() {
++		select {
++		case <-deadline:
++			t.Fatal("txLoop did not start for non-inline bulk frames")
++		default:
++			time.Sleep(time.Millisecond)
++		}
++	}
++
++	closeDone := make(chan error, 1)
++	go func() {
++		closeDone <- sw2.Close()
++	}()
++	select {
++	case err := <-closeDone:
++		if err != nil {
++			t.Fatalf("sw2.Close: %v", err)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("sw2.Close hung while txq was blocked")
++	}
++	select {
++	case <-blocked:
++	case <-time.After(5 * time.Second):
++		t.Fatal("deliver goroutine stayed blocked after sw2.Close")
++	}
++	select {
++	case <-sw2.txDone:
++	case <-time.After(5 * time.Second):
++		t.Fatal("txDone was not closed")
++	}
++	// Delivering after Close must not panic.
++	deliver(sw2, sizedFrame(99, bulk))
++}
 diff --git a/pkg/tap/vnethdr.go b/pkg/tap/vnethdr.go
 new file mode 100644
 index 0000000..bd8ad62
@@ -828,3 +1240,23 @@ index 0000000..1c55c16
 +func (n *VirtualNetwork) ConnectCallback(w tap.PacketWriter) *tap.CallbackLink {
 +	return n.networkSwitch.ConnectCallback(w)
 +}
+diff --git a/pkg/virtualnetwork/virtualnetwork.go b/pkg/virtualnetwork/virtualnetwork.go
+index 88803a3..e78e8ca 100644
+--- a/pkg/virtualnetwork/virtualnetwork.go
++++ b/pkg/virtualnetwork/virtualnetwork.go
+@@ -107,7 +107,14 @@ func New(configuration *types.Configuration) (*VirtualNetwork, error) {
+ }
+ 
+ func (n *VirtualNetwork) Close() error {
+-	return n.portsForwarder.Close()
++	var errs []error
++	if n.portsForwarder != nil {
++		errs = append(errs, n.portsForwarder.Close())
++	}
++	if n.networkSwitch != nil {
++		errs = append(errs, n.networkSwitch.Close())
++	}
++	return errors.Join(errs...)
+ }
+ 
+ func (n *VirtualNetwork) BytesSent() uint64 {

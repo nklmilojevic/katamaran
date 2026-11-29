@@ -1,5 +1,5 @@
 diff --git a/cmd/gvproxy/inproc.go b/cmd/gvproxy/inproc.go
-index aacba37..46cdceb 100644
+index 7980183..a154560 100644
 --- a/cmd/gvproxy/inproc.go
 +++ b/cmd/gvproxy/inproc.go
 @@ -19,6 +19,11 @@ typedef int (*kat_rx_fn)(void *ctx, const struct iovec *iov, int iovcnt);
@@ -14,7 +14,7 @@ index aacba37..46cdceb 100644
  */
  import "C"
  
-@@ -141,6 +146,18 @@ type guestWriter struct {
+@@ -200,6 +205,18 @@ type guestWriter struct {
  	ctx unsafe.Pointer
  }
  
@@ -34,17 +34,20 @@ index aacba37..46cdceb 100644
  	// The iovecs point into Go memory the call only reads; pinning keeps
  	// cgo's pointer rules.
 diff --git a/pkg/services/forwarder/copy.go b/pkg/services/forwarder/copy.go
-index c2c0d0e..cf7c6ae 100644
+index c2c0d0e..4508ecf 100644
 --- a/pkg/services/forwarder/copy.go
 +++ b/pkg/services/forwarder/copy.go
-@@ -1,9 +1,14 @@
+@@ -1,9 +1,17 @@
  package forwarder
  
  import (
 +	"bytes"
++	"context"
 +	"errors"
  	"io"
  	"net"
++	"sync"
++	"sync/atomic"
  	"time"
 +
 +	"gvisor.dev/gvisor/pkg/tcpip"
@@ -52,10 +55,55 @@ index c2c0d0e..cf7c6ae 100644
  )
  
  // copyBufferSize is the largest read from one side of a forwarded
-@@ -64,6 +69,125 @@ func proxyConns(guest, host halfCloser) {
+@@ -64,6 +72,215 @@ func proxyConns(guest, host halfCloser) {
  	_ = host.Close()
  }
  
++type hostResetMonitor struct {
++	conn    any
++	onReset func()
++	mu      sync.Mutex
++	started bool
++	stopped bool
++	stopFn  func()
++}
++
++func newHostResetMonitor(conn any, onReset func()) *hostResetMonitor {
++	return &hostResetMonitor{conn: conn, onReset: onReset}
++}
++
++func (m *hostResetMonitor) ensure() {
++	m.mu.Lock()
++	if m.started || m.stopped {
++		m.mu.Unlock()
++		return
++	}
++	m.started = true
++	m.mu.Unlock()
++
++	stop := startHostResetMonitor(m.conn, m.onReset)
++
++	m.mu.Lock()
++	if m.stopped {
++		m.mu.Unlock()
++		stop()
++		return
++	}
++	m.stopFn = stop
++	m.mu.Unlock()
++}
++
++func (m *hostResetMonitor) stop() {
++	m.mu.Lock()
++	m.stopped = true
++	stop := m.stopFn
++	m.stopFn = nil
++	m.mu.Unlock()
++	if stop != nil {
++		stop()
++	}
++}
++
 +// proxyEndpoint copies both ways between a gVisor TCP endpoint and a host
 +// TCP connection using persistent waiter entries so small request/response
 +// traffic avoids allocating a waiter channel and registering/unregistering on
@@ -65,24 +113,49 @@ index c2c0d0e..cf7c6ae 100644
 +	_ = host.SetKeepAlivePeriod(hostKeepAlive)
 +	_ = host.SetWriteBuffer(hostSocketBuffer)
 +	_ = host.SetReadBuffer(hostSocketBuffer)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	mon := newHostResetMonitor(host, func() {
++		cancel()
++		_ = host.SetReadDeadline(time.Unix(1, 0))
++		_ = host.SetWriteDeadline(time.Unix(1, 0))
++	})
++	defer mon.stop()
++
++	var fromDone atomic.Bool
 +	done := make(chan struct{}, 1)
 +	go func() {
-+		_, _ = copyToEndpoint(ep, wq, host)
++		if _, err := copyToEndpoint(ctx, ep, wq, host, mon.ensure); err != nil {
++			cancel()
++			_ = host.SetWriteDeadline(time.Unix(1, 0))
++		} else if !fromDone.Load() && ctx.Err() == nil {
++			// copyToEndpoint exited cleanly on host EOF (CloseWrite), so nobody
++			// is reading host anymore while copyFromEndpoint may still be parked
++			// on ReadableEvents. Watch for a subsequent host RST.
++			mon.ensure()
++		}
 +		_ = host.CloseRead()
 +		_ = ep.Shutdown(tcpip.ShutdownWrite)
 +		done <- struct{}{}
 +	}()
-+	_, _ = copyFromEndpoint(host, ep, wq)
++	if _, err := copyFromEndpoint(ctx, host, ep, wq); err != nil {
++		cancel()
++		_ = host.SetReadDeadline(time.Unix(1, 0))
++	}
++	fromDone.Store(true)
 +	_ = ep.Shutdown(tcpip.ShutdownRead)
 +	_ = host.CloseWrite()
 +	<-done
++	mon.stop()
 +	ep.Close()
 +	_ = host.Close()
 +}
 +
 +// copyFromEndpoint drains ep into dst with one persistent waiter entry and
 +// batched receive-buffer moderation for small request/response traffic.
-+func copyFromEndpoint(dst io.Writer, ep tcpip.Endpoint, wq *waiter.Queue) (int64, error) {
++func copyFromEndpoint(ctx context.Context, dst io.Writer, ep tcpip.Endpoint, wq *waiter.Queue) (int64, error) {
 +	buf := make([]byte, copyBufferMin)
 +	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.ReadableEvents)
 +	wq.EventRegister(&waitEntry)
@@ -91,11 +164,18 @@ index c2c0d0e..cf7c6ae 100644
 +	var written int64
 +	var moderated int
 +	for {
++		if err := ctx.Err(); err != nil {
++			return written, err
++		}
 +		w := tcpip.SliceWriter(buf)
 +		res, terr := ep.Read(&w, tcpip.ReadOptions{})
 +		if _, ok := terr.(*tcpip.ErrWouldBlock); ok {
-+			<-notifyCh
-+			continue
++			select {
++			case <-notifyCh:
++				continue
++			case <-ctx.Done():
++				return written, ctx.Err()
++			}
 +		}
 +		if res.Count > 0 {
 +			n := res.Count
@@ -127,7 +207,7 @@ index c2c0d0e..cf7c6ae 100644
 +
 +// copyToEndpoint reads from src into ep directly, registering a writable
 +// waiter only if the send buffer actually fills.
-+func copyToEndpoint(ep tcpip.Endpoint, wq *waiter.Queue, src io.Reader) (int64, error) {
++func copyToEndpoint(ctx context.Context, ep tcpip.Endpoint, wq *waiter.Queue, src io.Reader, onBlocked func()) (int64, error) {
 +	buf := make([]byte, copyBufferMin)
 +	var (
 +		r       bytes.Reader
@@ -141,10 +221,16 @@ index c2c0d0e..cf7c6ae 100644
 +		}
 +	}()
 +	for {
++		if err := ctx.Err(); err != nil {
++			return written, err
++		}
 +		n, rerr := src.Read(buf)
 +		if n > 0 {
 +			off := 0
 +			for off < n {
++				if err := ctx.Err(); err != nil {
++					return written, err
++				}
 +				r.Reset(buf[off:n])
 +				nw, terr := ep.Write(&r, tcpip.WriteOptions{})
 +				off += int(nw)
@@ -153,11 +239,18 @@ index c2c0d0e..cf7c6ae 100644
 +				case nil:
 +				case *tcpip.ErrWouldBlock:
 +					if ch == nil {
++						if onBlocked != nil {
++							onBlocked()
++						}
 +						entry, ch = waiter.NewChannelEntry(waiter.WritableEvents)
 +						wq.EventRegister(&entry)
 +						continue
 +					}
-+					<-ch
++					select {
++					case <-ch:
++					case <-ctx.Done():
++						return written, ctx.Err()
++					}
 +				default:
 +					return written, errors.New(terr.String())
 +				}
@@ -178,6 +271,841 @@ index c2c0d0e..cf7c6ae 100644
  // copyGrowing copies src to dst until EOF like io.Copy, but reads into a
  // buffer that doubles, up to copyBufferSize, each time a read fills it.
  func copyGrowing(dst io.Writer, src io.Reader) (int64, error) {
+diff --git a/pkg/services/forwarder/copy_test.go b/pkg/services/forwarder/copy_test.go
+index 9438563..25ab997 100644
+--- a/pkg/services/forwarder/copy_test.go
++++ b/pkg/services/forwarder/copy_test.go
+@@ -2,12 +2,26 @@ package forwarder
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"crypto/rand"
+ 	"io"
+ 	"net"
++	"runtime"
+ 	"slices"
++	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
++
++	"gvisor.dev/gvisor/pkg/buffer"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/header"
++	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
++	"gvisor.dev/gvisor/pkg/waiter"
+ )
+ 
+ // tcpPair returns the two ends of a loopback TCP connection.
+@@ -187,3 +201,668 @@ func TestCopyGrowingGrowsForBulkReads(t *testing.T) {
+ 		t.Fatalf("largest write %d bytes, want %d", largest, copyBufferSize)
+ 	}
+ }
++
++type stubEndpoint struct {
++	tcpip.Endpoint
++	mu        sync.Mutex
++	readFn    func(io.Writer) (tcpip.ReadResult, tcpip.Error)
++	writeFn   func(io.Reader) (int64, tcpip.Error)
++	written   bytes.Buffer
++	shutdowns []tcpip.ShutdownFlags
++	closed    bool
++	closedCh  chan struct{}
++	closeOnce sync.Once
++}
++
++func newStubEndpoint() *stubEndpoint {
++	return &stubEndpoint{closedCh: make(chan struct{})}
++}
++
++func (s *stubEndpoint) Read(dst io.Writer, _ tcpip.ReadOptions) (tcpip.ReadResult, tcpip.Error) {
++	s.mu.Lock()
++	fn := s.readFn
++	s.mu.Unlock()
++	if fn != nil {
++		return fn(dst)
++	}
++	return tcpip.ReadResult{}, &tcpip.ErrWouldBlock{}
++}
++
++func (s *stubEndpoint) Write(p tcpip.Payloader, _ tcpip.WriteOptions) (int64, tcpip.Error) {
++	s.mu.Lock()
++	fn := s.writeFn
++	s.mu.Unlock()
++	if fn != nil {
++		return fn(p)
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	n, err := io.Copy(&s.written, p)
++	if err != nil {
++		return n, &tcpip.ErrInvalidEndpointState{}
++	}
++	return n, nil
++}
++
++func (s *stubEndpoint) ModerateRecvBuf(int) {}
++
++func (s *stubEndpoint) Shutdown(flags tcpip.ShutdownFlags) tcpip.Error {
++	s.mu.Lock()
++	s.shutdowns = append(s.shutdowns, flags)
++	s.mu.Unlock()
++	return nil
++}
++
++func (s *stubEndpoint) Close() {
++	s.mu.Lock()
++	s.closed = true
++	s.mu.Unlock()
++	s.closeOnce.Do(func() { close(s.closedCh) })
++}
++
++func TestProxyEndpointCancelsBlockedWriterOnError(t *testing.T) {
++	hostProxy, hostApp := tcpPair(t)
++	defer hostApp.Close()
++
++	var wq waiter.Queue
++	ep := newStubEndpoint()
++	writeBlocked := make(chan struct{})
++	var writeOnce sync.Once
++	ep.writeFn = func(io.Reader) (int64, tcpip.Error) {
++		writeOnce.Do(func() { close(writeBlocked) })
++		return 0, &tcpip.ErrWouldBlock{}
++	}
++
++	readErr := make(chan tcpip.Error, 1)
++	ep.readFn = func(io.Writer) (tcpip.ReadResult, tcpip.Error) {
++		select {
++		case e := <-readErr:
++			return tcpip.ReadResult{}, e
++		default:
++			return tcpip.ReadResult{}, &tcpip.ErrWouldBlock{}
++		}
++	}
++
++	done := make(chan struct{})
++	go func() {
++		proxyEndpoint(ep, &wq, hostProxy)
++		close(done)
++	}()
++
++	// Trigger ErrWouldBlock in copyToEndpoint (guest window 0).
++	if _, err := hostApp.Write([]byte("blocked-payload")); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-writeBlocked:
++	case <-time.After(2 * time.Second):
++		t.Fatal("copyToEndpoint did not hit ErrWouldBlock")
++	}
++
++	// Now fail copyFromEndpoint with ErrConnectionReset.
++	readErr <- &tcpip.ErrConnectionReset{}
++	wq.Notify(waiter.ReadableEvents)
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("proxyEndpoint hung while copyToEndpoint was blocked on WritableEvents")
++	}
++	select {
++	case <-ep.closedCh:
++	default:
++		t.Fatal("ep.Close was not called")
++	}
++}
++
++func TestProxyEndpointCancelsBlockedReaderOnError(t *testing.T) {
++	hostProxy, hostApp := tcpPair(t)
++	defer hostApp.Close()
++
++	var wq waiter.Queue
++	ep := newStubEndpoint()
++	readBlocked := make(chan struct{})
++	var readOnce sync.Once
++	ep.readFn = func(io.Writer) (tcpip.ReadResult, tcpip.Error) {
++		readOnce.Do(func() { close(readBlocked) })
++		return tcpip.ReadResult{}, &tcpip.ErrWouldBlock{}
++	}
++	ep.writeFn = func(io.Reader) (int64, tcpip.Error) {
++		return 0, &tcpip.ErrConnectionReset{}
++	}
++
++	done := make(chan struct{})
++	go func() {
++		proxyEndpoint(ep, &wq, hostProxy)
++		close(done)
++	}()
++
++	select {
++	case <-readBlocked:
++	case <-time.After(2 * time.Second):
++		t.Fatal("copyFromEndpoint did not block on ReadableEvents")
++	}
++
++	if _, err := hostApp.Write([]byte("trigger-write-reset")); err != nil {
++		t.Fatal(err)
++	}
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("proxyEndpoint hung while copyFromEndpoint was blocked on ReadableEvents")
++	}
++	select {
++	case <-ep.closedCh:
++	default:
++		t.Fatal("ep.Close was not called")
++	}
++}
++
++func TestProxyEndpointPreservesHalfClose(t *testing.T) {
++	hostProxy, hostApp := tcpPair(t)
++	defer hostApp.Close()
++
++	var wq waiter.Queue
++	ep := newStubEndpoint()
++	ep.readFn = func(io.Writer) (tcpip.ReadResult, tcpip.Error) {
++		return tcpip.ReadResult{}, &tcpip.ErrClosedForReceive{}
++	}
++
++	done := make(chan struct{})
++	go func() {
++		proxyEndpoint(ep, &wq, hostProxy)
++		close(done)
++	}()
++
++	// Guest half-closed first; host must observe EOF while still able to send.
++	_ = hostApp.SetReadDeadline(time.Now().Add(2 * time.Second))
++	fromGuest, err := io.ReadAll(hostApp)
++	if err != nil || len(fromGuest) != 0 {
++		t.Fatalf("host ReadAll = %q, %v", fromGuest, err)
++	}
++
++	const msg = "still-open-after-fin"
++	if _, err := hostApp.Write([]byte(msg)); err != nil {
++		t.Fatal(err)
++	}
++	_ = hostApp.CloseWrite()
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("proxyEndpoint did not return after clean half-close")
++	}
++	ep.mu.Lock()
++	got := ep.written.String()
++	closed := ep.closed
++	ep.mu.Unlock()
++	if got != msg {
++		t.Fatalf("endpoint received %q, want %q", got, msg)
++	}
++	if !closed {
++		t.Fatal("ep.Close was not called")
++	}
++}
++
++func waitGoroutinesAtMost(t *testing.T, max int, timeout time.Duration) {
++	t.Helper()
++	deadline := time.Now().Add(timeout)
++	for time.Now().Before(deadline) {
++		if runtime.NumGoroutine() <= max {
++			return
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	buf := make([]byte, 1<<20)
++	n := runtime.Stack(buf, true)
++	t.Fatalf("goroutine count = %d, want <= %d after %v\n%s", runtime.NumGoroutine(), max, timeout, buf[:n])
++}
++
++func TestProxyEndpointHostResetWhileStubBlockedNoLeak(t *testing.T) {
++	hostProxy, hostApp := tcpPair(t)
++	defer hostApp.Close()
++
++	var wq waiter.Queue
++	ep := newStubEndpoint()
++	writeBlocked := make(chan struct{})
++	var writeOnce sync.Once
++	ep.writeFn = func(io.Reader) (int64, tcpip.Error) {
++		writeOnce.Do(func() { close(writeBlocked) })
++		return 0, &tcpip.ErrWouldBlock{}
++	}
++	readBlocked := make(chan struct{})
++	var readOnce sync.Once
++	ep.readFn = func(io.Writer) (tcpip.ReadResult, tcpip.Error) {
++		readOnce.Do(func() { close(readBlocked) })
++		return tcpip.ReadResult{}, &tcpip.ErrWouldBlock{}
++	}
++
++	baseline := runtime.NumGoroutine()
++	done := make(chan struct{})
++	go func() {
++		proxyEndpoint(ep, &wq, hostProxy)
++		close(done)
++	}()
++
++	if _, err := hostApp.Write([]byte("blocked-payload")); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-writeBlocked:
++	case <-time.After(2 * time.Second):
++		t.Fatal("copyToEndpoint did not hit ErrWouldBlock")
++	}
++	select {
++	case <-readBlocked:
++	case <-time.After(2 * time.Second):
++		t.Fatal("copyFromEndpoint did not block on ReadableEvents")
++	}
++
++	// Host resets (RST) while both gVisor directions are idle/blocked.
++	if err := hostApp.SetLinger(0); err != nil {
++		t.Fatal(err)
++	}
++	_ = hostApp.Close()
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("proxyEndpoint hung on host RST while both directions were blocked on gVisor events")
++	}
++	select {
++	case <-ep.closedCh:
++	default:
++		t.Fatal("ep.Close was not called")
++	}
++	waitGoroutinesAtMost(t, baseline, 2*time.Second)
++}
++
++func TestProxyEndpointHostResetAfterHostHalfCloseNoLeak(t *testing.T) {
++	hostProxy, hostApp := tcpPair(t)
++	defer hostApp.Close()
++
++	var wq waiter.Queue
++	ep := newStubEndpoint()
++	readBlocked := make(chan struct{})
++	var readOnce sync.Once
++	ep.readFn = func(io.Writer) (tcpip.ReadResult, tcpip.Error) {
++		readOnce.Do(func() { close(readBlocked) })
++		return tcpip.ReadResult{}, &tcpip.ErrWouldBlock{}
++	}
++
++	baseline := runtime.NumGoroutine()
++	done := make(chan struct{})
++	go func() {
++		proxyEndpoint(ep, &wq, hostProxy)
++		close(done)
++	}()
++
++	select {
++	case <-readBlocked:
++	case <-time.After(2 * time.Second):
++		t.Fatal("copyFromEndpoint did not block on ReadableEvents")
++	}
++
++	// Host cleanly half-closes first (copyToEndpoint exits on io.EOF), then
++	// resets while copyFromEndpoint is still parked on ReadableEvents.
++	if err := hostApp.CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(30 * time.Millisecond)
++	select {
++	case <-done:
++		t.Fatal("proxyEndpoint exited prematurely on clean CloseWrite")
++	default:
++	}
++
++	if err := hostApp.SetLinger(0); err != nil {
++		t.Fatal(err)
++	}
++	_ = hostApp.Close()
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("proxyEndpoint hung on host RST after host CloseWrite")
++	}
++	waitGoroutinesAtMost(t, baseline, 2*time.Second)
++}
++
++func TestProxyEndpointHostHalfCloseWhileStubBlockedPreserved(t *testing.T) {
++	hostProxy, hostApp := tcpPair(t)
++	defer hostApp.Close()
++
++	var wq waiter.Queue
++	ep := newStubEndpoint()
++	var canWrite atomic.Bool
++	writeBlocked := make(chan struct{})
++	var writeOnce sync.Once
++	ep.writeFn = func(p io.Reader) (int64, tcpip.Error) {
++		if !canWrite.Load() {
++			writeOnce.Do(func() { close(writeBlocked) })
++			return 0, &tcpip.ErrWouldBlock{}
++		}
++		ep.mu.Lock()
++		defer ep.mu.Unlock()
++		n, err := io.Copy(&ep.written, p)
++		if err != nil {
++			return n, &tcpip.ErrInvalidEndpointState{}
++		}
++		return n, nil
++	}
++	var guestEOF atomic.Bool
++	ep.readFn = func(io.Writer) (tcpip.ReadResult, tcpip.Error) {
++		if guestEOF.Load() {
++			return tcpip.ReadResult{}, &tcpip.ErrClosedForReceive{}
++		}
++		return tcpip.ReadResult{}, &tcpip.ErrWouldBlock{}
++	}
++
++	done := make(chan struct{})
++	go func() {
++		proxyEndpoint(ep, &wq, hostProxy)
++		close(done)
++	}()
++
++	const msg = "drain-after-fin"
++	if _, err := hostApp.Write([]byte(msg)); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-writeBlocked:
++	case <-time.After(2 * time.Second):
++		t.Fatal("copyToEndpoint did not hit ErrWouldBlock")
++	}
++
++	// Clean FIN must NOT cancel copyToEndpoint or copyFromEndpoint.
++	if err := hostApp.CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(50 * time.Millisecond)
++	select {
++	case <-done:
++		t.Fatal("proxyEndpoint aborted on clean host CloseWrite while blocked on WritableEvents")
++	default:
++	}
++
++	canWrite.Store(true)
++	wq.Notify(waiter.WritableEvents)
++	guestEOF.Store(true)
++	wq.Notify(waiter.ReadableEvents)
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("proxyEndpoint did not finish after opening window and guest EOF")
++	}
++	ep.mu.Lock()
++	got := ep.written.String()
++	ep.mu.Unlock()
++	if got != msg {
++		t.Fatalf("endpoint received %q, want %q", got, msg)
++	}
++}
++
++func setupBridgedGuestAndForwarder(t *testing.T) (guestStack *stack.Stack, gwAddr tcpip.Address) {
++	t.Helper()
++	guestIP := tcpip.AddrFrom4([4]byte{192, 168, 127, 2})
++	gwAddr = tcpip.AddrFrom4([4]byte{192, 168, 127, 254})
++
++	guestStack = stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
++	})
++	_ = guestStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{
++		Min:     4096,
++		Default: 32768,
++		Max:     32768,
++	})
++	guestCh := channel.New(4096, 65520, "")
++	if err := guestStack.CreateNIC(1, guestCh); err != nil {
++		t.Fatalf("guest CreateNIC: %v", err)
++	}
++	if err := guestStack.AddProtocolAddress(1, tcpip.ProtocolAddress{
++		Protocol:          ipv4.ProtocolNumber,
++		AddressWithPrefix: guestIP.WithPrefix(),
++	}, stack.AddressProperties{}); err != nil {
++		t.Fatalf("guest AddProtocolAddress: %v", err)
++	}
++	guestStack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
++
++	fwdStack := stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
++	})
++	_ = fwdStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{
++		Min:     4096,
++		Default: 32768,
++		Max:     32768,
++	})
++	fwdCh := channel.New(4096, 65520, "")
++	if err := fwdStack.CreateNIC(1, fwdCh); err != nil {
++		t.Fatalf("fwd CreateNIC: %v", err)
++	}
++	if err := fwdStack.AddProtocolAddress(1, tcpip.ProtocolAddress{
++		Protocol:          ipv4.ProtocolNumber,
++		AddressWithPrefix: gwAddr.WithPrefix(),
++	}, stack.AddressProperties{}); err != nil {
++		t.Fatalf("fwd AddProtocolAddress: %v", err)
++	}
++	fwdStack.SetSpoofing(1, true)
++	fwdStack.SetPromiscuousMode(1, true)
++	fwdStack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
++
++	var natMu sync.Mutex
++	nat := map[tcpip.Address]tcpip.Address{
++		gwAddr: tcpip.AddrFrom4([4]byte{127, 0, 0, 1}),
++	}
++	fwd := TCP(fwdStack, nat, &natMu, false, 0, 0)
++	fwdStack.SetTransportProtocolHandler(tcp.ProtocolNumber, fwd.HandlePacket)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	var wg sync.WaitGroup
++	pump := func(src, dst *channel.Endpoint) {
++		defer wg.Done()
++		for {
++			pkt := src.ReadContext(ctx)
++			if pkt == nil {
++				return
++			}
++			view := pkt.ToView()
++			in := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithView(view)})
++			dst.InjectInbound(pkt.NetworkProtocolNumber, in)
++			in.DecRef()
++			pkt.DecRef()
++		}
++	}
++	wg.Add(2)
++	go pump(guestCh, fwdCh)
++	go pump(fwdCh, guestCh)
++
++	t.Cleanup(func() {
++		cancel()
++		guestCh.Close()
++		fwdCh.Close()
++		wg.Wait()
++		guestStack.Destroy()
++		fwdStack.Destroy()
++	})
++	return guestStack, gwAddr
++}
++
++func TestProxyEndpointHostResetWhileGuestZeroWindowNoLeak(t *testing.T) {
++	guestStack, gwAddr := setupBridgedGuestAndForwarder(t)
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	port := uint16(ln.Addr().(*net.TCPAddr).Port)
++
++	acceptCh := make(chan *net.TCPConn, 8)
++	acceptErr := make(chan error, 1)
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				acceptErr <- err
++				return
++			}
++			acceptCh <- c.(*net.TCPConn)
++		}
++	}()
++
++	// Warm up one connection so runtime/gVisor one-time goroutines settle.
++	warmGuest, err := gonet.DialTCP(guestStack, tcpip.FullAddress{NIC: 1, Addr: gwAddr, Port: port}, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("warm dial: %v", err)
++	}
++	warmHost := <-acceptCh
++	if _, err := warmGuest.Write([]byte("ping")); err != nil {
++		t.Fatal(err)
++	}
++	var ping [4]byte
++	if _, err := io.ReadFull(warmHost, ping[:]); err != nil {
++		t.Fatal(err)
++	}
++	_ = warmGuest.Close()
++	_ = warmHost.Close()
++	time.Sleep(100 * time.Millisecond)
++
++	baseline := runtime.NumGoroutine()
++
++	const numConns = 5
++	guestConns := make([]*gonet.TCPConn, 0, numConns)
++	defer func() {
++		for _, gc := range guestConns {
++			_ = gc.Close()
++		}
++	}()
++
++	// Write enough to fill the guest receive window (16 KiB) and the forwarder
++	// endpoint send buffer (32 KiB) so copyToEndpoint parks on WritableEvents,
++	// while keeping the host peer's send buffer drained so SetLinger(0)+Close
++	// emits a clean RST.
++	payload := bytes.Repeat([]byte("A"), 256*1024)
++	for i := 0; i < numConns; i++ {
++		gc, err := gonet.DialTCP(guestStack, tcpip.FullAddress{NIC: 1, Addr: gwAddr, Port: port}, ipv4.ProtocolNumber)
++		if err != nil {
++			t.Fatalf("conn %d dial: %v", i, err)
++		}
++		guestConns = append(guestConns, gc)
++
++		var hc *net.TCPConn
++		select {
++		case hc = <-acceptCh:
++		case err := <-acceptErr:
++			t.Fatalf("accept failed: %v", err)
++		case <-time.After(2 * time.Second):
++			t.Fatalf("conn %d accept timed out", i)
++		}
++
++		_ = hc.SetWriteDeadline(time.Now().Add(2 * time.Second))
++		if _, werr := hc.Write(payload); werr != nil {
++			t.Fatalf("conn %d host write: %v", i, werr)
++		}
++		// Give copyToEndpoint time to hit ErrWouldBlock and park on WritableEvents.
++		time.Sleep(30 * time.Millisecond)
++
++		// Host sends RST while guest socket gc remains open and idle.
++		if err := hc.SetLinger(0); err != nil {
++			t.Fatal(err)
++		}
++		_ = hc.Close()
++	}
++
++	waitGoroutinesAtMost(t, baseline, 2*time.Second)
++}
++
++func TestProxyEndpointHostHalfCloseWhileGuestZeroWindowPreserved(t *testing.T) {
++	guestStack, gwAddr := setupBridgedGuestAndForwarder(t)
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	port := uint16(ln.Addr().(*net.TCPAddr).Port)
++
++	acceptCh := make(chan *net.TCPConn, 1)
++	go func() {
++		c, err := ln.Accept()
++		if err == nil {
++			acceptCh <- c.(*net.TCPConn)
++		}
++	}()
++
++	gc, err := gonet.DialTCP(guestStack, tcpip.FullAddress{NIC: 1, Addr: gwAddr, Port: port}, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatalf("dial: %v", err)
++	}
++	defer gc.Close()
++
++	var hc *net.TCPConn
++	select {
++	case hc = <-acceptCh:
++	case <-time.After(2 * time.Second):
++		t.Fatal("accept timed out")
++	}
++	defer hc.Close()
++
++	// Fill guest window to 0 while guest does not read, then send clean CloseWrite (FIN).
++	sent := randomBytes(t, 256*1024)
++	_ = hc.SetWriteDeadline(time.Now().Add(2 * time.Second))
++	if _, werr := hc.Write(sent); werr != nil {
++		t.Fatalf("host write: %v", werr)
++	}
++	_ = hc.SetWriteDeadline(time.Time{})
++	if err := hc.CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++
++	// Give the monitor time to run while copyToEndpoint is still blocked on WritableEvents.
++	time.Sleep(50 * time.Millisecond)
++
++	// Guest now drains all data sent before FIN and must observe clean EOF.
++	_ = gc.SetReadDeadline(time.Now().Add(15 * time.Second))
++	got, err := io.ReadAll(gc)
++	if err != nil {
++		buf := make([]byte, 1<<20)
++		n := runtime.Stack(buf, true)
++		t.Fatalf("guest ReadAll after host CloseWrite: %v (got %d/%d bytes)\n%s", err, len(got), len(sent), buf[:n])
++	}
++	if !bytes.Equal(got, sent) {
++		t.Fatalf("guest received %d bytes, want %d", len(got), len(sent))
++	}
++
++	// Guest replies after draining host->guest; host must still receive it cleanly.
++	const reply = "guest-reply-after-host-fin"
++	if _, err := gc.Write([]byte(reply)); err != nil {
++		t.Fatalf("guest reply write: %v", err)
++	}
++	_ = gc.CloseWrite()
++
++	_ = hc.SetReadDeadline(time.Now().Add(5 * time.Second))
++	hostGot, err := io.ReadAll(hc)
++	if err != nil || string(hostGot) != reply {
++		t.Fatalf("host ReadAll = %q, %v (want %q)", hostGot, err, reply)
++	}
++}
++
++func TestHostResetMonitorNonSyscallConnNoop(t *testing.T) {
++	a, b := net.Pipe()
++	defer a.Close()
++	defer b.Close()
++
++	var called atomic.Bool
++	mon := newHostResetMonitor(a, func() { called.Store(true) })
++	mon.ensure()
++	mon.ensure()
++	mon.stop()
++	mon.stop()
++	if called.Load() {
++		t.Fatal("onReset unexpectedly called for non-syscall.Conn")
++	}
++}
+diff --git a/pkg/services/forwarder/reset_monitor_darwin.go b/pkg/services/forwarder/reset_monitor_darwin.go
+new file mode 100644
+index 0000000..bc7b613
+--- /dev/null
++++ b/pkg/services/forwarder/reset_monitor_darwin.go
+@@ -0,0 +1,116 @@
++//go:build darwin
++
++package forwarder
++
++import (
++	"errors"
++	"sync"
++	"sync/atomic"
++	"syscall"
++
++	"golang.org/x/sys/unix"
++)
++
++const hostResetStopIdent = 1
++
++// startHostResetMonitor watches conn's underlying socket via kqueue for an
++// asynchronous peer reset or socket error (EVFILT_WRITE with EV_EOF and a
++// non-zero Fflags socket error, or EV_ERROR) without consuming SO_ERROR and
++// without treating clean FIN half-closes (Fflags == 0) as resets.
++//
++// The returned stop function triggers shutdown via EVFILT_USER, waits for the
++// monitor goroutine to exit, and only then closes the kqueue descriptor.
++func startHostResetMonitor(conn any, onReset func()) func() {
++	sc, ok := conn.(syscall.Conn)
++	if !ok {
++		return func() {}
++	}
++	rc, err := sc.SyscallConn()
++	if err != nil {
++		return func() {}
++	}
++	kq, err := unix.Kqueue()
++	if err != nil {
++		return func() {}
++	}
++
++	var regErr error
++	if err := rc.Control(func(fd uintptr) {
++		changes := []unix.Kevent_t{
++			{
++				Ident:  hostResetStopIdent,
++				Filter: unix.EVFILT_USER,
++				Flags:  unix.EV_ADD | unix.EV_CLEAR,
++			},
++			{
++				Ident:  uint64(fd),
++				Filter: unix.EVFILT_WRITE,
++				Flags:  unix.EV_ADD | unix.EV_CLEAR,
++			},
++		}
++		for {
++			_, regErr = unix.Kevent(kq, changes, nil, nil)
++			if !errors.Is(regErr, unix.EINTR) {
++				break
++			}
++		}
++	}); err != nil {
++		_ = unix.Close(kq)
++		return func() {}
++	}
++	if regErr != nil {
++		_ = unix.Close(kq)
++		return func() {}
++	}
++
++	done := make(chan struct{})
++	var stopped atomic.Bool
++	var stopOnce sync.Once
++
++	go func() {
++		defer close(done)
++
++		var events [4]unix.Kevent_t
++		for !stopped.Load() {
++			n, err := unix.Kevent(kq, nil, events[:], nil)
++			if err != nil {
++				if errors.Is(err, unix.EINTR) {
++					continue
++				}
++				return
++			}
++			for i := 0; i < n; i++ {
++				ev := events[i]
++				if ev.Filter == unix.EVFILT_USER && ev.Ident == hostResetStopIdent {
++					return
++				}
++				if ev.Filter == unix.EVFILT_WRITE {
++					if (ev.Flags&unix.EV_EOF != 0 && ev.Fflags != 0) || ev.Flags&unix.EV_ERROR != 0 {
++						onReset()
++						return
++					}
++				}
++			}
++		}
++	}()
++
++	return func() {
++		stopOnce.Do(func() {
++			stopped.Store(true)
++			trigger := []unix.Kevent_t{{
++				Ident:  hostResetStopIdent,
++				Filter: unix.EVFILT_USER,
++				Fflags: unix.NOTE_TRIGGER,
++			}}
++			for {
++				_, err := unix.Kevent(kq, trigger, nil, nil)
++				if !errors.Is(err, unix.EINTR) {
++					break
++				}
++			}
++			<-done
++			_ = unix.Close(kq)
++		})
++		<-done
++	}
++}
+diff --git a/pkg/services/forwarder/reset_monitor_other.go b/pkg/services/forwarder/reset_monitor_other.go
+new file mode 100644
+index 0000000..a7d72ed
+--- /dev/null
++++ b/pkg/services/forwarder/reset_monitor_other.go
+@@ -0,0 +1,7 @@
++//go:build !darwin
++
++package forwarder
++
++func startHostResetMonitor(any, func()) func() {
++	return func() {}
++}
 diff --git a/pkg/services/forwarder/tcp.go b/pkg/services/forwarder/tcp.go
 index 5ba9461..8c25da7 100644
 --- a/pkg/services/forwarder/tcp.go
@@ -200,10 +1128,10 @@ index 5ba9461..8c25da7 100644
  }
  
 diff --git a/pkg/tap/callback.go b/pkg/tap/callback.go
-index 601ccee..49fe4d9 100644
+index c50aff9..49a203a 100644
 --- a/pkg/tap/callback.go
 +++ b/pkg/tap/callback.go
-@@ -20,6 +20,16 @@ type PacketWriter interface {
+@@ -19,6 +19,16 @@ type PacketWriter interface {
  	WritePacket(hdr []byte, frame [][]byte) error
  }
  
@@ -219,23 +1147,18 @@ index 601ccee..49fe4d9 100644
 +
  // CallbackLink connects an in-process VM to the switch.
  type CallbackLink struct {
- 	sw *Switch
-@@ -31,10 +41,13 @@ type CallbackLink struct {
+ 	sw   *Switch
+@@ -31,7 +41,8 @@ type CallbackLink struct {
  // checksums to the VM (virtio-net's NEEDS_CSUM), since nothing between them
  // can corrupt a frame.
  func (e *Switch) ConnectCallback(w PacketWriter) *CallbackLink {
+-	cb := &callbackConn{w: w}
 +	flat, _ := w.(FlatPacketWriter)
 +	cb := &callbackConn{w: w, flat: flat}
- 	id, _ := e.connect(protocolConn{
--		Conn:         &callbackConn{w: w},
-+		Conn:         cb,
- 		protocolImpl: protocolImplementation(types.VfkitProtocol),
- 	})
-+	e.inprocConn.Store(cb)
- 	if le, ok := e.gateway.(*LinkEndpoint); ok {
- 		le.txChecksumOffload.Store(true)
- 	}
-@@ -50,13 +63,32 @@ func (l *CallbackLink) Inject(frame []byte, data buffer.Buffer) {
+ 	id := e.connectCallback(cb)
+ 	return &CallbackLink{sw: e, id: id, conn: cb}
+ }
+@@ -50,13 +61,32 @@ func (l *CallbackLink) Inject(frame []byte, data buffer.Buffer) {
  
  // callbackConn stands in for a VM's socket in the switch's connection table.
  type callbackConn struct {
@@ -270,10 +1193,21 @@ index 601ccee..49fe4d9 100644
  }
  
 diff --git a/pkg/tap/callback_test.go b/pkg/tap/callback_test.go
-index e8901ec..1308003 100644
+index e8901ec..88a3b36 100644
 --- a/pkg/tap/callback_test.go
 +++ b/pkg/tap/callback_test.go
-@@ -136,3 +136,58 @@ func TestCallbackLinkCarriesFramesBothWays(t *testing.T) {
+@@ -3,8 +3,10 @@ package tap
+ import (
+ 	"bytes"
+ 	"encoding/binary"
++	"net"
+ 	"testing"
+ 
++	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ 	"gvisor.dev/gvisor/pkg/buffer"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+ 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+@@ -136,3 +138,131 @@ func TestCallbackLinkCarriesFramesBothWays(t *testing.T) {
  		t.Fatalf("wrote header % x and a %d-byte frame", rec.frames[0].hdr, len(rec.frames[0].frame))
  	}
  }
@@ -332,6 +1266,79 @@ index e8901ec..1308003 100644
 +		t.Fatal("large frame content mismatch")
 +	}
 +}
++
++func TestDisconnectClearsInprocStateAndBlocksStaleInject(t *testing.T) {
++	le, err := NewLinkEndpoint(false, 65520, stackMAC.String(), stackIP.String(), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	le.Attach(&fakeDispatcher{})
++	sw := NewSwitch(false)
++	defer sw.Close()
++	le.Connect(sw)
++	sw.Connect(le)
++
++	var rec flatFrameRecorder
++	link := sw.ConnectCallback(&rec)
++
++	// Another non-inproc connection must never populate or overwrite inprocPeer.
++	vm, peer := net.Pipe()
++	defer vm.Close()
++	defer peer.Close()
++	otherID, _ := sw.connect(protocolConn{Conn: vm, protocolImpl: protocolImplementation(types.VfkitProtocol)})
++	otherMAC := tcpip.LinkAddress("\x5a\x94\xef\xe4\x0c\x77")
++	otherFrame := frame(2)
++	copy(otherFrame[0:6], stackMAC)
++	copy(otherFrame[6:12], otherMAC)
++	sw.rxFrame(otherID, otherFrame, buffer.MakeWithData(otherFrame))
++	if sw.inprocPeer.Load() != nil {
++		t.Fatal("non-inproc connection populated inprocPeer")
++	}
++
++	// Inject from the in-process link populates inprocPeer.
++	in := frame(1)
++	copy(in[0:6], stackMAC)
++	copy(in[6:12], guestMAC)
++	link.Inject(in, buffer.MakeWithData(in))
++	if p := sw.inprocPeer.Load(); p == nil || p.id != link.id || p.mac != guestMAC {
++		t.Fatalf("unexpected inprocPeer after inject: %+v", p)
++	}
++
++	// Closing the link must clear all in-process state.
++	if err := link.Close(); err != nil {
++		t.Fatalf("link.Close: %v", err)
++	}
++	if sw.inprocConn.Load() != nil {
++		t.Fatal("inprocConn remained set after disconnect")
++	}
++	if sw.inprocPeer.Load() != nil {
++		t.Fatal("inprocPeer remained set after disconnect")
++	}
++	if sw.txInline.Load() {
++		t.Fatal("txInline remained true after disconnect")
++	}
++	sw.connLock.Lock()
++	hasInproc, inprocID := sw.hasInproc, sw.inprocID
++	sw.connLock.Unlock()
++	if hasInproc || inprocID != -1 {
++		t.Fatalf("hasInproc=%v inprocID=%d after disconnect", hasInproc, inprocID)
++	}
++	if le.Capabilities()&stack.CapabilityTXChecksumOffload != 0 {
++		t.Fatal("txChecksumOffload remained set after disconnect")
++	}
++
++	// A stale Inject after disconnect must not resurrect cam or inprocPeer.
++	stale := frame(3)
++	copy(stale[0:6], stackMAC)
++	copy(stale[6:12], guestMAC)
++	link.Inject(stale, buffer.MakeWithData(stale))
++	if sw.inprocPeer.Load() != nil {
++		t.Fatal("stale Inject resurrected inprocPeer")
++	}
++	if _, ok := sw.CAM()[guestMAC.String()]; ok {
++		t.Fatal("stale Inject repopulated CAM")
++	}
++}
 diff --git a/pkg/tap/link.go b/pkg/tap/link.go
 index 5a4b11c..49870cd 100644
 --- a/pkg/tap/link.go
@@ -362,10 +1369,10 @@ index 5a4b11c..49870cd 100644
  	}
  
 diff --git a/pkg/tap/rxframe.go b/pkg/tap/rxframe.go
-index 1c3acbf..72d3f4e 100644
+index 1c3acbf..9c374ed 100644
 --- a/pkg/tap/rxframe.go
 +++ b/pkg/tap/rxframe.go
-@@ -77,16 +77,24 @@ func (e *Switch) rxFrame(id int, frame []byte, data buffer.Buffer) {
+@@ -77,12 +77,32 @@ func (e *Switch) rxFrame(id int, frame []byte, data buffer.Buffer) {
  	eth := header.Ethernet(frame)
  	src, dst, typ := eth.SourceAddress(), eth.DestinationAddress(), eth.Type()
  
@@ -373,34 +1380,38 @@ index 1c3acbf..72d3f4e 100644
 -	_, exists := e.cam[src]
 -	e.cam[src] = id
 -	e.camLock.Unlock()
++	var notify bool
 +	if peer := e.inprocPeer.Load(); peer != nil && peer.id == id && peer.mac == src {
 +		// Fast path: MAC already learned for the in-process VM.
 +	} else {
++		e.connLock.Lock()
++		_, alive := e.conns[id]
++		if !alive {
++			e.connLock.Unlock()
++			data.Release()
++			return
++		}
 +		e.camLock.Lock()
 +		_, exists := e.cam[src]
 +		e.cam[src] = id
 +		e.camLock.Unlock()
++
++		if e.hasInproc && e.inprocID == id {
++			if cb := e.inprocConn.Load(); cb != nil && e.txInline.Load() {
++				e.inprocPeer.Store(&inprocPeer{mac: src, id: id, conn: cb})
++			}
++		}
++		e.connLock.Unlock()
  
 -	if !exists && e.notificationSender != nil {
--		e.notificationSender.Send(types.NotificationMessage{
--			NotificationType: types.ConnectionEstablished,
--			MacAddress:       src.String(),
--		})
-+		if cb := e.inprocConn.Load(); cb != nil && e.txInline.Load() {
-+			e.inprocPeer.Store(&inprocPeer{mac: src, id: id, conn: cb})
-+		}
-+
-+		if !exists && e.notificationSender != nil {
-+			e.notificationSender.Send(types.NotificationMessage{
-+				NotificationType: types.ConnectionEstablished,
-+				MacAddress:       src.String(),
-+			})
-+		}
- 	}
- 
- 	gateway := e.gateway.LinkAddress()
++		notify = !exists && e.notificationSender != nil
++	}
++	if notify {
+ 		e.notificationSender.Send(types.NotificationMessage{
+ 			NotificationType: types.ConnectionEstablished,
+ 			MacAddress:       src.String(),
 diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
-index a50f59c..e440d28 100644
+index 1792363..de149c3 100644
 --- a/pkg/tap/switch.go
 +++ b/pkg/tap/switch.go
 @@ -54,6 +54,9 @@ type Switch struct {
@@ -413,7 +1424,16 @@ index a50f59c..e440d28 100644
  
  	gateway VirtualDevice
  
-@@ -128,6 +131,12 @@ type connTarget struct {
+@@ -144,6 +147,8 @@ func (e *Switch) connectCallback(conn *callbackConn) int {
+ 	}
+ 	e.hasInproc = true
+ 	e.inprocID = id
++	e.inprocConn.Store(conn)
++	e.inprocPeer.Store(nil)
+ 	if le, ok := e.gateway.(*LinkEndpoint); ok {
+ 		le.txChecksumOffload.Store(true)
+ 	}
+@@ -160,6 +165,12 @@ type connTarget struct {
  	conn protocolConn
  }
  
@@ -426,7 +1446,7 @@ index a50f59c..e440d28 100644
  func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
  	// Flattened only for a socket: an in-process VM takes the slices.
  	var flat []byte
-@@ -148,6 +157,15 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
+@@ -180,6 +191,15 @@ func (e *Switch) txPkt(pkt *stack.PacketBuffer) error {
  	if size < 0 {
  		return fmt.Errorf("packet size out of range")
  	}
@@ -442,13 +1462,27 @@ index a50f59c..e440d28 100644
  	if dst == header.EthernetBroadcastAddress {
  		e.camLock.RLock()
  		srcID, ok := e.cam[src]
-@@ -230,6 +248,9 @@ func (e *Switch) txBuf(conn protocolConn, buf []byte) error {
+@@ -284,10 +304,14 @@ func (e *Switch) disconnect(id int, conn net.Conn) {
+ 	if e.hasInproc && e.inprocID == id {
+ 		e.hasInproc = false
+ 		e.inprocID = -1
++		e.inprocConn.Store(nil)
++		e.inprocPeer.Store(nil)
+ 		e.txInline.Store(false)
+ 		if le, ok := e.gateway.(*LinkEndpoint); ok {
+ 			le.txChecksumOffload.Store(false)
+ 		}
++	} else if peer := e.inprocPeer.Load(); peer != nil && peer.id == id {
++		e.inprocPeer.Store(nil)
+ 	}
  }
  
- func (e *Switch) disconnect(id int, conn net.Conn) {
-+	if peer := e.inprocPeer.Load(); peer != nil && peer.id == id {
+@@ -322,6 +346,8 @@ func (e *Switch) Close() error {
+ 	if e.hasInproc {
+ 		e.hasInproc = false
+ 		e.inprocID = -1
++		e.inprocConn.Store(nil)
 +		e.inprocPeer.Store(nil)
-+	}
- 	e.connLock.Lock()
- 	defer e.connLock.Unlock()
- 
+ 		e.txInline.Store(false)
+ 		if le, ok := e.gateway.(*LinkEndpoint); ok {
+ 			le.txChecksumOffload.Store(false)
