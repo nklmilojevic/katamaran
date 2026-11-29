@@ -11,8 +11,8 @@ excluded because they are submitted under fc->bg_lock.
 SPDX-License-Identifier: GPL-2.0
 ---
 diff -ruN a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
---- a/fs/fuse/virtio_fs.c	2026-11-18 13:00:09
-+++ b/fs/fuse/virtio_fs.c	2026-11-18 13:00:24
+--- a/fs/fuse/virtio_fs.c	2026-11-29 04:00:48.815009749 +0000
++++ b/fs/fuse/virtio_fs.c	2026-11-29 04:00:48.822924457 +0000
 @@ -21,6 +21,7 @@
  #include <linux/uio.h>
  #include "fuse_i.h"
@@ -21,7 +21,31 @@ diff -ruN a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
  
  /* Used to help calculate the FUSE connection's max_pages limit for a request's
   * size. Parts of the struct fuse_req are sliced into scattergather lists in
-@@ -1422,6 +1423,38 @@
+@@ -51,6 +52,7 @@
+ 	struct work_struct done_work;
+ 	struct list_head queued_reqs;
+ 	struct list_head end_reqs;	/* End these requests */
++	struct list_head done_reqs;	/* Deferred drain completions */
+ 	struct work_struct dispatch_work;
+ 	struct fuse_dev *fud;
+ 	bool connected;
+@@ -869,6 +871,7 @@
+ 
+ 	/* Collect completed requests off the virtqueue */
+ 	spin_lock(&fsvq->lock);
++	list_splice_init(&fsvq->done_reqs, &reqs);
+ 	do {
+ 		virtqueue_disable_cb(vq);
+ 
+@@ -964,6 +967,7 @@
+ 	spin_lock_init(&fsvq->lock);
+ 	INIT_LIST_HEAD(&fsvq->queued_reqs);
+ 	INIT_LIST_HEAD(&fsvq->end_reqs);
++	INIT_LIST_HEAD(&fsvq->done_reqs);
+ 	init_completion(&fsvq->in_flight_zero);
+ 
+ 	if (vq_type == VQ_REQUEST) {
+@@ -1422,6 +1426,80 @@
  }
  
  /* Add a request to a virtqueue and kick the device */
@@ -57,10 +81,52 @@ diff -ruN a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
 +		pr_info("virtio-fs: katamaran synchronous submission enabled\n");
 +}
 +
++static void virtio_fs_kat_drain_done(struct virtio_fs_vq *fsvq)
++{
++	struct fuse_pqueue *fpq = &fsvq->fud->pq;
++	struct virtqueue *vq = fsvq->vq;
++	struct fuse_req *req, *next;
++	unsigned int len;
++	bool defer = false;
++	LIST_HEAD(reqs);
++
++	spin_lock(&fsvq->lock);
++	do {
++		virtqueue_disable_cb(vq);
++
++		while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
++			if (!virtio_fs_verify_response(req, len)) {
++				req->out.h.error = -EIO;
++				req->out.h.len = sizeof(struct fuse_out_header);
++			}
++			spin_lock(&fpq->lock);
++			if (!test_bit(FR_BACKGROUND, &req->flags) &&
++			    !req->args->may_block &&
++			    !test_bit(FR_ASYNC, &req->flags)) {
++				list_move_tail(&req->list, &reqs);
++			} else {
++				list_move_tail(&req->list, &fsvq->done_reqs);
++				defer = true;
++			}
++			spin_unlock(&fpq->lock);
++		}
++	} while (!virtqueue_enable_cb(vq));
++	if (defer)
++		schedule_work(&fsvq->done_work);
++	if (!list_empty(&fsvq->queued_reqs))
++		schedule_work(&fsvq->dispatch_work);
++	spin_unlock(&fsvq->lock);
++
++	list_for_each_entry_safe(req, next, &reqs, list) {
++		list_del_init(&req->list);
++		virtio_fs_request_complete(req, fsvq);
++	}
++}
++
  static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
  				 struct fuse_req *req, bool in_flight,
  				 gfp_t gfp)
-@@ -1511,8 +1544,17 @@
+@@ -1511,8 +1589,22 @@
  
  	spin_unlock(&fsvq->lock);
  
@@ -68,24 +134,29 @@ diff -ruN a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
 -		virtqueue_notify(vq);
 +	if (notify) {
 +		/*
-+		 * Background requests are sent under fc->bg_lock, which completing
-+		 * a request takes, so only foreground requests finish inline.
++		 * Background requests are sent under fc->bg_lock, and may_block /
++		 * FR_ASYNC completions may sleep or run callbacks unsafe in
++		 * submitter context, so only synchronous foreground requests
++		 * drain and finish inline.
 +		 */
-+		if (virtio_fs_kat_sync && !test_bit(FR_BACKGROUND, &req->flags) &&
++		if (virtio_fs_kat_sync &&
++		    !test_bit(FR_BACKGROUND, &req->flags) &&
++		    !args->may_block &&
++		    !test_bit(FR_ASYNC, &req->flags) &&
 +		    virtio_fs_kat_drain(vq))
-+			virtio_fs_requests_done_work(&fsvq->done_work);
++			virtio_fs_kat_drain_done(fsvq);
 +		else
 +			virtqueue_notify(vq);
 +	}
  
  out:
  	if (ret < 0 && req->argbuf) {
-@@ -1853,6 +1895,8 @@
- static int __init virtio_fs_init(void)
+@@ -1854,6 +1946,8 @@
  {
  	int ret;
-+
-+	virtio_fs_kat_probe();
  
++	virtio_fs_kat_probe();
++
  	ret = virtio_fs_sysfs_init();
  	if (ret < 0)
+ 		return ret;

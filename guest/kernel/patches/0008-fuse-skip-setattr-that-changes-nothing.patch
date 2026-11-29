@@ -12,10 +12,10 @@ that is what a chown is compared with.
 SPDX-License-Identifier: GPL-2.0
 ---
 diff -ruN a/fs/fuse/dir.c b/fs/fuse/dir.c
---- a/fs/fuse/dir.c	2026-11-18 23:53:54
-+++ b/fs/fuse/dir.c	2026-11-18 23:54:11
-@@ -2200,6 +2200,47 @@
- 	return err;
+--- a/fs/fuse/dir.c	2026-11-29 04:00:48.869740124 +0000
++++ b/fs/fuse/dir.c	2026-11-29 04:00:48.877180249 +0000
+@@ -2023,6 +2023,51 @@
+ 	return fuse_simple_request(fm, &args);
  }
  
 +/*
@@ -35,6 +35,10 @@ diff -ruN a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	unsigned int ia_valid = attr->ia_valid;
 +	unsigned int ownership = ATTR_UID | ATTR_GID;
 +
++	if (!(fc->default_permissions || fc->owner_caller))
++		return false;
++	if (!fc->default_permissions)
++		ia_valid &= ~ATTR_FORCE;
 +	if (!(ia_valid & (ATTR_MODE | ownership)) ||
 +	    ia_valid & ~(ATTR_MODE | ownership | ATTR_CTIME | ATTR_KILL_SUID |
 +			 ATTR_KILL_SGID))
@@ -59,16 +63,24 @@ diff -ruN a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	return true;
 +}
 +
- static int fuse_setattr(struct mnt_idmap *idmap, struct dentry *entry,
- 			struct iattr *attr)
- {
-@@ -2213,6 +2254,9 @@
+ /*
+  * Set attributes, and at the same time refresh them.
+  *
+@@ -2049,6 +2094,7 @@
+ 	bool trust_local_cmtime = is_wb;
+ 	bool fault_blocked = false;
+ 	u64 attr_version;
++	bool caller_force = attr->ia_valid & ATTR_FORCE;
  
- 	if (!fuse_allow_current_process(get_fuse_conn(inode)))
- 		return -EACCES;
-+
-+	if (fuse_setattr_changes_nothing(idmap, inode, attr))
+ 	if (!fc->default_permissions)
+ 		attr->ia_valid |= ATTR_FORCE;
+@@ -2057,6 +2103,9 @@
+ 	if (err)
+ 		return err;
+ 
++	if (!caller_force && fuse_setattr_changes_nothing(idmap, inode, attr))
 +		return 0;
- 
- 	if (attr->ia_valid & (ATTR_KILL_SUID | ATTR_KILL_SGID)) {
- 		attr->ia_valid &= ~(ATTR_KILL_SUID | ATTR_KILL_SGID |
++
+ 	if (attr->ia_valid & ATTR_SIZE) {
+ 		if (WARN_ON(!S_ISREG(inode->i_mode)))
+ 			return -EIO;

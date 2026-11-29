@@ -7,6 +7,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::virtio::linux_errno;
+
 /// `_IOC_READ`, type `'a'`: the key check (`_IOR('a', nr, char[69])`), with
 /// the number varying across Rosetta versions.
 const KEY_CMD_MASK: u32 = 0xffff_ff00;
@@ -48,11 +50,18 @@ impl Rosetta {
         let out_size = out_size as usize;
         match cmd {
             AOT_CONFIG => Some(Ok(vec![0; AOT_CONFIG_LEN.min(out_size)])),
-            TSO_FALLBACK => Some(Ok(Vec::new())),
+            // Per-task TSO is kernel-driven via KAT_SET_MEM_MODEL; this layer has
+            // no vCPU context and cannot enable TSO. Fail with ENOTTY (not
+            // EOPNOTSUPP, which Rosetta ignores and continues under weak ordering).
+            TSO_FALLBACK => Some(Err(linux_errno::linux_error(io::Error::from_raw_os_error(
+                libc::ENOTTY,
+            )))),
             c if c & KEY_CMD_MASK == KEY_CMD => Some(if out_size <= self.key.len() {
                 Ok(self.key[..out_size].to_vec())
             } else {
-                Err(io::Error::from_raw_os_error(libc::ENOTTY))
+                Err(linux_errno::linux_error(io::Error::from_raw_os_error(
+                    libc::ENOTTY,
+                )))
             }),
             _ => None,
         }
@@ -101,7 +110,9 @@ mod tests {
             r.ioctl(AOT_CONFIG, 128).unwrap().unwrap(),
             vec![0; AOT_CONFIG_LEN]
         );
-        assert!(r.ioctl(TSO_FALLBACK, 0).unwrap().unwrap().is_empty());
+        let tso_err = r.ioctl(TSO_FALLBACK, 0).unwrap().unwrap_err();
+        assert_eq!(tso_err.raw_os_error(), Some(25));
+        assert_eq!(tso_err.raw_os_error(), Some(libc::ENOTTY));
         assert!(r.ioctl(0x7602, 0).is_none());
         assert!(r.ioctl(0x8045_6200, KEY_LEN as u32).is_none());
     }

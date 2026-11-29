@@ -24,8 +24,8 @@ the device that owns it.
 SPDX-License-Identifier: GPL-2.0
 ---
 diff -ruN a/arch/arm64/include/asm/processor.h b/arch/arm64/include/asm/processor.h
---- a/arch/arm64/include/asm/processor.h	2026-11-17 11:11:40
-+++ b/arch/arm64/include/asm/processor.h	2026-11-19 11:11:28
+--- a/arch/arm64/include/asm/processor.h	2026-11-17 10:11:40.000000000 +0000
++++ b/arch/arm64/include/asm/processor.h	2026-11-29 04:00:48.885309749 +0000
 @@ -170,6 +170,7 @@
  	unsigned int		vl_onexec[ARM64_VEC_MAX]; /* vl after next exec */
  	unsigned long		fault_address;	/* fault info */
@@ -34,19 +34,18 @@ diff -ruN a/arch/arm64/include/asm/processor.h b/arch/arm64/include/asm/processo
  	struct debug_info	debug;		/* debugging */
  
  	struct user_fpsimd_state	kernel_fpsimd_state;
-@@ -436,6 +437,9 @@
- int set_tsc_mode(unsigned int val);
+@@ -437,5 +438,8 @@
  #define GET_TSC_CTL(adr)        get_tsc_mode((adr))
  #define SET_TSC_CTL(val)        set_tsc_mode((val))
-+
+ 
 +int arch_prctl_mem_model_get(struct task_struct *t);
 +int arch_prctl_mem_model_set(struct task_struct *t, unsigned long model);
- 
++
  #endif /* __ASSEMBLY__ */
  #endif /* __ASM_PROCESSOR_H */
 diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
---- a/arch/arm64/kernel/process.c	2026-11-17 11:11:40
-+++ b/arch/arm64/kernel/process.c	2026-11-19 11:22:58
+--- a/arch/arm64/kernel/process.c	2026-11-17 10:11:40.000000000 +0000
++++ b/arch/arm64/kernel/process.c	2026-11-29 04:00:48.887440541 +0000
 @@ -42,6 +42,8 @@
  #include <linux/thread_info.h>
  #include <linux/prctl.h>
@@ -56,7 +55,7 @@ diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
  
  #include <asm/alternative.h>
  #include <asm/arch_timer.h>
-@@ -753,6 +755,72 @@
+@@ -753,6 +755,88 @@
  }
  
  /*
@@ -75,6 +74,9 @@ diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
 +{
 +	struct arm_smccc_res res;
 +
++	arm_smccc_smc(KAT_SET_MEM_MODEL, 1, 0, 0, 0, 0, 0, 0, &res);
++	if (res.a0 != 0)
++		return 0;
 +	arm_smccc_smc(KAT_SET_MEM_MODEL, 0, 0, 0, 0, 0, 0, 0, &res);
 +	if (res.a0 == 0)
 +		static_branch_enable(&kat_tso_available);
@@ -82,24 +84,39 @@ diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
 +}
 +early_initcall(kat_tso_probe);
 +
-+static void kat_tso_thread_switch(struct task_struct *next)
++static int kat_tso_switch_cpu(bool tso)
 +{
 +	struct arm_smccc_res res;
-+	bool tso = next->thread.tso;
 +
-+	if (!static_branch_unlikely(&kat_tso_available) ||
-+	    __this_cpu_read(kat_tso_active) == tso)
-+		return;
++	if (__this_cpu_read(kat_tso_active) == tso)
++		return 0;
 +	arm_smccc_smc(KAT_SET_MEM_MODEL, tso, 0, 0, 0, 0, 0, 0, &res);
++	if (res.a0 != 0)
++		return -EINVAL;
 +	__this_cpu_write(kat_tso_active, tso);
++	return 0;
 +}
 +
-+static void kat_tso_set_current(bool tso)
++static void kat_tso_thread_switch(struct task_struct *next)
 +{
-+	current->thread.tso = tso;
++	if (!static_branch_unlikely(&kat_tso_available))
++		return;
++	if (kat_tso_switch_cpu(next->thread.tso))
++		printk_deferred_once(KERN_ERR "katamaran: failed to switch TSO state\n");
++}
++
++static int kat_tso_set_current(bool tso)
++{
++	int ret;
++
++	if (!static_branch_unlikely(&kat_tso_available))
++		return -EINVAL;
 +	preempt_disable();
-+	kat_tso_thread_switch(current);
++	ret = kat_tso_switch_cpu(tso);
++	if (!ret)
++		current->thread.tso = tso;
 +	preempt_enable();
++	return ret;
 +}
 +
 +int arch_prctl_mem_model_get(struct task_struct *t)
@@ -115,11 +132,9 @@ diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
 +		return -EINVAL;
 +	switch (model) {
 +	case PR_SET_MEM_MODEL_TSO:
-+		kat_tso_set_current(true);
-+		return 0;
++		return kat_tso_set_current(true);
 +	case PR_SET_MEM_MODEL_DEFAULT:
-+		kat_tso_set_current(false);
-+		return 0;
++		return kat_tso_set_current(false);
 +	default:
 +		return -EINVAL;
 +	}
@@ -129,7 +144,7 @@ diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
   * Thread switching.
   */
  __notrace_funcgraph __sched
-@@ -787,6 +855,7 @@
+@@ -787,6 +871,7 @@
  	 * registers.
  	 */
  	mte_thread_switch(next);
@@ -137,19 +152,19 @@ diff -ruN a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
  	/* avoid expensive SCTLR_EL1 accesses if no change */
  	if (prev->thread.sctlr_user != next->thread.sctlr_user)
  		update_sctlr_el1(next->thread.sctlr_user);
-@@ -865,6 +934,9 @@
- void arch_setup_new_exec(void)
+@@ -866,6 +951,9 @@
  {
  	unsigned long mmflags = 0;
-+
-+	if (current->thread.tso)
-+		kat_tso_set_current(false);
  
++	if (current->thread.tso && kat_tso_set_current(false))
++		current->thread.tso = false;
++
  	if (is_compat_task()) {
  		mmflags = MMCF_AARCH32;
+ 
 diff -ruN a/fs/binfmt_elf.c b/fs/binfmt_elf.c
---- a/fs/binfmt_elf.c	2026-11-17 11:11:40
-+++ b/fs/binfmt_elf.c	2026-11-19 11:11:28
+--- a/fs/binfmt_elf.c	2026-11-17 10:11:40.000000000 +0000
++++ b/fs/binfmt_elf.c	2026-11-29 04:00:48.885522166 +0000
 @@ -266,11 +266,17 @@
  #ifdef ELF_HWCAP2
  	NEW_AUX_ENT(AT_HWCAP2, ELF_HWCAP2);
@@ -171,9 +186,9 @@ diff -ruN a/fs/binfmt_elf.c b/fs/binfmt_elf.c
  	NEW_AUX_ENT(AT_EXECFN, bprm->exec);
  	if (k_platform) {
 diff -ruN a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
---- a/fs/fuse/virtio_fs.c	2026-11-19 11:23:02
-+++ b/fs/fuse/virtio_fs.c	2026-11-19 11:38:46
-@@ -1441,7 +1441,12 @@
+--- a/fs/fuse/virtio_fs.c	2026-11-29 04:00:48.822924457 +0000
++++ b/fs/fuse/virtio_fs.c	2026-11-29 04:00:48.885636457 +0000
+@@ -1444,7 +1444,12 @@
  {
  	struct arm_smccc_res res;
  
@@ -188,8 +203,8 @@ diff -ruN a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
  }
  
 diff -ruN a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
---- a/include/uapi/linux/prctl.h	2026-11-17 11:11:40
-+++ b/include/uapi/linux/prctl.h	2026-11-19 11:11:28
+--- a/include/uapi/linux/prctl.h	2026-11-17 10:11:40.000000000 +0000
++++ b/include/uapi/linux/prctl.h	2026-11-29 04:00:48.885710041 +0000
 @@ -386,4 +386,10 @@
  # define PR_FUTEX_HASH_SET_SLOTS	1
  # define PR_FUTEX_HASH_GET_SLOTS	2
@@ -202,8 +217,8 @@ diff -ruN a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
 +
  #endif /* _LINUX_PRCTL_H */
 diff -ruN a/kernel/sys.c b/kernel/sys.c
---- a/kernel/sys.c	2026-11-17 11:11:40
-+++ b/kernel/sys.c	2026-11-19 11:11:28
+--- a/kernel/sys.c	2026-11-17 10:11:40.000000000 +0000
++++ b/kernel/sys.c	2026-11-29 04:00:48.885819041 +0000
 @@ -2376,6 +2376,16 @@
  	return -EINVAL;
  }
@@ -221,11 +236,10 @@ diff -ruN a/kernel/sys.c b/kernel/sys.c
  int __weak arch_get_shadow_stack_status(struct task_struct *t, unsigned long __user *status)
  {
  	return -EINVAL;
-@@ -2867,6 +2877,16 @@
- 		if (arg3 || arg4 || arg5)
+@@ -2868,6 +2878,16 @@
  			return -EINVAL;
  		error = posixtimer_create_prctl(arg2);
-+		break;
+ 		break;
 +	case PR_GET_MEM_MODEL:
 +		if (arg2 || arg3 || arg4 || arg5)
 +			return -EINVAL;
@@ -235,6 +249,7 @@ diff -ruN a/kernel/sys.c b/kernel/sys.c
 +		if (arg3 || arg4 || arg5)
 +			return -EINVAL;
 +		error = arch_prctl_mem_model_set(me, arg2);
- 		break;
++		break;
  	case PR_FUTEX_HASH:
  		error = futex_hash_prctl(arg2, arg3, arg4);
+ 		break;

@@ -34,15 +34,13 @@ fuse_ilookup() expects.
 
 SPDX-License-Identifier: GPL-2.0
 ---
---- a/fs/fuse/dir.c
-+++ b/fs/fuse/dir.c
-@@ -156,6 +156,28 @@
- void fuse_invalidate_entry_cache(struct dentry *entry)
- {
- 	fuse_dentry_settime(entry, 0);
-+}
-+
-+/*
+diff -ruN a/fs/fuse/dir.c b/fs/fuse/dir.c
+--- a/fs/fuse/dir.c	2026-11-29 04:02:25.001477099 +0000
++++ b/fs/fuse/dir.c	2026-11-29 04:02:25.005668516 +0000
+@@ -159,6 +159,29 @@
+ }
+ 
+ /*
 + * katamaran: expire the cached children of @parent, all of them or (with
 + * @name) those named like it ignoring ASCII case, as a case-insensitive host
 + * file system treats them as the same name. The next walk through each
@@ -54,19 +52,24 @@ SPDX-License-Identifier: GPL-2.0
 +
 +	spin_lock(&parent->d_lock);
 +	hlist_for_each_entry(child, &parent->d_children, d_sib) {
-+		if (child->d_flags & DCACHE_DENTRY_CURSOR)
++		if (unlikely(child->d_flags & DCACHE_DENTRY_CURSOR))
 +			continue;
-+		if (name && (child->d_name.len != name->len ||
-+			     strncasecmp(child->d_name.name, name->name, name->len)))
-+			continue;
-+		__fuse_dentry_settime(child, 0);
++		spin_lock_nested(&child->d_lock, DENTRY_D_LOCK_NESTED);
++		if (!name || (child->d_name.len == name->len &&
++			      !strncasecmp(child->d_name.name, name->name, name->len)))
++			__fuse_dentry_settime(child, 0);
++		spin_unlock(&child->d_lock);
 +	}
 +	spin_unlock(&parent->d_lock);
- }
- 
- /*
---- a/fs/fuse/file.c
-+++ b/fs/fuse/file.c
++}
++
++/*
+  * Same as fuse_invalidate_entry_cache(), but also try to remove the
+  * dentry from the hash
+  */
+diff -ruN a/fs/fuse/file.c b/fs/fuse/file.c
+--- a/fs/fuse/file.c	2026-11-17 10:11:40.000000000 +0000
++++ b/fs/fuse/file.c	2026-11-29 04:02:25.005828099 +0000
 @@ -1826,12 +1826,24 @@
  				unsigned int flags)
  {
@@ -94,8 +97,9 @@ SPDX-License-Identifier: GPL-2.0
  }
  
  static ssize_t fuse_splice_write(struct pipe_inode_info *pipe, struct file *out,
---- a/fs/fuse/fuse_i.h
-+++ b/fs/fuse/fuse_i.h
+diff -ruN a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
+--- a/fs/fuse/fuse_i.h	2026-11-29 04:02:25.001612057 +0000
++++ b/fs/fuse/fuse_i.h	2026-11-29 04:02:25.005963557 +0000
 @@ -1246,6 +1246,9 @@
  
  void fuse_invalidate_entry_cache(struct dentry *entry);
@@ -106,8 +110,9 @@ SPDX-License-Identifier: GPL-2.0
  void fuse_invalidate_atime(struct inode *inode);
  
  u64 fuse_time_to_jiffies(u64 sec, u32 nsec);
---- a/fs/fuse/kat_notify.c
-+++ b/fs/fuse/kat_notify.c
+diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
+--- a/fs/fuse/kat_notify.c	2026-11-29 04:02:25.002656391 +0000
++++ b/fs/fuse/kat_notify.c	2026-11-29 04:02:25.008331141 +0000
 @@ -25,6 +25,7 @@
  
  #include <linux/capability.h>
@@ -134,10 +139,10 @@ SPDX-License-Identifier: GPL-2.0
 +static DEFINE_MUTEX(kat_share_lock);
 +static struct path kat_shares[KAT_MAX_SHARES];
 +
- /*
-  * fsnotify() reports an event to a directory's watchers with a child's name
-  * (FS_EVENT_ON_CHILD) only when given a child inode. For a child the guest
-@@ -241,7 +249,11 @@
+ static bool kat_is_share(struct super_block *sb)
+ {
+ 	return sb->s_magic == FUSE_SUPER_MAGIC && !strcmp(sb->s_type->name, "virtiofs");
+@@ -233,7 +241,11 @@
  /* Attributes, and with @data the page cache: what FUSE_NOTIFY_INVAL_INODE drops. */
  static void kat_inval(struct inode *inode, bool data)
  {
@@ -150,12 +155,10 @@ SPDX-License-Identifier: GPL-2.0
  }
  
  /* An entry was added or removed: the directory's attributes and listing. */
-@@ -395,13 +407,123 @@
- 	if (len == 2 && name[0] == '.' && name[1] == '.')
- 		return false;
+@@ -391,11 +403,121 @@
  	return !memchr(name, '/', len) && !memchr(name, '\0', len);
-+}
-+
+ }
+ 
 +static void kat_set_share(u64 index, u64 fd)
 +{
 +	struct file *file;
@@ -173,8 +176,8 @@ SPDX-License-Identifier: GPL-2.0
 +		mutex_unlock(&kat_share_lock);
 +	}
 +	fput(file);
- }
- 
++}
++
 +static void kat_clear_shares(void)
 +{
 +	int i;
@@ -274,7 +277,7 @@ SPDX-License-Identifier: GPL-2.0
  	if (ev->id == 0 || ev->id > INT_MAX)
  		return;
  	if (ev->name_len && !kat_valid_name(ev->name, ev->name_len))
-@@ -577,6 +699,7 @@
+@@ -571,6 +693,7 @@
  	list_for_each_entry_safe(w, wnext, &kat_adds, pending)
  		list_del_init(&w->pending);
  	spin_unlock(&kat_lock);
@@ -282,8 +285,9 @@ SPDX-License-Identifier: GPL-2.0
  	clear_bit(0, &kat_busy);
  	return 0;
  }
---- a/include/linux/kat_fsnotify.h
-+++ b/include/linux/kat_fsnotify.h
+diff -ruN a/include/linux/kat_fsnotify.h b/include/linux/kat_fsnotify.h
+--- a/include/linux/kat_fsnotify.h	2026-11-29 04:02:25.002997724 +0000
++++ b/include/linux/kat_fsnotify.h	2026-11-29 04:02:25.006108599 +0000
 @@ -24,6 +24,7 @@
  
  /* report and event flags */

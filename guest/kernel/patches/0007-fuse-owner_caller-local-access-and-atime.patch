@@ -14,8 +14,8 @@ every file PHP includes on every request.
 SPDX-License-Identifier: GPL-2.0
 ---
 diff -ruN a/fs/fuse/dir.c b/fs/fuse/dir.c
---- a/fs/fuse/dir.c	2026-11-18 22:30:24
-+++ b/fs/fuse/dir.c	2026-11-18 22:30:39
+--- a/fs/fuse/dir.c	2026-11-29 04:00:48.850367499 +0000
++++ b/fs/fuse/dir.c	2026-11-29 04:00:48.869740124 +0000
 @@ -141,7 +141,12 @@
   */
  void fuse_invalidate_atime(struct inode *inode)
@@ -30,7 +30,7 @@ diff -ruN a/fs/fuse/dir.c b/fs/fuse/dir.c
  		fuse_invalidate_attr_mask(inode, STATX_ATIME);
  }
  
-@@ -1580,6 +1585,37 @@
+@@ -1581,6 +1586,56 @@
  }
  
  /*
@@ -40,12 +40,12 @@ diff -ruN a/fs/fuse/dir.c b/fs/fuse/dir.c
 + * so answer here instead of asking the host on every call: PHP's
 + * file_exists(), is_readable() and is_writable() are access(2).
 + */
-+static int fuse_owner_caller_access(struct inode *inode, int mask)
++static int fuse_owner_caller_access(struct mnt_idmap *idmap,
++				    struct inode *inode, int mask)
 +{
-+	struct fuse_conn *fc = get_fuse_conn(inode);
 +	struct fuse_inode *fi = get_fuse_inode(inode);
-+	bool root = from_kuid(fc->user_ns, current_fsuid()) == 0;
 +	umode_t mode;
++	int m = mask & (MAY_READ | MAY_WRITE | MAY_EXEC);
 +	int err;
 +
 +	if (READ_ONCE(fi->inval_mask) & STATX_MODE ||
@@ -55,26 +55,45 @@ diff -ruN a/fs/fuse/dir.c b/fs/fuse/dir.c
 +			return err;
 +	}
 +	mode = READ_ONCE(inode->i_mode);
-+	if ((mask & MAY_READ) && !root && !(mode & 0444))
-+		return -EACCES;
-+	if ((mask & MAY_WRITE) && !root && !(mode & 0222))
-+		return -EACCES;
-+	if ((mask & MAY_EXEC) && !(mode & 0111))
-+		return -EACCES;
-+	return 0;
++	if (!((m & MAY_READ) && !(mode & 0444)) &&
++	    !((m & MAY_WRITE) && !(mode & 0222)) &&
++	    !((m & MAY_EXEC) && !(mode & 0111)))
++		return 0;
++
++	/*
++	 * Mirror generic_permission() capability overrides: CAP_DAC_OVERRIDE
++	 * and CAP_DAC_READ_SEARCH scoped to the caller's user namespace and
++	 * inode idmap, including traversing 0600/0000 directories with
++	 * CAP_DAC_READ_SEARCH.
++	 */
++	if (S_ISDIR(mode)) {
++		if (!(m & MAY_WRITE) &&
++		    capable_wrt_inode_uidgid(idmap, inode, CAP_DAC_READ_SEARCH))
++			return 0;
++		if (capable_wrt_inode_uidgid(idmap, inode, CAP_DAC_OVERRIDE))
++			return 0;
++	} else {
++		if (m == MAY_READ &&
++		    capable_wrt_inode_uidgid(idmap, inode, CAP_DAC_READ_SEARCH))
++			return 0;
++		if ((!(m & MAY_EXEC) || (mode & S_IXUGO)) &&
++		    capable_wrt_inode_uidgid(idmap, inode, CAP_DAC_OVERRIDE))
++			return 0;
++	}
++	return -EACCES;
 +}
 +
 +/*
   * Check permission.  The two basic access models of FUSE are:
   *
   * 1) Local access checking ('default_permissions' mount option) based
-@@ -1641,7 +1677,10 @@
+@@ -1642,7 +1697,10 @@
  		   noticed immediately, only after the attribute
  		   timeout has expired */
  	} else if (mask & (MAY_ACCESS | MAY_CHDIR)) {
 -		err = fuse_access(inode, mask);
 +		if (fc->owner_caller)
-+			err = fuse_owner_caller_access(inode, mask);
++			err = fuse_owner_caller_access(idmap, inode, mask);
 +		else
 +			err = fuse_access(inode, mask);
  	} else if ((mask & MAY_EXEC) && S_ISREG(inode->i_mode)) {

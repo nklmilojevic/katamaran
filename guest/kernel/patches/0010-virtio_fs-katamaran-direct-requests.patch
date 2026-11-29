@@ -16,14 +16,13 @@ path; an older guest passes x1 = 0 and gets the plain magic.
 
 SPDX-License-Identifier: GPL-2.0
 ---
---- a/fs/fuse/virtio_fs.c
-+++ b/fs/fuse/virtio_fs.c
-@@ -1448,16 +1448,166 @@
- 	arm_smccc_smc(KAT_FS_DRAIN, vq->index, virtqueue_get_desc_addr(vq),
- 		      0, 0, 0, 0, 0, &res);
+diff -ruN a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
+--- a/fs/fuse/virtio_fs.c	2026-11-29 04:00:48.885636457 +0000
++++ b/fs/fuse/virtio_fs.c	2026-11-29 04:00:48.901275582 +0000
+@@ -1453,14 +1453,164 @@
  	return res.a0 == 0;
-+}
-+
+ }
+ 
 +/*
 + * KAT_FS_DIRECT: a foreground request goes to the host in the hypercall
 + * itself, as a table of the guest-physical segments that make it up (the
@@ -151,8 +150,8 @@ SPDX-License-Identifier: GPL-2.0
 +		req->out.h.len = sizeof(struct fuse_out_header);
 +	}
 +	return 1;
- }
- 
++}
++
 +static bool virtio_fs_kat_direct_alloc(void)
 +{
 +	unsigned int cpu;
@@ -186,8 +185,8 @@ SPDX-License-Identifier: GPL-2.0
 +	}
  }
  
- static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
-@@ -1478,7 +1628,46 @@
+ static void virtio_fs_kat_drain_done(struct virtio_fs_vq *fsvq)
+@@ -1523,7 +1673,47 @@
  	unsigned int i, hash;
  	int ret;
  	bool notify;
@@ -202,6 +201,7 @@ SPDX-License-Identifier: GPL-2.0
 +	if (virtio_fs_kat_direct_on && !in_flight &&
 +	    test_bit(FR_ISREPLY, &req->flags) &&
 +	    !test_bit(FR_BACKGROUND, &req->flags) && !args->may_block &&
++	    !test_bit(FR_ASYNC, &req->flags) &&
 +	    sg_count_fuse_req(req) <= KAT_FS_DIRECT_SEGS) {
 +		ret = copy_args_to_argbuf(req, gfp);
 +		if (ret < 0)
@@ -234,7 +234,7 @@ SPDX-License-Identifier: GPL-2.0
  
  	/* Does the sglist fit on the stack? */
  	total_sgs = sg_count_fuse_req(req);
-@@ -1492,9 +1681,11 @@
+@@ -1537,9 +1727,11 @@
  	}
  
  	/* Use a bounce buffer since stack args cannot be mapped */
@@ -249,13 +249,12 @@ SPDX-License-Identifier: GPL-2.0
  
  	/* Request elements */
  	sg_init_one(&sg[out_sgs++], &req->in.h, sizeof(req->in.h));
-@@ -1554,7 +1745,8 @@
- 		 * Background requests are sent under fc->bg_lock, which completing
- 		 * a request takes, so only foreground requests finish inline.
+@@ -1601,7 +1793,7 @@
+ 		 * submitter context, so only synchronous foreground requests
+ 		 * drain and finish inline.
  		 */
--		if (virtio_fs_kat_sync && !test_bit(FR_BACKGROUND, &req->flags) &&
+-		if (virtio_fs_kat_sync &&
 +		if (virtio_fs_kat_sync && !direct_tried &&
-+		    !test_bit(FR_BACKGROUND, &req->flags) &&
- 		    virtio_fs_kat_drain(vq))
- 			virtio_fs_requests_done_work(&fsvq->done_work);
- 		else
+ 		    !test_bit(FR_BACKGROUND, &req->flags) &&
+ 		    !args->may_block &&
+ 		    !test_bit(FR_ASYNC, &req->flags) &&

@@ -13,8 +13,8 @@ guest does not spin. idle_poll_ns=0 turns it off.
 SPDX-License-Identifier: GPL-2.0
 ---
 diff -ruN a/arch/arm64/include/asm/thread_info.h b/arch/arm64/include/asm/thread_info.h
---- a/arch/arm64/include/asm/thread_info.h	2026-11-18 22:09:48
-+++ b/arch/arm64/include/asm/thread_info.h	2026-11-18 22:10:07
+--- a/arch/arm64/include/asm/thread_info.h	2026-11-17 10:11:40.000000000 +0000
++++ b/arch/arm64/include/asm/thread_info.h	2026-11-29 04:00:48.860665166 +0000
 @@ -71,6 +71,7 @@
  #define TIF_SECCOMP		11	/* syscall secure computing */
  #define TIF_SYSCALL_EMU		12	/* syscall emulation active */
@@ -32,9 +32,9 @@ diff -ruN a/arch/arm64/include/asm/thread_info.h b/arch/arm64/include/asm/thread
  #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
  #define _TIF_32BIT		(1 << TIF_32BIT)
 diff -ruN a/kernel/sched/idle.c b/kernel/sched/idle.c
---- a/kernel/sched/idle.c	2026-11-18 22:09:49
-+++ b/kernel/sched/idle.c	2026-11-18 22:10:07
-@@ -76,6 +76,63 @@
+--- a/kernel/sched/idle.c	2026-11-17 10:11:40.000000000 +0000
++++ b/kernel/sched/idle.c	2026-11-29 04:00:48.862512499 +0000
+@@ -76,6 +76,93 @@
  	return 1;
  }
  
@@ -48,10 +48,37 @@ diff -ruN a/kernel/sched/idle.c b/kernel/sched/idle.c
 + * CPU stays idle for longer than idle_poll_ns, so an idle guest stops
 + * polling. idle_poll_ns=0 on the command line turns it off.
 + */
-+static unsigned int idle_poll_max_ns = 200000;
-+core_param(idle_poll_ns, idle_poll_max_ns, uint, 0644);
++#define IDLE_POLL_START_NS	10000U
++#define IDLE_POLL_MAX_NS	10000000U
 +
-+#define IDLE_POLL_START_NS	10000
++static unsigned int idle_poll_max_ns = 200000;
++
++static int idle_poll_ns_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int num;
++	int ret;
++
++	if (!val)
++		return -EINVAL;
++	ret = kstrtouint(val, 0, &num);
++	if (ret)
++		return ret;
++	if (num > IDLE_POLL_MAX_NS)
++		return -EINVAL;
++	WRITE_ONCE(*(unsigned int *)kp->arg, num);
++	return 0;
++}
++
++static int idle_poll_ns_get(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%u\n", READ_ONCE(*(unsigned int *)kp->arg));
++}
++
++static const struct kernel_param_ops idle_poll_ns_ops = {
++	.set = idle_poll_ns_set,
++	.get = idle_poll_ns_get,
++};
++__core_param_cb(idle_poll_ns, &idle_poll_ns_ops, &idle_poll_max_ns, 0644);
 +
 +static DEFINE_PER_CPU(unsigned int, idle_poll_limit_ns);
 +
@@ -86,27 +113,31 @@ diff -ruN a/kernel/sched/idle.c b/kernel/sched/idle.c
 +	unsigned int max = READ_ONCE(idle_poll_max_ns);
 +	unsigned int limit = __this_cpu_read(idle_poll_limit_ns);
 +
-+	if (idle_ns <= max)
-+		limit = limit ? min(limit * 2, max) : min(IDLE_POLL_START_NS, max);
-+	else if (limit / 2 >= IDLE_POLL_START_NS)
++	if (idle_ns <= max) {
++		u64 next = limit ? (u64)limit * 2 : IDLE_POLL_START_NS;
++
++		limit = min_t(u64, next, max);
++	} else if (limit / 2 >= IDLE_POLL_START_NS) {
 +		limit /= 2;
-+	else
++	} else {
 +		limit = 0;
++	}
 +	__this_cpu_write(idle_poll_limit_ns, limit);
 +}
 +
  /* Weak implementations for optional arch specific functions */
  void __weak arch_cpu_idle_prepare(void) { }
  void __weak arch_cpu_idle_enter(void) { }
-@@ -347,7 +404,16 @@
+@@ -347,7 +434,17 @@
  			tick_nohz_idle_restart_tick();
  			cpu_idle_poll();
  		} else {
 -			cpuidle_idle_call(got_tick);
-+			unsigned int limit = __this_cpu_read(idle_poll_limit_ns);
++			unsigned int max = READ_ONCE(idle_poll_max_ns);
++			unsigned int limit = min(__this_cpu_read(idle_poll_limit_ns), max);
 +			u64 start = local_clock();
 +
-+			if (limit && READ_ONCE(idle_poll_max_ns) && idle_poll(limit)) {
++			if (limit && idle_poll(limit)) {
 +				local_irq_enable();
 +			} else {
 +				cpuidle_idle_call(got_tick);

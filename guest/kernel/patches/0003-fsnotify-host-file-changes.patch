@@ -25,8 +25,8 @@ The idea of an agent feeding host changes into fsnotify follows kiri's
 SPDX-License-Identifier: GPL-2.0
 ---
 diff -ruN a/fs/fuse/Makefile b/fs/fuse/Makefile
---- a/fs/fuse/Makefile	2026-11-18 13:24:06
-+++ b/fs/fuse/Makefile	2026-11-18 13:24:16
+--- a/fs/fuse/Makefile	2026-11-17 10:11:40.000000000 +0000
++++ b/fs/fuse/Makefile	2026-11-29 04:00:48.831222541 +0000
 @@ -19,3 +19,8 @@
  fuse-$(CONFIG_FUSE_IO_URING) += dev_uring.o
  
@@ -37,9 +37,9 @@ diff -ruN a/fs/fuse/Makefile b/fs/fuse/Makefile
 +fuse-y += kat_notify.o
 +endif
 diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
---- a/fs/fuse/kat_notify.c	1970-01-01 01:00:00
-+++ b/fs/fuse/kat_notify.c	2026-11-18 13:57:29
-@@ -0,0 +1,605 @@
+--- a/fs/fuse/kat_notify.c	1970-01-01 00:00:00.000000000 +0000
++++ b/fs/fuse/kat_notify.c	2026-11-29 04:00:48.833222374 +0000
+@@ -0,0 +1,599 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * katamaran: file changes made on the host, raised as fsnotify events in the
@@ -118,14 +118,6 @@ diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
 +static bool kat_reset;
 +static DECLARE_WAIT_QUEUE_HEAD(kat_wait);
 +static unsigned long kat_busy;
-+
-+/*
-+ * fsnotify() reports an event to a directory's watchers with a child's name
-+ * (FS_EVENT_ON_CHILD) only when given a child inode. For a child the guest
-+ * never looked up this mark-less inode stands in: the event reaches the
-+ * directory's marks and no others.
-+ */
-+static struct inode kat_nochild;
 +
 +static bool kat_is_share(struct super_block *sb)
 +{
@@ -294,11 +286,12 @@ diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
 +}
 +
 +/* Report @mask on child @name to the watchers of @dir only. */
-+static void kat_on_child(struct inode *dir, const struct qstr *name, u32 mask)
++static void kat_on_child(struct inode *dir, struct inode *child,
++			 const struct qstr *name, u32 mask)
 +{
 +	if (fsnotify_sb_has_watchers(dir->i_sb))
-+		fsnotify(mask | FS_EVENT_ON_CHILD, dir, FSNOTIFY_EVENT_INODE, dir, name,
-+			 &kat_nochild, 0);
++		fsnotify(mask | FS_EVENT_ON_CHILD, child ? child : dir,
++			 FSNOTIFY_EVENT_INODE, dir, name, NULL, 0);
 +}
 +
 +/*
@@ -362,9 +355,10 @@ diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
 +			d_invalidate(child);
 +		else if (same)
 +			kat_inval(cinode, ev->op == KAT_FSN_MODIFY);
-+		kat_on_child(dir, name, (ev->op == KAT_FSN_MODIFY ? FS_MODIFY : FS_ATTRIB) | isdir);
++		kat_on_child(dir, same ? cinode : NULL, name,
++			     (ev->op == KAT_FSN_MODIFY ? FS_MODIFY : FS_ATTRIB) | isdir);
 +		if (ev->op == KAT_FSN_MODIFY && !isdir)
-+			kat_on_child(dir, name, FS_CLOSE_WRITE);
++			kat_on_child(dir, same ? cinode : NULL, name, FS_CLOSE_WRITE);
 +		break;
 +	}
 +	dput(child);
@@ -645,9 +639,43 @@ diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
 +	return misc_register(&kat_dev);
 +}
 +device_initcall(kat_fsnotify_init);
+diff -ruN a/fs/notify/fsnotify.c b/fs/notify/fsnotify.c
+--- a/fs/notify/fsnotify.c	2026-11-17 10:11:40.000000000 +0000
++++ b/fs/notify/fsnotify.c	2026-11-29 04:00:48.834563124 +0000
+@@ -564,13 +564,23 @@
+ 		mnt = real_mount(path->mnt);
+ 
+ 	if (!inode) {
+-		/* Dirent event - report on TYPE_INODE to dir */
+-		inode = dir;
+-		/* For FS_RENAME, inode is old_dir and inode2 is new_dir */
+-		if (mask & FS_RENAME) {
+-			moved = fsnotify_data_dentry(data, data_type);
+-			inode2 = moved->d_parent->d_inode;
+-			inode2_type = FSNOTIFY_ITER_TYPE_INODE2;
++		if ((mask & FS_EVENT_ON_CHILD) && dir) {
++			/*
++			 * Event on a child without a child inode mark: report
++			 * on TYPE_PARENT to dir so parent marks receive @name
++			 * even for non-dirent events (e.g. FS_MODIFY).
++			 */
++			inode2 = dir;
++			inode2_type = FSNOTIFY_ITER_TYPE_PARENT;
++		} else {
++			/* Dirent event - report on TYPE_INODE to dir */
++			inode = dir;
++			/* For FS_RENAME, inode is old_dir and inode2 is new_dir */
++			if (mask & FS_RENAME) {
++				moved = fsnotify_data_dentry(data, data_type);
++				inode2 = moved->d_parent->d_inode;
++				inode2_type = FSNOTIFY_ITER_TYPE_INODE2;
++			}
+ 		}
+ 	} else if (mask & FS_EVENT_ON_CHILD) {
+ 		/*
 diff -ruN a/fs/notify/inotify/inotify.h b/fs/notify/inotify/inotify.h
---- a/fs/notify/inotify/inotify.h	2026-11-18 13:24:06
-+++ b/fs/notify/inotify/inotify.h	2026-11-18 13:24:16
+--- a/fs/notify/inotify/inotify.h	2026-11-17 10:11:40.000000000 +0000
++++ b/fs/notify/inotify/inotify.h	2026-11-29 04:00:48.831341166 +0000
 @@ -15,6 +15,8 @@
  struct inotify_inode_mark {
  	struct fsnotify_mark fsn_mark;
@@ -658,8 +686,8 @@ diff -ruN a/fs/notify/inotify/inotify.h b/fs/notify/inotify/inotify.h
  
  static inline struct inotify_event_info *INOTIFY_E(struct fsnotify_event *fse)
 diff -ruN a/fs/notify/inotify/inotify_fsnotify.c b/fs/notify/inotify/inotify_fsnotify.c
---- a/fs/notify/inotify/inotify_fsnotify.c	2026-11-18 13:24:06
-+++ b/fs/notify/inotify/inotify_fsnotify.c	2026-11-18 13:24:16
+--- a/fs/notify/inotify/inotify_fsnotify.c	2026-11-17 10:11:40.000000000 +0000
++++ b/fs/notify/inotify/inotify_fsnotify.c	2026-11-29 04:00:48.831376207 +0000
 @@ -17,6 +17,7 @@
  #include <linux/fs.h> /* struct inode */
  #include <linux/fsnotify_backend.h>
@@ -683,8 +711,8 @@ diff -ruN a/fs/notify/inotify/inotify_fsnotify.c b/fs/notify/inotify/inotify_fsn
  }
  
 diff -ruN a/fs/notify/inotify/inotify_user.c b/fs/notify/inotify/inotify_user.c
---- a/fs/notify/inotify/inotify_user.c	2026-11-18 13:24:06
-+++ b/fs/notify/inotify/inotify_user.c	2026-11-18 13:24:16
+--- a/fs/notify/inotify/inotify_user.c	2026-11-17 10:11:40.000000000 +0000
++++ b/fs/notify/inotify/inotify_user.c	2026-11-29 04:00:48.833879791 +0000
 @@ -19,6 +19,7 @@
  #include <linux/idr.h>
  #include <linux/init.h> /* fs_initcall */
@@ -701,19 +729,34 @@ diff -ruN a/fs/notify/inotify/inotify_user.c b/fs/notify/inotify/inotify_user.c
  
  	ret = inotify_add_to_idr(idr, idr_lock, tmp_i_mark);
  	if (ret)
-@@ -612,6 +614,9 @@
+@@ -603,16 +605,23 @@
  		goto out_err;
  	}
  
-+	/* katamaran: tell the host to watch this virtio-fs inode */
++	/* katamaran: register before adding the mark so freeing_mark sees kat_inode */
 +	if (kat_fsnotify_watch(inode))
 +		tmp_i_mark->kat_inode = inode;
++
+ 	/* we are on the idr, now get on the inode */
+ 	ret = fsnotify_add_inode_mark_locked(&tmp_i_mark->fsn_mark, inode, 0);
+ 	if (ret) {
++		if (tmp_i_mark->kat_inode) {
++			kat_fsnotify_unwatch(tmp_i_mark->kat_inode);
++			tmp_i_mark->kat_inode = NULL;
++		}
+ 		/* we failed to get on the inode, get off the idr */
+ 		inotify_remove_from_idr(group, tmp_i_mark);
+ 		dec_inotify_watches(group->inotify_data.ucounts);
+ 		goto out_err;
+ 	}
  
+-
  	/* return the watch descriptor for this new mark */
  	ret = tmp_i_mark->wd;
+ 
 diff -ruN a/include/linux/kat_fsnotify.h b/include/linux/kat_fsnotify.h
---- a/include/linux/kat_fsnotify.h	1970-01-01 01:00:00
-+++ b/include/linux/kat_fsnotify.h	2026-11-18 13:24:28
+--- a/include/linux/kat_fsnotify.h	1970-01-01 00:00:00.000000000 +0000
++++ b/include/linux/kat_fsnotify.h	2026-11-29 04:00:48.831502124 +0000
 @@ -0,0 +1,74 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
