@@ -137,6 +137,10 @@ pub fn published_loopback(
     out
 }
 
+/// Automatic forwards skip privileged ports; only explicit `-p` published
+/// loopback ports may bind below this threshold.
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
+
 /// The routes for every auto-forwardable port. `namespaces` is in the order
 /// they were first seen; `current` keeps a port with its owner while that
 /// owner still listens. `loopback` ([`published_loopback`]) are `-p` ports
@@ -149,7 +153,7 @@ pub fn plan(
     current: &BTreeMap<u16, Route>,
 ) -> BTreeMap<u16, Route> {
     let route = |ns: &Namespace, port: u16| -> Option<Route> {
-        if port < 1024 || root.contains(&port) || loopback.contains_key(&port) {
+        if port < FIRST_UNPRIVILEGED_PORT || root.contains(&port) || loopback.contains_key(&port) {
             return None;
         }
         let mapped = ns.addrs.iter().any(|a| published.contains(&(*a, port)))

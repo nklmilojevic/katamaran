@@ -702,7 +702,9 @@ fn unlink(name: &str, exe: &Path) -> anyhow::Result<Option<PathBuf>> {
 }
 
 fn is_katamaran_link(target: &Path, exe: &Path) -> bool {
-    target == exe || fs::canonicalize(target).ok().as_deref() == Some(exe)
+    target == exe
+        || fs::canonicalize(target).ok().as_deref() == Some(exe)
+        || (fs::metadata(target).is_err() && target.file_name().is_some_and(|n| n == "katamaran"))
 }
 
 #[cfg(test)]
@@ -842,6 +844,20 @@ mod tests {
         let our_canon = our_exe.canonicalize().unwrap();
         assert!(is_katamaran_link(&our_canon, &our_canon));
         assert!(!is_katamaran_link(&other_exe, &our_canon));
+
+        let dangling_link = dir.join("kat-dangling");
+        std::os::unix::fs::symlink(Path::new("/nonexistent/katamaran"), &dangling_link).unwrap();
+        let dangling_target = fs::read_link(&dangling_link).unwrap();
+        assert!(is_katamaran_link(&dangling_target, &our_canon));
+        assert!(!is_katamaran_link(
+            Path::new("/nonexistent/other-binary"),
+            &our_canon
+        ));
+
+        let other_link = dir.join("kat-other");
+        std::os::unix::fs::symlink(&other_exe, &other_link).unwrap();
+        let other_target = fs::read_link(&other_link).unwrap();
+        assert!(!is_katamaran_link(&other_target, &our_canon));
 
         let plist_path = dir.join("test.plist");
         atomic_write_plist(&plist_path, "<plist/>").unwrap();

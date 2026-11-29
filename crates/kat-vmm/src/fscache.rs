@@ -588,8 +588,12 @@ const MAX_RECHECK_EVENTS: usize = 65_536;
 const GUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Read timeout for the guest's `KATF` ready handshake on connect.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Backoff between connect/handshake retries while the guest is booting.
+/// Initial backoff between connect/handshake retries while the guest is booting.
 const CONNECT_RETRY_BACKOFF: Duration = Duration::from_millis(25);
+/// Maximum backoff between connect/handshake retries while the guest is booting.
+const CONNECT_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(1);
+/// Consecutive connect/handshake failures (~35s with 25ms base backoff) before logging a warning.
+const CONNECT_WARN_AFTER_FAILURES: u32 = 40;
 
 type NeedGuest = Arc<(Mutex<bool>, Condvar)>;
 
@@ -724,6 +728,8 @@ fn connect_loop(
     retry_backoff: Duration,
 ) {
     let (lock, cv) = &**need_guest;
+    let mut failures: u32 = 0;
+    let mut delay = retry_backoff;
     while !stop.load(Ordering::Acquire) {
         {
             let mut needed = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -739,14 +745,26 @@ fn connect_loop(
         }
         match connect_and_handshake(sock, handshake_timeout) {
             Ok(conn) => {
+                failures = 0;
+                delay = retry_backoff;
                 *lock.lock().unwrap_or_else(|e| e.into_inner()) = false;
                 if tx.send(Input::Guest(conn)).is_err() {
                     return;
                 }
             }
             Err(e) => {
+                failures = failures.saturating_add(1);
                 log::debug!("fscache: connect/ready handshake: {e}");
-                thread::sleep(retry_backoff);
+                if failures == CONNECT_WARN_AFTER_FAILURES {
+                    log::warn!(
+                        "fscache: guest agent not ready: {e}; shares will not be invalidated until it connects"
+                    );
+                }
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(delay);
+                delay = delay.saturating_mul(2).min(CONNECT_RETRY_MAX_BACKOFF);
             }
         }
     }
@@ -2475,17 +2493,18 @@ mod tests {
         // 4. Drop c3 -> next send_invals fails, triggers on_disconnect -> connect_loop
         //    reconnects and serve_with_disconnect sends a catch-up rescan.
         drop(c3);
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut c4_opt = None;
-        for _ in 0..10 {
-            let _ = tx.send(Input::Overflow);
-            listener.set_nonblocking(true).unwrap();
+        while Instant::now() < deadline {
+            let _ = tx.try_send(Input::Overflow);
             match listener.accept() {
                 Ok((c4, _)) => {
                     c4_opt = Some(c4);
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(25));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => panic!("unexpected accept error: {e}"),
             }

@@ -33,7 +33,7 @@ If macOS refuses to bind a port (for example because another macOS service alrea
 
 ### Automatic port forwarding
 
-When `auto_forward` is enabled (the default), katamaran also forwards unpublished TCP ports that containers listen on inside their own network namespaces directly to `127.0.0.1:<port>` (or your configured `forward_addresses`) on your Mac over virtio-vsock.
+When `auto_forward` is enabled (the default), katamaran also forwards unpublished TCP ports that containers listen on inside their own network namespaces directly to `127.0.0.1:<port>` (or your configured `forward_addresses`) on your Mac over virtio-vsock. Unpublished container ports below `1024` are not forwarded automatically and must be published with `-p` to reach them from your Mac.
 
 If you later publish the same port with `-p`, the explicit published port takes priority over the automatic forward.
 

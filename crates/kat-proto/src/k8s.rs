@@ -894,7 +894,8 @@ pub fn validate_k3s_extra_args(args: &[String]) -> Result<(), String> {
         } else {
             inline
         };
-        check_k3s_setting(name, value.as_slice(), true).map_err(|e| format!("k8s_args: {e}"))?;
+        check_k3s_setting(name, value.as_slice(), true)
+            .map_err(|e| format!("k8s_args[{i}]: {e}"))?;
         if takes_next && value.is_none() {
             return Err(format!("k8s_args: --{name} requires a value"));
         }
@@ -1376,8 +1377,22 @@ mod tests {
         ] {
             let err = validate_k3s_extra_args(std::slice::from_ref(&bad)).unwrap_err();
             assert!(!err.contains(secret), "{bad} echoed secret: {err}");
-            assert!(err.contains("--<unsupported>"), "{bad}: {err}");
+            assert!(
+                err.starts_with("k8s_args[0]: --<unsupported>"),
+                "{bad}: {err}"
+            );
         }
+        let err_at_2 = validate_k3s_extra_args(&[
+            "--kubelet-arg".into(),
+            "max-pods=200".into(),
+            format!("--token:{secret}"),
+        ])
+        .unwrap_err();
+        assert!(!err_at_2.contains(secret), "{err_at_2}");
+        assert!(
+            err_at_2.starts_with("k8s_args[2]: --<unsupported>"),
+            "{err_at_2}"
+        );
         for key in [
             format!("token:{secret}"),
             format!("token-{secret}"),
