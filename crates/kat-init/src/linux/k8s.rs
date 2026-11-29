@@ -3259,9 +3259,6 @@ const BRIDGE_NF_SYSCTLS: [&str; 2] = [
 static SAVED_BRIDGE_NF: Mutex<Option<[Option<String>; 2]>> = Mutex::new(None);
 
 fn enable_bridge_netfilter() -> Result<(), String> {
-    if let Err(e) = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n") {
-        return Err(format!("enable /proc/sys/net/ipv4/ip_forward: {e}"));
-    }
     let mut saved = SAVED_BRIDGE_NF
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -8379,11 +8376,11 @@ docker.io/library/app:single application/vnd.docker.distribution.manifest.v2+jso
     }
 
     /// Regression test: `MobyContentStore` queries authoritative sizes lazily
-    /// (single-digest `Content.Info` + bounded digest-filtered `Content.List`
-    /// batches), never enumerates unrelated `moby` blobs, caches lookups across
-    /// batch and single checks, handles 511+ absent siblings before the only
-    /// complete amd64 manifest, distinguishes `NOT_FOUND` from RPC failures,
-    /// and rejects oversized blobs before invoking the payload fetcher.
+    /// (single-digest and bounded-batch `Content.Info` lookups), never
+    /// enumerates unrelated `moby` blobs, caches lookups across batch and
+    /// single checks, handles 256 absent siblings before the only complete
+    /// amd64 manifest, distinguishes `NOT_FOUND` from RPC failures, and
+    /// rejects oversized blobs before invoking the payload fetcher.
     #[test]
     fn moby_content_store_uses_lazy_cached_info_and_rejects_oversized_before_fetch() {
         use sha2::{Digest, Sha256};

@@ -125,6 +125,82 @@ fn recv_nonblock(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
     }
 }
 
+enum WriteOutcome {
+    Ok,
+    Cancelled,
+    Closed,
+}
+
+fn cancel_signaled(cancel_fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: cancel_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return rc > 0 && pfd.revents != 0;
+    }
+}
+
+fn write_stdin_or_cancel(fd: RawFd, cancel_fd: RawFd, data: &[u8]) -> WriteOutcome {
+    let mut off = 0usize;
+    while off < data.len() {
+        if cancel_signaled(cancel_fd) {
+            return WriteOutcome::Cancelled;
+        }
+        let rc = unsafe { libc::write(fd, data[off..].as_ptr().cast(), data.len() - off) };
+        if rc > 0 {
+            off += rc as usize;
+            continue;
+        }
+        if rc == 0 {
+            return WriteOutcome::Closed;
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: cancel_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    },
+                ];
+                let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return WriteOutcome::Closed;
+                }
+                if pfds[0].revents != 0 {
+                    return WriteOutcome::Cancelled;
+                }
+                if (pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    && (pfds[1].revents & libc::POLLOUT) == 0
+                {
+                    return WriteOutcome::Closed;
+                }
+            }
+            _ => return WriteOutcome::Closed,
+        }
+    }
+    WriteOutcome::Ok
+}
+
 fn stdin_worker(
     reader: UnixStream,
     cancel_r: OwnedFd,
@@ -162,20 +238,34 @@ fn stdin_worker(
         }
         if pfds[1].revents != 0 {
             loop {
+                if cancel_signaled(cancel_r.as_raw_fd()) {
+                    return;
+                }
                 match frames.poll_frame(reader.as_raw_fd()) {
                     Ok(PollFrame::Msg(m)) => match m {
                         MachineMsg::Data(d) => {
-                            if let Some(s) = stdin.as_mut()
-                                && s.write_all(&d).is_err()
-                            {
-                                stdin = None;
+                            if let Some(s) = stdin.as_ref() {
+                                match write_stdin_or_cancel(s.as_raw_fd(), cancel_r.as_raw_fd(), &d)
+                                {
+                                    WriteOutcome::Ok => {}
+                                    WriteOutcome::Cancelled => return,
+                                    WriteOutcome::Closed => stdin = None,
+                                }
                             }
                         }
                         // A pty has no EOF of its own; the line discipline's ^D
                         // is the closest.
                         MachineMsg::DataEnd if tty => {
-                            if let Some(s) = stdin.as_mut() {
-                                let _ = s.write_all(&[4]);
+                            if let Some(s) = stdin.as_ref() {
+                                match write_stdin_or_cancel(
+                                    s.as_raw_fd(),
+                                    cancel_r.as_raw_fd(),
+                                    &[4],
+                                ) {
+                                    WriteOutcome::Ok => {}
+                                    WriteOutcome::Cancelled => return,
+                                    WriteOutcome::Closed => stdin = None,
+                                }
                             }
                         }
                         MachineMsg::DataEnd => stdin = None,
@@ -209,12 +299,25 @@ fn pump(mut from: File, w: Writer, kind: fn(Vec<u8>) -> MachineMsg) {
     let mut buf = vec![0u8; CHUNK];
     loop {
         match from.read(&mut buf) {
-            Ok(0) | Err(_) => return,
+            Ok(0) => return,
             Ok(n) => {
                 if send(&w, &kind(buf[..n].to_vec())).is_err() {
                     return;
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd: from.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+            Err(_) => return,
         }
     }
 }
@@ -243,6 +346,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
     let (target, exited, stdin, master, out_fds) = match &spec.tty {
         Some(t) => {
             let (master, slave) = sys::openpty(t.rows, t.cols)?;
+            cmd::set_nonblocking(&master)?;
             c.stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
@@ -268,6 +372,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
         }
         None => {
             let (in_r, in_w) = cmd::pipe()?;
+            cmd::set_nonblocking(&in_w)?;
             let (out_r, out_w) = cmd::pipe()?;
             let (err_r, err_w) = cmd::pipe()?;
             c.stdin(Stdio::from(in_r))
@@ -529,5 +634,133 @@ mod tests {
         h.join().unwrap();
         drop(slave);
         drop(host);
+    }
+
+    #[test]
+    fn stdin_worker_exits_promptly_on_cancel_while_stalled_writing_large_stdin_without_sighup() {
+        let reaper = Reaper::shared_for_tests();
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let (cancel_r, cancel_w) = cmd::pipe().unwrap();
+        let (in_r, in_w) = cmd::pipe().unwrap();
+        cmd::set_nonblocking(&in_w).unwrap();
+
+        let mut child_cmd = Command::new("/bin/sh");
+        child_cmd.args(["-c", "sleep 30"]);
+        let (child_target, exited) = reaper.spawn_pidfd(&mut child_cmd).unwrap();
+        let target = Arc::new(Mutex::new(Some(child_target)));
+        let target2 = target.clone();
+        let reaper_worker = reaper.clone();
+
+        let h = thread::spawn(move || {
+            stdin_worker(
+                guest,
+                cancel_r,
+                Some(File::from(in_w)),
+                None,
+                false,
+                reaper_worker,
+                target2,
+            );
+        });
+
+        let writer = thread::spawn(move || {
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..128 {
+                if machine::write(&mut host, &MachineMsg::Data(chunk.clone())).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Wait until `stdin_worker` has started writing to `in_w` and filled
+        // the unread pipe buffer, then cancel while `in_r` stays open unread.
+        let mut pfd = libc::pollfd {
+            fd: in_r.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        assert!(prc > 0, "expected stdin_worker to write to in_w");
+        thread::sleep(Duration::from_millis(30));
+
+        let t = Instant::now();
+        drop(cancel_w);
+        h.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1));
+
+        // Cancel path must return without sending SIGHUP to the child.
+        assert!(exited.try_recv().is_err());
+
+        drop(in_r);
+        writer.join().unwrap();
+        signal_child(&reaper, &target, libc::SIGKILL);
+        let _ = exited.recv_timeout(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pump_reads_nonblocking_fd_across_wouldblock_and_exits_on_eof_or_eio() {
+        // 1. Non-blocking pipe: waits across WouldBlock and exits cleanly on EOF.
+        let (out_r, out_w) = cmd::pipe().unwrap();
+        cmd::set_nonblocking(&out_r).unwrap();
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let w = Arc::new(Mutex::new(ExecWriter {
+            stream: guest,
+            closed: false,
+        }));
+        let h = thread::spawn(move || pump(File::from(out_r), w, MachineMsg::Stdout));
+
+        let mut wf = File::from(out_w);
+        thread::sleep(Duration::from_millis(20));
+        wf.write_all(b"first-").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        wf.write_all(b"second").unwrap();
+        drop(wf);
+
+        let t = Instant::now();
+        h.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1));
+
+        let mut got = Vec::new();
+        while let Ok(Some(msg)) = machine::read(&mut host) {
+            if let MachineMsg::Stdout(d) = msg {
+                got.extend_from_slice(&d);
+            }
+        }
+        assert_eq!(got, b"first-second");
+
+        // 2. Non-blocking PTY master: reads across WouldBlock and exits on EIO
+        // when the last slave closes.
+        let Ok((master, slave)) = sys::openpty(24, 80) else {
+            return;
+        };
+        cmd::set_nonblocking(&master).unwrap();
+        let (mut pty_host, pty_guest) = UnixStream::pair().unwrap();
+        let pw = Arc::new(Mutex::new(ExecWriter {
+            stream: pty_guest,
+            closed: false,
+        }));
+        let ph = thread::spawn(move || pump(File::from(master), pw, MachineMsg::Stdout));
+
+        let mut sf = File::from(slave);
+        thread::sleep(Duration::from_millis(20));
+        sf.write_all(b"pty-ok\n").unwrap();
+        thread::sleep(Duration::from_millis(20));
+        drop(sf);
+
+        let pt = Instant::now();
+        ph.join().unwrap();
+        assert!(pt.elapsed() < Duration::from_secs(1));
+
+        let mut pty_got = Vec::new();
+        while let Ok(Some(msg)) = machine::read(&mut pty_host) {
+            if let MachineMsg::Stdout(d) = msg {
+                pty_got.extend_from_slice(&d);
+            }
+        }
+        let pty_str = String::from_utf8_lossy(&pty_got);
+        assert!(
+            pty_str.contains("pty-ok"),
+            "unexpected pty output: {pty_str:?}"
+        );
     }
 }

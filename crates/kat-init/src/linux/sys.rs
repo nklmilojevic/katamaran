@@ -820,8 +820,8 @@ mod tests {
             got,
             vec![
                 "/run/containerd/io.containerd.runtime.v2.task/moby/abc/rootfs",
-                "/var/lib/katamaran/machines/dev/rootfs/proc",
                 "/run/containerd/io.containerd.runtime.v2.task",
+                "/var/lib/katamaran/machines/dev/rootfs/proc",
                 "/var/lib/docker/overlay2/abc/merged",
             ]
         );

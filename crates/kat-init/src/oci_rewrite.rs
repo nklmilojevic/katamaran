@@ -39,16 +39,15 @@ pub const MAX_TOTAL_METADATA_BYTES: usize = 16 << 20;
 /// pathological indexes cannot spin or exhaust PID 1 memory.
 const MAX_METADATA_BLOBS: usize = 64;
 
-/// Cap on the number of uncached individual content-store stat lookups
-/// (`Content.Info`) performed while walking a single image's descriptor graph.
-/// Absent index siblings are checked in bounded batches via
-/// [`BlobStore::batch_blob_sizes`] and do not consume this budget.
+/// Cap on the number of uncached content-store stat lookups (`Content.Info`)
+/// performed while walking a single image's descriptor graph. Each uncached
+/// digest queried via [`BlobStore::batch_blob_sizes`] during prefetch also
+/// consumes one lookup from this budget.
 pub(crate) const MAX_STAT_LOOKUPS: usize = 512;
 
 /// Number of platform-eligible child digests (or leaf layers) prefetched per
-/// bounded batch presence query so absent siblings neither exhaust
-/// [`MAX_STAT_LOOKUPS`] nor force unnecessary lookups once an ideal baseline
-/// candidate is found.
+/// bounded batch presence query so trailing absent siblings are not queried
+/// once an ideal baseline candidate is found earlier in the index.
 const PREFETCH_BATCH_SIZE: usize = 64;
 
 /// Maximum OCI index nesting depth traversed per branch. Hitting this cap fails
@@ -2382,11 +2381,13 @@ mod tests {
         );
     }
 
-    /// Regression test: 511 distinct absent `linux/amd64` descriptors listed
-    /// before the only locally complete `linux/amd64` descriptor in an OCI
-    /// index must not exhaust `MAX_STAT_LOOKUPS` or return a budget error.
+    /// Regression test: 256 distinct absent `linux/amd64` descriptors (4
+    /// prefetch chunks, within `MAX_STAT_LOOKUPS`) listed before the only
+    /// locally complete `linux/amd64` descriptor in an OCI index succeed and
+    /// return the complete candidate (`> MAX_STAT_LOOKUPS` budget exhaustion
+    /// is covered by `prefetch_sizes_enforces_max_stat_lookups_and_bounds_cache`).
     #[test]
-    fn absent_eligible_siblings_do_not_exhaust_lookup_budget() {
+    fn absent_eligible_siblings_within_budget_find_complete_candidate() {
         let mut store = MemStore::new();
         let layer_d = store.insert_layer(b"complete-amd64-layer".to_vec());
         let cfg_d = store

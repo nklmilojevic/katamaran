@@ -15,11 +15,12 @@ mod store;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -37,27 +38,86 @@ const FIRST_BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const UNPACK_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 const UNPACK_FINISH_TIMEOUT: Duration = Duration::from_secs(120);
+const POST_EXIT_DRAIN: Duration = Duration::from_millis(500);
 const MAX_CONNS: usize = 64;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_TAR_OUTPUT: usize = 64 << 10;
 const MAX_ERROR_BYTES: usize = 64 << 10;
 
-/// Read `r` to EOF, retaining at most `max_bytes` and discarding the rest so a
-/// verbose child never blocks on a closed or full pipe.
-fn drain_capped(mut r: impl Read, max_bytes: usize) -> String {
+/// Drain `r` to EOF, retaining at most `max_bytes` and discarding the rest so a
+/// verbose child never blocks on a full pipe. Once `wake_r` signals `wake_w`
+/// closed, wait at most `post_exit` more for remaining output so a leaked fd in
+/// a grandchild can never hang the caller forever.
+fn drain_capped_after_exit(
+    r: OwnedFd,
+    wake_r: OwnedFd,
+    max_bytes: usize,
+    post_exit: Duration,
+) -> String {
+    let _ = cmd::set_nonblocking(&r);
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
+    let mut deadline: Option<Instant> = None;
+    let mut wake_open = true;
+
     loop {
-        match r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let keep = max_bytes.saturating_sub(out.len()).min(n);
-                if keep > 0 {
-                    out.extend_from_slice(&buf[..keep]);
+        let timeout_ms = match deadline {
+            None => -1,
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                rem.as_millis().clamp(1, i32::MAX as u128) as i32
+            }
+        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if wake_open { 2 } else { 1 };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if rc == 0 {
+            break;
+        }
+        if wake_open && pfds[1].revents != 0 {
+            wake_open = false;
+            deadline = Some(Instant::now() + post_exit);
+        }
+        if pfds[0].revents != 0 {
+            loop {
+                let n = unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    let n = n as usize;
+                    let keep = max_bytes.saturating_sub(out.len()).min(n);
+                    if keep > 0 {
+                        out.extend_from_slice(&buf[..keep]);
+                    }
+                } else if n == 0 {
+                    return String::from_utf8_lossy(&out).into_owned();
+                } else {
+                    let e = io::Error::last_os_error();
+                    match e.kind() {
+                        io::ErrorKind::Interrupted => continue,
+                        io::ErrorKind::WouldBlock => break,
+                        _ => return String::from_utf8_lossy(&out).into_owned(),
+                    }
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
         }
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -849,17 +909,6 @@ fn prune_lock_in(
     map.retain(|k, v| Arc::strong_count(v) > 1 || still_exists(k));
 }
 
-fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 fn write_pipe_with_timeout(
     fd: std::os::fd::RawFd,
     data: &[u8],
@@ -982,21 +1031,37 @@ fn unpack_with_timeouts(
     }
     let (in_r, in_w) = cmd::pipe().map_err(|e| e.to_string())?;
     let (out_r, out_w) = cmd::pipe().map_err(|e| e.to_string())?;
-    set_nonblocking(&in_w).map_err(|e| e.to_string())?;
+    let (wake_r, wake_w) = cmd::pipe().map_err(|e| e.to_string())?;
+    cmd::set_nonblocking(&in_w).map_err(|e| e.to_string())?;
     c.stdin(Stdio::from(in_r))
         .stdout(Stdio::from(out_w.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(out_w));
-    let (target, exited) = reaper.spawn_pidfd(c).map_err(|e| format!("tar: {e}"))?;
+    // Put `tar` (and any decompressor grandchild such as `xz`) in its own
+    // process group so timeouts and aborts kill descendants too.
+    // SAFETY: setpgid is async-signal-safe.
+    unsafe {
+        c.pre_exec(|| {
+            if libc::setpgid(0, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let (target, pgrp, exited) = reaper
+        .spawn_pidfd_pgrp(c)
+        .map_err(|e| format!("tar: {e}"))?;
     c.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let errors = match thread::Builder::new()
         .name("tar-stderr".into())
-        .spawn(move || drain_capped(File::from(out_r), MAX_TAR_OUTPUT))
+        .spawn(move || drain_capped_after_exit(out_r, wake_r, MAX_TAR_OUTPUT, POST_EXIT_DRAIN))
     {
         Ok(h) => h,
         Err(e) => {
             drop(in_w);
+            drop(wake_w);
+            reaper.signal_pgrp_target(pgrp, libc::SIGKILL);
             reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Err(format!("tar output thread: {e}"));
@@ -1028,16 +1093,20 @@ fn unpack_with_timeouts(
     };
     drop(tar_in);
     if let Err(err) = stream {
+        reaper.signal_pgrp_target(pgrp, libc::SIGKILL);
         reaper.signal_target(&target, libc::SIGKILL);
         let _ = exited.recv_timeout(Duration::from_secs(2));
+        drop(wake_w);
         let _ = errors.join();
         return Err(err);
     }
     let status = match exited.recv_timeout(finish_timeout) {
         Ok(s) => s,
         Err(_) => {
+            reaper.signal_pgrp_target(pgrp, libc::SIGKILL);
             reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
+            drop(wake_w);
             let out = errors.join().unwrap_or_default();
             return Err(format!(
                 "unpacking the image ({bytes} bytes): tar timed out: {}",
@@ -1045,6 +1114,7 @@ fn unpack_with_timeouts(
             ));
         }
     };
+    drop(wake_w);
     let out = errors.join().unwrap_or_default();
     if status != 0 {
         return Err(format!(
@@ -1113,6 +1183,7 @@ mod tests {
     #[test]
     fn drain_capped_consumes_pipe_past_limit() {
         let (r, w) = cmd::pipe().unwrap();
+        let (wake_r, wake_w) = cmd::pipe().unwrap();
         let total = MAX_TAR_OUTPUT * 4;
         let writer = thread::spawn(move || {
             let mut wf = File::from(w);
@@ -1124,10 +1195,27 @@ mod tests {
                 left -= n;
             }
         });
-        let captured = drain_capped(File::from(r), MAX_TAR_OUTPUT);
+        let captured = drain_capped_after_exit(r, wake_r, MAX_TAR_OUTPUT, POST_EXIT_DRAIN);
+        drop(wake_w);
         writer.join().unwrap();
         assert_eq!(captured.len(), MAX_TAR_OUTPUT);
         assert!(captured.bytes().all(|b| b == b'x'));
+    }
+
+    #[test]
+    fn drain_capped_after_exit_bounds_leaked_grandchild_fd() {
+        let (r, w) = cmd::pipe().unwrap();
+        let (wake_r, wake_w) = cmd::pipe().unwrap();
+        let mut wf = File::from(w);
+        wf.write_all(b"partial stderr").unwrap();
+        // Keep `wf` open (simulating an escaped grandchild) and close `wake_w`.
+        drop(wake_w);
+        let t = Instant::now();
+        let captured =
+            drain_capped_after_exit(r, wake_r, MAX_TAR_OUTPUT, Duration::from_millis(80));
+        assert_eq!(captured, "partial stderr");
+        assert!(t.elapsed() < Duration::from_secs(1));
+        drop(wf);
     }
 
     #[test]
@@ -1249,5 +1337,29 @@ mod tests {
         let _ = writer2.join();
         assert!(err2.contains("timed out"), "{err2}");
         assert!(t2.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn unpack_with_timeouts_kills_grandchild_holding_output_open() {
+        let reaper = Reaper::shared_for_tests();
+        let (mut host, mut guest) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || {
+            machine::write(&mut host, &MachineMsg::Data(b"hello".to_vec())).unwrap();
+            machine::write(&mut host, &MachineMsg::DataEnd).unwrap();
+        });
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "sleep 30 & wait"]);
+        let t = Instant::now();
+        let err = unpack_with_timeouts(
+            &reaper,
+            &mut c,
+            &mut guest,
+            Duration::from_secs(2),
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        writer.join().unwrap();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 }
