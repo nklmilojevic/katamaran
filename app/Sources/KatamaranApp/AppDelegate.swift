@@ -90,7 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         switch action {
         case .useContext:
-            DispatchQueue.global().async {
+            BlockingIO.daemon.async {
                 _ = try? AppModel.runCLI(["use-context"])
             }
         case .setup:
@@ -119,22 +119,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runSetup(stamp: String?) {
         setupInFlight = true
         daemonUpgradeTried = true
-        DispatchQueue.global().async { [weak self] in
+        BlockingIO.run(on: BlockingIO.daemon) {
             // Allow enough time for a running VM to stop cleanly during bootout.
-            let result = Result { try AppModel.runCLI(["setup", "--default"], timeout: 120) }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.setupInFlight = false
-                switch result {
-                case .success:
-                    UserDefaults.standard.set(true, forKey: Self.setupKey)
-                    if let stamp {
-                        UserDefaults.standard.set(stamp, forKey: Self.setupVersionKey)
-                    }
-                    self.model.refresh(force: true)
-                case .failure(let e):
-                    self.showError("Katamaran couldn’t finish setting up", e.localizedDescription)
+            do {
+                try AppModel.runCLI(["setup", "--default"], timeout: 120)
+                return nil as String?
+            } catch {
+                return error.localizedDescription
+            }
+        } completion: { [weak self] err in
+            guard let self else { return }
+            self.setupInFlight = false
+            if let err {
+                self.showError("Katamaran couldn’t finish setting up", err)
+            } else {
+                UserDefaults.standard.set(true, forKey: Self.setupKey)
+                if let stamp {
+                    UserDefaults.standard.set(stamp, forKey: Self.setupVersionKey)
                 }
+                self.model.refresh(force: true)
             }
         }
     }
@@ -317,6 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.capture(after: delay, window: self.main.window, to: path)
                 }
             }
+            t.tolerance = 0.05
             RunLoop.main.add(t, forMode: .common)
         default:
             // Menu tracking blocks the main thread; a .common-mode timer
@@ -339,6 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     exit(ok ? 0 : 3)
                 }
             }
+            t.tolerance = 0.1
             RunLoop.main.add(t, forMode: .common)
             statusMenu.item.button?.performClick(nil)
         }

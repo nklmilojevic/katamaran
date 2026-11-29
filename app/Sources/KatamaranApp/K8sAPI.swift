@@ -247,11 +247,11 @@ struct K8sClient: Sendable {
     func services() throws -> [K8sService] { try get("/api/v1/services", as: K8sList<K8sService>.self).items }
 
     func deletePod(namespace: String, name: String) throws {
-        try delete("/api/v1/namespaces/\(K8sClient.segment(namespace))/pods/\(K8sClient.segment(name))")
+        try delete("/api/v1/namespaces/\(try K8sClient.segment(namespace))/pods/\(try K8sClient.segment(name))")
     }
 
     func deleteService(namespace: String, name: String) throws {
-        try delete("/api/v1/namespaces/\(K8sClient.segment(namespace))/services/\(K8sClient.segment(name))")
+        try delete("/api/v1/namespaces/\(try K8sClient.segment(namespace))/services/\(try K8sClient.segment(name))")
     }
 
     private func delete(_ path: String) throws {
@@ -260,18 +260,13 @@ struct K8sClient: Sendable {
     }
 
     /// Following a container's log: the last `tail` lines, then new ones.
-    static func logPath(namespace: String, pod: String, container: String?, tail: Int = 2000) -> String {
-        var p = "/api/v1/namespaces/\(segment(namespace))/pods/\(segment(pod))/log?follow=true&tailLines=\(tail)"
-        if let container { p += "&container=\(segment(container))" }
+    static func logPath(namespace: String, pod: String, container: String?, tail: Int = 2000) throws -> String {
+        var p = "/api/v1/namespaces/\(try segment(namespace))/pods/\(try segment(pod))/log?follow=true&tailLines=\(tail)"
+        if let container { p += "&container=\(try segment(container))" }
         return p
     }
 
-    /// Names are DNS labels, but encode anyway: they come from the cluster.
-    private static let unreserved = CharacterSet(
-        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-    )
-
-    static func segment(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: unreserved) ?? s
+    static func segment(_ s: String) throws -> String {
+        try PathEncoding.segment(s)
     }
 }

@@ -6,7 +6,7 @@ import AppKit
 /// running VM needs a restart for it, a note with a Restart button appears at
 /// the top of the pane.
 @MainActor
-final class SettingsWindowController: NSWindowController {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let model: AppModel
     private let limits = ResourceLimits.host
     private let tabs = SettingsTabViewController()
@@ -46,9 +46,17 @@ final class SettingsWindowController: NSWindowController {
         win.titlebarSeparatorStyle = .none
         win.isReleasedWhenClosed = false
         super.init(window: win)
+        win.delegate = self
         build()
         model.observe { [weak self] in self?.sync() }
         Updater.shared.observe { [weak self] in self?.syncUpdates() }
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(appDidHide), name: NSApplication.didHideNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appDidUnhide), name: NSApplication.didUnhideNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -239,6 +247,11 @@ final class SettingsWindowController: NSWindowController {
 
     // MARK: Showing
 
+    private func updateActiveState(closing: Bool = false) {
+        let active = !closing && (window?.isVisible ?? false) && !(window?.isMiniaturized ?? false) && !NSApp.isHidden
+        model.setSettingsActive(active)
+    }
+
     /// Open on `pane`, or on the pane last used.
     func present(pane: SettingsPane? = nil) {
         if let pane, let idx = SettingsPane.allCases.firstIndex(of: pane) { tabs.selectedTabViewItemIndex = idx }
@@ -249,10 +262,36 @@ final class SettingsWindowController: NSWindowController {
             fitWindow(animated: false)
             window?.center()
         }
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         // No focus ring on the first control, as in System Settings.
         window?.makeFirstResponder(nil)
+        updateActiveState()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        updateActiveState(closing: true)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        updateActiveState()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        updateActiveState()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        updateActiveState()
+    }
+
+    @objc private func appDidHide(_ notification: Notification) {
+        updateActiveState()
+    }
+
+    @objc private func appDidUnhide(_ notification: Notification) {
+        updateActiveState()
     }
 
     /// Follow the daemon: the note, which controls work, and the saved values

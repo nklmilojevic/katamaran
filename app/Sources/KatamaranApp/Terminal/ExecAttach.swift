@@ -28,9 +28,14 @@ enum ExecAPI {
     /// SIGHUP to the session's processes (found by their environment), as closing a terminal
     /// would.
     static func hangUpBody(session: String) -> Data {
-        let script = "for p in /proc/[0-9]*; do tr '\\0' '\\n' < $p/environ 2>/dev/null"
-            + " | grep -qx '\(sessionVariable)=\(session)' && kill -HUP ${p#/proc/}; done"
-        let body: [String: Any] = ["AttachStdout": false, "AttachStderr": false, "Tty": false, "Cmd": ["sh", "-c", script]]
+        let script = "for p in /proc/[0-9]*; do tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null"
+            + " | grep -Fqx -- \"$1\" && kill -HUP \"${p#/proc/}\"; done"
+        let body: [String: Any] = [
+            "AttachStdout": false,
+            "AttachStderr": false,
+            "Tty": false,
+            "Cmd": ["sh", "-c", script, "sh", "\(sessionVariable)=\(session)"],
+        ]
         return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
     }
 
@@ -41,23 +46,16 @@ enum ExecAPI {
 
     /// An HTTP/1.1 request with a JSON body. `upgrade` asks the daemon to hijack the
     /// connection for the exec's stream.
-    static func request(_ method: String, _ path: String, body: Data? = nil, upgrade: Bool = false) -> Data {
-        var head = "\(method) \(path) HTTP/1.1\r\nHost: docker\r\nUser-Agent: katamaran-app\r\n"
-        if let body {
-            head += "Content-Type: application/json\r\nContent-Length: \(body.count)\r\n"
-        } else {
-            head += "Content-Length: 0\r\n"
-        }
-        head += upgrade ? "Connection: Upgrade\r\nUpgrade: tcp\r\n" : "Connection: close\r\n"
-        var data = Data((head + "\r\n").utf8)
-        if let body { data.append(body) }
-        return data
+    static func request(_ method: String, _ path: String, body: Data? = nil, upgrade: Bool = false) throws -> Data {
+        try HTTPRequestBuilder.build(method: method, path: path, host: "docker", body: body, close: !upgrade, upgrade: upgrade)
     }
 
     static func execID(fromCreate body: Data) throws -> String {
         guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-              let id = obj["Id"] as? String, !id.isEmpty
-        else { throw SocketError.protocolError("Docker returned no exec id") }
+              let id = obj["Id"] as? String,
+              !id.contains("/"), !id.contains("\\"),
+              (try? PathEncoding.segment(id)) != nil
+        else { throw SocketError.protocolError("Docker returned no valid exec id") }
         return id
     }
 
@@ -95,6 +93,7 @@ final class ExecAttach: @unchecked Sendable {
     private let container: String
     private let lock = NSLock()
     private var socket: UnixSocket?
+    private var streamReady = false
     private var execID: String?
     private var closed = false
     private var size: (cols: Int, rows: Int)
@@ -113,7 +112,7 @@ final class ExecAttach: @unchecked Sendable {
     init(socketPath: String, container: String, cols: Int, rows: Int) {
         self.socketPath = socketPath
         self.container = container
-        size = (cols, rows)
+        size = (max(1, cols), max(1, rows))
     }
 
     func start() {
@@ -127,12 +126,12 @@ final class ExecAttach: @unchecked Sendable {
         return closed
     }
 
-    /// Bytes for the shell (keys, paste).
+    /// Bytes for the shell (keys, paste). Ignored until the HTTP 101 upgrade succeeds.
     func send(_ data: Data) {
         guard !data.isEmpty else { return }
         writer.async { [self] in
             lock.lock()
-            let s = socket
+            let s = (!closed && streamReady) ? socket : nil
             lock.unlock()
             try? s?.write(data)
         }
@@ -140,23 +139,26 @@ final class ExecAttach: @unchecked Sendable {
 
     /// The terminal's new size (debounced: a live resize sends one request at the end).
     func resize(cols: Int, rows: Int) {
+        let clamped = (cols: max(1, cols), rows: max(1, rows))
         lock.lock()
-        guard (cols, rows) != size else { lock.unlock(); return }
-        size = (cols, rows)
-        lock.unlock()
+        guard !closed, clamped != size else { lock.unlock(); return }
+        size = clamped
         resizeWork?.cancel()
         let work = DispatchWorkItem { [self] in sendResize() }
         resizeWork = work
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.08, execute: work)
+        lock.unlock()
+        BlockingIO.docker.asyncAfter(deadline: .now() + 0.08, execute: work)
     }
 
     private func sendResize() {
         lock.lock()
-        let (id, s) = (execID, size)
+        let active = !closed
+        let id = execID
+        let s = size
         lock.unlock()
-        guard let id else { return }
+        guard active, let id, let encodedID = try? PathEncoding.segment(id) else { return }
         let client = DockerClient(socketPath: socketPath)
-        _ = try? client.request("POST", "/exec/\(id)/resize?h=\(s.rows)&w=\(s.cols)", timeout: 5)
+        _ = try? client.request("POST", "/exec/\(encodedID)/resize?h=\(max(1, s.rows))&w=\(max(1, s.cols))", timeout: 5)
     }
 
     /// Overall deadline covering both sequential socket exchanges of a hang-up request.
@@ -168,6 +170,9 @@ final class ExecAttach: @unchecked Sendable {
         lock.lock()
         let wasOpen = !closed && execID != nil
         closed = true
+        streamReady = false
+        resizeWork?.cancel()
+        resizeWork = nil
         if let s = socket { Darwin.shutdown(s.fd, SHUT_RDWR) }
         lock.unlock()
         guard wasOpen else { return }
@@ -187,30 +192,38 @@ final class ExecAttach: @unchecked Sendable {
     }
 
     static func hangUp(socketPath: String, container: String, session: String, timeout: TimeInterval = hangUpTimeout) {
+        guard let encodedContainer = try? PathEncoding.segment(container) else { return }
         let deadline = Date().addingTimeInterval(timeout)
         let maxResponseBytes = 65_536
         func remaining() -> TimeInterval { deadline.timeIntervalSinceNow }
 
         let createTimeout = min(3, remaining())
-        guard createTimeout > 0, let sock = try? UnixSocket(path: socketPath, timeout: createTimeout) else { return }
+        guard createTimeout > 0,
+              let createReq = try? ExecAPI.request("POST", "/containers/\(encodedContainer)/exec",
+                                                   body: ExecAPI.hangUpBody(session: session)),
+              let sock = try? UnixSocket(path: socketPath, timeout: createTimeout)
+        else { return }
         do {
-            try sock.write(ExecAPI.request("POST", "/containers/\(container)/exec", body: ExecAPI.hangUpBody(session: session)))
+            try sock.write(createReq)
         } catch {
             return
         }
         var raw = Data()
         var parsedHead: HTTPResponseHead?
-        var chunkedDecoder = ChunkedDecoder()
+        var chunkedDecoder = ChunkedDecoder(maxBodyBytes: maxResponseBytes, maxChunkSize: maxResponseBytes)
         var chunkedBody = Data()
         var bodyOffset = 0
+        let headerSep = Data("\r\n\r\n".utf8)
         while raw.count < maxResponseBytes {
             let rem = remaining()
             guard rem > 0 else { return }
             sock.setTimeout(min(3, rem))
             guard let chunk = try? sock.read(max: min(65_536, maxResponseBytes - raw.count)), !chunk.isEmpty else { break }
             raw.append(chunk)
-            if parsedHead == nil, let sep = raw.range(of: Data("\r\n\r\n".utf8)) {
-                guard let head = try? DockerClient.parseResponseHead(raw[raw.startIndex..<sep.lowerBound]) else { return }
+            if parsedHead == nil, let sep = raw.range(of: headerSep) {
+                guard sep.lowerBound <= HTTPUnixClient.maxHeaderBytes,
+                      let head = try? DockerClient.parseResponseHead(raw[raw.startIndex..<sep.lowerBound])
+                else { return }
                 parsedHead = head
                 bodyOffset = sep.upperBound
                 if head.chunked {
@@ -236,17 +249,23 @@ final class ExecAttach: @unchecked Sendable {
             guard chunkedDecoder.finished else { return }
             body = chunkedBody
         } else if let len = head.contentLength {
+            guard raw.count - bodyOffset >= len else { return }
             body = Data(raw[bodyOffset...].prefix(len))
         } else {
             body = Data(raw[bodyOffset...])
         }
-        guard let id = try? ExecAPI.execID(fromCreate: body) else { return }
+        guard let id = try? ExecAPI.execID(fromCreate: body),
+              let encodedID = try? PathEncoding.segment(id)
+        else { return }
 
         let startTimeout = min(3, remaining())
-        guard startTimeout > 0, let start = try? UnixSocket(path: socketPath, timeout: startTimeout) else { return }
         let detach = (try? JSONSerialization.data(withJSONObject: ["Detach": true, "Tty": false])) ?? Data()
+        guard startTimeout > 0,
+              let startReq = try? ExecAPI.request("POST", "/exec/\(encodedID)/start", body: detach),
+              let start = try? UnixSocket(path: socketPath, timeout: startTimeout)
+        else { return }
         do {
-            try start.write(ExecAPI.request("POST", "/exec/\(id)/start", body: detach))
+            try start.write(startReq)
         } catch {
             return
         }
@@ -259,32 +278,61 @@ final class ExecAttach: @unchecked Sendable {
     private func run() {
         var end = End.exited(nil)
         do {
+            let encodedContainer = try PathEncoding.segment(container)
             let (cols, rows) = { lock.lock(); defer { lock.unlock() }; return size }()
             // Create.
-            let create = try exchange(ExecAPI.request("POST", "/containers/\(container)/exec",
-                                                      body: ExecAPI.createBody(cols: cols, rows: rows, session: session)))
+            let create = try HTTPUnixClient.exchange(
+                socketPath: socketPath,
+                host: "docker",
+                method: "POST",
+                path: "/containers/\(encodedContainer)/exec",
+                body: ExecAPI.createBody(cols: cols, rows: rows, session: session),
+                timeout: 15
+            )
             guard create.0 == 201 || create.0 == 200 else { throw DockerClient.failure(create.0, create.1) }
             let id = try ExecAPI.execID(fromCreate: create.1)
+            let encodedID = try PathEncoding.segment(id)
             lock.lock()
             execID = id
             lock.unlock()
 
             // Start, on a connection that stays open as the stream.
-            let sock = try UnixSocket(path: socketPath, timeout: 0)
+            let handshakeDeadline = Date().addingTimeInterval(HTTPUnixClient.handshakeTimeout)
+            let sock = try UnixSocket(path: socketPath, timeout: HTTPUnixClient.handshakeTimeout)
             lock.lock()
             if closed { lock.unlock(); return }
             socket = sock
+            streamReady = false
             lock.unlock()
-            defer { lock.lock(); socket = nil; lock.unlock() }
-            try sock.write(ExecAPI.request("POST", "/exec/\(id)/start",
-                                           body: ExecAPI.startBody(cols: cols, rows: rows), upgrade: true))
+            defer {
+                lock.lock()
+                streamReady = false
+                socket = nil
+                lock.unlock()
+            }
+            try sock.write(try ExecAPI.request("POST", "/exec/\(encodedID)/start",
+                                               body: ExecAPI.startBody(cols: cols, rows: rows), upgrade: true))
             var raw = Data()
             var upgraded: (head: HTTPResponseHead, rest: Data)?
             while upgraded == nil {
-                let chunk = try sock.read()
+                let rem = handshakeDeadline.timeIntervalSinceNow
+                guard rem > 0 else { throw SocketError.io(ETIMEDOUT) }
+                if raw.count >= HTTPUnixClient.maxHeaderBytes {
+                    throw SocketError.protocolError("HTTP response headers too large")
+                }
+                sock.setTimeout(rem)
+                let chunk: Data
+                do {
+                    chunk = try sock.read(max: min(65_536, HTTPUnixClient.maxHeaderBytes - raw.count))
+                } catch SocketError.io(let code) where code == EAGAIN || code == EWOULDBLOCK {
+                    throw SocketError.io(ETIMEDOUT)
+                }
                 if chunk.isEmpty { throw SocketError.closed }
                 raw.append(chunk)
                 upgraded = try ExecAPI.splitUpgradeResponse(raw)
+                if upgraded == nil, raw.count >= HTTPUnixClient.maxHeaderBytes {
+                    throw SocketError.protocolError("HTTP response headers too large")
+                }
             }
             guard let upgraded, upgraded.head.code == 101 || upgraded.head.code == 200 else {
                 let head = upgraded?.head
@@ -293,16 +341,22 @@ final class ExecAttach: @unchecked Sendable {
                 } ?? (upgraded?.rest ?? Data())
                 throw DockerClient.failure(head?.code ?? 0, rest)
             }
+            sock.setTimeout(0)
+            lock.lock()
+            if closed { lock.unlock(); return }
+            streamReady = true
+            lock.unlock()
+
             DispatchQueue.main.async { [self] in if !isClosed { onStart() } }
             // The size may have changed while starting.
             sendResize()
-            if !upgraded.rest.isEmpty { onOutput(upgraded.rest) }
-            while true {
+            if !upgraded.rest.isEmpty && !isClosed { onOutput(upgraded.rest) }
+            while !isClosed {
                 let chunk = try sock.read()
-                if chunk.isEmpty { break }
+                if chunk.isEmpty || isClosed { break }
                 onOutput(chunk)
             }
-            end = .exited(exitCode(id))
+            end = .exited(exitCode(encodedID))
         } catch {
             end = isClosed ? .exited(nil) : .failed(error.localizedDescription)
         }
@@ -310,23 +364,10 @@ final class ExecAttach: @unchecked Sendable {
         DispatchQueue.main.async { [self] in onEnd(result) }
     }
 
-    /// A request on its own connection, read to the end.
-    private func exchange(_ request: Data) throws -> (Int, Data) {
-        let sock = try UnixSocket(path: socketPath, timeout: 15)
-        try sock.write(request)
-        var raw = Data()
-        while true {
-            let chunk = try sock.read()
-            if chunk.isEmpty { break }
-            raw.append(chunk)
-        }
-        return try DockerClient.parse(raw)
-    }
-
-    private func exitCode(_ id: String) -> Int? {
+    private func exitCode(_ encodedID: String) -> Int? {
         // Docker records the code a moment after the stream ends.
         for _ in 0..<10 {
-            if let (code, body) = try? DockerClient(socketPath: socketPath).request("GET", "/exec/\(id)/json", timeout: 5),
+            if let (code, body) = try? DockerClient(socketPath: socketPath).request("GET", "/exec/\(encodedID)/json", timeout: 5),
                code == 200 {
                 let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
                 if obj?["Running"] as? Bool != true { return ExecAPI.exitCode(fromInspect: body) }

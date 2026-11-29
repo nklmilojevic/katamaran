@@ -10,11 +10,28 @@ final class ContainerTerminal: NSView {
         case failed(String)
     }
 
+    private final class SessionGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+
+        func bump() -> UInt64 {
+            lock.lock(); defer { lock.unlock() }
+            generation &+= 1
+            return generation
+        }
+
+        func isCurrent(_ gen: UInt64) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return generation == gen
+        }
+    }
+
     let containerID: String
     let term: KatTerminal
     let view: TerminalView
     private(set) var state = State.connecting
     private var attach: ExecAttach?
+    private let sessionGate = SessionGate()
     private let socket: () -> String?
     private let banner = NSView()
     private let bannerLabel = label(font: .systemFont(ofSize: NSFont.smallSystemFontSize))
@@ -82,6 +99,7 @@ final class ContainerTerminal: NSView {
 
     /// Starts (or restarts) the shell.
     func start() {
+        _ = sessionGate.bump()
         attach?.close()
         attach = nil
         guard let socket = socket() else {
@@ -97,7 +115,10 @@ final class ContainerTerminal: NSView {
         let a = ExecAttach(socketPath: socket, container: containerID, cols: grid.cols, rows: grid.rows)
         let term = self.term
         let signal = view.outputSignal
+        let gate = sessionGate
+        let gen = gate.bump()
         a.onOutput = { [weak a] data in
+            guard gate.isCurrent(gen) else { return }
             term.feed(data)
             let replies = term.takeReplies()
             if !replies.isEmpty { a?.send(replies) }
@@ -121,13 +142,14 @@ final class ContainerTerminal: NSView {
 
     /// Hangs up (the window closed, or the app quits: `wait` / `group`).
     func close(wait: Bool = false, group: DispatchGroup? = nil) {
+        _ = sessionGate.bump()
         attach?.close(wait: wait, group: group)
         attach = nil
     }
 
     private func setState(_ s: State) {
         state = s
-        view.inputEnabled = s == .running || s == .connecting
+        view.inputEnabled = s == .running
         switch s {
         case .connecting, .running:
             banner.isHidden = true

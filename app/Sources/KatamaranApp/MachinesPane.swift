@@ -42,8 +42,11 @@ final class MachinesViewController: NSViewController {
     private var busy: Set<String> = []
     /// Machines being created: name → distro, shown as rows with a spinner.
     private var creating: [String: String] = [:]
+    private var refreshing = false
+    private var refreshPending = false
+    private var refreshSeq: UInt64 = 0
     private lazy var newButton: NSButton = {
-        let b = NSButton(title: "New Machine", image: NSImage(systemSymbolName: "plus", accessibilityDescription: nil)!,
+        let b = NSButton(title: "New Machine", image: NSImage(systemSymbolName: "plus", accessibilityDescription: nil) ?? NSImage(),
                          target: self, action: #selector(newMachine))
         b.imagePosition = .imageLeading
         b.bezelStyle = .push
@@ -90,28 +93,53 @@ final class MachinesViewController: NSViewController {
     func setActive(_ active: Bool) {
         timer?.invalidate()
         timer = nil
-        guard active else { return }
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+        guard active else {
+            refreshPending = false
+            refreshSeq &+= 1
+            return
+        }
+        refresh(force: true)
+        let t = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
+        t.tolerance = 0.6
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
     }
 
-    private func refresh() {
+    private func refresh(force: Bool = false) {
+        if refreshing {
+            if force {
+                refreshSeq &+= 1
+                refreshPending = true
+            }
+            return
+        }
+        refreshing = true
+        refreshPending = false
+        refreshSeq &+= 1
+        let seq = refreshSeq
         let d = model.daemon
-        DispatchQueue.global().async { [weak self] in
-            let list: [MachineInfo]? = try? d.decode("machine.list", timeout: 10)
-            DispatchQueue.main.async {
-                guard let self else { return }
+        BlockingIO.run(on: BlockingIO.daemon) {
+            try? d.decode("machine.list", timeout: 10) as [MachineInfo]
+        } completion: { [weak self] list in
+            guard let self else { return }
+            self.refreshing = false
+            if seq == self.refreshSeq {
                 let next = list ?? []
                 let text = list == nil ? "Machines need the VM running"
                     : "\(next.count) machine\(next.count == 1 ? "" : "s")"
-                guard next != self.machines || text != self.subtitle else { return }
-                self.machines = next
-                let changed = text != self.subtitle
-                self.subtitle = text
-                self.render()
-                if changed { self.onSubtitle() }
+                if next != self.machines || text != self.subtitle {
+                    self.machines = next
+                    let changed = text != self.subtitle
+                    self.subtitle = text
+                    self.render()
+                    if changed { self.onSubtitle() }
+                }
+            }
+            if self.refreshPending {
+                self.refreshPending = false
+                self.refresh()
             }
         }
     }
@@ -163,21 +191,20 @@ final class MachinesViewController: NSViewController {
         let d = model.daemon
         var params: [String: Any] = ["name": name, "distro": distro]
         if let release { params["release"] = release }
-        let p = params
-        DispatchQueue.global().async { [weak self] in
-            let err: Error? = Result { try d.call("machine.create", p, timeout: 600) }.failure
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.creating[name] = nil
-                if let err {
-                    let a = NSAlert(error: err)
-                    a.messageText = "Couldn’t create \(name)"
-                    a.informativeText = err.localizedDescription
-                    a.runModal()
-                }
-                self.refresh()
-                self.render()
+        let p = params as NSDictionary
+        BlockingIO.run(on: BlockingIO.daemon) {
+            Result { _ = try d.call("machine.create", p as? [String: Any], timeout: 600) }.failure
+        } completion: { [weak self] err in
+            guard let self else { return }
+            self.creating[name] = nil
+            if let err {
+                let a = NSAlert(error: err)
+                a.messageText = "Couldn’t create \(name)"
+                a.informativeText = err.localizedDescription
+                a.runModal()
             }
+            self.refresh(force: true)
+            self.render()
         }
     }
 
@@ -194,22 +221,21 @@ final class MachinesViewController: NSViewController {
             self.busy.insert(name)
             self.render()
             let d = self.model.daemon
-            DispatchQueue.global().async { [weak self] in
-                let err: Error? = Result { try d.call("machine.delete", ["name": name], timeout: 120) }.failure
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.busy.remove(name)
-                    self.render()
-                    if let err { NSAlert(error: err).runModal() }
-                    self.refresh()
-                }
+            BlockingIO.run(on: BlockingIO.daemon) {
+                Result { _ = try d.call("machine.delete", ["name": name], timeout: 120) }.failure
+            } completion: { [weak self] err in
+                guard let self else { return }
+                self.busy.remove(name)
+                self.render()
+                if let err { NSAlert(error: err).runModal() }
+                self.refresh(force: true)
             }
         }
     }
 
     private func row(_ m: MachineInfo) -> NSView {
         let running = m.state == "running"
-        let dot = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: m.state)!)
+        let dot = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: m.state) ?? NSImage())
         dot.contentTintColor = running ? .systemGreen : .secondaryLabelColor
         dot.symbolConfiguration = .init(pointSize: 8, weight: .regular)
         let title = NSTextField(labelWithString: m.default ? "\(m.name) (default)" : m.name)
@@ -227,7 +253,7 @@ final class MachinesViewController: NSViewController {
         toggle.isEnabled = !busy.contains(m.name)
         let shell = NSButton(title: "Shell", target: self, action: #selector(openShell(_:)))
         shell.identifier = NSUserInterfaceItemIdentifier(m.name)
-        let trash = NSButton(image: NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete")!,
+        let trash = NSButton(image: NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete") ?? NSImage(),
                              target: self, action: #selector(deleteMachine(_:)))
         trash.bezelStyle = .push
         trash.toolTip = "Delete…"
@@ -250,15 +276,14 @@ final class MachinesViewController: NSViewController {
         busy.insert(name)
         render()
         let d = model.daemon
-        DispatchQueue.global().async { [weak self] in
-            let err: Error? = Result { try d.call(method, ["name": name], timeout: 60) }.failure
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.busy.remove(name)
-                self.render()
-                if let err { NSAlert(error: err).runModal() }
-                self.refresh()
-            }
+        BlockingIO.run(on: BlockingIO.daemon) {
+            Result { _ = try d.call(method, ["name": name], timeout: 60) }.failure
+        } completion: { [weak self] err in
+            guard let self else { return }
+            self.busy.remove(name)
+            self.render()
+            if let err { NSAlert(error: err).runModal() }
+            self.refresh(force: true)
         }
     }
 

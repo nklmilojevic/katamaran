@@ -1124,10 +1124,23 @@ final class StepRow: NSView {
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
 }
 
+private final class ShortRelativeFormatterCache: @unchecked Sendable {
+    static let shared = ShortRelativeFormatterCache()
+    private let lock = NSLock()
+    private let formatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .short
+        return f
+    }()
+
+    func string(for date: Date) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return formatter.localizedString(for: date, relativeTo: Date())
+    }
+}
+
 /// "5 min. ago", for list rows where the full form doesn't fit.
 func shortRelative(_ date: Date?) -> String {
     guard let date else { return "-" }
-    let f = RelativeDateTimeFormatter()
-    f.unitsStyle = .short
-    return f.localizedString(for: date, relativeTo: Date())
+    return ShortRelativeFormatterCache.shared.string(for: date)
 }

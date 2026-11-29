@@ -62,6 +62,17 @@ struct ContainerUsage: Equatable {
 
 @MainActor
 final class ActivityViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+    private final class ReadingsBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String: StatsSample] = [:]
+        func set(_ id: String, _ sample: StatsSample) {
+            lock.lock(); values[id] = sample; lock.unlock()
+        }
+        func snapshot() -> [String: StatsSample] {
+            lock.lock(); defer { lock.unlock() }; return values
+        }
+    }
+
     private let store: DockerStore
     private let model: AppModel
     private let cpu = MetricCard("VM CPU", symbol: "cpu", color: .systemBlue)
@@ -72,6 +83,14 @@ final class ActivityViewController: NSViewController, NSTableViewDataSource, NST
     private var previous: [String: StatsSample] = [:]
     private var timer: Timer?
     private var polling = false
+    private var pollSeq: UInt64 = 0
+    private let statsQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "katamaran.activity.stats"
+        q.maxConcurrentOperationCount = 8
+        q.qualityOfService = .userInitiated
+        return q
+    }()
 
     init(store: DockerStore, model: AppModel) {
         self.store = store
@@ -141,11 +160,17 @@ final class ActivityViewController: NSViewController, NSTableViewDataSource, NST
     func setActive(_ active: Bool) {
         timer?.invalidate()
         timer = nil
-        guard active else { return }
+        guard active else {
+            pollSeq &+= 1
+            polling = false
+            statsQueue.cancelAllOperations()
+            return
+        }
         poll()
         let t = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.poll() }
         }
+        t.tolerance = 0.6
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -169,6 +194,31 @@ final class ActivityViewController: NSViewController, NSTableViewDataSource, NST
         mac.spark.values = samples.map(\.host_cpu_percent)
     }
 
+    /// Collects stats concurrently on a bounded `OperationQueue` without blocking GCD threads.
+    nonisolated static func collectStats(
+        for ids: [String],
+        queue: OperationQueue,
+        fetch: @escaping @Sendable (String) -> StatsSample?,
+        completion: @escaping @MainActor ([String: StatsSample]) -> Void
+    ) {
+        let box = ReadingsBox()
+        let group = DispatchGroup()
+        for id in ids {
+            group.enter()
+            queue.addOperation {
+                defer { group.leave() }
+                if let sample = fetch(id) {
+                    box.set(id, sample)
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            MainActor.assumeIsolated {
+                completion(box.snapshot())
+            }
+        }
+    }
+
     /// One reading of every running container, eight at a time. CPU needs two
     /// readings, so the first round shows 0%.
     private func poll() {
@@ -180,28 +230,13 @@ final class ActivityViewController: NSViewController, NSTableViewDataSource, NST
         }
         let sock = store.socket
         let epoch = store.connectionEpoch
+        pollSeq &+= 1
+        let seq = pollSeq
         polling = true
-        BlockingIO.run(on: BlockingIO.docker) {
-            let lock = NSLock()
-            let sem = DispatchSemaphore(value: 8)
-            let group = DispatchGroup()
-            var readings: [String: StatsSample] = [:]
-            for c in running {
-                sem.wait()
-                group.enter()
-                BlockingIO.docker.async {
-                    defer { sem.signal(); group.leave() }
-                    if let s = try? client.stats(c.Id) {
-                        lock.lock()
-                        readings[c.Id] = s
-                        lock.unlock()
-                    }
-                }
-            }
-            group.wait()
-            return readings
-        } completion: { [weak self] result in
-            guard let self else { return }
+        Self.collectStats(for: running.map(\.Id), queue: statsQueue, fetch: { id in
+            try? client.stats(id)
+        }) { [weak self] result in
+            guard let self, self.pollSeq == seq else { return }
             guard self.store.connectionEpoch == epoch, self.store.socket == sock else {
                 self.polling = false
                 return

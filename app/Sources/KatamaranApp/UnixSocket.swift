@@ -25,29 +25,31 @@ final class UnixSocket {
     let fd: Int32
 
     init(path: String, timeout: TimeInterval = 10) throws {
-        fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { throw SocketError.io(errno) }
+        let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { throw SocketError.io(errno) }
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
         let cap = MemoryLayout.size(ofValue: addr.sun_path)
-        guard bytes.count < cap else { close(fd); throw SocketError.path(path) }
+        guard bytes.count < cap else { close(s); throw SocketError.path(path) }
         withUnsafeMutableBytes(of: &addr.sun_path) { buf in
             for (i, b) in bytes.enumerated() { buf[i] = b }
         }
-        setTimeout(timeout)
+        Self.setTimeout(s, timeout)
         var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         let rc = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
         if rc != 0 {
             let e = errno
-            close(fd)
+            close(s)
             throw SocketError.connect(path, e)
         }
+        // Assign `fd` only after `connect` succeeds so throwing above never runs `deinit` (`close(fd)` twice).
+        fd = s
     }
 
     deinit { close(fd) }
@@ -62,10 +64,14 @@ final class UnixSocket {
         return timeval(tv_sec: Int(totalUsec / 1_000_000), tv_usec: Int32(totalUsec % 1_000_000))
     }
 
-    func setTimeout(_ timeout: TimeInterval) {
-        var tv = Self.makeTimeval(timeout)
+    private static func setTimeout(_ fd: Int32, _ timeout: TimeInterval) {
+        var tv = makeTimeval(timeout)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    func setTimeout(_ timeout: TimeInterval) {
+        Self.setTimeout(fd, timeout)
     }
 
     func write(_ data: Data) throws {
@@ -111,28 +117,13 @@ struct DaemonClient {
     }
 
     func call(_ method: String, _ params: [String: Any]? = nil, timeout: TimeInterval = 10) throws -> Data {
-        let sock = try UnixSocket(path: socketPath, timeout: timeout)
-        var req: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": method]
-        if let params { req["params"] = params }
-        var line = try JSONSerialization.data(withJSONObject: req)
-        line.append(0x0A)
-        try sock.write(line)
-        var buf = Data()
-        while !buf.contains(0x0A) {
-            let chunk = try sock.read()
-            if chunk.isEmpty { throw SocketError.closed }
-            buf.append(chunk)
-        }
-        let lineData = buf.prefix(upTo: buf.firstIndex(of: 0x0A)!)
-        guard let obj = try JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-            throw SocketError.protocolError("bad response")
-        }
-        if let err = obj["error"] as? [String: Any] {
-            throw SocketError.rpc(err["code"] as? Int ?? 0, err["message"] as? String ?? "error")
-        }
-        let result = obj["result"] ?? NSNull()
-        if result is NSNull { return Data("null".utf8) }
-        return try JSONSerialization.data(withJSONObject: result, options: [.fragmentsAllowed])
+        try exchangeRPC(
+            method,
+            params,
+            timeout: timeout,
+            refreshOnNotification: false,
+            onNotification: nil
+        )
     }
 
     /// Like `call`, but consumes JSON-RPC notifications (such as `k8s.progress`)
@@ -144,9 +135,25 @@ struct DaemonClient {
         idleTimeout: TimeInterval = 90,
         onNotification: ((String, Any?) -> Void)? = nil
     ) throws -> Data {
+        try exchangeRPC(
+            method,
+            params,
+            timeout: idleTimeout,
+            refreshOnNotification: true,
+            onNotification: onNotification
+        )
+    }
+
+    private func exchangeRPC(
+        _ method: String,
+        _ params: [String: Any]?,
+        timeout: TimeInterval,
+        refreshOnNotification: Bool,
+        onNotification: ((String, Any?) -> Void)?
+    ) throws -> Data {
         let requestId = 1
         let maxLineBytes = 1 << 20
-        let sock = try UnixSocket(path: socketPath, timeout: idleTimeout)
+        let sock = try UnixSocket(path: socketPath, timeout: timeout)
         var req: [String: Any] = ["jsonrpc": "2.0", "id": requestId, "method": method]
         if let params { req["params"] = params }
         var line = try JSONSerialization.data(withJSONObject: req)
@@ -154,13 +161,16 @@ struct DaemonClient {
         try sock.write(line)
 
         var buf = Data()
+        var deadline = Date().addingTimeInterval(timeout)
         while true {
             let lineData: Data
             if let nl = buf.firstIndex(of: 0x0A) {
+                guard nl <= maxLineBytes else {
+                    throw SocketError.protocolError("response line too long")
+                }
                 lineData = Data(buf[..<nl])
                 buf.removeSubrange(...nl)
             } else {
-                let deadline = Date().addingTimeInterval(idleTimeout)
                 while true {
                     let remaining = deadline.timeIntervalSinceNow
                     if remaining <= 0 {
@@ -176,11 +186,14 @@ struct DaemonClient {
                     if chunk.isEmpty { throw SocketError.closed }
                     buf.append(chunk)
                     if let nl = buf.firstIndex(of: 0x0A) {
+                        guard nl <= maxLineBytes else {
+                            throw SocketError.protocolError("response line too long")
+                        }
                         lineData = Data(buf[..<nl])
                         buf.removeSubrange(...nl)
                         break
                     }
-                    if buf.count > maxLineBytes {
+                    if buf.count >= maxLineBytes {
                         throw SocketError.protocolError("response line too long")
                     }
                 }
@@ -193,12 +206,19 @@ struct DaemonClient {
             }
             if obj["id"] == nil, let noteMethod = obj["method"] as? String {
                 onNotification?(noteMethod, obj["params"])
+                if refreshOnNotification {
+                    deadline = Date().addingTimeInterval(timeout)
+                }
                 continue
             }
+            let hasValidId = (obj["id"] as? Int) == requestId
             if let err = obj["error"] as? [String: Any] {
+                if obj["id"] != nil, !(obj["id"] is NSNull), !hasValidId {
+                    throw SocketError.protocolError("mismatched response id")
+                }
                 throw SocketError.rpc(err["code"] as? Int ?? 0, err["message"] as? String ?? "error")
             }
-            guard let respId = obj["id"] as? Int, respId == requestId else {
+            guard hasValidId else {
                 throw SocketError.protocolError("mismatched response id")
             }
             let result = obj["result"] ?? NSNull()

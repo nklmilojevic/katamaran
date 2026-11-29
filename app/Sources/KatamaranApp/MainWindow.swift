@@ -157,6 +157,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         build()
         model.observe { [weak self] in self?.statusChanged() }
         store.observe { [weak self] _ in self?.refreshChrome() }
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(appDidHide), name: NSApplication.didHideNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appDidUnhide), name: NSApplication.didUnhideNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -225,14 +232,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     // MARK: Showing
 
+    private var isWindowVisibleAndActive: Bool {
+        (window?.isVisible ?? false) && !(window?.isMiniaturized ?? false) && !NSApp.isHidden
+    }
+
+    private func updateActiveState(closing: Bool = false) {
+        let active = !closing && isWindowVisibleAndActive
+        panes[section]?.setActive(active)
+        BuildStore.shared.windowOpen = active
+        store.setActive(active)
+        model.setMainWindowActive(active)
+    }
+
     func present(section s: MainSection? = nil) {
         if let s { show(s) }
         NSApp.activate()
         if !(window?.isVisible ?? false) && !(window?.setFrameUsingName("KatamaranMain") ?? false) { window?.center() }
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
-        BuildStore.shared.windowOpen = true
-        panes[section]?.setActive(true)
+        updateActiveState()
     }
 
     var currentPane: SectionPane? { panes[section] }
@@ -250,7 +269,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         shownState = nil
         shownSectionBlock = nil
         refreshChrome()
-        if window?.isVisible ?? false { panes[s]?.setActive(true) }
+        if isWindowVisibleAndActive { panes[s]?.setActive(true) }
     }
 
     /// For snapshots: select a container, project, volume, image or network by name.
@@ -479,13 +498,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     // MARK: Window
 
     func windowWillClose(_ notification: Notification) {
-        panes[section]?.setActive(false)
-        BuildStore.shared.windowOpen = false
+        updateActiveState(closing: true)
         onClose()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        panes[section]?.setActive(true)
+        updateActiveState()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        updateActiveState()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        updateActiveState()
+    }
+
+    @objc private func appDidHide(_ notification: Notification) {
+        updateActiveState()
+    }
+
+    @objc private func appDidUnhide(_ notification: Notification) {
+        updateActiveState()
     }
 }
 

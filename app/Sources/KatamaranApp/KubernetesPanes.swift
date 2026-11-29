@@ -429,7 +429,7 @@ final class PodLogsView: NSView, NSSearchFieldDelegate {
         text.clear()
         guard want != nil, let pod, let socket else { return }
         lines = LineSplitter()
-        let path = K8sClient.logPath(namespace: pod.namespace, pod: pod.name, container: container)
+        guard let path = try? K8sClient.logPath(namespace: pod.namespace, pod: pod.name, container: container) else { return }
         let s = DockerStream(socketPath: socket, path: path, host: K8sClient.host, service: "Kubernetes")
         s.onData = { [weak self] d in self?.received(d) }
         s.onEnd = { [weak self, weak s] err in
@@ -437,6 +437,7 @@ final class PodLogsView: NSView, NSSearchFieldDelegate {
             if let rest = self.lines.flush() { self.text.append([String(decoding: rest, as: UTF8.self)], error: false) }
             if let err { self.text.append(["- \(err.localizedDescription) -"], error: true) }
             if self.follow.state == .on { self.text.scrollToEnd() }
+            self.text.flushNow()
             self.stream = nil
         }
         stream = s

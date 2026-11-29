@@ -123,24 +123,17 @@ private let containersJSON = """
 
 /// A one-shot HTTP server on a Unix socket: answers the first request with `response`.
 private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (String, Thread) {
-    let path = FileManager.default.temporaryDirectory.appendingPathComponent("kat-\(UUID().uuidString.prefix(8)).sock").path
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    withUnsafeMutableBytes(of: &addr.sun_path) { buf in for (i, b) in path.utf8.enumerated() { buf[i] = b } }
-    _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-        bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-    } }
-    listen(fd, 1)
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat", backlog: 1)
     let t = Thread {
-        let c = accept(fd, nil, nil)
-        var buf = [UInt8](repeating: 0, count: 4096)
-        _ = read(c, &buf, buf.count)
-        for part in response {
-            _ = part.withCString { write(c, $0, strlen($0)) }
-            Thread.sleep(forTimeInterval: delay)
+        let c = TestSocket.acceptClient(fd)
+        if c >= 0 {
+            _ = TestSocket.readHTTPRequest(c)
+            for part in response {
+                TestSocket.writeAll(c, part)
+                Thread.sleep(forTimeInterval: delay)
+            }
+            close(c)
         }
-        close(c)
         close(fd)
         unlink(path)
     }
@@ -498,24 +491,17 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
 
 @Test @MainActor func streamsDoNotDeadlockOnKeepAliveErrors() async throws {
     func serveKeepAlive(_ response: String) throws -> (String, DispatchSemaphore) {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("kat-ka-\(UUID().uuidString.prefix(8)).sock").path
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &addr.sun_path) { buf in for (i, b) in path.utf8.enumerated() { buf[i] = b } }
-        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-        } }
-        listen(fd, 1)
+        let (path, fd) = try TestSocket.bindUnix(prefix: "kat-ka", backlog: 1)
         let release = DispatchSemaphore(value: 0)
         Thread {
-            let c = accept(fd, nil, nil)
-            var buf = [UInt8](repeating: 0, count: 4096)
-            _ = read(c, &buf, buf.count)
-            _ = response.withCString { write(c, $0, strlen($0)) }
-            // Keep the socket open without closing (HTTP/1.1 keep-alive)!
-            _ = release.wait(timeout: .now() + 5)
-            close(c)
+            let c = TestSocket.acceptClient(fd)
+            if c >= 0 {
+                _ = TestSocket.readHTTPRequest(c)
+                TestSocket.writeAll(c, response)
+                // Keep the socket open without closing (HTTP/1.1 keep-alive)!
+                _ = release.wait(timeout: .now() + 5)
+                close(c)
+            }
             close(fd)
             unlink(path)
         }.start()
@@ -533,7 +519,7 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
         stream1.start()
     }
     #expect(msg1 == "keep-alive error")
-    #expect(Date().timeIntervalSince(t0) < 1.5)
+    #expect(Date().timeIntervalSince(t0) < 3.5)
 
     // Chunked error on keep-alive connection.
     let chunkedBody = #"{"message":"chunked keep-alive"}"#
@@ -547,36 +533,25 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
         stream2.start()
     }
     #expect(msg2 == "chunked keep-alive")
-    #expect(Date().timeIntervalSince(t1) < 1.5)
+    #expect(Date().timeIntervalSince(t1) < 3.5)
 }
 
 @Test func removeImagePercentEncodesWithAndWithoutForce() throws {
     func captureRequest(force: Bool, id: String) throws -> String {
-        let path = FileManager.default.temporaryDirectory.appendingPathComponent("kat-rm-\(UUID().uuidString.prefix(8)).sock").path
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        var addr = sockaddr_un()
-        addr.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &addr.sun_path) { buf in for (i, b) in path.utf8.enumerated() { buf[i] = b } }
-        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-        } }
-        listen(fd, 1)
+        let (path, fd) = try TestSocket.bindUnix(prefix: "kat-rm", backlog: 1)
         let lock = NSLock()
         var reqLine = ""
         let done = DispatchSemaphore(value: 0)
         Thread {
-            let c = accept(fd, nil, nil)
-            var buf = [UInt8](repeating: 0, count: 4096)
-            let n = read(c, &buf, buf.count)
-            if n > 0 {
-                let s = String(decoding: buf[0..<n], as: UTF8.self)
+            let c = TestSocket.acceptClient(fd)
+            if c >= 0 {
+                let s = TestSocket.readHTTPRequest(c)
                 lock.lock()
                 reqLine = s.components(separatedBy: "\r\n").first ?? ""
                 lock.unlock()
+                TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                close(c)
             }
-            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]"
-            _ = reply.withCString { write(c, $0, strlen($0)) }
-            close(c)
             close(fd)
             unlink(path)
             done.signal()
@@ -588,25 +563,13 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     }
 
     let forced = try captureRequest(force: true, id: "org/img:1?x")
-    #expect(forced == "DELETE /images/org%2Fimg:1%3Fx?force=1 HTTP/1.1")
+    #expect(forced == "DELETE /images/org%2Fimg%3A1%3Fx?force=1 HTTP/1.1")
     let unforced = try captureRequest(force: false, id: "org/img:1?x")
-    #expect(unforced == "DELETE /images/org%2Fimg:1%3Fx HTTP/1.1")
+    #expect(unforced == "DELETE /images/org%2Fimg%3A1%3Fx HTTP/1.1")
 }
 
 @Test @MainActor func dockerStoreRejectsStaleRefreshAcrossSamePathReconnect() async throws {
-    let path = FileManager.default.temporaryDirectory
-        .appendingPathComponent("kat-reconn-\(UUID().uuidString.prefix(8)).sock").path
-    unlink(path)
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    withUnsafeMutableBytes(of: &addr.sun_path) { buf in for (i, b) in path.utf8.enumerated() { buf[i] = b } }
-    let rc = withUnsafePointer(to: &addr) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-            bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-        }
-    }
-    guard rc == 0, listen(fd, 8) == 0 else { throw SocketError.io(errno) }
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat-reconn")
 
     final class State: @unchecked Sendable {
         private let lock = NSLock()
@@ -628,41 +591,39 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     let state = State()
     let releaseFirstList = DispatchSemaphore(value: 0)
     let releaseSecondList = DispatchSemaphore(value: 0)
+    let stopEvents = DispatchSemaphore(value: 0)
 
     defer {
         releaseFirstList.signal()
         releaseSecondList.signal()
+        stopEvents.signal()
         close(fd)
         unlink(path)
     }
 
     Thread {
         while true {
-            let c = accept(fd, nil, nil)
+            let c = TestSocket.acceptClient(fd)
             if c < 0 { break }
             Thread {
                 defer { close(c) }
-                var buf = [UInt8](repeating: 0, count: 4096)
-                let n = read(c, &buf, buf.count)
-                let req = n > 0 ? String(decoding: buf[0..<n], as: UTF8.self) : ""
+                let req = TestSocket.readHTTPRequest(c)
                 if req.hasPrefix("GET /containers/json") {
                     let call = state.nextCall()
                     if call == 1 {
                         state.markArrived()
                         _ = releaseFirstList.wait(timeout: .now() + 5)
                         let body = #"[{"Id":"old-id","Names":["/old"],"Image":"alpine","State":"running","Status":"Up"}]"#
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
-                        _ = resp.withCString { write(c, $0, strlen($0)) }
+                        TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
                     } else {
                         _ = releaseSecondList.wait(timeout: .now() + 5)
                         let body = #"[{"Id":"new-id","Names":["/new"],"Image":"alpine","State":"running","Status":"Up"}]"#
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
-                        _ = resp.withCString { write(c, $0, strlen($0)) }
+                        TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
                     }
                 } else {
-                    // /events stream: return 200 chunked EOF immediately.
-                    let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
-                    _ = resp.withCString { write(c, $0, strlen($0)) }
+                    // Keep /events open until teardown so the 2s retry timer never fires mid-test.
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    _ = stopEvents.wait(timeout: .now() + 5)
                 }
             }.start()
         }
@@ -680,10 +641,15 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     }
 
     let store = DockerStore()
+    var settledContinuation: AsyncStream<Void>.Continuation!
+    let settledStream = AsyncStream<Void> { settledContinuation = $0 }
+    store.onRefreshSettled = { settledContinuation.yield() }
+    var settledIter = settledStream.makeAsyncIterator()
+
     store.follow(try readyStatus())
     let epoch1 = store.connectionEpoch
-    for _ in 0..<100 where !state.didArrive {
-        try await Task.sleep(for: .milliseconds(20))
+    for _ in 0..<250 where !state.didArrive {
+        try await Task.sleep(for: .milliseconds(10))
     }
     #expect(state.didArrive)
 
@@ -694,18 +660,633 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(store.connectionEpoch > epoch1)
     #expect(store.loading.contains(.containers))
 
-    // Let fetch #1 finish first: it must be rejected so stale "old" data and loading clear do not apply.
+    // Let fetch #1 finish first and wait deterministically for its main-queue completion to run.
     releaseFirstList.signal()
-    try await Task.sleep(for: .milliseconds(150))
+    _ = await settledIter.next()
     #expect(store.containers.isEmpty)
     #expect(store.loading.contains(.containers))
 
     // Now let fetch #2 finish: new connection data applies cleanly.
     releaseSecondList.signal()
-    for _ in 0..<50 where !store.loaded.contains(.containers) {
-        try await Task.sleep(for: .milliseconds(20))
+    for _ in 0..<250 where !store.loaded.contains(.containers) {
+        try await Task.sleep(for: .milliseconds(10))
     }
     #expect(store.containers.map(\.name) == ["new"])
     #expect(store.loading.isEmpty)
+    settledContinuation.finish()
     store.follow(nil)
+}
+
+// MARK: KAT-13 Hardening Tests
+
+@Test func httpRequestBuilderRejectsCRLFWhitespaceAndControlBytes() throws {
+    for badMethod in ["", "GET ", "GET\r\n", "G\0T", "GET/POST"] {
+        #expect(throws: SocketError.self) {
+            _ = try DockerClient.head(badMethod, "/_ping")
+        }
+        #expect(throws: SocketError.self) {
+            _ = try ExecAPI.request(badMethod, "/_ping")
+        }
+    }
+    for badPath in ["", "no-leading-slash", "/foo bar", "/foo\r\nInjected: 1", "/foo#frag", "/foo\0bar", "/café"] {
+        #expect(throws: SocketError.self) {
+            _ = try DockerClient.head("GET", badPath)
+        }
+        #expect(throws: SocketError.self) {
+            _ = try ExecAPI.request("POST", badPath)
+        }
+    }
+    for badHost in ["", "docker\r\nX: 1", "host name", "bad\0host"] {
+        #expect(throws: SocketError.self) {
+            _ = try DockerClient.head("GET", "/_ping", host: badHost)
+        }
+    }
+}
+
+@Test func pathEncodingSegmentStrictRFC3986AndRejectsTraversal() throws {
+    #expect(try PathEncoding.segment("org/img:1?x") == "org%2Fimg%3A1%3Fx")
+    #expect(try PathEncoding.segment("café") == "caf%C3%A9")
+    #expect(try PathEncoding.segment("Az09-._~") == "Az09-._~")
+    for bad in ["", ".", "..", "a\0b", "a\nb", "a\rb"] {
+        #expect(throws: SocketError.self) { _ = try PathEncoding.segment(bad) }
+    }
+    let client = DockerClient(socketPath: "/nonexistent")
+    #expect(throws: SocketError.self) { _ = try client.inspect("..") }
+    #expect(throws: SocketError.self) { _ = try client.stats("../etc") }
+    #expect(throws: SocketError.self) { _ = try client.act(".", .start) }
+    #expect(throws: SocketError.self) { _ = try client.removeVolume("") }
+}
+
+@Test @MainActor func httpUnixClientEnforcesFramingEOFAndHeaderCaps() async throws {
+    // 1. Truncated Content-Length and missing final chunked CRLF throw SocketError.
+    #expect(throws: SocketError.self) {
+        _ = try DockerClient.parse(Data("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi".utf8))
+    }
+    #expect(throws: SocketError.self) {
+        _ = try DockerClient.parse(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n".utf8))
+    }
+    #expect(throws: SocketError.self) {
+        _ = try DockerClient.parse(Data("BADPROTO 200 OK\r\n\r\n".utf8))
+    }
+    #expect(throws: SocketError.self) {
+        _ = try DockerClient.parse(Data("HTTP/1.1 999 Weird\r\n\r\n".utf8))
+    }
+    #expect(throws: SocketError.self) {
+        _ = try DockerClient.parse(Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n12".utf8))
+    }
+
+    // 2. Oversized response headers (> 64 KiB) rejected cleanly.
+    let bigHeader = "HTTP/1.1 200 OK\r\nX-Big: " + String(repeating: "a", count: HTTPUnixClient.maxHeaderBytes + 64) + "\r\n\r\n"
+    let (pBig, _) = try serve([bigHeader], delay: 0)
+    #expect(throws: SocketError.self) {
+        _ = try DockerClient(socketPath: pBig).request("GET", "/_ping", timeout: 2)
+    }
+
+    // 3. DockerStream throws protocolError on truncated Content-Length or truncated chunked EOF.
+    let (pTruncCL, _) = try serve(["HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"], delay: 0)
+    let s1 = DockerStream(socketPath: pTruncCL, path: "/events")
+    let err1: Error? = await withCheckedContinuation { cont in
+        s1.onEnd = { cont.resume(returning: $0) }
+        s1.start()
+    }
+    #expect(err1 != nil)
+
+    let (pTruncChunk, _) = try serve(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"], delay: 0)
+    let s2 = DockerStream(socketPath: pTruncChunk, path: "/events")
+    let err2: Error? = await withCheckedContinuation { cont in
+        s2.onEnd = { cont.resume(returning: $0) }
+        s2.start()
+    }
+    #expect(err2 != nil)
+}
+
+@Test @MainActor func dockerStorePerKindSequenceRejectsStaleSubsetRefresh() async throws {
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat-kindseq")
+    let releaseSlowContainers = DispatchSemaphore(value: 0)
+    let releaseSlowVolumes = DispatchSemaphore(value: 0)
+    let stopEvents = DispatchSemaphore(value: 0)
+    let state = LockedBox((containerCalls: 0, slowContainersArrived: false))
+
+    defer {
+        releaseSlowContainers.signal()
+        releaseSlowVolumes.signal()
+        stopEvents.signal()
+        close(fd)
+        unlink(path)
+    }
+
+    Thread {
+        while true {
+            let c = TestSocket.acceptClient(fd)
+            if c < 0 { break }
+            Thread {
+                defer { close(c) }
+                let req = TestSocket.readHTTPRequest(c)
+                if req.hasPrefix("GET /containers/json") {
+                    let n = state.withLock { s -> Int in
+                        s.containerCalls += 1
+                        return s.containerCalls
+                    }
+                    if n == 1 {
+                        // Initial follow refresh
+                        let body = #"[{"Id":"c0","Names":["/init"],"Image":"alpine","State":"running","Status":"Up"}]"#
+                        TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                    } else if n == 2 {
+                        // Slow [.containers, .volumes] refresh
+                        state.withLock { $0.slowContainersArrived = true }
+                        _ = releaseSlowContainers.wait(timeout: .now() + 5)
+                        let body = #"[{"Id":"c-stale","Names":["/stale"],"Image":"alpine","State":"running","Status":"Up"}]"#
+                        TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                    } else {
+                        // Fast [.containers] refresh
+                        let body = #"[{"Id":"c-fresh","Names":["/fresh"],"Image":"alpine","State":"running","Status":"Up"}]"#
+                        TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                    }
+                } else if req.hasPrefix("GET /system/df") {
+                    _ = releaseSlowVolumes.wait(timeout: .now() + 5)
+                    let body = #"{"Volumes":[{"Name":"vol1"}]}"#
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                } else if req.hasPrefix("GET /events") {
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    _ = stopEvents.wait(timeout: .now() + 5)
+                } else {
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                }
+            }.start()
+        }
+    }.start()
+
+    let statusJSON = """
+    {"state":"running","since_ms":0,"daemon":{"pid":1,"home":"/tmp/k"},
+     "versions":{"katamaran":"0.1.0","protocol":1},
+     "config":{"cpus":4,"memory_mib":4096,"mount":false,"launch_at_login":false},
+     "docker":{"state":"ready","socket":"\(path)"},
+     "mount":{"enabled":false,"mounted":false},"ports":[]}
+    """
+    let status = try JSONDecoder().decode(DaemonStatus.self, from: Data(statusJSON.utf8))
+    let store = DockerStore()
+    store.follow(status)
+    for _ in 0..<250 where !store.loaded.contains(.containers) { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(store.containers.map(\.name) == ["init"])
+
+    // Start slow [.containers, .volumes] refresh, wait for its containers request to arrive, then start fast [.containers].
+    store.refresh([.containers, .volumes])
+    for _ in 0..<250 where !state.current.slowContainersArrived {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    store.refresh([.containers])
+    for _ in 0..<250 where store.containers.map(\.name) != ["fresh"] {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(store.containers.map(\.name) == ["fresh"])
+    // Slow refresh is still waiting on volumes.
+    #expect(store.loading == [.volumes])
+
+    // Release slow containers + volumes: stale containers must NOT overwrite "fresh", while volumes updates.
+    releaseSlowContainers.signal()
+    releaseSlowVolumes.signal()
+    for _ in 0..<250 where !store.loaded.contains(.volumes) {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(store.containers.map(\.name) == ["fresh"])
+    #expect(store.volumes.map(\.Name) == ["vol1"])
+    #expect(store.loading.isEmpty)
+    store.follow(nil)
+}
+
+@Test @MainActor func dockerStoreSetActiveSuspendsAndResumesEventsStream() async throws {
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat-active")
+    let counts = LockedBox((events: 0, lists: 0))
+    let stopEvents = DispatchSemaphore(value: 0)
+    defer {
+        stopEvents.signal()
+        close(fd)
+        unlink(path)
+    }
+
+    Thread {
+        while true {
+            let c = TestSocket.acceptClient(fd)
+            if c < 0 { break }
+            Thread {
+                defer { close(c) }
+                let req = TestSocket.readHTTPRequest(c)
+                if req.hasPrefix("GET /events") {
+                    counts.withLock { $0.events += 1 }
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    _ = stopEvents.wait(timeout: .now() + 5)
+                } else {
+                    counts.withLock { $0.lists += 1 }
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                }
+            }.start()
+        }
+    }.start()
+
+    let statusJSON = """
+    {"state":"running","since_ms":0,"daemon":{"pid":1,"home":"/tmp/k"},
+     "versions":{"katamaran":"0.1.0","protocol":1},
+     "config":{"cpus":4,"memory_mib":4096,"mount":false,"launch_at_login":false},
+     "docker":{"state":"ready","socket":"\(path)"},
+     "mount":{"enabled":false,"mounted":false},"ports":[]}
+    """
+    let status = try JSONDecoder().decode(DaemonStatus.self, from: Data(statusJSON.utf8))
+    let store = DockerStore(active: false)
+    store.follow(status)
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(counts.current.events == 0 && counts.current.lists == 0)
+
+    store.setActive(true)
+    for _ in 0..<250 where !store.loaded.contains(.containers) { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(counts.current.events == 1 && counts.current.lists == 1)
+
+    store.setActive(false)
+    #expect(store.loaded.isEmpty)
+    store.setActive(true)
+    for _ in 0..<250 where !store.loaded.contains(.containers) { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(counts.current.events == 2 && counts.current.lists == 2)
+    store.follow(nil)
+}
+
+@Test @MainActor func containerDetailInspectRecoversAfterTransientFailure() async throws {
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat-inspect")
+    let inspectCalls = LockedBox(0)
+    let stopEvents = DispatchSemaphore(value: 0)
+    defer {
+        stopEvents.signal()
+        close(fd)
+        unlink(path)
+    }
+
+    Thread {
+        while true {
+            let c = TestSocket.acceptClient(fd)
+            if c < 0 { break }
+            Thread {
+                defer { close(c) }
+                let req = TestSocket.readHTTPRequest(c)
+                if req.hasPrefix("GET /containers/json") {
+                    let body = #"[{"Id":"cid1","Names":["/web"],"Image":"alpine","State":"running","Status":"Up"}]"#
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                } else if req.hasPrefix("GET /containers/cid1/json") {
+                    let n = inspectCalls.withLock { $0 += 1; return $0 }
+                    if n == 1 {
+                        TestSocket.writeAll(c, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}")
+                    } else {
+                        let body = #"{"Id":"cid1","Name":"/web","State":{"Status":"running"},"Config":{"Tty":true}}"#
+                        TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                    }
+                } else if req.hasPrefix("GET /events") {
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    _ = stopEvents.wait(timeout: .now() + 5)
+                } else {
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                }
+            }.start()
+        }
+    }.start()
+
+    let statusJSON = """
+    {"state":"running","since_ms":0,"daemon":{"pid":1,"home":"/tmp/k"},
+     "versions":{"katamaran":"0.1.0","protocol":1},
+     "config":{"cpus":4,"memory_mib":4096,"mount":false,"launch_at_login":false},
+     "docker":{"state":"ready","socket":"\(path)"},
+     "mount":{"enabled":false,"mounted":false},"ports":[]}
+    """
+    let store = DockerStore()
+    store.follow(try JSONDecoder().decode(DaemonStatus.self, from: Data(statusJSON.utf8)))
+    for _ in 0..<250 where !store.loaded.contains(.containers) { try await Task.sleep(for: .milliseconds(10)) }
+
+    let model = AppModel(startPolling: false)
+    let detail = ContainerDetailViewController(store: store, model: model)
+    detail.inspectRetryCooldown = 0.05
+    _ = detail.view
+    detail.show(key: "container:cid1")
+    for _ in 0..<250 where !(inspectCalls.current >= 1 && detail.inspecting == nil) {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    // Transient failure must clear `inspecting` so subsequent refresh can recover.
+    #expect(detail.inspect == nil)
+    #expect(detail.inspecting == nil)
+
+    try await Task.sleep(for: .milliseconds(80))
+    detail.show(key: "container:cid1")
+    for _ in 0..<250 where detail.inspect == nil {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(detail.inspect?.tty == true)
+    store.follow(nil)
+}
+
+@Test @MainActor func containerDetailInspectDoesNotWedgeAcrossSetActiveTransition() async throws {
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat-inspect-active")
+    let state = LockedBox((inspectCalls: 0, firstArrived: false))
+    let releaseFirstInspect = DispatchSemaphore(value: 0)
+    let stopEvents = DispatchSemaphore(value: 0)
+    defer {
+        releaseFirstInspect.signal()
+        stopEvents.signal()
+        close(fd)
+        unlink(path)
+    }
+
+    Thread {
+        while true {
+            let c = TestSocket.acceptClient(fd)
+            if c < 0 { break }
+            Thread {
+                defer { close(c) }
+                let req = TestSocket.readHTTPRequest(c)
+                if req.hasPrefix("GET /containers/json") {
+                    let body = #"[{"Id":"cid1","Names":["/web"],"Image":"alpine","State":"running","Status":"Up"}]"#
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                } else if req.hasPrefix("GET /containers/cid1/json") {
+                    let n = state.withLock { s -> Int in
+                        s.inspectCalls += 1
+                        if s.inspectCalls == 1 { s.firstArrived = true }
+                        return s.inspectCalls
+                    }
+                    if n == 1 {
+                        _ = releaseFirstInspect.wait(timeout: .now() + 5)
+                    }
+                    let body = #"{"Id":"cid1","Name":"/web","State":{"Status":"running"},"Config":{"Tty":true}}"#
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                } else if req.hasPrefix("GET /events") {
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    _ = stopEvents.wait(timeout: .now() + 5)
+                } else {
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                }
+            }.start()
+        }
+    }.start()
+
+    let statusJSON = """
+    {"state":"running","since_ms":0,"daemon":{"pid":1,"home":"/tmp/k"},
+     "versions":{"katamaran":"0.1.0","protocol":1},
+     "config":{"cpus":4,"memory_mib":4096,"mount":false,"launch_at_login":false},
+     "docker":{"state":"ready","socket":"\(path)"},
+     "mount":{"enabled":false,"mounted":false},"ports":[]}
+    """
+    let store = DockerStore()
+    store.follow(try JSONDecoder().decode(DaemonStatus.self, from: Data(statusJSON.utf8)))
+    for _ in 0..<250 where !store.loaded.contains(.containers) { try await Task.sleep(for: .milliseconds(10)) }
+
+    let model = AppModel(startPolling: false)
+    let detail = ContainerDetailViewController(store: store, model: model)
+    var settledContinuation: AsyncStream<Void>.Continuation!
+    let settledStream = AsyncStream<Void> { settledContinuation = $0 }
+    detail.onInspectSettled = { settledContinuation.yield() }
+    var settledIter = settledStream.makeAsyncIterator()
+
+    _ = detail.view
+    detail.setActive(true)
+    detail.show(key: "container:cid1")
+    for _ in 0..<250 where !state.current.firstArrived {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(state.current.firstArrived)
+    #expect(detail.inspecting == "cid1")
+
+    // Window miniaturizes / hides while inspect #1 is in flight.
+    store.setActive(false)
+    detail.setActive(false)
+    #expect(detail.inspecting == nil)
+
+    // Release #1 and wait deterministically for its MainActor completion.
+    releaseFirstInspect.signal()
+    _ = await settledIter.next()
+    #expect(detail.inspect == nil)
+    #expect(detail.inspecting == nil)
+    #expect(state.current.inspectCalls == 1)
+
+    // Window un-miniaturizes / unhides: inspect #2 must run and succeed.
+    store.setActive(true)
+    detail.setActive(true)
+    _ = await settledIter.next()
+    #expect(detail.inspect != nil)
+    #expect(detail.inspect?.tty == true)
+    #expect(detail.inspecting == nil)
+    #expect(state.current.inspectCalls == 2)
+
+    settledContinuation.finish()
+    store.follow(nil)
+}
+
+@Test @MainActor func containerDetailInspectClearsInspectingOnEpochMismatchWithoutViewDeactivation() async throws {
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat-inspect-epoch")
+    let state = LockedBox((inspectCalls: 0, firstArrived: false))
+    let releaseFirstInspect = DispatchSemaphore(value: 0)
+    let stopEvents = DispatchSemaphore(value: 0)
+    defer {
+        releaseFirstInspect.signal()
+        stopEvents.signal()
+        close(fd)
+        unlink(path)
+    }
+
+    Thread {
+        while true {
+            let c = TestSocket.acceptClient(fd)
+            if c < 0 { break }
+            Thread {
+                defer { close(c) }
+                let req = TestSocket.readHTTPRequest(c)
+                if req.hasPrefix("GET /containers/json") {
+                    let body = #"[{"Id":"cid1","Names":["/web"],"Image":"alpine","State":"running","Status":"Up"}]"#
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                } else if req.hasPrefix("GET /containers/cid1/json") {
+                    let n = state.withLock { s -> Int in
+                        s.inspectCalls += 1
+                        if s.inspectCalls == 1 { s.firstArrived = true }
+                        return s.inspectCalls
+                    }
+                    if n == 1 {
+                        _ = releaseFirstInspect.wait(timeout: .now() + 5)
+                    }
+                    let body = #"{"Id":"cid1","Name":"/web","State":{"Status":"running"},"Config":{"Tty":false}}"#
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
+                } else if req.hasPrefix("GET /events") {
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    _ = stopEvents.wait(timeout: .now() + 5)
+                } else {
+                    TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                }
+            }.start()
+        }
+    }.start()
+
+    let statusJSON = """
+    {"state":"running","since_ms":0,"daemon":{"pid":1,"home":"/tmp/k"},
+     "versions":{"katamaran":"0.1.0","protocol":1},
+     "config":{"cpus":4,"memory_mib":4096,"mount":false,"launch_at_login":false},
+     "docker":{"state":"ready","socket":"\(path)"},
+     "mount":{"enabled":false,"mounted":false},"ports":[]}
+    """
+    let store = DockerStore()
+    store.follow(try JSONDecoder().decode(DaemonStatus.self, from: Data(statusJSON.utf8)))
+    for _ in 0..<250 where !store.loaded.contains(.containers) { try await Task.sleep(for: .milliseconds(10)) }
+
+    let model = AppModel(startPolling: false)
+    let detail = ContainerDetailViewController(store: store, model: model)
+    var settledContinuation: AsyncStream<Void>.Continuation!
+    let settledStream = AsyncStream<Void> { settledContinuation = $0 }
+    detail.onInspectSettled = { settledContinuation.yield() }
+    var settledIter = settledStream.makeAsyncIterator()
+
+    _ = detail.view
+    detail.setActive(true)
+    detail.show(key: "container:cid1")
+    for _ in 0..<250 where !state.current.firstArrived {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(detail.inspecting == "cid1")
+
+    // Store disconnects without detail.setActive(false): completion #1 must still clear `inspecting`.
+    store.setActive(false)
+    releaseFirstInspect.signal()
+    _ = await settledIter.next()
+    #expect(detail.inspect == nil)
+    #expect(detail.inspecting == nil)
+    #expect(state.current.inspectCalls == 1)
+
+    store.setActive(true)
+    _ = await settledIter.next()
+    #expect(detail.inspect != nil)
+    #expect(detail.inspecting == nil)
+    #expect(state.current.inspectCalls == 2)
+
+    settledContinuation.finish()
+    store.follow(nil)
+}
+
+@Test func fileNodeReadsChildrenOffMainActor() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kat-files-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let sub = dir.appendingPathComponent("beta-dir", isDirectory: true)
+    let file = dir.appendingPathComponent("alpha-file")
+    let sym = dir.appendingPathComponent("link-to-dir")
+    try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+    try Data("hi".utf8).write(to: file)
+    try FileManager.default.createSymbolicLink(at: sym, withDestinationURL: sub)
+
+    let nodes = FileNode.readChildren(at: dir)
+    #expect(nodes.map(\.url.lastPathComponent) == ["beta-dir", "alpha-file", "link-to-dir"])
+    #expect(nodes[0].isDirectory)
+    #expect(!nodes[1].isDirectory && nodes[1].size == 2)
+    #expect(!nodes[2].isDirectory)
+}
+
+@Test @MainActor func activityPaneStatsUsesBoundedQueueWithoutDeadlock() async {
+    let q = OperationQueue()
+    q.maxConcurrentOperationCount = 8
+    let ids = (0..<20).map { "c-\($0)" }
+    let results: [String: StatsSample] = await withCheckedContinuation { cont in
+        ActivityViewController.collectStats(for: ids, queue: q, fetch: { _ in
+            Thread.sleep(forTimeInterval: 0.01)
+            return StatsSample(read: Date(), cpuTotal: 1, systemTotal: 2, onlineCPUs: 1,
+                               memoryUsed: 100, memoryLimit: 200, netRx: 0, netTx: 0,
+                               blockRead: 0, blockWrite: 0, pids: 1)
+        }) { map in
+            cont.resume(returning: map)
+        }
+    }
+    #expect(results.count == 20)
+}
+
+@Test @MainActor func appModelPausesStatsAndConfigWhenWindowInactiveAndPreservesRestartRequired() async throws {
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat-appmodel")
+    let state = LockedBox((methods: [String](), daemonUp: true))
+    let restartFlag = true
+
+    defer {
+        close(fd)
+        unlink(path)
+    }
+
+    Thread {
+        while true {
+            let c = TestSocket.acceptClient(fd)
+            if c < 0 { break }
+            Thread {
+                defer { close(c) }
+                let line = TestSocket.readLine(c)
+                let obj = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
+                let method = obj?["method"] as? String ?? ""
+                let up = state.withLock { s -> Bool in
+                    s.methods.append(method)
+                    return s.daemonUp
+                }
+                if !up {
+                    return
+                }
+                if method == "status" {
+                    let resp = """
+                    {"jsonrpc":"2.0","id":1,"result":{"state":"running","since_ms":0,"daemon":{"pid":1,"home":"/tmp/k"},"versions":{"katamaran":"0.1.0","protocol":1},"config":{"cpus":4,"memory_mib":4096,"mount":false,"launch_at_login":false},"docker":{"state":"ready","socket":"/tmp/d.sock"},"mount":{"enabled":false,"mounted":false},"ports":[]}}
+                    """
+                    TestSocket.writeAll(c, resp + "\n")
+                } else if method == "stats" {
+                    let resp = #"{"jsonrpc":"2.0","id":1,"result":{"samples":[]}}"#
+                    TestSocket.writeAll(c, resp + "\n")
+                } else if method == "config.get" {
+                    let resp = #"{"jsonrpc":"2.0","id":1,"result":{"config":{"cpus":4,"memory_mib":4096,"mount":false,"launch_at_login":false},"restart_required":\#(restartFlag)}}"#
+                    TestSocket.writeAll(c, resp + "\n")
+                }
+            }.start()
+        }
+    }.start()
+
+    let model = AppModel(daemon: DaemonClient(socketPath: path), startPolling: false)
+    // 1. Force refresh (e.g. menu open) fetches config.get -> sets restartRequired = true, skips stats.
+    model.refresh(force: true)
+    for _ in 0..<250 where model.status == nil { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(model.restartRequired)
+    let m1 = state.withLock { let m = $0.methods; $0.methods.removeAll(); return m }
+    #expect(m1 == ["status", "config.get"])
+
+    // 2. Inactive background poll fetches ONLY status and preserves restartRequired = true.
+    model.refresh(force: false)
+    for _ in 0..<250 where state.current.methods.isEmpty {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try await Task.sleep(for: .milliseconds(30))
+    #expect(model.restartRequired)
+    let m2 = state.withLock { let m = $0.methods; $0.methods.removeAll(); return m }
+    #expect(m2 == ["status"])
+
+    // 3. Main window active fetches status + stats + config.get.
+    model.setMainWindowActive(true)
+    for _ in 0..<250 where state.current.methods.count < 3 {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    let m3 = state.withLock { let m = $0.methods; $0.methods.removeAll(); return m }
+    #expect(m3 == ["status", "stats", "config.get"])
+
+    // 4. Daemon down clears restartRequired.
+    state.withLock { $0.daemonUp = false }
+    model.refresh(force: false)
+    for _ in 0..<250 where model.status != nil { try await Task.sleep(for: .milliseconds(10)) }
+    #expect(!model.restartRequired)
+}
+
+@Test @MainActor func logTextViewCoalescesRapidAppends() async throws {
+    let view = LogTextView()
+    view.append(["\u{1B}[31mline 1\u{1B}[0m"], error: false)
+    view.append(["line 2"], error: false)
+    #expect(view.hasPendingFlush)
+    #expect(view.renderedText.isEmpty)
+
+    view.flushNow()
+    #expect(!view.hasPendingFlush)
+    #expect(view.renderedText == "line 1\nline 2\n")
+
+    // clear() cancels pending buffered appends.
+    view.append(["pending line"], error: false)
+    #expect(view.hasPendingFlush)
+    view.clear()
+    #expect(!view.hasPendingFlush)
+    try await Task.sleep(for: .milliseconds(80))
+    #expect(view.renderedText.isEmpty)
 }

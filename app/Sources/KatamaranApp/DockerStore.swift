@@ -6,12 +6,14 @@ import AppKit
 /// only fetched while something shows them.
 @MainActor
 final class DockerStore {
-    static let shared = DockerStore()
+    static let shared = DockerStore(active: false)
 
     private(set) var socket: String?
     /// Monotonic generation incremented on every socket transition so completions from an
     /// older connection to the same socket path are rejected.
     private(set) var connectionEpoch: UInt64 = 0
+    private(set) var active: Bool
+    private var kindSeq: [DockerKind: UInt64] = [:]
     private(set) var containers: [ContainerSummary] = []
     private(set) var volumes: [VolumeInfo] = []
     private(set) var images: [ImageInfo] = []
@@ -26,8 +28,12 @@ final class DockerStore {
     var interest: Set<DockerKind> = [.containers] {
         didSet {
             let fresh = interest.subtracting(oldValue).subtracting(loading)
-            if !fresh.isEmpty { refresh(fresh) }
+            if active, !fresh.isEmpty { refresh(fresh) }
         }
+    }
+
+    init(active: Bool = true) {
+        self.active = active
     }
 
     /// Shown to the user when an action fails.
@@ -47,6 +53,7 @@ final class DockerStore {
     func observe(_ f: @escaping (DockerStore) -> Void) { observers.append(f) }
     /// Every relevant engine event, as it arrives.
     var onEvent: (DockerEvent) -> Void = { _ in }
+    var onRefreshSettled: (() -> Void)?
     private func changed() { observers.forEach { $0(self) } }
 
     /// Containers whose details may have changed; observers read it during the callback.
@@ -62,11 +69,25 @@ final class DockerStore {
         containers = []; volumes = []; images = []; networks = []
         loaded = []
         loadError = nil
-        if sock != nil {
+        if sock != nil, active {
             connectEvents()
             refresh(interest)
         }
         changed()
+    }
+
+    func setActive(_ newActive: Bool) {
+        guard newActive != active else { return }
+        active = newActive
+        if newActive {
+            if socket != nil {
+                connectEvents()
+                refresh(interest)
+            }
+        } else {
+            disconnect()
+            loaded = []
+        }
     }
 
     private func disconnect() {
@@ -84,9 +105,8 @@ final class DockerStore {
     }
 
     private func connectEvents() {
-        guard let socket else { return }
-        let filters = #"{"type":["container","image","volume","network"]}"#
-            .addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        guard active, let socket else { return }
+        let filters = (try? PathEncoding.queryValue(#"{"type":["container","image","volume","network"]}"#)) ?? ""
         let s = DockerStream(socketPath: socket, path: "/events?filters=\(filters)")
         eventLines = LineSplitter()
         s.onData = { [weak self] data in self?.received(data) }
@@ -94,7 +114,7 @@ final class DockerStore {
             guard let self, let s, self.events === s else { return }
             // Docker restarted or the VM is going away; try again while it's up.
             let w = DispatchWorkItem { [weak self] in
-                guard let self, self.events === s, self.socket != nil else { return }
+                guard let self, self.events === s, self.active, self.socket != nil else { return }
                 self.connectEvents()
                 self.refresh(self.interest)
             }
@@ -130,6 +150,7 @@ final class DockerStore {
             self.flush = nil
             let kinds = self.pending
             self.pending = []
+            guard self.active else { return }
             // The rest is fetched when it's shown again.
             let wanted = kinds.intersection(self.interest)
             self.loaded.subtract(kinds.subtracting(self.interest))
@@ -147,6 +168,12 @@ final class DockerStore {
         loading.formUnion(kinds)
         let sock = socket
         let epoch = connectionEpoch
+        var seqs: [DockerKind: UInt64] = [:]
+        for k in kinds {
+            let next = (kindSeq[k] ?? 0) &+ 1
+            kindSeq[k] = next
+            seqs[k] = next
+        }
         BlockingIO.run(on: BlockingIO.docker) {
             var c: [ContainerSummary]? = nil, v: [VolumeInfo]? = nil, i: [ImageInfo]? = nil, n: [NetworkInfo]? = nil
             var problem: String? = nil
@@ -160,14 +187,40 @@ final class DockerStore {
             }
             return (c, v, i, n, problem)
         } completion: { [weak self] cs, vs, ims, ns, err in
-            guard let self, self.connectionEpoch == epoch, self.socket == sock else { return }
-            self.loading.subtract(kinds)
-            var dirty = !ids.isEmpty || self.loadError != err
-            self.loadError = err
-            if let cs { dirty = dirty || cs != self.containers || !self.loaded.contains(.containers); self.containers = cs; self.loaded.insert(.containers) }
-            if let vs { dirty = dirty || vs != self.volumes || !self.loaded.contains(.volumes); self.volumes = vs; self.loaded.insert(.volumes) }
-            if let ims { dirty = dirty || ims != self.images || !self.loaded.contains(.images); self.images = ims; self.loaded.insert(.images) }
-            if let ns { dirty = dirty || ns != self.networks || !self.loaded.contains(.networks); self.networks = ns; self.loaded.insert(.networks) }
+            guard let self else { return }
+            defer { self.onRefreshSettled?() }
+            guard self.connectionEpoch == epoch, self.socket == sock else { return }
+            let activeKinds = Set(kinds.filter { seqs[$0] == self.kindSeq[$0] })
+            guard !activeKinds.isEmpty else { return }
+            self.loading.subtract(activeKinds)
+            var dirty = !ids.isEmpty
+            if let err {
+                if self.loadError != err { dirty = true }
+                self.loadError = err
+            } else if activeKinds == kinds {
+                if self.loadError != nil { dirty = true }
+                self.loadError = nil
+            }
+            if activeKinds.contains(.containers), let cs {
+                dirty = dirty || cs != self.containers || !self.loaded.contains(.containers)
+                self.containers = cs
+                self.loaded.insert(.containers)
+            }
+            if activeKinds.contains(.volumes), let vs {
+                dirty = dirty || vs != self.volumes || !self.loaded.contains(.volumes)
+                self.volumes = vs
+                self.loaded.insert(.volumes)
+            }
+            if activeKinds.contains(.images), let ims {
+                dirty = dirty || ims != self.images || !self.loaded.contains(.images)
+                self.images = ims
+                self.loaded.insert(.images)
+            }
+            if activeKinds.contains(.networks), let ns {
+                dirty = dirty || ns != self.networks || !self.loaded.contains(.networks)
+                self.networks = ns
+                self.loaded.insert(.networks)
+            }
             self.changedContainers = ids
             if dirty { self.changed() }
             self.changedContainers = []

@@ -9,6 +9,7 @@ enum BlockingIO {
     static let docker = DispatchQueue(label: "katamaran.io.docker", qos: .userInitiated, attributes: .concurrent)
     static let buildx = DispatchQueue(label: "katamaran.io.buildx", qos: .utility, attributes: .concurrent)
     static let logs = DispatchQueue(label: "katamaran.io.logs", qos: .utility, attributes: .concurrent)
+    static let files = DispatchQueue(label: "katamaran.io.files", qos: .userInitiated, attributes: .concurrent)
 
     static func run<T>(
         on queue: DispatchQueue,

@@ -401,20 +401,39 @@ struct StatsSample: Equatable {
     }
 }
 
+private final class DockerDateFormatterCache: @unchecked Sendable {
+    static let shared = DockerDateFormatterCache()
+    private let lock = NSLock()
+    private let fractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private let whole: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    func parse(_ s: String) -> Date? {
+        guard !s.hasPrefix("0001-") else { return nil }
+        // Foundation reads at most milliseconds; drop the rest of the fraction.
+        if let dot = s.firstIndex(of: "."),
+           let end = s[dot...].firstIndex(where: { $0 == "Z" || $0 == "+" || $0 == "-" }) {
+            var t = s
+            let frac = t[t.index(after: dot)..<end]
+            t.replaceSubrange(dot..<end, with: "." + frac.prefix(3).padding(toLength: 3, withPad: "0", startingAt: 0))
+            lock.lock(); defer { lock.unlock() }
+            return fractional.date(from: t)
+        }
+        lock.lock(); defer { lock.unlock() }
+        return whole.date(from: s)
+    }
+}
+
 /// Docker's RFC 3339 timestamps, with or without nanoseconds.
 func parseDockerDate(_ s: String) -> Date? {
-    guard !s.hasPrefix("0001-") else { return nil }
-    let f = ISO8601DateFormatter()
-    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    // Foundation reads at most milliseconds; drop the rest of the fraction.
-    var t = s
-    if let dot = t.firstIndex(of: "."), let end = t[dot...].firstIndex(where: { $0 == "Z" || $0 == "+" || $0 == "-" }) {
-        let frac = t[t.index(after: dot)..<end]
-        t.replaceSubrange(dot..<end, with: "." + frac.prefix(3).padding(toLength: 3, withPad: "0", startingAt: 0))
-        return f.date(from: t)
-    }
-    f.formatOptions = [.withInternetDateTime]
-    return f.date(from: t)
+    DockerDateFormatterCache.shared.parse(s)
 }
 
 func shellQuote(_ s: String) -> String {
@@ -424,53 +443,6 @@ func shellQuote(_ s: String) -> String {
 }
 
 // MARK: - Streaming decoders
-
-/// Decodes `Transfer-Encoding: chunked` as bytes arrive.
-struct ChunkedDecoder {
-    private enum State { case size, data(Int), crlf }
-    private var state = State.size
-    private var buffer: [UInt8] = []
-    private(set) var finished = false
-
-    mutating func feed(_ data: Data) throws -> Data {
-        buffer.append(contentsOf: data)
-        var out = Data()
-        var i = 0
-        loop: while !finished {
-            switch state {
-            case .size:
-                guard let nl = buffer[i...].firstIndex(of: 0x0A) else { break loop }
-                var line = String(decoding: buffer[i..<nl], as: UTF8.self)
-                if line.hasSuffix("\r") { line.removeLast() }
-                let hex = line.split(separator: ";", omittingEmptySubsequences: false).first
-                    .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-                let isASCIIHex = !hex.isEmpty && hex.utf8.allSatisfy { b in
-                    (0x30...0x39).contains(b) || (0x41...0x46).contains(b) || (0x61...0x66).contains(b)
-                }
-                guard isASCIIHex, let size = Int(hex, radix: 16), size >= 0 else {
-                    throw SocketError.protocolError("bad chunk size")
-                }
-                i = nl + 1
-                if size == 0 { finished = true } else { state = .data(size) }
-            case .data(let left):
-                let n = min(left, buffer.count - i)
-                if n == 0 { break loop }
-                out.append(contentsOf: buffer[i..<i + n])
-                i += n
-                state = left == n ? .crlf : .data(left - n)
-            case .crlf:
-                guard buffer.count - i >= 2 else { break loop }
-                guard buffer[i] == 0x0D && buffer[i + 1] == 0x0A else {
-                    throw SocketError.protocolError("bad chunk terminator")
-                }
-                i += 2
-                state = .size
-            }
-        }
-        buffer.removeFirst(i)
-        return out
-    }
-}
 
 /// Splits a byte stream into lines, keeping a partial last line for later.
 struct LineSplitter {
@@ -530,14 +502,6 @@ struct LogDemuxer {
 
 // MARK: - Client
 
-/// Parsed HTTP/1.1 response status line and framing headers.
-struct HTTPResponseHead: Equatable {
-    let code: Int
-    let chunked: Bool
-    let contentLength: Int?
-    let connectionClose: Bool
-}
-
 /// Just enough HTTP/1.1 for the Docker Engine API on a Unix socket. Blocking:
 /// call it off the main thread.
 struct DockerClient: Sendable {
@@ -547,63 +511,24 @@ struct DockerClient: Sendable {
         try DockerClient.exchange(socketPath, host: "docker", method, path, timeout: timeout)
     }
 
-    /// One HTTP request over a Unix socket, read to the end.
+    /// One HTTP request over a Unix socket, bounded by framing and `timeout`.
     static func exchange(_ socketPath: String, host: String, _ method: String, _ path: String,
                          timeout: TimeInterval) throws -> (Int, Data) {
-        let sock = try UnixSocket(path: socketPath, timeout: timeout)
-        try sock.write(Data(head(method, path, host: host).utf8))
-        var raw = Data()
-        while true {
-            let chunk = try sock.read()
-            if chunk.isEmpty { break }
-            raw.append(chunk)
-        }
-        return try parse(raw)
+        try HTTPUnixClient.exchange(socketPath: socketPath, host: host, method: method, path: path, timeout: timeout)
     }
 
-    static func head(_ method: String, _ path: String, close: Bool = true, host: String = "docker") -> String {
-        "\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\nUser-Agent: katamaran-app\r\nContent-Length: 0\r\n"
-            + (close ? "Connection: close\r\n" : "") + "\r\n"
+    static func head(_ method: String, _ path: String, close: Bool = true, host: String = "docker") throws -> String {
+        try HTTPRequestBuilder.buildHead(method: method, path: path, host: host, close: close)
     }
 
     /// Status code and body of a complete response (chunked or not).
     static func parse(_ raw: Data) throws -> (Int, Data) {
-        guard let sep = raw.range(of: Data("\r\n\r\n".utf8)) else {
-            throw SocketError.protocolError("incomplete HTTP response")
-        }
-        let head = try parseResponseHead(raw[raw.startIndex..<sep.lowerBound])
-        var body = Data(raw[sep.upperBound...])
-        if head.chunked {
-            var d = ChunkedDecoder()
-            body = try d.feed(body)
-            guard d.finished else { throw SocketError.protocolError("truncated chunked response") }
-        }
-        return (head.code, body)
+        try HTTPUnixClient.parse(raw)
     }
 
     /// Parses the status code and framing headers from an HTTP response head.
     static func parseResponseHead(_ head: Data) throws -> HTTPResponseHead {
-        let lines = String(decoding: head, as: UTF8.self).components(separatedBy: "\r\n")
-        let parts = lines.first?.split(separator: " ") ?? []
-        guard parts.count >= 2, let code = Int(parts[1]) else {
-            throw SocketError.protocolError("bad status line")
-        }
-        var chunked = false
-        var contentLength: Int? = nil
-        var connectionClose = false
-        for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-            let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces).lowercased()
-            if name == "transfer-encoding" && val.contains("chunked") {
-                chunked = true
-            } else if name == "content-length", let n = Int(val), n >= 0 {
-                contentLength = n
-            } else if name == "connection" && val.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }).contains("close") {
-                connectionClose = true
-            }
-        }
-        return HTTPResponseHead(code: code, chunked: chunked, contentLength: contentLength, connectionClose: connectionClose)
+        try HTTPResponseHead.parse(head)
     }
 
     /// The status code, and whether the body is chunked.
@@ -623,7 +548,7 @@ struct DockerClient: Sendable {
         if head.code == 204 || head.code == 304 { return Data() }
         sock.setTimeout(timeout)
         if head.chunked {
-            var decoder = ChunkedDecoder()
+            var decoder = ChunkedDecoder(maxBodyBytes: maxBytes, maxChunkSize: maxBytes)
             var out = Data()
             func append(_ piece: Data) {
                 let remaining = maxBytes - out.count
@@ -678,7 +603,9 @@ struct DockerClient: Sendable {
     }
 
     func containers() throws -> [ContainerSummary] { try get("/containers/json?all=1") }
-    func inspect(_ id: String) throws -> ContainerInspect { try get("/containers/\(id)/json") }
+    func inspect(_ id: String) throws -> ContainerInspect {
+        try get("/containers/\(try PathEncoding.segment(id))/json")
+    }
     func images() throws -> [ImageInfo] { try get("/images/json") }
     func networks() throws -> [NetworkInfo] { try get("/networks") }
     func volumes() throws -> [VolumeInfo] {
@@ -687,34 +614,36 @@ struct DockerClient: Sendable {
 
     /// One reading, without the second Docker would wait for to fill in `precpu`.
     func stats(_ id: String) throws -> StatsSample {
-        let (code, body) = try request("GET", "/containers/\(id)/stats?stream=false&one-shot=true", timeout: 10)
+        let seg = try PathEncoding.segment(id)
+        let (code, body) = try request("GET", "/containers/\(seg)/stats?stream=false&one-shot=true", timeout: 10)
         guard code == 200 else { throw DockerClient.failure(code, body) }
         return try StatsSample.parse(body).current
     }
 
     func act(_ id: String, _ action: ContainerAction) throws {
+        let seg = try PathEncoding.segment(id)
         switch action {
-        case .start: try send("POST", "/containers/\(id)/start")
-        case .stop: try send("POST", "/containers/\(id)/stop?t=5")
-        case .restart: try send("POST", "/containers/\(id)/restart?t=5")
-        case .remove: try send("DELETE", "/containers/\(id)?force=1")
+        case .start: try send("POST", "/containers/\(seg)/start")
+        case .stop: try send("POST", "/containers/\(seg)/stop?t=5")
+        case .restart: try send("POST", "/containers/\(seg)/restart?t=5")
+        case .remove: try send("DELETE", "/containers/\(seg)?force=1")
         }
     }
 
-    func removeVolume(_ name: String) throws { try send("DELETE", "/volumes/\(percent(name))") }
+    func removeVolume(_ name: String) throws { try send("DELETE", "/volumes/\(try PathEncoding.segment(name))") }
     func removeImage(_ id: String, force: Bool = true) throws {
-        try send("DELETE", "/images/\(percent(id))\(force ? "?force=1" : "")")
+        try send("DELETE", "/images/\(try PathEncoding.segment(id))\(force ? "?force=1" : "")")
     }
-    func removeNetwork(_ id: String) throws { try send("DELETE", "/networks/\(percent(id))") }
+    func removeNetwork(_ id: String) throws { try send("DELETE", "/networks/\(try PathEncoding.segment(id))") }
 
     /// Remove everything of `kind` that nothing uses; returns the bytes freed.
     @discardableResult
     func prune(_ kind: DockerKind) throws -> Int64 {
         let path: String = switch kind {
         // Named volumes too, as `docker volume prune --all` does.
-        case .volumes: "/volumes/prune?filters=" + percent(#"{"all":["true"]}"#)
+        case .volumes: "/volumes/prune?filters=" + (try PathEncoding.queryValue(#"{"all":["true"]}"#))
         // Every image no container uses, as `docker image prune --all`.
-        case .images: "/images/prune?filters=" + percent(#"{"dangling":["false"]}"#)
+        case .images: "/images/prune?filters=" + (try PathEncoding.queryValue(#"{"dangling":["false"]}"#))
         case .networks: "/networks/prune"
         case .containers: "/containers/prune"
         }
@@ -722,123 +651,8 @@ struct DockerClient: Sendable {
         let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
         return (obj?["SpaceReclaimed"] as? NSNumber)?.int64Value ?? 0
     }
-
-    private func percent(_ s: String) -> String {
-        s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~:"))) ?? s
-    }
 }
 
 enum ContainerAction: Sendable { case start, stop, restart, remove }
 
 enum DockerKind: String, CaseIterable, Sendable { case containers, volumes, images, networks }
-
-/// A long-lived response (events, logs, stats), read on its own thread. The
-/// body arrives on the main queue in pieces, de-chunked; `onEnd` is called
-/// once, with the error unless the stream was cancelled.
-final class DockerStream: @unchecked Sendable {
-    private let socketPath: String
-    private let path: String
-    private let host: String
-    private let service: String
-    private let lock = NSLock()
-    private var socket: UnixSocket?
-    private var cancelled = false
-    var onData: (Data) -> Void = { _ in }
-    var onEnd: (Error?) -> Void = { _ in }
-
-    init(socketPath: String, path: String, host: String = "docker", service: String = "Docker") {
-        self.socketPath = socketPath
-        self.path = path
-        self.host = host
-        self.service = service
-    }
-
-    func start() {
-        let t = Thread { [self] in run() }
-        t.name = "docker-stream"
-        t.start()
-    }
-
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        if let s = socket { Darwin.shutdown(s.fd, SHUT_RDWR) }
-        lock.unlock()
-    }
-
-    private var isCancelled: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return cancelled
-    }
-
-    private func deliver(_ data: Data) {
-        guard !data.isEmpty else { return }
-        DispatchQueue.main.async { [self] in if !isCancelled { onData(data) } }
-    }
-
-    private func run() {
-        var failure: Error? = nil
-        do {
-            // No read timeout: a quiet container can log nothing for hours.
-            let sock = try UnixSocket(path: socketPath, timeout: 0)
-            lock.lock()
-            if cancelled { lock.unlock(); return }
-            socket = sock
-            lock.unlock()
-            defer { lock.lock(); socket = nil; lock.unlock() }
-            try sock.write(Data(DockerClient.head("GET", path, close: false, host: host).utf8))
-
-            var head = Data()
-            var body = Data()
-            while true {
-                let chunk = try sock.read()
-                if chunk.isEmpty { throw SocketError.closed }
-                head.append(chunk)
-                if let sep = head.range(of: Data("\r\n\r\n".utf8)) {
-                    body = Data(head[sep.upperBound...])
-                    head = Data(head[head.startIndex..<sep.lowerBound])
-                    break
-                }
-            }
-            let parsed = try DockerClient.parseResponseHead(head)
-            guard parsed.code == 200 else {
-                let rest = DockerClient.readErrorBody(from: sock, head: parsed, initial: body)
-                throw DockerClient.failure(parsed.code, rest, service: service)
-            }
-            if parsed.chunked {
-                var decoder = ChunkedDecoder()
-                try deliver(decoder.feed(body))
-                while !decoder.finished {
-                    let chunk = try sock.read()
-                    if chunk.isEmpty { break }
-                    try deliver(decoder.feed(chunk))
-                }
-            } else if let length = parsed.contentLength {
-                var remaining = length
-                if remaining > 0 && !body.isEmpty {
-                    let take = body.prefix(remaining)
-                    remaining -= take.count
-                    deliver(Data(take))
-                }
-                while remaining > 0 {
-                    let chunk = try sock.read(max: min(65_536, remaining))
-                    if chunk.isEmpty { break }
-                    let take = chunk.prefix(remaining)
-                    remaining -= take.count
-                    deliver(Data(take))
-                }
-            } else {
-                deliver(body)
-                while true {
-                    let chunk = try sock.read()
-                    if chunk.isEmpty { break }
-                    deliver(chunk)
-                }
-            }
-        } catch {
-            failure = error
-        }
-        let err = failure
-        DispatchQueue.main.async { [self] in onEnd(isCancelled ? nil : err) }
-    }
-}

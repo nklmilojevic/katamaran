@@ -49,15 +49,36 @@ final class FontShaper {
     }
 
     private static var instances: [InstanceKey: FontShaper] = [:]
+    private static var instanceOrder: [InstanceKey] = []
+    static let maxInstances = 6
 
     static func shared(scale: CGFloat, font: TerminalFont = .current) -> FontShaper? {
+        guard let ctx = MetalContext.shared else { return nil }
+        return shared(scale: scale, font: font, device: ctx.device)
+    }
+
+    static func shared(scale: CGFloat, font: TerminalFont = .current, device: MTLDevice) -> FontShaper? {
         let key = InstanceKey(family: font.family, size: font.size, scale: max(1, scale))
-        if let existing = instances[key] { return existing }
-        guard let ctx = MetalContext.shared,
-              let shaper = FontShaper(font: font, scale: key.scale, device: ctx.device)
-        else { return nil }
+        if let existing = instances[key] {
+            instanceOrder.removeAll { $0 == key }
+            instanceOrder.append(key)
+            return existing
+        }
+        guard let shaper = FontShaper(font: font, scale: key.scale, device: device) else { return nil }
+        while instanceOrder.count >= maxInstances {
+            let evicted = instanceOrder.removeFirst()
+            instances.removeValue(forKey: evicted)
+        }
         instances[key] = shaper
+        instanceOrder.append(key)
         return shaper
+    }
+
+    static var cachedInstanceCount: Int { instances.count }
+
+    static func clearSharedInstancesForTesting() {
+        instances.removeAll()
+        instanceOrder.removeAll()
     }
 
     // MARK: Properties

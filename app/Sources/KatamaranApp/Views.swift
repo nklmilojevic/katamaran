@@ -395,11 +395,45 @@ func sectionHeader(_ title: String) -> NSTableCellView {
     return cell
 }
 
+private final class DisplayFormatterCache: @unchecked Sendable {
+    static let shared = DisplayFormatterCache()
+    private let lock = NSLock()
+    private let byteFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowsNonnumericFormatting = false
+        return f
+    }()
+    private let relativeFormatter: RelativeDateTimeFormatter = {
+        let f = RelativeDateTimeFormatter()
+        f.unitsStyle = .full
+        return f
+    }()
+    private let absoluteFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return f
+    }()
+
+    func bytes(_ n: Int64) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return byteFormatter.string(fromByteCount: n)
+    }
+
+    func relative(_ date: Date) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return relativeFormatter.localizedString(for: date, relativeTo: Date())
+    }
+
+    func absolute(_ date: Date) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return absoluteFormatter.string(from: date)
+    }
+}
+
 func bytes(_ n: Int64) -> String {
-    let f = ByteCountFormatter()
-    f.countStyle = .file
-    f.allowsNonnumericFormatting = false
-    return f.string(fromByteCount: n)
+    DisplayFormatterCache.shared.bytes(n)
 }
 
 func rate(_ bytesPerSecond: Double) -> String {
@@ -411,14 +445,12 @@ func rate(_ bytesPerSecond: Double) -> String {
 
 func relative(_ date: Date?) -> String {
     guard let date else { return "-" }
-    let f = RelativeDateTimeFormatter()
-    f.unitsStyle = .full
-    return f.localizedString(for: date, relativeTo: Date())
+    return DisplayFormatterCache.shared.relative(date)
 }
 
 func absolute(_ date: Date?) -> String {
     guard let date else { return "-" }
-    return DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short)
+    return DisplayFormatterCache.shared.absolute(date)
 }
 
 /// Ask before something that can't be undone, as a sheet on `window`.

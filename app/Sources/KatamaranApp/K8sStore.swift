@@ -91,6 +91,7 @@ final class K8sStore {
                     self?.tick()
                 }
             }
+            t.tolerance = 0.4
             RunLoop.main.add(t, forMode: .common)
             timer = t
         } else if !want {

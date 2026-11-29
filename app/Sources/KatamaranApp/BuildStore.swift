@@ -43,28 +43,11 @@ struct BuildxCLI: Sendable {
     @discardableResult
     func run(_ args: [String], timeout: TimeInterval = 30, progress: Bool = false) throws -> Data {
         let p = process(args)
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        try p.run()
-        let timer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
-        // Read both before waiting: a full pipe would block the CLI forever.
-        var stderr = Data()
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async {
-            stderr = err.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+        let out = try ProcessRunner.run(p, timeout: timeout)
+        guard out.status == 0 else {
+            throw SocketError.protocolError(BuildxCLI.message(out.stderr) ?? "docker buildx \(args.prefix(2).joined(separator: " ")) failed")
         }
-        let stdout = out.fileHandleForReading.readDataToEndOfFile()
-        group.wait()
-        p.waitUntilExit()
-        timer.cancel()
-        guard p.terminationStatus == 0 else {
-            throw SocketError.protocolError(BuildxCLI.message(stderr) ?? "docker buildx \(args.prefix(2).joined(separator: " ")) failed")
-        }
-        return progress ? stdout + stderr : stdout
+        return progress ? out.stdout + out.stderr : out.stdout
     }
 
     /// The CLI's last "ERROR: …" line, without the prefix.
@@ -86,6 +69,8 @@ struct BuildxCLI: Sendable {
 /// for a running one.
 @MainActor
 final class BuildLog {
+    static let maxLines = 10_000
+
     private(set) var parser = BuildProgressParser()
     /// Every line, as `docker build --progress plain` prints them.
     private(set) var lines: [String] = []
@@ -114,6 +99,9 @@ final class BuildLog {
     fileprivate func add(_ line: String) {
         let clean = stripANSI(line)
         lines.append(clean)
+        if lines.count > Self.maxLines {
+            lines.removeFirst(lines.count - Self.maxLines)
+        }
         parser.feed(line: clean)
     }
 
@@ -168,6 +156,7 @@ final class BuildStore {
     private var observers: [(BuildStore) -> Void] = []
     private var cli: BuildxCLI?
     private var refreshSoon: DispatchWorkItem?
+    private var logChangedWork: DispatchWorkItem?
 
     /// The Builds section is on screen.
     var visible = false { didSet { if visible != oldValue { activityChanged() } } }
@@ -176,6 +165,19 @@ final class BuildStore {
 
     func observe(_ f: @escaping (BuildStore) -> Void) { observers.append(f) }
     private func changed() { observers.forEach { $0(self) } }
+
+    private func scheduleLogChanged() {
+        guard logChangedWork == nil else { return }
+        let w = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.logChangedWork = nil
+                self.changed()
+            }
+        }
+        logChangedWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: w)
+    }
 
     /// Status from `inspect` when known: `ls` calls a canceled build an error.
     func status(_ r: BuildRecord) -> BuildStatus {
@@ -191,6 +193,8 @@ final class BuildStore {
         guard socket != self.socket else { return }
         connectionEpoch &+= 1
         self.socket = socket
+        logChangedWork?.cancel()
+        logChangedWork = nil
         logs.values.forEach { $0.cancel() }
         logs = [:]
         infos = [:]
@@ -223,7 +227,7 @@ final class BuildStore {
     private func activityChanged() {
         timer?.invalidate()
         timer = nil
-        let interval: TimeInterval? = cli == nil ? nil : visible ? (running.isEmpty ? 2 : 1.5) : windowOpen ? 10 : nil
+        let interval: TimeInterval? = (cli == nil || !windowOpen) ? nil : visible ? (running.isEmpty ? 2 : 1.5) : 10
         if let interval {
             if !loaded || visible { refresh() }
             let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
@@ -234,18 +238,21 @@ final class BuildStore {
             timer = t
         }
         // Running builds' clocks tick while on screen.
-        let tick = visible && !running.isEmpty
+        let tick = windowOpen && visible && !running.isEmpty
         if tick, ticker == nil {
             let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self.map { $0.changed() } }
             }
+            t.tolerance = 0.2
             RunLoop.main.add(t, forMode: .common)
             ticker = t
         } else if !tick {
             ticker?.invalidate()
             ticker = nil
         }
-        if !visible {
+        if !visible || !windowOpen {
+            logChangedWork?.cancel()
+            logChangedWork = nil
             // Live logs only stream while someone watches.
             for (id, log) in logs where !log.finished {
                 log.cancel()
@@ -324,7 +331,7 @@ final class BuildStore {
         let sock = socket
         let epoch = connectionEpoch
         BlockingIO.run(on: BlockingIO.buildx) {
-            try? BuildInfo.parse(cli.run(["history", "inspect", id, "--format", "json"]))
+            try? BuildInfo.parse(cli.run(["history", "inspect", "--format", "json", "--", id]))
         } completion: { [weak self] info in
             guard let self, self.connectionEpoch == epoch, self.socket == sock else { return }
             self.fetchingInfo.remove(id)
@@ -376,7 +383,7 @@ final class BuildStore {
         logs[id] = log
         if r.isRunning {
             guard visible else { logs[id] = nil; return nil }
-            let p = cli.process(["history", "logs", id, "--progress", "plain"])
+            let p = cli.process(["history", "logs", "--progress", "plain", "--", id])
             let out = Pipe()
             p.standardOutput = out
             p.standardError = out
@@ -389,6 +396,8 @@ final class BuildStore {
                         guard let log, !log.cancelled else { return }
                         log.finish(code == 0 ? nil : "The build’s progress stopped.")
                         guard let self, self.connectionEpoch == epoch else { return }
+                        self.logChangedWork?.cancel()
+                        self.logChangedWork = nil
                         self.changed()
                         self.refresh()
                     }
@@ -406,7 +415,7 @@ final class BuildStore {
                     MainActor.assumeIsolated {
                         guard let log, !log.cancelled else { return }
                         log.append(d)
-                        self?.changed()
+                        self?.scheduleLogChanged()
                     }
                 }
             }
@@ -433,7 +442,7 @@ final class BuildStore {
             let epoch = connectionEpoch
             BlockingIO.run(on: BlockingIO.buildx) {
                 var text = "", problem: String? = nil
-                do { text = String(decoding: try cli.run(["history", "logs", id, "--progress", "plain"], timeout: 60, progress: true), as: UTF8.self) }
+                do { text = String(decoding: try cli.run(["history", "logs", "--progress", "plain", "--", id], timeout: 60, progress: true), as: UTF8.self) }
                 catch { problem = error.localizedDescription }
                 return (text, problem)
             } completion: { [weak self] t, p in
@@ -465,7 +474,7 @@ final class BuildStore {
     func remove(_ ids: [String]) {
         guard let cli, !ids.isEmpty else { return }
         perform(ids.count == 1 ? "Couldn’t delete the build record" : "Couldn’t delete the build records") {
-            try cli.run(["history", "rm"] + ids)
+            try cli.run(["history", "rm", "--"] + ids)
         }
     }
 

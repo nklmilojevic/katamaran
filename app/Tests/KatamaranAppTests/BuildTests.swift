@@ -377,4 +377,53 @@ private func parse(_ log: String) -> BuildProgressParser {
         // Late EOF after grace timeout must not complete a second time.
         #expect(c3.markEOF() == nil)
     }
+
+    @Test @MainActor func buildxCLIPassesDoubleDashBeforeIDsAndCapsLogs() {
+        let cli = BuildxCLI(docker: "/usr/local/bin/docker", socket: "/s")
+        let inspectArgs = cli.process(["history", "inspect", "--format", "json", "--", "-malicious"]).arguments
+        #expect(inspectArgs == ["buildx", "history", "inspect", "--builder", "default", "--format", "json", "--", "-malicious"])
+
+        let rmArgs = cli.process(["history", "rm", "--", "--all", "id1"]).arguments
+        #expect(rmArgs == ["buildx", "history", "rm", "--builder", "default", "--", "--all", "id1"])
+
+        var parser = BuildProgressParser()
+        parser.feed(line: "#1 RUN big")
+        for i in 0..<(BuildProgressParser.maxStepLogs + 50) {
+            parser.feed(line: "#1 0.1 line-\(i)")
+        }
+        #expect(parser.steps[0].logs.count == BuildProgressParser.maxStepLogs)
+        #expect(parser.steps[0].logs.last == "line-\(BuildProgressParser.maxStepLogs + 49)")
+    }
+
+    @Test func processRunnerEscalatesToSIGKILLAndCapsOutputAndHandlesInheritedPipe() throws {
+        // 1. Process ignoring SIGTERM is terminated via SIGKILL within bounded time.
+        let pTerm = Process()
+        pTerm.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pTerm.arguments = ["-c", "trap '' TERM; while true; do sleep 1; done"]
+        pTerm.standardInput = FileHandle.nullDevice
+        let t0 = Date()
+        #expect(throws: SocketError.self) {
+            _ = try ProcessRunner.run(pTerm, timeout: 0.2)
+        }
+        #expect(Date().timeIntervalSince(t0) < 4.5)
+
+        // 2. Output cap bounds captured bytes without deadlocking the child pipe.
+        let pCap = Process()
+        pCap.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pCap.arguments = ["-c", "head -c 65536 /dev/zero | tr '\\0' 'a'"]
+        pCap.standardInput = FileHandle.nullDevice
+        let out = try ProcessRunner.run(pCap, timeout: 5, maxStdoutBytes: 1024)
+        #expect(out.status == 0)
+        #expect(out.stdout.count == 1024)
+
+        // 3. Descendant holding stdout open does not hang past eofGrace.
+        let pPipe = Process()
+        pPipe.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pPipe.arguments = ["-c", "(sleep 5) & printf 'ok\\n'"]
+        pPipe.standardInput = FileHandle.nullDevice
+        let t1 = Date()
+        let res = try ProcessRunner.run(pPipe, timeout: 5, eofGrace: 0.1)
+        #expect(res.status == 0)
+        #expect(Date().timeIntervalSince(t1) < 2.5)
+    }
 }

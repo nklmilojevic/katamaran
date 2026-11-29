@@ -38,6 +38,9 @@ struct BuildStep: Equatable {
 ///     #6 CACHED
 ///     #7 ERROR: process "/bin/sh -c exit 1" did not complete successfully: exit code: 1
 struct BuildProgressParser {
+    static let maxStepLogs = 2_000
+    static let maxTrailerLines = 500
+
     private(set) var steps: [BuildStep] = []
     private var index: [Int: Int] = [:]
     /// The summary after the steps: BuildKit's "ERROR: failed to solve: …" and its context.
@@ -54,7 +57,12 @@ struct BuildProgressParser {
               let n = Int(line[line.index(after: line.startIndex)..<space]) else {
             // "------" blocks after a failure repeat the failing step's last lines; keep the rest.
             if line == "------" { inErrorBlock.toggle(); return }
-            if !inErrorBlock, !line.trimmingCharacters(in: .whitespaces).isEmpty, !steps.isEmpty { trailer.append(line) }
+            if !inErrorBlock, !line.trimmingCharacters(in: .whitespaces).isEmpty, !steps.isEmpty {
+                trailer.append(line)
+                if trailer.count > Self.maxTrailerLines {
+                    trailer.removeFirst(trailer.count - Self.maxTrailerLines)
+                }
+            }
             return
         }
         // #0 is buildx's own "building with … instance" line.
@@ -86,9 +94,15 @@ struct BuildProgressParser {
             // The printer repeats the header when it switches back to a step.
         } else if let log = Self.logLine(rest) {
             steps[i].logs.append(log)
+            if steps[i].logs.count > Self.maxStepLogs {
+                steps[i].logs.removeFirst(steps[i].logs.count - Self.maxStepLogs)
+            }
         } else {
             // Progress chatter: "transferring context: 2B done", "sha256:… 1.2MB / 3MB 0.4s".
             steps[i].logs.append(rest)
+            if steps[i].logs.count > Self.maxStepLogs {
+                steps[i].logs.removeFirst(steps[i].logs.count - Self.maxStepLogs)
+            }
         }
     }
 

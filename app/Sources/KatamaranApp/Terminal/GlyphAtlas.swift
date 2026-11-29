@@ -24,14 +24,16 @@ final class GlyphAtlas {
     private(set) var epoch = 0
 
     static let maxHeight = 8192
+    let maxHeightLimit: Int
 
-    init?(device: MTLDevice, pixelFormat: MTLPixelFormat, bytesPerPixel: Int, size: Int = 1024) {
+    init?(device: MTLDevice, pixelFormat: MTLPixelFormat, bytesPerPixel: Int, size: Int = 1024, maxHeight: Int = GlyphAtlas.maxHeight) {
         guard let tex = GlyphAtlas.makeTexture(device: device, format: pixelFormat, width: size, height: size) else {
             return nil
         }
         self.device = device
         self.pixelFormat = pixelFormat
         self.bytesPerPixel = bytesPerPixel
+        self.maxHeightLimit = maxHeight
         self.texture = tex
         self.width = size
         self.height = size
@@ -47,7 +49,7 @@ final class GlyphAtlas {
 
     /// Reserves a `w`×`h` region (with a 1 texel gutter). Nil when it can never fit.
     func reserve(width w: Int, height h: Int) -> (x: Int, y: Int)? {
-        guard w > 0, h > 0, w + 2 <= width, h + 2 <= GlyphAtlas.maxHeight else { return nil }
+        guard w > 0, h > 0, w + 2 <= width, h + 2 <= maxHeightLimit else { return nil }
         if cursorX + w + 1 > width {
             cursorX = 1
             cursorY += shelfHeight + 1
@@ -91,7 +93,7 @@ final class GlyphAtlas {
     private func grow(toAtLeast needed: Int) -> Bool {
         var newHeight = height
         while newHeight < needed { newHeight *= 2 }
-        newHeight = min(newHeight, GlyphAtlas.maxHeight)
+        newHeight = min(newHeight, maxHeightLimit)
         guard newHeight >= needed, newHeight > height,
               let tex = GlyphAtlas.makeTexture(device: device, format: pixelFormat, width: width, height: newHeight)
         else { return false }
@@ -162,7 +164,8 @@ struct GlyphEntry {
 final class GlyphCache {
     let gray: GlyphAtlas
     let color: GlyphAtlas
-    private var entries: [GlyphKey: GlyphEntry] = [:]
+    private var grayEntries: [GlyphKey: GlyphEntry] = [:]
+    private var colorEntries: [GlyphKey: GlyphEntry] = [:]
     private var grayEpoch = 0
     private var colorEpoch = 0
     private let graySpace = CGColorSpace(name: CGColorSpace.linearGray) ?? CGColorSpaceCreateDeviceGray()
@@ -170,26 +173,48 @@ final class GlyphCache {
     /// Font smoothing strength (0...1) when thickening, nil = off.
     private let thicken: CGFloat?
 
-    init?(device: MTLDevice, thicken: CGFloat?) {
+    init?(device: MTLDevice, thicken: CGFloat?, atlasSize: Int = 1024, maxHeight: Int = GlyphAtlas.maxHeight) {
         self.thicken = thicken
-        guard let g = GlyphAtlas(device: device, pixelFormat: .r8Unorm, bytesPerPixel: 1),
-              let c = GlyphAtlas(device: device, pixelFormat: .bgra8Unorm, bytesPerPixel: 4)
+        guard let g = GlyphAtlas(device: device, pixelFormat: .r8Unorm, bytesPerPixel: 1, size: atlasSize, maxHeight: maxHeight),
+              let c = GlyphAtlas(device: device, pixelFormat: .bgra8Unorm, bytesPerPixel: 4, size: atlasSize, maxHeight: maxHeight)
         else { return nil }
         gray = g
         color = c
     }
 
+    var grayEntryCount: Int { grayEntries.count }
+    var colorEntryCount: Int { colorEntries.count }
+
     func entry(for key: GlyphKey, font: CTFont, isColor: Bool, cell: CellBox? = nil) -> GlyphEntry {
-        if gray.epoch != grayEpoch || color.epoch != colorEpoch {
-            entries.removeAll()
-            grayEpoch = gray.epoch
-            colorEpoch = color.epoch
+        if isColor {
+            if color.epoch != colorEpoch {
+                colorEntries.removeAll()
+                colorEpoch = color.epoch
+            }
+            if let e = colorEntries[key] { return e }
+        } else {
+            if gray.epoch != grayEpoch {
+                grayEntries.removeAll()
+                grayEpoch = gray.epoch
+            }
+            if let e = grayEntries[key] { return e }
         }
-        if let e = entries[key] { return e }
         let box = key.span > 0 ? cell.map { CellBox(width: $0.width * Int(key.span), height: $0.height,
                                                      baseline: $0.baseline) } : nil
         let e = rasterize(glyph: key.glyph, font: font, isColor: isColor, fit: box)
-        entries[key] = e
+        if isColor {
+            if color.epoch != colorEpoch {
+                colorEntries.removeAll()
+                colorEpoch = color.epoch
+            }
+            colorEntries[key] = e
+        } else {
+            if gray.epoch != grayEpoch {
+                grayEntries.removeAll()
+                grayEpoch = gray.epoch
+            }
+            grayEntries[key] = e
+        }
         return e
     }
 

@@ -11,9 +11,12 @@ final class AppModel {
     private var busyCount = 0
     var busy: Bool { busyCount > 0 }
     private(set) var restartRequired = false
+    private(set) var mainWindowActive = false
+    private(set) var settingsWindowActive = false
     private var observers: [() -> Void] = []
     private var refreshing = false
     private var refreshPending = false
+    private var pendingForce = false
     private var refreshSeq: UInt64 = 0
 
     func observe(_ f: @escaping () -> Void) { observers.append(f) }
@@ -21,6 +24,7 @@ final class AppModel {
 
     let daemon: DaemonClient
     var phase: Phase { Phase(status) }
+    private let startPolling: Bool
     private var timer: Timer?
     /// Called once, after the first successful status (for the smoke test).
     var onFirstStatus: ((DaemonStatus) -> Void)? {
@@ -33,12 +37,36 @@ final class AppModel {
 
     init(daemon: DaemonClient = DaemonClient(socketPath: DaemonClient.defaultSocket()), startPolling: Bool = true) {
         self.daemon = daemon
+        self.startPolling = startPolling
         guard startPolling else { return }
         refresh()
+        rescheduleTimer()
+    }
+
+    func setMainWindowActive(_ active: Bool) {
+        guard active != mainWindowActive else { return }
+        mainWindowActive = active
+        rescheduleTimer()
+        if active { refresh(force: true) }
+    }
+
+    func setSettingsActive(_ active: Bool) {
+        guard active != settingsWindowActive else { return }
+        settingsWindowActive = active
+        rescheduleTimer()
+        if active { refresh(force: true) }
+    }
+
+    private func rescheduleTimer() {
+        guard startPolling else { return }
+        timer?.invalidate()
+        let anyActive = mainWindowActive || settingsWindowActive
+        let interval: TimeInterval = anyActive ? 2 : 10
         // .common, so it keeps firing while the menu is tracking.
-        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
+        t.tolerance = anyActive ? 0.4 : 2.0
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -49,7 +77,7 @@ final class AppModel {
     func fake(_ status: DaemonStatus?) {
         faking = true
         refreshSeq &+= 1
-        apply(status: status, stats: nil, view: nil)
+        apply(status: status, stats: nil, view: nil, didFetchConfig: true)
     }
 
     func refresh(force: Bool = false) {
@@ -58,38 +86,48 @@ final class AppModel {
             if force {
                 refreshSeq &+= 1
                 refreshPending = true
+                pendingForce = true
             }
             return
         }
         refreshing = true
         refreshPending = false
+        pendingForce = false
         refreshSeq &+= 1
         let seq = refreshSeq
+        let wantStats = mainWindowActive
+        let wantConfig = force || mainWindowActive || settingsWindowActive
         let daemon = daemon
         BlockingIO.run(on: BlockingIO.daemon) {
             let status: DaemonStatus? = try? daemon.decode("status", timeout: 3)
-            let stats: StatsResult? = status == nil ? nil : try? daemon.decode("stats", timeout: 3)
-            let view: ConfigView? = status == nil ? nil : try? daemon.decode("config.get", timeout: 3)
+            let stats: StatsResult? = (status != nil && wantStats) ? (try? daemon.decode("stats", timeout: 3)) : nil
+            let view: ConfigView? = (status != nil && wantConfig) ? (try? daemon.decode("config.get", timeout: 3)) : nil
             return (status, stats, view)
         } completion: { [weak self] status, stats, view in
             guard let self else { return }
             self.refreshing = false
             guard !self.faking else { return }
             if seq == self.refreshSeq {
-                self.apply(status: status, stats: stats, view: view)
+                self.apply(status: status, stats: stats, view: view, didFetchConfig: wantConfig)
             }
             if self.refreshPending {
+                let nextForce = self.pendingForce
                 self.refreshPending = false
-                self.refresh()
+                self.pendingForce = false
+                self.refresh(force: nextForce)
             }
         }
     }
 
-    private func apply(status: DaemonStatus?, stats: StatsResult?, view: ConfigView?) {
+    private func apply(status: DaemonStatus?, stats: StatsResult?, view: ConfigView?, didFetchConfig: Bool) {
         self.status = status
         if let stats { samples = stats.samples }
-        if status == nil { samples = [] }
-        restartRequired = view?.restart_required ?? false
+        if status == nil {
+            samples = []
+            restartRequired = false
+        } else if didFetchConfig {
+            restartRequired = view?.restart_required ?? false
+        }
         changed()
         if let status, let f = onFirstStatus {
             onFirstStatus = nil
@@ -184,96 +222,16 @@ final class AppModel {
         return dir?.appendingPathComponent("katamaran").path ?? "katamaran"
     }
 
-    private final class StderrCollector: @unchecked Sendable {
-        private let lock = NSLock()
-        private var data = Data()
-        private var eofSignaled = false
-        private let eofSem = DispatchSemaphore(value: 0)
-
-        func append(_ chunk: Data) {
-            lock.lock()
-            data.append(chunk)
-            lock.unlock()
-        }
-
-        func markEOF() {
-            lock.lock()
-            let first = !eofSignaled
-            eofSignaled = true
-            lock.unlock()
-            if first { eofSem.signal() }
-        }
-
-        func waitForEOF(timeout: TimeInterval) {
-            _ = eofSem.wait(timeout: .now() + timeout)
-        }
-
-        var captured: Data {
-            lock.lock()
-            defer { lock.unlock() }
-            return data
-        }
-    }
-
     nonisolated static func runCLI(_ args: [String], executable: String? = nil, timeout: TimeInterval = 60) throws {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable ?? cliPath())
         p.arguments = args
         p.standardInput = FileHandle.nullDevice
-        let err = Pipe()
-        p.standardError = err
-        p.standardOutput = FileHandle.nullDevice
 
-        let collector = StderrCollector()
-        let exitSem = DispatchSemaphore(value: 0)
-        let readHandle = err.fileHandleForReading
-
-        // Drain stderr asynchronously via readabilityHandler so a verbose CLI never fills the
-        // pipe buffer and a grandchild retaining the stderr fd can never hang timeout/exit.
-        readHandle.readabilityHandler = { h in
-            let chunk = h.availableData
-            if chunk.isEmpty {
-                h.readabilityHandler = nil
-                collector.markEOF()
-                return
-            }
-            collector.append(chunk)
-        }
-        p.terminationHandler = { _ in exitSem.signal() }
-        defer {
-            readHandle.readabilityHandler = nil
-            p.terminationHandler = nil
-        }
-
-        try p.run()
-
-        let waitResult: DispatchTimeoutResult
-        if timeout > 0 {
-            waitResult = exitSem.wait(timeout: .now() + timeout)
-        } else {
-            exitSem.wait()
-            waitResult = .success
-        }
-
-        if waitResult == .timedOut {
-            if p.isRunning { p.terminate() }
-            if exitSem.wait(timeout: .now() + 2) == .timedOut && p.isRunning {
-                kill(p.processIdentifier, SIGKILL)
-                _ = exitSem.wait(timeout: .now() + 2)
-            }
-            readHandle.readabilityHandler = nil
-            throw SocketError.protocolError("command timed out")
-        }
-
-        p.waitUntilExit()
-        // Wait briefly for remaining buffered stderr to reach EOF; if a background grandchild
-        // inherited the pipe, stop waiting rather than hanging indefinitely.
-        collector.waitForEOF(timeout: 1)
-        readHandle.readabilityHandler = nil
-
-        if p.terminationStatus != 0 {
-            let msg = String(decoding: collector.captured, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw SocketError.protocolError(msg.isEmpty ? "exit status \(p.terminationStatus)" : msg)
+        let out = try ProcessRunner.run(p, timeout: timeout, captureStdout: false)
+        if out.status != 0 {
+            let msg = String(decoding: out.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw SocketError.protocolError(msg.isEmpty ? "exit status \(out.status)" : msg)
         }
     }
 }
