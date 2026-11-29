@@ -40,7 +40,6 @@ pub fn build(root: &Path) -> anyhow::Result<PathBuf> {
 /// Build the bundle at `bundle` (`cargo xtask dmg` uses target/dist, so a
 /// running target/Katamaran.app is left alone).
 pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
-    crate::require_current_kernel(root)?;
     let package = root.join("app");
     build_term(root)?;
     crate::run(

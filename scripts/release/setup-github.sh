@@ -137,6 +137,16 @@ gh variable set SPARKLE_PUBLIC_KEY --repo "$REPO" --body "$PUBLIC"
 "$GENERATE_KEYS" --account katamaran -x "$WORK/sparkle" >/dev/null
 gh secret set SPARKLE_PRIVATE_KEY --env release --repo "$REPO" < "$WORK/sparkle"
 
+log "Removing legacy repository-level signing secrets (now scoped to release environment)"
+existing_repo_secrets="$(gh secret list --repo "$REPO" --json name -q '.[].name')"
+for legacy in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD NOTARY_API_KEY_P8 \
+    NOTARY_API_KEY_ID NOTARY_API_KEY_ISSUER_ID SPARKLE_PRIVATE_KEY; do
+    if printf '%s\n' "$existing_repo_secrets" | grep -Fx -- "$legacy" >/dev/null; then
+        gh secret delete "$legacy" --repo "$REPO"
+        log "Deleted legacy repository-level secret $legacy"
+    fi
+done
+
 log "GitHub Pages (docs and appcast), deployed by pages.yml"
 if gh api -X POST "repos/$REPO/pages" -f build_type=workflow >/dev/null 2>&1 \
     || gh api -X PUT "repos/$REPO/pages" -f build_type=workflow >/dev/null 2>&1; then

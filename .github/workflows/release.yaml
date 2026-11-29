@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Build, sign, and notarize without uploading to a GitHub release
+        description: 'Build, sign, and notarize without uploading to a GitHub release (must dispatch from a v* tag ref; release environment only allows v* tags)'
         type: boolean
         default: true
 
