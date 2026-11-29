@@ -1916,6 +1916,7 @@ impl LoopbackTcpListener {
         {
             return Ok(AcceptOne::Accepted(stream, peer));
         }
+        let _ = stream.shutdown(std::net::Shutdown::Both);
         Ok(AcceptOne::Rejected)
     }
 

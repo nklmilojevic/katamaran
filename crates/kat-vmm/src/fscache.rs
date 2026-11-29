@@ -1915,6 +1915,19 @@ mod tests {
         }
     }
 
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if pred() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn lazy_stream_starts_on_activity_drops_accessed_exclusion_and_stops_when_idle() {
         let t = Tmp::new("lazy-lifecycle");
@@ -1980,12 +1993,17 @@ mod tests {
 
         // 1. Guest connects while only root is cached -> stays dormant, no stream started.
         tx.send(Input::Guest(host_tx)).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                table.activity_armed.load(Ordering::SeqCst)
+            }),
+            "watcher must arm activity trigger while dormant"
+        );
         thread::sleep(Duration::from_millis(50));
         assert!(
             log.lock().unwrap().is_empty(),
             "stream must not start when idle"
         );
-        assert!(table.activity_armed.load(Ordering::SeqCst));
 
         // 2. Guest looks up alice/proj -> wakes watcher -> starts stream with Library excluded.
         table.hold(&home, 2, Some((1, "alice")));
@@ -2050,7 +2068,13 @@ mod tests {
                 .is_some()
         );
         assert_eq!(buf, encode(&[Inval::ExpireDir { share: 0, dir: 1 }])[0]);
-        thread::sleep(Duration::from_millis(30));
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                log.lock().unwrap().len() == 4 && table.activity_armed.load(Ordering::SeqCst)
+            }),
+            "stream must stop and re-arm activity after idle teardown: {:?}",
+            *log.lock().unwrap()
+        );
         assert_eq!(
             *log.lock().unwrap(),
             vec![
@@ -2190,7 +2214,7 @@ mod tests {
                 |_| Some(table_bg.clone()),
                 &table_bg,
                 |_, _| Ok(()),
-                Duration::from_millis(50),
+                Duration::from_millis(200),
                 Duration::from_secs(60),
             );
         });
@@ -2312,9 +2336,8 @@ mod tests {
                 .is_some()
         );
         assert_eq!(buf, encode(&[Inval::ExpireDir { share: 0, dir: 1 }])[0]);
-        thread::sleep(Duration::from_millis(20));
         assert!(
-            !active.load(Ordering::SeqCst),
+            wait_until(Duration::from_secs(2), || !active.load(Ordering::SeqCst)),
             "background uncached events must not keep the stream alive"
         );
 
@@ -2404,8 +2427,8 @@ mod tests {
                     active_bg.store(true, Ordering::SeqCst);
                     Ok(ActiveStream(Arc::clone(&active_bg)))
                 },
-                Duration::from_millis(120),
-                Duration::from_millis(150),
+                Duration::from_millis(300),
+                Duration::from_millis(450),
             );
         });
 
@@ -2423,12 +2446,13 @@ mod tests {
                 .is_some()
         );
 
-        // Become idle and let idle_since age past idle_stop - recheck (30 ms).
+        // Become idle and let idle_since age past idle_stop - recheck (150 ms)
+        // while staying well below idle_stop (450 ms) under CI jitter.
         table.forget(2);
         tx.send(Input::Wake).unwrap();
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(200));
 
-        // Trigger overflow so rescan_again (now + 120 ms) lands AFTER idle_since + 150 ms.
+        // Trigger overflow so rescan_again (now + 300 ms) lands AFTER idle_since + 450 ms.
         polls.store(0, Ordering::Relaxed);
         tx.send(Input::Overflow).unwrap();
         // Immediate overflow rescan.
@@ -2437,7 +2461,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        // Delayed overflow recheck (~120 ms later).
+        // Delayed overflow recheck (~300 ms later).
         assert!(
             kat_proto::fscache::read_frame(&mut guest_rx, &mut buf)
                 .unwrap()
@@ -2450,8 +2474,10 @@ mod tests {
                 .is_some()
         );
         assert_eq!(buf, encode(&[Inval::ExpireDir { share: 0, dir: 1 }])[0]);
-        thread::sleep(Duration::from_millis(20));
-        assert!(!active.load(Ordering::SeqCst));
+        assert!(
+            wait_until(Duration::from_secs(2), || !active.load(Ordering::SeqCst)),
+            "stream must tear down after idle recheck"
+        );
 
         let n = polls.load(Ordering::Relaxed);
         assert!(
@@ -2487,7 +2513,7 @@ mod tests {
                 |_| Some(nodes_bg.clone()),
                 &nodes_bg,
                 |_, _| Ok(()),
-                Duration::from_millis(40),
+                Duration::from_millis(200),
                 Duration::from_secs(60),
             );
         });

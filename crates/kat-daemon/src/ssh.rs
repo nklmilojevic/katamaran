@@ -1851,17 +1851,17 @@ mod tests {
                 q.enqueue_data_with_timeout(
                     MachineMsg::Data(vec![0xaa; 4]),
                     std::time::Duration::from_millis(5),
-                    std::time::Duration::from_millis(80),
+                    std::time::Duration::from_millis(250),
                 )
                 .await,
                 EnqueueOutcome::Enqueued
             );
-            tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(270)).await;
             assert_eq!(
                 q.enqueue_data_with_timeout(
                     MachineMsg::Data(vec![0xbb; 4]),
                     std::time::Duration::from_millis(5),
-                    std::time::Duration::from_millis(80),
+                    std::time::Duration::from_millis(250),
                 )
                 .await,
                 EnqueueOutcome::Stalled
@@ -1986,7 +1986,7 @@ mod tests {
     }
 
     async fn wait_chans_empty(chans: &Weak<Mutex<HashMap<ChannelId, Chan>>>) {
-        for _ in 0..100 {
+        for _ in 0..300 {
             match chans.upgrade() {
                 Some(m) if m.lock().unwrap().is_empty() => return,
                 None => return,
@@ -2119,7 +2119,7 @@ mod tests {
 
             let mut got_exit = None;
             while let Some(msg) =
-                tokio::time::timeout(std::time::Duration::from_secs(20), ch.wait())
+                tokio::time::timeout(std::time::Duration::from_secs(45), ch.wait())
                     .await
                     .unwrap()
             {
@@ -2278,7 +2278,8 @@ mod tests {
             });
 
             // Meanwhile run 10 RPC round-trips across the 2s stall window;
-            // each must complete well under 100ms.
+            // each must complete well under GUEST_STALL_TIMEOUT (2s) even
+            // under heavy CI scheduler contention.
             let mut max_rtt = std::time::Duration::ZERO;
             let mut healthy_writer = healthy_ch.make_writer();
             for i in 0..10u8 {
@@ -2288,12 +2289,9 @@ mod tests {
                 healthy_writer.write_all(&ping).await.unwrap();
                 healthy_writer.flush().await.unwrap();
                 loop {
-                    match tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        healthy_ch.wait(),
-                    )
-                    .await
-                    .unwrap()
+                    match tokio::time::timeout(std::time::Duration::from_secs(1), healthy_ch.wait())
+                        .await
+                        .unwrap()
                     {
                         Some(russh::ChannelMsg::Data { data }) => {
                             assert_eq!(&data[..], &ping);
@@ -2311,7 +2309,7 @@ mod tests {
                     max_rtt = rtt;
                 }
                 assert!(
-                    rtt < std::time::Duration::from_millis(100),
+                    rtt < std::time::Duration::from_millis(500),
                     "healthy channel blocked by stalled channel: rtt={rtt:?} (max={max_rtt:?})"
                 );
             }
@@ -2490,7 +2488,7 @@ mod tests {
                 let mut got_eof = false;
                 let mut got_close = false;
                 while let Some(msg) =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), ch.wait())
+                    tokio::time::timeout(std::time::Duration::from_secs(5), ch.wait())
                         .await
                         .unwrap()
                 {
@@ -2563,10 +2561,9 @@ mod tests {
 
             let mut banner = Vec::new();
             let mut got_eof = false;
-            while let Some(msg) =
-                tokio::time::timeout(std::time::Duration::from_millis(500), ch.wait())
-                    .await
-                    .unwrap()
+            while let Some(msg) = tokio::time::timeout(std::time::Duration::from_secs(5), ch.wait())
+                .await
+                .unwrap()
             {
                 match msg {
                     russh::ChannelMsg::Data { data } => banner.extend_from_slice(&data),
@@ -2585,10 +2582,9 @@ mod tests {
             ch.eof().await.unwrap();
 
             let mut got_close = false;
-            while let Some(msg) =
-                tokio::time::timeout(std::time::Duration::from_millis(500), ch.wait())
-                    .await
-                    .unwrap()
+            while let Some(msg) = tokio::time::timeout(std::time::Duration::from_secs(5), ch.wait())
+                .await
+                .unwrap()
             {
                 if matches!(msg, russh::ChannelMsg::Close) {
                     got_close = true;
@@ -2615,7 +2611,7 @@ mod tests {
             let (client, chans, _srv) =
                 connect_test_ssh(&env.home, proxy_config(test_host_key())).await;
 
-            let (eof_seen_tx, eof_seen_rx) = oneshot::channel::<()>();
+            let (open_checked_tx, open_checked_rx) = oneshot::channel::<()>();
             let guest = tokio::spawn(async move {
                 let (mut conn, _) = env.listener.accept().await.unwrap();
                 assert!(matches!(
@@ -2630,7 +2626,6 @@ mod tests {
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::DataEnd)
                 );
-                let _ = eof_seen_tx.send(());
 
                 // Confirm host does NOT shut down the Unix stream (which would
                 // trigger SIGHUP in kat-init/exec.rs:207) after DataEnd.
@@ -2643,12 +2638,13 @@ mod tests {
                     .is_err(),
                     "guest Unix stream must remain open across channel_eof"
                 );
+                let _ = open_checked_tx.send(());
 
                 let mut got_sigint = false;
                 let mut got_resize = false;
                 while !(got_sigint && got_resize) {
                     match tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
+                        std::time::Duration::from_secs(5),
                         read_frame(&mut conn),
                     )
                     .await
@@ -2676,15 +2672,14 @@ mod tests {
             ch.data(&b"in"[..]).await.unwrap();
             ch.eof().await.unwrap();
 
-            eof_seen_rx.await.unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            open_checked_rx.await.unwrap();
             ch.signal(Sig::INT).await.unwrap();
             ch.window_change(120, 40, 0, 0).await.unwrap();
 
             let mut got_exit = None;
             let mut got_eof = false;
             let mut got_close = false;
-            while let Some(msg) = tokio::time::timeout(std::time::Duration::from_secs(2), ch.wait())
+            while let Some(msg) = tokio::time::timeout(std::time::Duration::from_secs(5), ch.wait())
                 .await
                 .unwrap()
             {

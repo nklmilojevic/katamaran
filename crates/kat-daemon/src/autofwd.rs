@@ -1298,16 +1298,19 @@ fn accept_ready_batch(
         match listener.accept_one_on(i) {
             Ok(AcceptOne::Accepted(conn, _)) => {
                 if conn.set_nonblocking(false).is_err() {
+                    let _ = conn.shutdown(Shutdown::Both);
                     continue;
                 }
                 let permit = match RelayPermit::try_acquire(ctx) {
                     Ok(p) => p,
                     Err((kind, max)) => {
                         limit_log.record(label, port, kind, max);
+                        let _ = conn.shutdown(Shutdown::Both);
                         continue;
                     }
                 };
                 let Some(scope) = ctx.relays.enter() else {
+                    let _ = conn.shutdown(Shutdown::Both);
                     return false;
                 };
                 let (upstream, label2, relays) =
@@ -1399,8 +1402,8 @@ mod tests {
                     conn.read_exact(&mut port).unwrap();
                     write!(conn, "{}:", u16::from_le_bytes(port)).unwrap();
                     let mut rest = conn.try_clone().unwrap();
-                    copy(&mut rest, &mut conn).unwrap();
-                    conn.shutdown(Shutdown::Write).unwrap();
+                    let _ = copy(&mut rest, &mut conn);
+                    let _ = conn.shutdown(Shutdown::Write);
                 });
             }
         });
@@ -1435,7 +1438,8 @@ mod tests {
             w.shutdown(Shutdown::Write).unwrap();
         });
         let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        s.read_to_string(&mut out)
+            .unwrap_or_else(|e| panic!("round_trip({port}) read failed after {out:?}: {e}"));
         writer.join().unwrap();
         out
     }
@@ -1565,6 +1569,8 @@ mod tests {
         }
 
         // Releasing slots restores capacity when re-added.
+        let _ = c1.shutdown(Shutdown::Both);
+        let _ = c2.shutdown(Shutdown::Both);
         drop(c1);
         drop(c2);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -2253,13 +2259,17 @@ mod tests {
 
         // Dropping an automatic connection frees shared capacity for a
         // published connection to succeed.
+        let _ = a1.shutdown(Shutdown::Both);
         drop(a1);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while shared.active() >= 3 && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(shared.active() < 3, "shared relay slot did not release");
         assert_eq!(round_trip(pub_port, "shared-ok"), "gv:shared-ok");
 
+        let _ = a2.shutdown(Shutdown::Both);
+        let _ = p1.shutdown(Shutdown::Both);
         drop(a2);
         drop(p1);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -2335,14 +2345,21 @@ mod tests {
         assert_conn_rejected(c);
 
         // Releasing one connection on `a` frees aggregate capacity so `c` works.
+        let _ = a1.shutdown(Shutdown::Both);
         drop(a1);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while fwd.active_conns.load(Ordering::Acquire) >= 3 && std::time::Instant::now() < deadline
         {
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            fwd.active_conns.load(Ordering::Acquire) < 3,
+            "aggregate relay slot did not release"
+        );
         assert_eq!(round_trip(c, "freed"), format!("{c}:freed"));
 
+        let _ = a2.shutdown(Shutdown::Both);
+        let _ = b1.shutdown(Shutdown::Both);
         drop(a2);
         drop(b1);
         fwd.clear();
@@ -2386,12 +2403,19 @@ mod tests {
         assert_conn_rejected(a);
 
         // Once they close, the port gets its quota back.
+        let _ = a1.shutdown(Shutdown::Both);
+        let _ = a2.shutdown(Shutdown::Both);
         drop(a1);
         drop(a2);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while fwd.active_conns.load(Ordering::Acquire) > 0 && std::time::Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(
+            fwd.active_conns.load(Ordering::Acquire),
+            0,
+            "draining relays did not release"
+        );
         assert_eq!(round_trip(a, "back"), format!("{a}:back"));
 
         // Inactive, drained counters are pruned on the next add.
