@@ -9,6 +9,8 @@ mod autofwd;
 mod containerd_grpc;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod disk;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod k8s_port_watch;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

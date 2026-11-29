@@ -389,7 +389,7 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
     let loaded: Bool = await withCheckedContinuation { cont in
         var done = false
         store.observe { s in
-            if !done && s.loaded.contains(.services) {
+            if !done && s.loaded.contains(.services) && s.loadError(for: .pods) != nil {
                 done = true
                 cont.resume(returning: true)
             }

@@ -449,11 +449,19 @@ final class DockerStream: @unchecked Sendable {
     private let service: String
     private let callbackQueue: DispatchQueue
     private let errorBodyTimeout: TimeInterval
+    private let readTimeout: TimeInterval
     private let lock = NSLock()
     private var socket: UnixSocket?
     private var cancelled = false
+    private var _httpStatus: Int?
     var onData: (Data) -> Void = { _ in }
     var onEnd: (Error?) -> Void = { _ in }
+
+    /// HTTP status code received from the response head, once parsed.
+    var httpStatus: Int? {
+        lock.lock(); defer { lock.unlock() }
+        return _httpStatus
+    }
 
     init(
         socketPath: String,
@@ -461,7 +469,8 @@ final class DockerStream: @unchecked Sendable {
         host: String = "docker",
         service: String = "Docker",
         callbackQueue: DispatchQueue = .main,
-        errorBodyTimeout: TimeInterval = 2
+        errorBodyTimeout: TimeInterval = 2,
+        readTimeout: TimeInterval = 0
     ) {
         self.socketPath = socketPath
         self.path = path
@@ -469,6 +478,7 @@ final class DockerStream: @unchecked Sendable {
         self.service = service
         self.callbackQueue = callbackQueue
         self.errorBodyTimeout = errorBodyTimeout
+        self.readTimeout = readTimeout
     }
 
     func start() {
@@ -494,6 +504,14 @@ final class DockerStream: @unchecked Sendable {
         callbackQueue.async { [self] in if !isCancelled { onData(data) } }
     }
 
+    private func readStreamChunk(from sock: UnixSocket, max: Int = 65_536) throws -> Data {
+        do {
+            return try sock.read(max: max)
+        } catch SocketError.io(let code) where readTimeout > 0 && (code == EAGAIN || code == EWOULDBLOCK) {
+            throw SocketError.io(ETIMEDOUT)
+        }
+    }
+
     private func run() {
         var failure: Error? = nil
         do {
@@ -508,6 +526,9 @@ final class DockerStream: @unchecked Sendable {
             try sock.write(req)
 
             let (parsed, body) = try HTTPUnixClient.readResponseHead(from: sock, deadline: handshakeDeadline)
+            lock.lock()
+            _httpStatus = parsed.code
+            lock.unlock()
             guard parsed.code == 200 else {
                 let rest = DockerClient.readErrorBody(
                     from: sock,
@@ -517,13 +538,14 @@ final class DockerStream: @unchecked Sendable {
                 )
                 throw DockerClient.failure(parsed.code, rest, service: service)
             }
-            // Streaming phase: a quiet container or event stream can pause indefinitely.
-            sock.setTimeout(0)
+            // Streaming phase: a quiet container or event stream can pause indefinitely,
+            // unless the caller configured an idle read timeout (e.g. Kubernetes watches).
+            sock.setTimeout(readTimeout)
             if parsed.chunked {
                 var decoder = ChunkedDecoder(maxBodyBytes: nil, maxChunkSize: HTTPUnixClient.maxBodyBytes)
                 try deliver(decoder.feed(body))
                 while !decoder.finished {
-                    let chunk = try sock.read()
+                    let chunk = try readStreamChunk(from: sock)
                     if chunk.isEmpty {
                         if !decoder.finished {
                             throw SocketError.protocolError("truncated chunked response")
@@ -540,7 +562,7 @@ final class DockerStream: @unchecked Sendable {
                     deliver(Data(take))
                 }
                 while remaining > 0 {
-                    let chunk = try sock.read(max: min(65_536, remaining))
+                    let chunk = try readStreamChunk(from: sock, max: min(65_536, remaining))
                     if chunk.isEmpty {
                         throw SocketError.protocolError("truncated HTTP response")
                     }
@@ -551,7 +573,7 @@ final class DockerStream: @unchecked Sendable {
             } else {
                 deliver(body)
                 while true {
-                    let chunk = try sock.read()
+                    let chunk = try readStreamChunk(from: sock)
                     if chunk.isEmpty { break }
                     deliver(chunk)
                 }
