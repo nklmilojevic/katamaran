@@ -466,6 +466,41 @@ struct LineSplitter {
         return lines
     }
 
+    /// Like `feed(_:)`, but caps each buffered line at `maxLineBytes` before appending.
+    mutating func feedBounded(_ data: Data, maxLineBytes: Int) throws -> [Data] {
+        var lines: [Data] = []
+        var pos = data.startIndex
+        while pos < data.endIndex {
+            if let nl = data[pos...].firstIndex(of: 0x0A) {
+                let piece = data[pos..<nl]
+                guard pending.count + piece.count <= maxLineBytes else {
+                    pending.removeAll(keepingCapacity: false)
+                    throw SocketError.protocolError("stream line too long")
+                }
+                var line: Data
+                if pending.isEmpty {
+                    line = Data(piece)
+                } else {
+                    line = pending
+                    line.append(piece)
+                    pending.removeAll(keepingCapacity: false)
+                }
+                if line.last == 0x0D { line.removeLast() }
+                lines.append(line)
+                pos = data.index(after: nl)
+            } else {
+                let rest = data[pos...]
+                guard pending.count + rest.count <= maxLineBytes else {
+                    pending.removeAll(keepingCapacity: false)
+                    throw SocketError.protocolError("stream line too long")
+                }
+                pending.append(rest)
+                break
+            }
+        }
+        return lines
+    }
+
     /// What's left after the stream ended.
     mutating func flush() -> Data? {
         defer { pending = Data() }

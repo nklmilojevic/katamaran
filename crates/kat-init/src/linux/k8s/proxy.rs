@@ -17,7 +17,8 @@ use kat_proto::k8s::{self, CHUNK, K8sMsg};
 use super::{
     ACTIVE, BIN, FORWARDED, INTERNAL_PORTS, K8s, KUBECONFIG, PATH, PROXY_DIR, PROXY_SOCKET, log,
 };
-use crate::linux::reaper::{Reaper, RunBoundedOpts};
+use crate::k8s_port_watch::{WatchConfig, run_service_port_watch_loop};
+use crate::linux::reaper::Reaper;
 use crate::linux::service::describe_status;
 
 impl K8s {
@@ -259,9 +260,10 @@ fn sleep_unless(stop: &AtomicBool, d: Duration) {
     }
 }
 
-/// Periodically read NodePort and LoadBalancer ports from Kubernetes services
-/// so `ports::watch` forwards them on `127.0.0.1:<port>` on macOS (kube-proxy
-/// in nftables mode and ServiceLB use DNAT rules rather than listening sockets).
+/// Watch Kubernetes Services over `PROXY_SOCKET` for NodePort and LoadBalancer
+/// TCP ports so `ports::watch` forwards them on `127.0.0.1:<port>` on macOS
+/// (kube-proxy in nftables mode and ServiceLB use DNAT rules rather than
+/// listening sockets).
 pub(super) fn spawn_service_port_watcher(svc: Arc<K8s>, my_gen: u64, stop: Arc<AtomicBool>) {
     let _ = thread::Builder::new()
         .name("k8s-ports".into())
@@ -276,76 +278,14 @@ pub(super) fn spawn_service_port_watcher(svc: Arc<K8s>, my_gen: u64, stop: Arc<A
                     }
                 }
             };
-            while !stop.load(Ordering::Relaxed) {
-                if let Some(ports) = query_service_ports(&svc.reaper)
-                    && !stop.load(Ordering::Relaxed)
-                {
-                    update_if_current(Some(ports));
-                }
-                for _ in 0..8 {
-                    if stop.load(Ordering::Relaxed) {
-                        update_if_current(None);
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(250));
-                }
-            }
+            run_service_port_watch_loop(
+                Path::new(PROXY_SOCKET),
+                &INTERNAL_PORTS,
+                &stop,
+                &WatchConfig::default(),
+                |ports| update_if_current(Some(ports)),
+                log,
+            );
             update_if_current(None);
         });
-}
-
-fn query_service_ports(reaper: &Reaper) -> Option<BTreeSet<u16>> {
-    let mut cmd = Command::new(BIN);
-    cmd.args([
-        "kubectl",
-        "--kubeconfig",
-        KUBECONFIG,
-        "get",
-        "svc",
-        "-A",
-        "-o",
-        "jsonpath={range .items[*]}{.spec.type}{\" \"}{range .spec.ports[*]}{.protocol}:{.port}:{.nodePort}{\" \"}{end}{\"\\n\"}{end}",
-    ]);
-    let out = reaper
-        .run_bounded(&mut cmd, RunBoundedOpts::new(Duration::from_secs(5)))
-        .ok()?;
-    if out.code != 0 {
-        return None;
-    }
-    Some(parse_service_ports(&out.stdout_lossy()))
-}
-
-pub(super) fn parse_service_ports(out: &str) -> BTreeSet<u16> {
-    let mut ports = BTreeSet::new();
-    for line in out.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(kind) = fields.next() else {
-            continue;
-        };
-        if kind != "NodePort" && kind != "LoadBalancer" {
-            continue;
-        }
-        for spec in fields {
-            let mut parts = spec.split(':');
-            let proto = parts.next().unwrap_or("TCP");
-            let svc_port = parts
-                .next()
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(0);
-            let node_port = parts
-                .next()
-                .and_then(|s| s.parse::<u16>().ok())
-                .unwrap_or(0);
-            if !proto.is_empty() && !proto.eq_ignore_ascii_case("TCP") {
-                continue;
-            }
-            if node_port != 0 && !INTERNAL_PORTS.contains(&node_port) {
-                ports.insert(node_port);
-            }
-            if kind == "LoadBalancer" && svc_port != 0 && !INTERNAL_PORTS.contains(&svc_port) {
-                ports.insert(svc_port);
-            }
-        }
-    }
-    ports
 }

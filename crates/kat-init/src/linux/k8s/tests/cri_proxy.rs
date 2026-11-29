@@ -299,14 +299,42 @@ fn conn_guard_enforces_limit() {
 }
 
 #[test]
-fn parses_service_ports_correctly() {
-    let out = "\
-ClusterIP TCP:80:
-NodePort TCP:80:30080 UDP:53:30053
-LoadBalancer TCP:8080:31080 TCP:6443:31443
-";
-    let ports = parse_service_ports(out);
-    assert_eq!(ports, BTreeSet::from([8080, 30080, 31080, 31443]));
+fn extracts_service_ports_excluding_internal_ports() {
+    let body = serde_json::json!({
+        "kind": "ServiceList",
+        "metadata": {"resourceVersion": "42"},
+        "items": [
+            {
+                "metadata": {"name": "kubernetes", "namespace": "default"},
+                "spec": {"type": "ClusterIP", "ports": [{"protocol": "TCP", "port": 80}]}
+            },
+            {
+                "metadata": {"name": "np", "namespace": "default"},
+                "spec": {
+                    "type": "NodePort",
+                    "ports": [
+                        {"protocol": "TCP", "port": 80, "nodePort": 30080},
+                        {"protocol": "UDP", "port": 53, "nodePort": 30053}
+                    ]
+                }
+            },
+            {
+                "metadata": {"name": "lb", "namespace": "default"},
+                "spec": {
+                    "type": "LoadBalancer",
+                    "ports": [
+                        {"protocol": "TCP", "port": 8080, "nodePort": 31080},
+                        {"protocol": "TCP", "port": 6443, "nodePort": 31443}
+                    ]
+                }
+            }
+        ]
+    })
+    .to_string();
+    let mut table = crate::k8s_port_watch::ServicePortTable::new();
+    let (rv, ports) = table.apply_list(body.as_bytes(), &INTERNAL_PORTS).unwrap();
+    assert_eq!(rv.as_deref(), Some("42"));
+    assert_eq!(ports, Some(BTreeSet::from([8080, 30080, 31080, 31443])));
 }
 
 #[test]

@@ -5,11 +5,85 @@ import AppKit
 // Only the fields the app shows, from `GET /api/v1/pods` and `/services`.
 // The API leaves out empty fields, so nearly everything is optional.
 
+struct K8sListMeta: Decodable, Hashable, Sendable {
+    var resourceVersion: String?
+}
+
 struct K8sList<T: Decodable>: Decodable {
+    var metadata: K8sListMeta?
     var items: [T]
 }
 
-struct K8sMeta: Decodable, Hashable {
+extension K8sList: Sendable where T: Sendable {}
+
+/// A namespaced Kubernetes object tracked by `K8sStore` via list-then-watch.
+protocol K8sResource: Decodable, Equatable, Sendable {
+    var metadata: K8sMeta { get }
+    var key: String { get }
+}
+
+/// The `Status` object embedded in an in-stream watch `ERROR` event.
+struct K8sStatusError: Decodable, Hashable, Sendable {
+    var code: Int?
+    var reason: String?
+    var message: String?
+
+    /// True when the API server reports that the watched `resourceVersion` is too old.
+    var isExpired: Bool {
+        code == 410 || reason == "Expired"
+    }
+
+    var displayMessage: String {
+        if let message, !message.isEmpty { return message }
+        if let reason, !reason.isEmpty { return reason }
+        if let code { return "Kubernetes watch error (HTTP \(code))" }
+        return "Kubernetes watch error"
+    }
+}
+
+/// One newline-delimited JSON event from a Kubernetes `?watch=1` stream.
+enum K8sWatchEvent<T: Decodable & Sendable>: Decodable, Sendable {
+    case added(T, resourceVersion: String?)
+    case modified(T, resourceVersion: String?)
+    case deleted(T, resourceVersion: String?)
+    case bookmark(resourceVersion: String?)
+    case error(K8sStatusError)
+    case unknown(String)
+
+    private enum CodingKeys: String, CodingKey { case type, object }
+    private struct MetadataCarrier: Decodable {
+        var metadata: K8sListMeta?
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try c.decode(String.self, forKey: .type)
+        switch type {
+        case "ADDED":
+            let obj = try c.decode(T.self, forKey: .object)
+            let rv = (try? c.decode(MetadataCarrier.self, forKey: .object))?.metadata?.resourceVersion
+            self = .added(obj, resourceVersion: rv)
+        case "MODIFIED":
+            let obj = try c.decode(T.self, forKey: .object)
+            let rv = (try? c.decode(MetadataCarrier.self, forKey: .object))?.metadata?.resourceVersion
+            self = .modified(obj, resourceVersion: rv)
+        case "DELETED":
+            let obj = try c.decode(T.self, forKey: .object)
+            let rv = (try? c.decode(MetadataCarrier.self, forKey: .object))?.metadata?.resourceVersion
+            self = .deleted(obj, resourceVersion: rv)
+        case "BOOKMARK":
+            let rv = (try? c.decode(MetadataCarrier.self, forKey: .object))?.metadata?.resourceVersion
+            self = .bookmark(resourceVersion: rv)
+        case "ERROR":
+            let status = try c.decode(K8sStatusError.self, forKey: .object)
+            self = .error(status)
+        default:
+            self = .unknown(type)
+        }
+    }
+}
+
+struct K8sMeta: Decodable, Hashable, Sendable {
     var name: String
     var namespace: String?
     var uid: String?
@@ -18,7 +92,7 @@ struct K8sMeta: Decodable, Hashable {
     var labels: [String: String]?
     var ownerReferences: [OwnerRef]?
 
-    struct OwnerRef: Decodable, Hashable {
+    struct OwnerRef: Decodable, Hashable, Sendable {
         var kind: String
         var name: String
         var controller: Bool?
@@ -27,22 +101,22 @@ struct K8sMeta: Decodable, Hashable {
     var created: Date? { creationTimestamp.flatMap(parseDockerDate) }
 }
 
-struct K8sPod: Decodable, Hashable {
+struct K8sPod: K8sResource, Hashable {
     var metadata: K8sMeta
     var spec: Spec?
     var status: Status?
 
-    struct Spec: Decodable, Hashable {
+    struct Spec: Decodable, Hashable, Sendable {
         var nodeName: String?
         var containers: [Container]?
     }
 
-    struct Container: Decodable, Hashable {
+    struct Container: Decodable, Hashable, Sendable {
         var name: String
         var image: String?
     }
 
-    struct Status: Decodable, Hashable {
+    struct Status: Decodable, Hashable, Sendable {
         var phase: String?
         var reason: String?
         var message: String?
@@ -50,7 +124,7 @@ struct K8sPod: Decodable, Hashable {
         var containerStatuses: [ContainerStatus]?
     }
 
-    struct ContainerStatus: Decodable, Hashable {
+    struct ContainerStatus: Decodable, Hashable, Sendable {
         var name: String
         var ready: Bool?
         var restartCount: Int?
@@ -58,17 +132,17 @@ struct K8sPod: Decodable, Hashable {
         var state: State?
     }
 
-    struct State: Decodable, Hashable {
+    struct State: Decodable, Hashable, Sendable {
         var waiting: Detail?
         var running: Running?
         var terminated: Detail?
 
-        struct Detail: Decodable, Hashable {
+        struct Detail: Decodable, Hashable, Sendable {
             var reason: String?
             var exitCode: Int?
         }
 
-        struct Running: Decodable, Hashable {
+        struct Running: Decodable, Hashable, Sendable {
             var startedAt: String?
         }
 
@@ -125,19 +199,19 @@ struct K8sPod: Decodable, Hashable {
     }
 }
 
-struct K8sService: Decodable, Hashable {
+struct K8sService: K8sResource, Hashable {
     var metadata: K8sMeta
     var spec: Spec?
     var status: Status?
 
-    struct Spec: Decodable, Hashable {
+    struct Spec: Decodable, Hashable, Sendable {
         var type: String?
         var clusterIP: String?
         var ports: [ServicePort]?
         var selector: [String: String]?
     }
 
-    struct ServicePort: Decodable, Hashable {
+    struct ServicePort: Decodable, Hashable, Sendable {
         var name: String?
         var port: Int
         var targetPort: IntOrString?
@@ -145,12 +219,12 @@ struct K8sService: Decodable, Hashable {
         var `protocol`: String?
     }
 
-    struct Status: Decodable, Hashable {
+    struct Status: Decodable, Hashable, Sendable {
         var loadBalancer: LoadBalancer?
-        struct LoadBalancer: Decodable, Hashable {
+        struct LoadBalancer: Decodable, Hashable, Sendable {
             var ingress: [Ingress]?
         }
-        struct Ingress: Decodable, Hashable {
+        struct Ingress: Decodable, Hashable, Sendable {
             var ip: String?
             var hostname: String?
         }
@@ -188,7 +262,7 @@ struct K8sService: Decodable, Hashable {
 }
 
 /// A port as a number or a named container port.
-enum IntOrString: Decodable, Hashable, CustomStringConvertible {
+enum IntOrString: Decodable, Hashable, Sendable, CustomStringConvertible {
     case int(Int), string(String)
 
     init(from decoder: Decoder) throws {
@@ -243,8 +317,26 @@ struct K8sClient: Sendable {
         return try JSONDecoder().decode(T.self, from: body)
     }
 
-    func pods() throws -> [K8sPod] { try get("/api/v1/pods", as: K8sList<K8sPod>.self).items }
-    func services() throws -> [K8sService] { try get("/api/v1/services", as: K8sList<K8sService>.self).items }
+    func podList() throws -> K8sList<K8sPod> { try get("/api/v1/pods", as: K8sList<K8sPod>.self) }
+    func serviceList() throws -> K8sList<K8sService> { try get("/api/v1/services", as: K8sList<K8sService>.self) }
+    func pods() throws -> [K8sPod] { try podList().items }
+    func services() throws -> [K8sService] { try serviceList().items }
+
+    /// Watch URL for a resource collection starting at `resourceVersion`.
+    static func watchPath(
+        resourcePath: String,
+        resourceVersion: String?,
+        timeoutSeconds: Int? = nil
+    ) throws -> String {
+        var query = "watch=1&allowWatchBookmarks=true"
+        if let rv = resourceVersion, !rv.isEmpty {
+            query += "&resourceVersion=\(try PathEncoding.queryValue(rv))"
+        }
+        if let timeoutSeconds, timeoutSeconds > 0 {
+            query += "&timeoutSeconds=\(timeoutSeconds)"
+        }
+        return "\(resourcePath)?\(query)"
+    }
 
     func deletePod(namespace: String, name: String) throws {
         try delete("/api/v1/namespaces/\(try K8sClient.segment(namespace))/pods/\(try K8sClient.segment(name))")
