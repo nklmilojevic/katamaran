@@ -1214,4 +1214,155 @@ mod tests {
             assert_eq!(view.resolved_config().disk_gib(), display_gib);
         }
     }
+
+    #[test]
+    fn rpc_response_structs_ignore_unknown_fields_for_forward_compat() {
+        let mut status_val = serde_json::json!({
+            "state": "running",
+            "since_ms": 1,
+            "uptime_s": 2.5,
+            "daemon": {
+                "pid": 7,
+                "home": "/tmp/h",
+                "started_ms": 0,
+                "future_daemon_field": true
+            },
+            "versions": {
+                "katamaran": "0.12.0",
+                "protocol": 4,
+                "kernel": "6.18",
+                "future_version_field": "extra"
+            },
+            "config": serde_json::to_value(WireConfig::from(&Config::default())).unwrap(),
+            "disk_gib": 64,
+            "vm": {
+                "cpus": 2,
+                "memory_mib": 2048,
+                "disk_gib": 64,
+                "future_vm_field": 123
+            },
+            "usage": {
+                "t_ms": 10,
+                "guest_cpu_percent": 1.0,
+                "guest_mem_used_mib": 100,
+                "guest_mem_total_mib": 1000,
+                "host_cpu_percent": 2.0,
+                "host_footprint_mib": 500,
+                "future_sample_field": "x"
+            },
+            "docker": {
+                "state": "ready",
+                "socket": "/tmp/h/run/docker.sock",
+                "future_docker_field": 1
+            },
+            "k8s": {
+                "enabled": true,
+                "state": "running",
+                "installed": true,
+                "version": "v1.37.2+k3s1",
+                "future_k8s_field": ["a"]
+            },
+            "mount": {
+                "enabled": true,
+                "path": "/tmp/m",
+                "mounted": true,
+                "future_mount_field": "virtiofs"
+            },
+            "ports": [{
+                "proto": "tcp",
+                "port": 8080,
+                "addresses": ["127.0.0.1"],
+                "future_port_field": 42
+            }],
+            "port_errors": [{
+                "proto": "tcp",
+                "port": 80,
+                "error": "busy",
+                "future_port_err_field": false
+            }],
+            "future_status_field": {"nested": 1}
+        });
+        status_val["config"]["future_wire_config_field"] = json!("ignored");
+        let status: Status = serde_json::from_value(status_val).unwrap();
+        assert_eq!(status.state, VmState::Running);
+        assert_eq!(status.k8s.state, "running");
+
+        let cfg_view: ConfigView = serde_json::from_value(json!({
+            "config": {
+                "cpus": 2,
+                "memory_mib": 2048,
+                "mount": true,
+                "launch_at_login": false,
+                "pause_on_sleep": false,
+                "auto_forward": true,
+                "kubernetes": false,
+                "future_cfg": 1
+            },
+            "path": "/tmp/h/config.toml",
+            "restart_required": false,
+            "future_view": "ok"
+        }))
+        .unwrap();
+        assert!(!cfg_view.restart_required);
+
+        let stats: StatsResult = serde_json::from_value(json!({
+            "interval_ms": 2000,
+            "samples": [{
+                "t_ms": 1,
+                "guest_cpu_percent": 0.0,
+                "guest_mem_used_mib": 0,
+                "guest_mem_total_mib": 0,
+                "host_cpu_percent": 0.0,
+                "host_footprint_mib": 0,
+                "future_sample": 9
+            }],
+            "future_stats": true
+        }))
+        .unwrap();
+        assert_eq!(stats.samples.len(), 1);
+
+        let chunk: LogChunk = serde_json::from_value(json!({
+            "data": "hi\n",
+            "offset": 3,
+            "path": "/tmp/h/logs/daemon.log",
+            "future_chunk": true
+        }))
+        .unwrap();
+        assert_eq!(chunk.offset, 3);
+
+        let resp: Response = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": null,
+            "error": { "code": 1, "message": "err", "future_err": "x" },
+            "future_resp": 123
+        }))
+        .unwrap();
+        assert_eq!(resp.error.as_ref().map(|e| e.code), Some(1));
+
+        let note: Notification = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "method": "k8s.progress",
+            "params": { "message": "ok" },
+            "future_note": true
+        }))
+        .unwrap();
+        assert_eq!(note.method, "k8s.progress");
+
+        let machine: crate::machines::Machine = serde_json::from_value(json!({
+            "name": "dev",
+            "distro": "ubuntu",
+            "release": "noble",
+            "image": "20261117",
+            "state": "running",
+            "user": "alice",
+            "uid": 501,
+            "default": true,
+            "autostart": false,
+            "created_ms": 1000,
+            "future_machine": "extra"
+        }))
+        .unwrap();
+        assert_eq!(machine.name, "dev");
+    }
 }

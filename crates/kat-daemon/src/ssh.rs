@@ -296,16 +296,26 @@ const SFTP: &str = "for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/s
 
 async fn connect_guest(home: &Path) -> anyhow::Result<UnixStream> {
     let path = crate::machines::socket_path(home);
-    UnixStream::connect(&path).await.with_context(|| {
+    let mut s = UnixStream::connect(&path).await.with_context(|| {
         format!(
             "the VM is not running ({}); start it with `katamaran start`",
             path.display()
         )
-    })
+    })?;
+    crate::machines::finish_machine_handshake_write(
+        write_frame(&mut s, &crate::machines::machine_hello_msg()).await,
+    )?;
+    crate::machines::finish_machine_handshake(read_frame(&mut s).await)?;
+    Ok(s)
 }
 
 async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, msg: &MachineMsg) -> io::Result<()> {
-    w.write_all(&msg.encode()).await?;
+    let frame = msg.encode();
+    let len = frame.len() - 4;
+    if len > kat_proto::MAX_FRAME {
+        return Err(kat_proto::ProtoError::FrameTooLarge(len).into());
+    }
+    w.write_all(&frame).await?;
     w.flush().await
 }
 
@@ -1333,6 +1343,7 @@ impl SshFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kat_proto::machine;
 
     #[test]
     fn parses_logins() {
@@ -1951,6 +1962,25 @@ mod tests {
         }
     }
 
+    async fn accept_machine_hello(conn: &mut UnixStream) {
+        assert_eq!(
+            read_frame(conn).await.unwrap(),
+            Some(MachineMsg::Hello {
+                version: machine::PROTOCOL_VERSION,
+                capabilities: 0,
+            })
+        );
+        write_frame(
+            conn,
+            &MachineMsg::HelloAck {
+                version: machine::PROTOCOL_VERSION,
+                capabilities: 0,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     async fn connect_test_ssh(
         home: &Path,
         srv_cfg: Arc<russh::server::Config>,
@@ -2015,6 +2045,7 @@ mod tests {
 
                 let guest = tokio::spawn(async move {
                     let (mut conn, _) = env.listener.accept().await.unwrap();
+                    accept_machine_hello(&mut conn).await;
                     let req = read_frame(&mut conn).await.unwrap().unwrap();
                     assert!(matches!(req, MachineMsg::Exec(_)));
                     let mut total = 0usize;
@@ -2086,6 +2117,7 @@ mod tests {
 
             let guest = tokio::spawn(async move {
                 let (mut conn, _) = env.listener.accept().await.unwrap();
+                accept_machine_hello(&mut conn).await;
                 assert!(matches!(
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::Exec(_))
@@ -2151,6 +2183,7 @@ mod tests {
 
             let guest = tokio::spawn(async move {
                 let (mut conn, _) = env.listener.accept().await.unwrap();
+                accept_machine_hello(&mut conn).await;
                 assert!(matches!(
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::Exec(_))
@@ -2223,11 +2256,13 @@ mod tests {
             let guest_srv = tokio::spawn(async move {
                 // First connection: stalled channel (reads Exec, then never reads again).
                 let (mut stalled_conn, _) = env.listener.accept().await.unwrap();
+                accept_machine_hello(&mut stalled_conn).await;
                 let req1 = read_frame(&mut stalled_conn).await.unwrap().unwrap();
                 assert!(matches!(req1, MachineMsg::Exec(_)));
 
                 // Second connection: responsive echo channel.
                 let (mut healthy_conn, _) = env.listener.accept().await.unwrap();
+                accept_machine_hello(&mut healthy_conn).await;
                 let req2 = read_frame(&mut healthy_conn).await.unwrap().unwrap();
                 assert!(matches!(req2, MachineMsg::Exec(_)));
 
@@ -2381,6 +2416,7 @@ mod tests {
 
             let guest = tokio::spawn(async move {
                 let (mut conn, _) = env.listener.accept().await.unwrap();
+                accept_machine_hello(&mut conn).await;
                 assert!(matches!(
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::Exec(_))
@@ -2448,6 +2484,7 @@ mod tests {
 
                 let guest = tokio::spawn(async move {
                     let (mut conn, _) = env.listener.accept().await.unwrap();
+                    accept_machine_hello(&mut conn).await;
                     let req = read_frame(&mut conn).await.unwrap().unwrap();
                     if is_session {
                         assert!(matches!(req, MachineMsg::Exec(_)));
@@ -2527,6 +2564,7 @@ mod tests {
 
             let guest = tokio::spawn(async move {
                 let (mut conn, _) = env.listener.accept().await.unwrap();
+                accept_machine_hello(&mut conn).await;
                 assert!(matches!(
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::Connect { port: 9000, .. })
@@ -2614,6 +2652,7 @@ mod tests {
             let (open_checked_tx, open_checked_rx) = oneshot::channel::<()>();
             let guest = tokio::spawn(async move {
                 let (mut conn, _) = env.listener.accept().await.unwrap();
+                accept_machine_hello(&mut conn).await;
                 assert!(matches!(
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::Exec(_))
@@ -2719,6 +2758,7 @@ mod tests {
 
                 let guest = tokio::spawn(async move {
                     let (mut conn, _) = env.listener.accept().await.unwrap();
+                    accept_machine_hello(&mut conn).await;
                     assert!(matches!(
                         read_frame(&mut conn).await.unwrap(),
                         Some(MachineMsg::Exec(_))
@@ -2787,6 +2827,7 @@ mod tests {
 
             let guest = tokio::spawn(async move {
                 let (mut conn, _) = env.listener.accept().await.unwrap();
+                accept_machine_hello(&mut conn).await;
                 assert!(matches!(
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::Exec(_))
@@ -2811,6 +2852,93 @@ mod tests {
                 .await
                 .unwrap();
             wait_chans_empty(&chans_weak).await;
+        });
+    }
+
+    #[test]
+    fn write_frame_rejects_oversized_frame_before_writing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut out = Vec::new();
+            let err = write_frame(&mut out, &MachineMsg::Data(vec![0u8; kat_proto::MAX_FRAME]))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(out.is_empty());
+        });
+    }
+
+    #[test]
+    fn connect_guest_rejects_bad_version_error_and_eof_with_outdated_hint() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let env = TestSshEnv::new();
+            let home = env.home.clone();
+            let srv = tokio::spawn(async move {
+                // 1. Version mismatch in HelloAck.
+                let (mut c1, _) = env.listener.accept().await.unwrap();
+                assert!(matches!(
+                    read_frame(&mut c1).await.unwrap(),
+                    Some(MachineMsg::Hello { .. })
+                ));
+                write_frame(
+                    &mut c1,
+                    &MachineMsg::HelloAck {
+                        version: machine::PROTOCOL_VERSION + 1,
+                        capabilities: 0,
+                    },
+                )
+                .await
+                .unwrap();
+
+                // 2. MachineMsg::Error reply.
+                let (mut c2, _) = env.listener.accept().await.unwrap();
+                assert!(matches!(
+                    read_frame(&mut c2).await.unwrap(),
+                    Some(MachineMsg::Hello { .. })
+                ));
+                write_frame(&mut c2, &MachineMsg::Error("boom".into()))
+                    .await
+                    .unwrap();
+
+                // 3. Immediate drop upon accept.
+                let (c3, _) = env.listener.accept().await.unwrap();
+                drop(c3);
+
+                // 4. EOF after reading Hello.
+                let (mut c4, _) = env.listener.accept().await.unwrap();
+                assert!(matches!(
+                    read_frame(&mut c4).await.unwrap(),
+                    Some(MachineMsg::Hello { .. })
+                ));
+                drop(c4);
+
+                env
+            });
+
+            let err1 = connect_guest(&home).await.unwrap_err();
+            assert!(
+                format!("{err1:#}").contains("unsupported guest machine protocol"),
+                "{err1:#}"
+            );
+
+            let err2 = connect_guest(&home).await.unwrap_err();
+            assert!(format!("{err2:#}").contains("boom"), "{err2:#}");
+
+            let err3 = connect_guest(&home).await.unwrap_err();
+            assert!(format!("{err3:#}").contains("outdated"), "{err3:#}");
+
+            let err4 = connect_guest(&home).await.unwrap_err();
+            assert!(format!("{err4:#}").contains("outdated"), "{err4:#}");
+
+            let env = srv.await.unwrap();
+            drop(env);
         });
     }
 }

@@ -12,8 +12,8 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-use super::super::service::Reaper;
-use super::{cmd, store};
+use super::super::reaper::{DEFAULT_PATH, Reaper, RunBoundedOpts};
+use super::store;
 
 pub const BRIDGE: &str = "katbr0";
 const RUN_DIR: &str = "/run/katamaran";
@@ -38,7 +38,13 @@ fn uplink_mtu() -> u32 {
 }
 
 fn sh(reaper: &Reaper, args: &[&str]) -> io::Result<String> {
-    cmd::run(reaper, Command::new(args[0]).args(&args[1..]), T)
+    let mut cmd = Command::new(args[0]);
+    cmd.args(&args[1..]);
+    let prog = cmd.get_program().to_os_string();
+    let out = reaper
+        .run_bounded(&mut cmd, RunBoundedOpts::combined(T))?
+        .into_checked_result(&prog)?;
+    Ok(out.stdout_lossy())
 }
 
 /// Add an iptables rule unless it is there already.
@@ -51,7 +57,11 @@ fn ensure_rule(
 ) -> io::Result<()> {
     let mut check = vec!["iptables", "-w", "-t", table, "-C", chain];
     check.extend_from_slice(rule);
-    if cmd::run_status(reaper, Command::new("iptables").args(&check[1..]), T)?.0 == 0 {
+    let out = reaper.run_bounded(
+        Command::new("iptables").args(&check[1..]),
+        RunBoundedOpts::combined(T),
+    )?;
+    if out.code == 0 {
         return Ok(());
     }
     let mut add = vec![
@@ -142,7 +152,7 @@ fn spawn_dnsmasq(reaper: &Reaper) -> io::Result<Receiver<i32>> {
     let mut c = Command::new("dnsmasq");
     // --conf-file takes an optional value, so only `=` attaches it.
     c.args(["--keep-in-foreground", &format!("--conf-file={CONF}")])
-        .env("PATH", cmd::PATH)
+        .env("PATH", DEFAULT_PATH)
         .stdin(std::process::Stdio::null());
     let (_target, exited) = reaper.spawn_pidfd(&mut c)?;
     Ok(exited)

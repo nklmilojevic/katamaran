@@ -71,8 +71,15 @@ pub fn socket_path(home: &Path) -> PathBuf {
     home.join("run").join(SOCKET_NAME)
 }
 
-/// A connection to the guest's machine service.
+/// A connection to the guest's machine service, authenticated with a
+/// `Hello` / `HelloAck` version and capability handshake.
 pub fn connect(home: &Path) -> anyhow::Result<UnixStream> {
+    let mut s = connect_raw(home)?;
+    handshake(&mut s)?;
+    Ok(s)
+}
+
+fn connect_raw(home: &Path) -> anyhow::Result<UnixStream> {
     let path = socket_path(home);
     UnixStream::connect(&path).with_context(|| {
         format!(
@@ -80,6 +87,57 @@ pub fn connect(home: &Path) -> anyhow::Result<UnixStream> {
             path.display()
         )
     })
+}
+
+pub(crate) fn machine_hello_msg() -> MachineMsg {
+    MachineMsg::Hello {
+        version: machine::PROTOCOL_VERSION,
+        capabilities: 0,
+    }
+}
+
+pub(crate) fn finish_machine_handshake_write(res: io::Result<()>) -> anyhow::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if kat_proto::is_handshake_disconnect(&e) => {
+            finish_machine_handshake(Ok(None)).map(|_| ())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(crate) fn finish_machine_handshake(
+    reply: io::Result<Option<MachineMsg>>,
+) -> anyhow::Result<u32> {
+    let msg = match reply {
+        Ok(r) => r,
+        Err(e) if kat_proto::is_handshake_disconnect(&e) => None,
+        Err(e) => return Err(e.into()),
+    };
+    match msg {
+        Some(MachineMsg::HelloAck {
+            version,
+            capabilities,
+        }) => {
+            if version != machine::PROTOCOL_VERSION {
+                bail!(
+                    "unsupported guest machine protocol version {version}; expected {}",
+                    machine::PROTOCOL_VERSION
+                );
+            }
+            Ok(capabilities)
+        }
+        Some(MachineMsg::Error(e)) => bail!("{e}"),
+        Some(other) => bail!("unexpected machine handshake reply {other:?}"),
+        None => bail!(
+            "the guest closed the machine connection during handshake (the guest may be outdated: restart the VM to update it)"
+        ),
+    }
+}
+
+fn handshake(s: &mut UnixStream) -> anyhow::Result<u32> {
+    finish_machine_handshake_write(machine::write(&mut *s, &machine_hello_msg()))?;
+    finish_machine_handshake(machine::read(&mut *s))
 }
 
 /// Send `req` and wait for its answer, passing `Progress` lines on.
@@ -776,5 +834,89 @@ alpine/bad;3.24;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/2
         assert_eq!(fs::read(&path).unwrap(), payload);
 
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn connect_performs_hello_handshake_and_rejects_version_mismatch() {
+        // 0. Synchronous write-side disconnect before Hello write reports outdated-guest hint.
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        drop(guest);
+        let pair_err = handshake(&mut host).unwrap_err();
+        assert!(
+            format!("{pair_err:#}").contains("outdated"),
+            "expected outdated-guest hint on write disconnect, got: {pair_err:#}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("kat-mach-hello-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(socket_path(&dir)).unwrap();
+        let srv = std::thread::spawn(move || {
+            // 1. Valid Hello -> HelloAck -> List -> Machines([])
+            let (mut c1, _) = listener.accept().unwrap();
+            assert_eq!(
+                machine::read(&mut c1).unwrap(),
+                Some(MachineMsg::Hello {
+                    version: machine::PROTOCOL_VERSION,
+                    capabilities: 0,
+                })
+            );
+            machine::write(
+                &mut c1,
+                &MachineMsg::HelloAck {
+                    version: machine::PROTOCOL_VERSION,
+                    capabilities: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(machine::read(&mut c1).unwrap(), Some(MachineMsg::List));
+            machine::write(&mut c1, &MachineMsg::Machines(vec![])).unwrap();
+
+            // 2. Unsupported version in HelloAck is rejected cleanly.
+            let (mut c2, _) = listener.accept().unwrap();
+            assert!(matches!(
+                machine::read(&mut c2).unwrap(),
+                Some(MachineMsg::Hello { .. })
+            ));
+            machine::write(
+                &mut c2,
+                &MachineMsg::HelloAck {
+                    version: machine::PROTOCOL_VERSION + 1,
+                    capabilities: 0,
+                },
+            )
+            .unwrap();
+
+            // 3. Immediate drop upon accept reports outdated-guest hint.
+            let (c3, _) = listener.accept().unwrap();
+            drop(c3);
+
+            // 4. EOF after reading Hello also reports outdated-guest hint.
+            let (mut c4, _) = listener.accept().unwrap();
+            assert!(matches!(
+                machine::read(&mut c4).unwrap(),
+                Some(MachineMsg::Hello { .. })
+            ));
+            drop(c4);
+        });
+
+        assert!(list(&dir).unwrap().is_empty());
+        let err = connect(&dir).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unsupported guest machine protocol"),
+            "{err:#}"
+        );
+        let imm_err = connect(&dir).unwrap_err();
+        assert!(
+            format!("{imm_err:#}").contains("outdated"),
+            "expected outdated-guest hint on immediate drop, got: {imm_err:#}"
+        );
+        let eof_err = connect(&dir).unwrap_err();
+        assert!(
+            format!("{eof_err:#}").contains("outdated"),
+            "expected outdated-guest hint on post-Hello EOF, got: {eof_err:#}"
+        );
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,8 +9,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use super::super::service::Reaper;
-use super::{bridge, cmd, provision, store};
+use super::super::reaper::{DEFAULT_PATH, Reaper, RunBoundedOpts};
+use super::{bridge, provision, store};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a clean halt gets before lxc-stop kills the machine.
@@ -85,13 +85,19 @@ fn lxc(tool: &str, name: &str) -> Command {
 }
 
 pub fn start(reaper: &Reaper, name: &str) -> io::Result<()> {
-    cmd::run(reaper, lxc("lxc-start", name).arg("-d"), START_TIMEOUT)
+    let mut c = lxc("lxc-start", name);
+    c.arg("-d");
+    let prog = c.get_program().to_os_string();
+    reaper
+        .run_bounded(&mut c, RunBoundedOpts::combined(START_TIMEOUT))?
+        .into_checked_result(&prog)
         .map_err(|e| io::Error::other(format!("{e} (see {})", log_hint(name))))?;
-    cmd::run(
-        reaper,
-        lxc("lxc-wait", name).args(["-s", "RUNNING", "-t", "10"]),
-        START_TIMEOUT,
-    )?;
+    let mut w = lxc("lxc-wait", name);
+    w.args(["-s", "RUNNING", "-t", "10"]);
+    let wprog = w.get_program().to_os_string();
+    reaper
+        .run_bounded(&mut w, RunBoundedOpts::combined(START_TIMEOUT))?
+        .into_checked_result(&wprog)?;
     Ok(())
 }
 
@@ -103,23 +109,27 @@ pub fn stop(reaper: &Reaper, name: &str, kill: bool) -> io::Result<()> {
     } else {
         c.args(["-t", &STOP_SECS.to_string()]);
     }
-    match cmd::run_status(reaper, &mut c, Duration::from_secs(STOP_SECS + 10))? {
+    let out = reaper.run_bounded(
+        &mut c,
+        RunBoundedOpts::combined(Duration::from_secs(STOP_SECS + 10)),
+    )?;
+    match out.code {
         // 2: the container was not running.
-        (0 | 2, _) => Ok(()),
-        (_, out) => Err(io::Error::other(format!("lxc-stop: {}", out.trim()))),
+        0 | 2 => Ok(()),
+        _ => Err(io::Error::other(format!(
+            "lxc-stop: {}",
+            out.stdout_lossy().trim()
+        ))),
     }
 }
 
 /// (state, init pid) as lxc-info reports them; `STOPPED` and no pid when
 /// lxc knows nothing about it.
 pub fn info(reaper: &Reaper, name: &str) -> (String, Option<i32>) {
-    let out = cmd::run_status(
-        reaper,
-        lxc("lxc-info", name).args(["-s", "-p", "-H"]),
-        Duration::from_secs(5),
-    );
-    match out {
-        Ok((0, out)) => parse_info(&out),
+    let mut c = lxc("lxc-info", name);
+    c.args(["-s", "-p", "-H"]);
+    match reaper.run_bounded(&mut c, RunBoundedOpts::combined(Duration::from_secs(5))) {
+        Ok(out) if out.code == 0 => parse_info(&out.stdout_lossy()),
         _ => ("STOPPED".into(), None),
     }
 }
@@ -165,7 +175,7 @@ pub fn attach_args(name: &str, user: &str, term: Option<&str>, script: &str) -> 
         .iter()
         .map(|s| s.to_string())
         .collect();
-    a.extend(["-v".into(), format!("PATH={}", cmd::PATH)]);
+    a.extend(["-v".into(), format!("PATH={DEFAULT_PATH}")]);
     if let Some(t) = term {
         a.extend(["-v".into(), format!("TERM={t}")]);
     }

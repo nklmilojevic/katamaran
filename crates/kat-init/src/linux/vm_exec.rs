@@ -25,8 +25,7 @@ use kat_proto::VM_EXEC_PORT;
 use kat_proto::vm_exec::Tty;
 use kat_proto::vm_exec::{self, CHUNK, ExecSpec, VmExecMsg};
 
-use super::machines::cmd;
-use super::service::{ChildTarget, PgrpTarget, Reaper, UnlockedSpawnSpec};
+use super::reaper::{ChildTarget, PgrpTarget, Reaper, UnlockedSpawnSpec};
 use super::sys::{self, ConnGuard, DeadlineStream, openpty, valid_signal, winsize};
 
 const DEFAULT_SHELL: &str = "/bin/sh";
@@ -122,9 +121,9 @@ impl Drop for SessionRegGuard {
 }
 
 fn pipe_nonblock() -> io::Result<(OwnedFd, OwnedFd)> {
-    let (r, w) = cmd::pipe()?;
-    set_nonblocking(&r)?;
-    set_nonblocking(&w)?;
+    let (r, w) = sys::pipe()?;
+    sys::set_nonblocking(&r)?;
+    sys::set_nonblocking(&w)?;
     Ok((r, w))
 }
 
@@ -1018,17 +1017,6 @@ fn truncate_error(s: &str) -> String {
     out
 }
 
-fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Verify that an accepted vsock peer address is a complete `AF_VSOCK`
 /// `sockaddr_vm` originating from the host (`VMADDR_CID_HOST`). Rejects guest
 /// loopback (`VMADDR_CID_LOCAL`) and any truncated or non-vsock address.
@@ -1836,11 +1824,26 @@ pub fn probe_main() -> ! {
                 let mut s = UnixStream::from(fd);
                 let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
                 let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
-                match vm_exec::write(&mut s, &VmExecMsg::Ping).and_then(|()| vm_exec::read(&mut s))
+                match vm_exec::write(
+                    &mut s,
+                    &VmExecMsg::Hello {
+                        version: vm_exec::PROTOCOL_VERSION,
+                        capabilities: vm_exec::CAP_FLOW_CONTROL,
+                    },
+                )
+                .and_then(|()| vm_exec::read(&mut s))
                 {
-                    Ok(Some(VmExecMsg::Pong)) => {
-                        accepted = true;
-                        "ACCEPTED (answered Ping)".to_string()
+                    Ok(Some(VmExecMsg::HelloAck { .. })) => {
+                        match vm_exec::write(&mut s, &VmExecMsg::Ping)
+                            .and_then(|()| vm_exec::read(&mut s))
+                        {
+                            Ok(Some(VmExecMsg::Pong)) => {
+                                accepted = true;
+                                "ACCEPTED (answered Hello+Ping)".to_string()
+                            }
+                            Ok(other) => format!("rejected after HelloAck (closed: {other:?})"),
+                            Err(e) => format!("rejected after HelloAck ({e})"),
+                        }
                     }
                     Ok(other) => format!("rejected (closed: {other:?})"),
                     Err(e) => format!("rejected ({e})"),
@@ -1932,6 +1935,46 @@ fn serve_with_timeouts(
     let deadline = Instant::now() + first_frame_timeout;
     let spec = {
         let mut ds = DeadlineStream::new(&mut conn, deadline, "VM exec handshake");
+        match vm_exec::read(&mut ds) {
+            Ok(Some(VmExecMsg::Hello { version, .. })) => {
+                if version != vm_exec::PROTOCOL_VERSION {
+                    let _ = vm_exec::write(
+                        &mut ds,
+                        &VmExecMsg::Error(format!(
+                            "unsupported vm-exec protocol version {version}; expected {}",
+                            vm_exec::PROTOCOL_VERSION
+                        )),
+                    );
+                    return;
+                }
+                if vm_exec::write(
+                    &mut ds,
+                    &VmExecMsg::HelloAck {
+                        version: vm_exec::PROTOCOL_VERSION,
+                        capabilities: vm_exec::CAP_FLOW_CONTROL,
+                    },
+                )
+                .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(Some(other)) => {
+                let _ = vm_exec::write(
+                    &mut ds,
+                    &VmExecMsg::Error(truncate_error(&format!(
+                        "expected vm-exec handshake Hello, got {other:?}"
+                    ))),
+                );
+                return;
+            }
+            Ok(None) => return,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => return,
+            Err(e) => {
+                let _ = vm_exec::write(&mut ds, &VmExecMsg::Error(truncate_error(&e.to_string())));
+                return;
+            }
+        }
         let mut saw_ping = false;
         loop {
             match vm_exec::read(&mut ds) {
@@ -2187,7 +2230,7 @@ fn exec_with_timeouts(
     // Allocate all control pipes, cgroup descriptors, and PTY/pipe descriptors
     // BEFORE spawning the child so no fallible descriptor allocation can occur
     // after spawn.
-    let (stdin_cancel_r, stdin_cancel_w) = cmd::pipe().map_err(|e| format!("pipe: {e}"))?;
+    let (stdin_cancel_r, stdin_cancel_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
     let (disconnect_r, disconnect_w) = pipe_nonblock().map_err(|e| format!("pipe: {e}"))?;
     let (pump_abort_r, pump_abort_w) = pipe_nonblock().map_err(|e| format!("pipe: {e}"))?;
     let (cgroup, procs_fd) = match cgroup_mode {
@@ -2206,7 +2249,7 @@ fn exec_with_timeouts(
     let (handle, exited, stdin, master, out_specs) = match &spec.tty {
         Some(t) => {
             let (master, slave) = openpty(t.rows, t.cols).map_err(|e| format!("openpty: {e}"))?;
-            set_nonblocking(&master).map_err(|e| format!("pty nonblocking: {e}"))?;
+            sys::set_nonblocking(&master).map_err(|e| format!("pty nonblocking: {e}"))?;
             let out = master
                 .try_clone()
                 .map_err(|e| format!("pty master dup: {e}"))?;
@@ -2216,7 +2259,7 @@ fn exec_with_timeouts(
             let tty = master
                 .try_clone()
                 .map_err(|e| format!("pty master dup: {e}"))?;
-            let (out_wake_r, out_wake_w) = cmd::pipe().map_err(|e| format!("pipe: {e}"))?;
+            let (out_wake_r, out_wake_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
             let spawn_spec = UnlockedSpawnSpec {
                 program: built.program,
                 args: built.args,
@@ -2257,14 +2300,14 @@ fn exec_with_timeouts(
             )
         }
         None => {
-            let (in_r, in_w) = cmd::pipe().map_err(|e| format!("pipe: {e}"))?;
-            let (out_r, out_w) = cmd::pipe().map_err(|e| format!("pipe: {e}"))?;
-            let (err_r, err_w) = cmd::pipe().map_err(|e| format!("pipe: {e}"))?;
-            set_nonblocking(&in_w).map_err(|e| format!("stdin nonblocking: {e}"))?;
-            set_nonblocking(&out_r).map_err(|e| format!("stdout nonblocking: {e}"))?;
-            set_nonblocking(&err_r).map_err(|e| format!("stderr nonblocking: {e}"))?;
-            let (out_wake_r, out_wake_w) = cmd::pipe().map_err(|e| format!("pipe: {e}"))?;
-            let (err_wake_r, err_wake_w) = cmd::pipe().map_err(|e| format!("pipe: {e}"))?;
+            let (in_r, in_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
+            let (out_r, out_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
+            let (err_r, err_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
+            sys::set_nonblocking(&in_w).map_err(|e| format!("stdin nonblocking: {e}"))?;
+            sys::set_nonblocking(&out_r).map_err(|e| format!("stdout nonblocking: {e}"))?;
+            sys::set_nonblocking(&err_r).map_err(|e| format!("stderr nonblocking: {e}"))?;
+            let (out_wake_r, out_wake_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
+            let (err_wake_r, err_wake_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
             let err_abort_r = pump_abort_r
                 .try_clone()
                 .map_err(|e| format!("abort pipe dup: {e}"))?;
@@ -2689,7 +2732,7 @@ mod tests {
         // Non-seekable pipe fds make `pread` and `pwrite` fail with ESPIPE,
         // verifying that `is_populated` treats read errors as populated and
         // `kill` surfaces write errors instead of silently ignoring them.
-        let (r, w) = cmd::pipe().unwrap();
+        let (r, w) = sys::pipe().unwrap();
         let cg = SessionCgroup {
             id: usize::MAX,
             path: PathBuf::from("/nonexistent/kat-test-cg"),
@@ -2883,6 +2926,82 @@ mod tests {
         assert!(ConnGuard::try_acquire(&pending, 1).is_some());
     }
 
+    fn handshake_client(host: &mut UnixStream) {
+        vm_exec::write(
+            host,
+            &VmExecMsg::Hello {
+                version: vm_exec::PROTOCOL_VERSION,
+                capabilities: vm_exec::CAP_FLOW_CONTROL,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            vm_exec::read(host).unwrap(),
+            Some(VmExecMsg::HelloAck {
+                version: vm_exec::PROTOCOL_VERSION,
+                capabilities: vm_exec::CAP_FLOW_CONTROL,
+            })
+        );
+    }
+
+    #[test]
+    fn handshake_rejects_version_mismatch_and_non_hello() {
+        let reaper = Reaper::shared_for_tests();
+        let active_sessions = Arc::new(AtomicUsize::new(0));
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let r1 = reaper.clone();
+        let a1 = active_sessions.clone();
+        let srv1 = thread::spawn(move || {
+            serve_with_timeouts(
+                &r1,
+                guest,
+                None,
+                &a1,
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                CgroupMode::BestEffort(Path::new(CGROUP_PARENT)),
+            );
+        });
+        vm_exec::write(
+            &mut host,
+            &VmExecMsg::Hello {
+                version: vm_exec::PROTOCOL_VERSION + 1,
+                capabilities: 0,
+            },
+        )
+        .unwrap();
+        match vm_exec::read(&mut host).unwrap() {
+            Some(VmExecMsg::Error(e)) => assert!(e.contains("unsupported vm-exec protocol"), "{e}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        srv1.join().unwrap();
+
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let srv2 = thread::spawn(move || {
+            serve_with_timeouts(
+                &reaper,
+                guest,
+                None,
+                &active_sessions,
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+                Duration::from_millis(50),
+                Duration::from_millis(50),
+                CgroupMode::BestEffort(Path::new(CGROUP_PARENT)),
+            );
+        });
+        vm_exec::write(&mut host, &VmExecMsg::Ping).unwrap();
+        match vm_exec::read(&mut host).unwrap() {
+            Some(VmExecMsg::Error(e)) => {
+                assert!(e.contains("expected vm-exec handshake Hello"), "{e}")
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        srv2.join().unwrap();
+    }
+
     #[test]
     fn required_cgroup_mode_fails_loudly_when_cgroup_unavailable() {
         let reaper = Reaper::shared_for_tests();
@@ -2905,6 +3024,7 @@ mod tests {
             );
         });
 
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -2945,6 +3065,7 @@ mod tests {
             );
         });
 
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -2997,9 +3118,9 @@ mod tests {
 
     #[test]
     fn pump_preserves_buffered_output_across_slow_reader() {
-        let (r, w_pipe) = cmd::pipe().unwrap();
-        set_nonblocking(&r).unwrap();
-        let (wake_r, wake_w) = cmd::pipe().unwrap();
+        let (r, w_pipe) = sys::pipe().unwrap();
+        sys::set_nonblocking(&r).unwrap();
+        let (wake_r, wake_w) = sys::pipe().unwrap();
         let (mut host, guest) = UnixStream::pair().unwrap();
         shrink_pair(&host, &guest, 8192);
         let disc = Arc::new(AtomicBool::new(false));
@@ -3059,15 +3180,15 @@ mod tests {
 
     #[test]
     fn pump_drains_buffered_output_when_descendant_closes_during_backpressured_send() {
-        let (r, w_pipe) = cmd::pipe().unwrap();
-        set_nonblocking(&r).unwrap();
+        let (r, w_pipe) = sys::pipe().unwrap();
+        sys::set_nonblocking(&r).unwrap();
         // Room for all 256 KiB, so the producer deterministically finishes and
         // closes the pipe WHILE the host is stalled (instead of racing the
         // descendant idle deadline on a full 64 KiB pipe).
         assert!(
             unsafe { libc::fcntl(w_pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) } >= 256 << 10
         );
-        let (wake_r, wake_w) = cmd::pipe().unwrap();
+        let (wake_r, wake_w) = sys::pipe().unwrap();
         let (mut host, guest) = UnixStream::pair().unwrap();
         shrink_pair(&host, &guest, 4096);
         let disc = Arc::new(AtomicBool::new(false));
@@ -3141,9 +3262,9 @@ mod tests {
 
     #[test]
     fn pump_exits_when_quiet_background_descendant_keeps_pipe_open() {
-        let (r, w_pipe) = cmd::pipe().unwrap();
-        set_nonblocking(&r).unwrap();
-        let (wake_r, wake_w) = cmd::pipe().unwrap();
+        let (r, w_pipe) = sys::pipe().unwrap();
+        sys::set_nonblocking(&r).unwrap();
+        let (wake_r, wake_w) = sys::pipe().unwrap();
         let (mut host, guest) = UnixStream::pair().unwrap();
         let disc = Arc::new(AtomicBool::new(false));
         let (_disc_r, disc_w) = pipe_nonblock().unwrap();
@@ -3181,9 +3302,9 @@ mod tests {
 
     #[test]
     fn pump_terminates_when_descendant_writes_continuously_after_leader_exits() {
-        let (r, w_pipe) = cmd::pipe().unwrap();
-        set_nonblocking(&r).unwrap();
-        let (wake_r, wake_w) = cmd::pipe().unwrap();
+        let (r, w_pipe) = sys::pipe().unwrap();
+        sys::set_nonblocking(&r).unwrap();
+        let (wake_r, wake_w) = sys::pipe().unwrap();
         let (mut host, guest) = UnixStream::pair().unwrap();
         let disc = Arc::new(AtomicBool::new(false));
         let (_disc_r, disc_w) = pipe_nonblock().unwrap();
@@ -3264,6 +3385,7 @@ mod tests {
             );
         });
 
+        handshake_client(&mut host);
         vm_exec::write(&mut host, &VmExecMsg::Ping).unwrap();
         assert_eq!(vm_exec::read(&mut host).unwrap(), Some(VmExecMsg::Pong));
         vm_exec::write(
@@ -3332,6 +3454,7 @@ mod tests {
             );
         });
 
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -3402,6 +3525,7 @@ mod tests {
             );
         });
 
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -3451,6 +3575,7 @@ mod tests {
                 CgroupMode::BestEffort(Path::new(CGROUP_PARENT)),
             );
         });
+        handshake_client(&mut ctrl_host);
         vm_exec::write(
             &mut ctrl_host,
             &VmExecMsg::SignalSession {
@@ -3559,6 +3684,7 @@ mod tests {
         let input = vm_exec::INPUT_WINDOW as usize;
         let script =
             format!("dd if=/dev/zero bs=4096 count=128 2>/dev/null; head -c {input} >/dev/null");
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -3643,6 +3769,7 @@ mod tests {
         // credit far past `post_exit_idle` must not discard it.
         let window = 32u32 << 10;
         let total = 20 * 4096;
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -3715,6 +3842,7 @@ mod tests {
         });
         // The session leader traps INT; only signalling the foreground job
         // (`sleep`) like a real terminal ends the 30 s sleep promptly.
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -3796,6 +3924,7 @@ mod tests {
         // pgrp led by `true`. Once `true` exits, `getsid(fg)` returns ESRCH
         // even though `sleep 30` is still alive in `fg`; `TIOCSIG` must still
         // interrupt `sleep 30` promptly.
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -3877,6 +4006,7 @@ mod tests {
         // Disconnecting the host must close EVERY PTY master dup immediately
         // (including `ChildHandle::Pty.tty` and `pump`'s `from`) so `read`
         // gets EOF/EIO right away instead of waiting 5 s for `SIGKILL`.
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {
@@ -3947,6 +4077,7 @@ mod tests {
         // stdout once stdout credits are replenished.
         let script =
             "dd if=/dev/zero bs=4096 count=64 2>/dev/null & printf 'STDERR_READY\\n' >&2; wait";
+        handshake_client(&mut host);
         vm_exec::write(
             &mut host,
             &VmExecMsg::Exec(ExecSpec {

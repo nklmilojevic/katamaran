@@ -1,10 +1,12 @@
 //! Linux machine protocol, spoken on [`crate::MACHINE_PORT`].
 //!
-//! The host opens one connection per request and sends one request frame
-//! (same framing as [`crate::Msg`], kinds 0x701–0x71f):
+//! The host opens one connection per request, exchanges a version/capability
+//! handshake (`Hello { version, capabilities }` -> `HelloAck { version, capabilities }`),
+//! and then sends one request frame (same framing as [`crate::Msg`], kinds 0x701–0x71f):
 //!
 //! | request          | then                                                         | guest answers                     |
 //! |------------------|--------------------------------------------------------------|-----------------------------------|
+//! | `Hello`          | –                                                            | `HelloAck`, or `Error`            |
 //! | `List`, `Info`   | –                                                            | `Machines`, or `Error`            |
 //! | `Create`         | the image (`root.tar.xz`) as `Data` frames, then `DataEnd`   | `Progress`…, then `Done`/`Error`  |
 //! | `Start`, `Stop`, `Delete`, `SetDefault` | –                                     | `Progress`…, then `Done`/`Error`  |
@@ -18,11 +20,16 @@ use std::io::{self, Read, Write};
 
 use crate::{Cursor, HEADER, MAX_FRAME, ProtoError, put_str, put_u32, put_u64, read_len};
 
+/// Current protocol version for [`crate::MACHINE_PORT`] handshakes.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// Payload bytes per `Data`/`Stdout`/`Stderr` frame.
 pub const CHUNK: usize = 64 << 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineMsg {
+    Hello { version: u32, capabilities: u32 },
+    HelloAck { version: u32, capabilities: u32 },
     List,
     Info { name: String },
     Create(CreateSpec),
@@ -115,6 +122,8 @@ mod kind {
     pub const DONE: u16 = 0x712;
     pub const ERROR: u16 = 0x713;
     pub const PROGRESS: u16 = 0x714;
+    pub const HELLO: u16 = 0x715;
+    pub const HELLO_ACK: u16 = 0x716;
 }
 
 fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
@@ -127,6 +136,22 @@ impl MachineMsg {
         let mut buf = vec![0u8; HEADER];
         let b = &mut buf;
         let k = match self {
+            MachineMsg::Hello {
+                version,
+                capabilities,
+            } => {
+                put_u32(b, *version);
+                put_u32(b, *capabilities);
+                kind::HELLO
+            }
+            MachineMsg::HelloAck {
+                version,
+                capabilities,
+            } => {
+                put_u32(b, *version);
+                put_u32(b, *capabilities);
+                kind::HELLO_ACK
+            }
             MachineMsg::List => kind::LIST,
             MachineMsg::Info { name } => {
                 put_str(b, name);
@@ -257,6 +282,14 @@ impl MachineMsg {
             Ok(r.take(n)?.to_vec())
         };
         let msg = match k {
+            kind::HELLO => MachineMsg::Hello {
+                version: r.u32()?,
+                capabilities: r.u32()?,
+            },
+            kind::HELLO_ACK => MachineMsg::HelloAck {
+                version: r.u32()?,
+                capabilities: r.u32()?,
+            },
             kind::LIST => MachineMsg::List,
             kind::INFO => MachineMsg::Info { name: r.string()? },
             kind::CREATE => MachineMsg::Create(CreateSpec {
@@ -406,6 +439,14 @@ mod tests {
 
     fn all() -> Vec<MachineMsg> {
         vec![
+            MachineMsg::Hello {
+                version: PROTOCOL_VERSION,
+                capabilities: 0,
+            },
+            MachineMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                capabilities: 0,
+            },
             MachineMsg::List,
             MachineMsg::Info { name: "dev".into() },
             MachineMsg::Create(CreateSpec {

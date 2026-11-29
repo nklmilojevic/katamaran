@@ -767,6 +767,18 @@ fn non_pty_sigterm_restores_shared_pipe_flags_in_subprocess() {
     let (stop_srv_tx, stop_srv_rx) = mpsc::channel::<()>();
     let server = thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
+        assert!(matches!(
+            vm_exec::read(&mut conn).unwrap(),
+            Some(VmExecMsg::Hello { .. })
+        ));
+        vm_exec::write(
+            &mut conn,
+            &VmExecMsg::HelloAck {
+                version: vm_exec::PROTOCOL_VERSION,
+                capabilities: vm_exec::CAP_FLOW_CONTROL,
+            },
+        )
+        .unwrap();
         assert_eq!(vm_exec::read(&mut conn).unwrap(), Some(VmExecMsg::Ping));
         vm_exec::write(&mut conn, &VmExecMsg::Pong).unwrap();
         assert!(matches!(
@@ -916,6 +928,18 @@ fn merged_stdout_and_stderr_preserve_order_in_subprocess() {
 
     let server = thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
+        assert!(matches!(
+            vm_exec::read(&mut conn).unwrap(),
+            Some(VmExecMsg::Hello { .. })
+        ));
+        vm_exec::write(
+            &mut conn,
+            &VmExecMsg::HelloAck {
+                version: vm_exec::PROTOCOL_VERSION,
+                capabilities: vm_exec::CAP_FLOW_CONTROL,
+            },
+        )
+        .unwrap();
         assert_eq!(vm_exec::read(&mut conn).unwrap(), Some(VmExecMsg::Ping));
         vm_exec::write(&mut conn, &VmExecMsg::Pong).unwrap();
         assert!(matches!(
@@ -1004,6 +1028,18 @@ fn direct_pty_stdout_and_dev_tty_stderr_preserve_order_in_subprocess() {
 
     let server = thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
+        assert!(matches!(
+            vm_exec::read(&mut conn).unwrap(),
+            Some(VmExecMsg::Hello { .. })
+        ));
+        vm_exec::write(
+            &mut conn,
+            &VmExecMsg::HelloAck {
+                version: vm_exec::PROTOCOL_VERSION,
+                capabilities: vm_exec::CAP_FLOW_CONTROL,
+            },
+        )
+        .unwrap();
         assert_eq!(vm_exec::read(&mut conn).unwrap(), Some(VmExecMsg::Ping));
         vm_exec::write(&mut conn, &VmExecMsg::Pong).unwrap();
         assert!(matches!(

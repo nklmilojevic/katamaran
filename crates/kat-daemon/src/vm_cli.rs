@@ -2106,8 +2106,29 @@ enum Probe {
     Failed(anyhow::Error),
 }
 
-/// Perform a side-effect-free readiness probe (`Ping` -> `Pong`) within
-/// `deadline`, leaving the connection open to submit `Exec` once ready.
+fn map_probe_io(e: io::Error) -> Probe {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    ) {
+        return Probe::ClosedBeforeReady;
+    }
+    if matches!(
+        e.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) {
+        return Probe::TimedOut;
+    }
+    Probe::Failed(e.into())
+}
+
+/// Perform a versioned handshake (`Hello` -> `HelloAck`) and side-effect-free
+/// readiness probe (`Ping` -> `Pong`) within `deadline`, leaving the connection
+/// open to submit `Exec` once ready.
 fn probe_ready(path: &Path, deadline: Instant) -> Probe {
     let mut conn = match connect_with_deadline(path, deadline) {
         Ok(s) => s,
@@ -2120,23 +2141,35 @@ fn probe_ready(path: &Path, deadline: Instant) -> Probe {
             deadline,
             "VM exec readiness probe timed out".into(),
         );
+        if let Err(e) = vm_exec::write(
+            &mut ds,
+            &VmExecMsg::Hello {
+                version: vm_exec::PROTOCOL_VERSION,
+                capabilities: vm_exec::CAP_FLOW_CONTROL,
+            },
+        ) {
+            return map_probe_io(e);
+        }
+        match vm_exec::read(&mut ds) {
+            Ok(Some(VmExecMsg::HelloAck { version, .. })) => {
+                if version != vm_exec::PROTOCOL_VERSION {
+                    return Probe::Failed(anyhow::anyhow!(
+                        "unsupported guest vm-exec protocol version {version}; expected {}",
+                        vm_exec::PROTOCOL_VERSION
+                    ));
+                }
+            }
+            Ok(Some(VmExecMsg::Error(e))) => return Probe::Failed(anyhow::anyhow!("{e}")),
+            Ok(Some(other)) => {
+                return Probe::Failed(anyhow::anyhow!(
+                    "unexpected guest handshake response {other:?}"
+                ));
+            }
+            Ok(None) => return Probe::ClosedBeforeReady,
+            Err(e) => return map_probe_io(e),
+        }
         if let Err(e) = vm_exec::write(&mut ds, &VmExecMsg::Ping) {
-            if matches!(
-                e.kind(),
-                io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::NotConnected
-            ) {
-                return Probe::ClosedBeforeReady;
-            }
-            if matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) {
-                return Probe::TimedOut;
-            }
-            return Probe::Failed(e.into());
+            return map_probe_io(e);
         }
         vm_exec::read(&mut ds)
     };
@@ -2145,27 +2178,7 @@ fn probe_ready(path: &Path, deadline: Instant) -> Probe {
         Ok(Some(VmExecMsg::Error(e))) => Probe::Failed(anyhow::anyhow!("{e}")),
         Ok(Some(other)) => Probe::Failed(anyhow::anyhow!("unexpected guest response {other:?}")),
         Ok(None) => Probe::ClosedBeforeReady,
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::NotConnected
-                    | io::ErrorKind::BrokenPipe
-                    | io::ErrorKind::UnexpectedEof
-            ) =>
-        {
-            Probe::ClosedBeforeReady
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            Probe::TimedOut
-        }
-        Err(e) => Probe::Failed(e.into()),
+        Err(e) => map_probe_io(e),
     }
 }
 
@@ -2490,8 +2503,128 @@ enum OobSignalResult {
     Failed,
 }
 
+fn send_oob_frame(
+    conn_fd: RawFd,
+    frame: &[u8],
+    deadline: Instant,
+    stop_r: RawFd,
+) -> Result<(), OobSignalResult> {
+    let mut off = 0usize;
+    while off < frame.len() {
+        if fd_ready(stop_r) {
+            return Err(OobSignalResult::Cancelled);
+        }
+        let rc = unsafe {
+            libc::send(
+                conn_fd,
+                frame[off..].as_ptr().cast(),
+                frame.len() - off,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if rc > 0 {
+            off += rc as usize;
+            continue;
+        }
+        if rc == 0 {
+            return Err(OobSignalResult::Failed);
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err(OobSignalResult::Failed);
+                }
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: conn_fd,
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: stop_r,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+                if prc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(OobSignalResult::Failed);
+                }
+                if prc == 0 {
+                    return Err(OobSignalResult::Failed);
+                }
+                if pfds[1].revents != 0 {
+                    return Err(OobSignalResult::Cancelled);
+                }
+                if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    && (pfds[0].revents & libc::POLLOUT) == 0
+                {
+                    return Err(OobSignalResult::Failed);
+                }
+            }
+            _ => return Err(OobSignalResult::Failed),
+        }
+    }
+    Ok(())
+}
+
+fn recv_oob_frame(
+    conn_fd: RawFd,
+    frames: &mut FrameReader,
+    deadline: Instant,
+    stop_r: RawFd,
+) -> Result<VmExecMsg, OobSignalResult> {
+    loop {
+        if fd_ready(stop_r) {
+            return Err(OobSignalResult::Cancelled);
+        }
+        match frames.poll_frame(conn_fd) {
+            Ok(PollFrame::Msg(msg)) => return Ok(msg),
+            Ok(PollFrame::Eof) | Err(_) => return Err(OobSignalResult::Failed),
+            Ok(PollFrame::WouldBlock) => {}
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(OobSignalResult::Failed);
+        }
+        let mut pfds = [
+            libc::pollfd {
+                fd: conn_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_r,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        if prc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(OobSignalResult::Failed);
+        }
+        if prc == 0 {
+            continue;
+        }
+        if pfds[1].revents != 0 {
+            return Err(OobSignalResult::Cancelled);
+        }
+    }
+}
+
 /// Deliver a non-PTY signal to the guest session on a dedicated out-of-band
-/// control connection (`VmExecMsg::SignalSession` -> `VmExecMsg::SignalAck`),
+/// control connection (`Hello`/`HelloAck`, then `SignalSession` -> `SignalAck`),
 /// completely decoupled from stdio backpressure and strictly bounded by
 /// `deadline`.
 fn send_signal_oob(
@@ -2517,112 +2650,31 @@ fn send_signal_oob(
     if conn.set_nonblocking(true).is_err() {
         return OobSignalResult::Failed;
     }
+    let conn_fd = conn.as_raw_fd();
+    let mut frames = FrameReader::default();
 
-    let frame = VmExecMsg::SignalSession { token, signal }.encode();
-    let mut off = 0usize;
-    while off < frame.len() {
-        if fd_ready(stop_r) {
-            return OobSignalResult::Cancelled;
-        }
-        let rc = unsafe {
-            libc::send(
-                conn.as_raw_fd(),
-                frame[off..].as_ptr().cast(),
-                frame.len() - off,
-                libc::MSG_DONTWAIT,
-            )
-        };
-        if rc > 0 {
-            off += rc as usize;
-            continue;
-        }
-        if rc == 0 {
-            return OobSignalResult::Failed;
-        }
-        let e = io::Error::last_os_error();
-        match e.kind() {
-            io::ErrorKind::Interrupted => continue,
-            io::ErrorKind::WouldBlock => {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return OobSignalResult::Failed;
-                }
-                let mut pfds = [
-                    libc::pollfd {
-                        fd: conn.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: stop_r,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
-                let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-                if prc < 0 {
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return OobSignalResult::Failed;
-                }
-                if prc == 0 {
-                    return OobSignalResult::Failed;
-                }
-                if pfds[1].revents != 0 {
-                    return OobSignalResult::Cancelled;
-                }
-                if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
-                    && (pfds[0].revents & libc::POLLOUT) == 0
-                {
-                    return OobSignalResult::Failed;
-                }
-            }
-            _ => return OobSignalResult::Failed,
-        }
+    let hello = VmExecMsg::Hello {
+        version: vm_exec::PROTOCOL_VERSION,
+        capabilities: vm_exec::CAP_FLOW_CONTROL,
+    }
+    .encode();
+    if let Err(r) = send_oob_frame(conn_fd, &hello, deadline, stop_r) {
+        return r;
+    }
+    match recv_oob_frame(conn_fd, &mut frames, deadline, stop_r) {
+        Ok(VmExecMsg::HelloAck { version, .. }) if version == vm_exec::PROTOCOL_VERSION => {}
+        Ok(_) => return OobSignalResult::Failed,
+        Err(r) => return r,
     }
 
-    let mut frames = FrameReader::default();
-    loop {
-        if fd_ready(stop_r) {
-            return OobSignalResult::Cancelled;
-        }
-        match frames.poll_frame(conn.as_raw_fd()) {
-            Ok(PollFrame::Msg(VmExecMsg::SignalAck)) => return OobSignalResult::Acked,
-            Ok(PollFrame::Msg(_)) | Ok(PollFrame::Eof) | Err(_) => return OobSignalResult::Failed,
-            Ok(PollFrame::WouldBlock) => {}
-        }
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return OobSignalResult::Failed;
-        }
-        let mut pfds = [
-            libc::pollfd {
-                fd: conn.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: stop_r,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
-        let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-        if prc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return OobSignalResult::Failed;
-        }
-        if prc == 0 {
-            continue;
-        }
-        if pfds[1].revents != 0 {
-            return OobSignalResult::Cancelled;
-        }
+    let frame = VmExecMsg::SignalSession { token, signal }.encode();
+    if let Err(r) = send_oob_frame(conn_fd, &frame, deadline, stop_r) {
+        return r;
+    }
+    match recv_oob_frame(conn_fd, &mut frames, deadline, stop_r) {
+        Ok(VmExecMsg::SignalAck) => OobSignalResult::Acked,
+        Ok(_) => OobSignalResult::Failed,
+        Err(r) => r,
     }
 }
 
@@ -4139,6 +4191,18 @@ mod tests {
             let (conn, _) = listener.accept().unwrap();
             drop(conn);
             let (mut conn, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut conn).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(
+                &mut conn,
+                &VmExecMsg::HelloAck {
+                    version: vm_exec::PROTOCOL_VERSION,
+                    capabilities: vm_exec::CAP_FLOW_CONTROL,
+                },
+            )
+            .unwrap();
             assert_eq!(vm_exec::read(&mut conn).unwrap(), Some(VmExecMsg::Ping));
             vm_exec::write(&mut conn, &VmExecMsg::Pong).unwrap();
             assert!(matches!(
@@ -4148,6 +4212,18 @@ mod tests {
             exec_count_srv.fetch_add(1, Ordering::SeqCst);
             drop(conn);
             let (mut conn, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut conn).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(
+                &mut conn,
+                &VmExecMsg::HelloAck {
+                    version: vm_exec::PROTOCOL_VERSION,
+                    capabilities: vm_exec::CAP_FLOW_CONTROL,
+                },
+            )
+            .unwrap();
             assert_eq!(vm_exec::read(&mut conn).unwrap(), Some(VmExecMsg::Ping));
             vm_exec::write(&mut conn, &VmExecMsg::Pong).unwrap();
             assert!(matches!(
@@ -4185,6 +4261,128 @@ mod tests {
     }
 
     #[test]
+    fn handshake_rejection_paths_return_failed_in_probe_and_send_signal_oob() {
+        let dir = test_dir("hs-reject");
+        let sock = dir.join("vm-exec.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = thread::spawn(move || {
+            // 1. probe_ready: wrong-version HelloAck
+            let (mut c1, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut c1).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(
+                &mut c1,
+                &VmExecMsg::HelloAck {
+                    version: vm_exec::PROTOCOL_VERSION + 1,
+                    capabilities: 0,
+                },
+            )
+            .unwrap();
+
+            // 2. probe_ready: VmExecMsg::Error
+            let (mut c2, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut c2).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(&mut c2, &VmExecMsg::Error("unsupported".into())).unwrap();
+
+            // 3. probe_ready: unexpected VmExecMsg::Pong
+            let (mut c3, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut c3).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(&mut c3, &VmExecMsg::Pong).unwrap();
+
+            // 4. send_signal_oob: unexpected VmExecMsg::Pong
+            let (mut c4, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut c4).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(&mut c4, &VmExecMsg::Pong).unwrap();
+
+            // 5. send_signal_oob: wrong-version HelloAck
+            let (mut c5, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut c5).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(
+                &mut c5,
+                &VmExecMsg::HelloAck {
+                    version: vm_exec::PROTOCOL_VERSION + 1,
+                    capabilities: 0,
+                },
+            )
+            .unwrap();
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        match probe_ready(&sock, deadline) {
+            Probe::Failed(err) => assert!(
+                err.to_string()
+                    .contains("unsupported guest vm-exec protocol version"),
+                "{err:#}"
+            ),
+            other => panic!("expected Probe::Failed, got {}", probe_label(&other)),
+        }
+        match probe_ready(&sock, deadline) {
+            Probe::Failed(err) => assert!(err.to_string().contains("unsupported"), "{err:#}"),
+            other => panic!("expected Probe::Failed, got {}", probe_label(&other)),
+        }
+        match probe_ready(&sock, deadline) {
+            Probe::Failed(err) => assert!(
+                err.to_string()
+                    .contains("unexpected guest handshake response"),
+                "{err:#}"
+            ),
+            other => panic!("expected Probe::Failed, got {}", probe_label(&other)),
+        }
+
+        let (stop_r, _stop_w) = pipe_cloexec(false).unwrap();
+        let connect_ctrl =
+            |dl: Instant, sr: RawFd| connect_with_deadline_cancellable(&sock, dl, Some(sr));
+        assert_eq!(
+            send_signal_oob(
+                &connect_ctrl,
+                [1; 16],
+                libc::SIGTERM,
+                deadline,
+                stop_r.as_raw_fd()
+            ),
+            OobSignalResult::Failed
+        );
+        assert_eq!(
+            send_signal_oob(
+                &connect_ctrl,
+                [2; 16],
+                libc::SIGTERM,
+                deadline,
+                stop_r.as_raw_fd()
+            ),
+            OobSignalResult::Failed
+        );
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn probe_label(p: &Probe) -> &'static str {
+        match p {
+            Probe::Ready(_) => "Ready",
+            Probe::TimedOut => "TimedOut",
+            Probe::NoSocket(_) => "NoSocket",
+            Probe::ClosedBeforeReady => "ClosedBeforeReady",
+            Probe::Failed(_) => "Failed",
+        }
+    }
+
+    #[test]
     fn handshake_times_out_against_silent_peer() {
         let dir = test_dir("silent");
         let sock = dir.join("vm-exec.sock");
@@ -4196,6 +4394,18 @@ mod tests {
             let (_c1, _) = listener.accept().unwrap();
             let _ = gate1_rx.recv_timeout(Duration::from_secs(5));
             let (mut c2, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut c2).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(
+                &mut c2,
+                &VmExecMsg::HelloAck {
+                    version: vm_exec::PROTOCOL_VERSION,
+                    capabilities: vm_exec::CAP_FLOW_CONTROL,
+                },
+            )
+            .unwrap();
             assert_eq!(vm_exec::read(&mut c2).unwrap(), Some(VmExecMsg::Ping));
             vm_exec::write(&mut c2, &VmExecMsg::Pong).unwrap();
             assert!(matches!(
@@ -4243,6 +4453,18 @@ mod tests {
             thread::sleep(Duration::from_millis(120));
             let listener = UnixListener::bind(&sock_bg).unwrap();
             let (mut conn, _) = listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut conn).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(
+                &mut conn,
+                &VmExecMsg::HelloAck {
+                    version: vm_exec::PROTOCOL_VERSION,
+                    capabilities: vm_exec::CAP_FLOW_CONTROL,
+                },
+            )
+            .unwrap();
             assert_eq!(vm_exec::read(&mut conn).unwrap(), Some(VmExecMsg::Ping));
             vm_exec::write(&mut conn, &VmExecMsg::Pong).unwrap();
         });
@@ -4578,6 +4800,18 @@ mod tests {
         unsafe { libc::raise(libc::SIGINT) };
 
         let (mut ctrl_conn, _) = ctrl_listener.accept().unwrap();
+        assert!(matches!(
+            vm_exec::read(&mut ctrl_conn).unwrap(),
+            Some(VmExecMsg::Hello { .. })
+        ));
+        vm_exec::write(
+            &mut ctrl_conn,
+            &VmExecMsg::HelloAck {
+                version: vm_exec::PROTOCOL_VERSION,
+                capabilities: vm_exec::CAP_FLOW_CONTROL,
+            },
+        )
+        .unwrap();
         assert_eq!(
             vm_exec::read(&mut ctrl_conn).unwrap(),
             Some(VmExecMsg::SignalSession {
@@ -4883,6 +5117,18 @@ mod tests {
         //    even though BOTH stdin and stdout on the data socket are stalled.
         let ctrl_server = thread::spawn(move || {
             let (mut c, _) = ctrl_listener.accept().unwrap();
+            assert!(matches!(
+                vm_exec::read(&mut c).unwrap(),
+                Some(VmExecMsg::Hello { .. })
+            ));
+            vm_exec::write(
+                &mut c,
+                &VmExecMsg::HelloAck {
+                    version: vm_exec::PROTOCOL_VERSION,
+                    capabilities: vm_exec::CAP_FLOW_CONTROL,
+                },
+            )
+            .unwrap();
             assert_eq!(
                 vm_exec::read(&mut c).unwrap(),
                 Some(VmExecMsg::SignalSession {

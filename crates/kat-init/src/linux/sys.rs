@@ -129,6 +129,7 @@ pub fn is_strict_submount(path: &str, prefix: &str) -> bool {
 /// Parse `/proc/self/mountinfo` and return all mount points matching any of
 /// `prefixes` (retaining repeated/stacked mounts), sorted deepest nested mount
 /// first and topmost stacked mount first.
+#[cfg(test)]
 pub fn mounts_under_prefixes(mountinfo: &str, prefixes: &[&str]) -> Vec<String> {
     let mut mounts: Vec<(usize, String)> = Vec::new();
     for (idx, line) in mountinfo.lines().enumerate() {
@@ -548,6 +549,25 @@ impl Write for DeadlineStream<'_> {
         self.remaining_ms()?;
         Ok(())
     }
+}
+
+pub fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+pub fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {

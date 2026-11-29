@@ -3,9 +3,11 @@
 //! The host opens one connection per session (same framing as [`crate::Msg`],
 //! kinds 0x901-0x91f):
 //!
+//! 0. Host sends `Hello { version, capabilities }` and guest replies
+//!    `HelloAck { version, capabilities }` (or `Error` on version mismatch).
 //! 1. Optionally, host sends `Ping` and guest replies `Pong` as a
 //!    side-effect-free readiness probe before submitting a command.
-//! 2. Host sends `Exec(ExecSpec)` once.
+//! 2. Host sends `Exec(ExecSpec)` once (or `SignalSession` for out-of-band signals).
 //! 3. Guest validates and spawns the process in the VM's root namespaces, then
 //!    answers `Started { token }` (or `Error` if spawning failed). `token` is a
 //!    128-bit per-session capability that lets the host deliver out-of-band
@@ -41,6 +43,11 @@ use std::io::{self, Read, Write};
 pub use crate::machine::Tty;
 use crate::{Cursor, HEADER, MAX_FRAME, ProtoError, put_str, put_u32, read_len};
 
+/// Current protocol version for [`crate::VM_EXEC_PORT`] handshakes.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Capability bit advertised when bidirectional window flow control is supported.
+pub const CAP_FLOW_CONTROL: u32 = 1 << 0;
+
 /// Payload bytes per `Data`/`Stdout`/`Stderr` frame.
 pub const CHUNK: usize = 64 << 10;
 /// Stream selector for stdout in [`VmExecMsg::OutputWindow`].
@@ -60,6 +67,14 @@ pub const INPUT_WINDOW: u32 = 128 << 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VmExecMsg {
+    Hello {
+        version: u32,
+        capabilities: u32,
+    },
+    HelloAck {
+        version: u32,
+        capabilities: u32,
+    },
     Exec(ExecSpec),
     Data(Vec<u8>),
     DataEnd,
@@ -146,6 +161,8 @@ mod kind {
     pub const SIGNAL_SESSION: u16 = 0x90e;
     pub const OUTPUT_WINDOW: u16 = 0x90f;
     pub const INPUT_WINDOW: u16 = 0x910;
+    pub const HELLO: u16 = 0x911;
+    pub const HELLO_ACK: u16 = 0x912;
 }
 
 fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
@@ -158,6 +175,22 @@ impl VmExecMsg {
         let mut buf = vec![0u8; HEADER];
         let b = &mut buf;
         let k = match self {
+            VmExecMsg::Hello {
+                version,
+                capabilities,
+            } => {
+                put_u32(b, *version);
+                put_u32(b, *capabilities);
+                kind::HELLO
+            }
+            VmExecMsg::HelloAck {
+                version,
+                capabilities,
+            } => {
+                put_u32(b, *version);
+                put_u32(b, *capabilities);
+                kind::HELLO_ACK
+            }
             VmExecMsg::Exec(e) => {
                 put_str(b, &e.cwd);
                 put_u32(b, e.env.len() as u32);
@@ -255,6 +288,14 @@ impl VmExecMsg {
             Ok(r.take(n)?.to_vec())
         };
         let msg = match k {
+            kind::HELLO => VmExecMsg::Hello {
+                version: r.u32()?,
+                capabilities: r.u32()?,
+            },
+            kind::HELLO_ACK => VmExecMsg::HelloAck {
+                version: r.u32()?,
+                capabilities: r.u32()?,
+            },
             kind::EXEC => {
                 let cwd = r.string()?;
                 let n = count(r, 8)?;
@@ -379,6 +420,14 @@ mod tests {
 
     fn all() -> Vec<VmExecMsg> {
         vec![
+            VmExecMsg::Hello {
+                version: PROTOCOL_VERSION,
+                capabilities: CAP_FLOW_CONTROL,
+            },
+            VmExecMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                capabilities: CAP_FLOW_CONTROL,
+            },
             VmExecMsg::Exec(ExecSpec {
                 cwd: "/var/log".into(),
                 env: vec![

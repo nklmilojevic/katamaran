@@ -1,73 +1,47 @@
 //! Kubernetes (k3s) management protocol, spoken on [`crate::K8S_PORT`].
 //!
-//! The host opens one connection per request and sends one request frame
-//! (same framing as [`crate::Msg`], kinds 0x801–0x81f):
+//! The host opens one connection per request, exchanges a version/capability
+//! handshake (`Hello { version, capabilities }` -> `HelloAck { version, capabilities }`),
+//! and then sends one request frame (same framing as [`crate::Msg`], kinds 0x801–0x81f):
 //!
-//! | request                | then                                                                        | guest answers                                                                                                                   |
-//! |------------------------|-----------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|
-//! | `Status`               | –                                                                           | `StatusInfo`, or `Error`                                                                                                        |
-//! | `Install`              | the `k3s` binary as `Data`..., `DataEnd`                                    | `Progress`…, then `Done` / `Error`                                                                                              |
-//! | `Start`                | optional `extra_args`, `config_yaml`                                        | `Progress`…, then `StatusInfo` / `Error`                                                                                        |
-//! | `Stop`                 | –                                                                           | `Progress`…, then `Done` / `Error`                                                                                              |
-//! | `Reset`                | No follow-up; `Reset` may carry one `images` byte (`0` or `1`, default `0`) | plain (`0`): `Progress`… (compatible guests first emit reserved [`RESET_QUEUED_PROGRESS`], then [`RESET_STARTED_PROGRESS`] once the reset may mutate state, and [`RESET_DATA_CLEARED_PROGRESS`] on detach), then `Done` / `Error` (prefixed with [`RESET_NOT_STARTED_PREFIX`] if rejected before mutating state); image reset (`1`): optional queued `Progress`…, `ResetAccepted`, `Progress`…, `ResetDataCleared`, `Progress`…, then `Done` / `Error` |
-//! | `Kubeconfig`           | –                                                                           | `KubeconfigData`, or `Error`                                                                                                    |
-//! | `Connect`              | `Data`… (`DataEnd` closes the write side)                                   | `Done` then `Data`…, `DataEnd`; or `Error`                                                                                      |
-//! | `SyncImages`           | –                                                                           | `Done`, or `Error`                                                                                                              |
-//! | `Proxy`                | `Data`… (`DataEnd` closes the write side)                                   | `Done` then `Data`…, `DataEnd`; or `Error`                                                                                      |
-//! | `MarkDatastoreVersion` | –                                                                           | `Done`, or `Error`                                                                                                              |
-//! | `Capabilities`         | –                                                                           | `CapabilitiesInfo`, or `Error`                                                                                                  |
+//! | request                | then                                                                        | guest answers                                                                                                   |
+//! |------------------------|-----------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------|
+//! | `Hello`                | –                                                                           | `HelloAck`, or `Error`                                                                                          |
+//! | `Status`               | –                                                                           | `StatusInfo`, or `Error`                                                                                        |
+//! | `Install`              | the `k3s` binary as `Data`..., `DataEnd`                                    | `Progress`…, then `Done` / `Error`                                                                              |
+//! | `Start`                | optional `extra_args`, `config_yaml`                                        | `Progress`…, then `StatusInfo` / `Error`                                                                        |
+//! | `Stop`                 | –                                                                           | `Progress`…, then `Done` / `Error`                                                                              |
+//! | `Reset`                | No follow-up; `Reset` carries `images: bool`                                | `ResetQueued`, then `ResetAccepted`, `Progress`…, `ResetDataCleared`, `Progress`…, then `Done` / `Error` (or `ResetNotStarted` if rejected before mutating state) |
+//! | `Kubeconfig`           | –                                                                           | `KubeconfigData`, or `Error`                                                                                    |
+//! | `Connect`              | `Data`… (`DataEnd` closes the write side)                                   | `Done` then `Data`…, `DataEnd`; or `Error`                                                                      |
+//! | `SyncImages`           | –                                                                           | `Done`, or `Error`                                                                                              |
+//! | `Proxy`                | `Data`… (`DataEnd` closes the write side)                                   | `Done` then `Data`…, `DataEnd`; or `Error`                                                                      |
+//! | `MarkDatastoreVersion` | –                                                                           | `Done`, or `Error`                                                                                              |
 
 use std::io::{self, Read, Write};
 
 use crate::{Cursor, HEADER, MAX_FRAME, ProtoError, put_str, put_u32, read_len};
 
+/// Current protocol version for [`crate::K8S_PORT`] handshakes.
+pub const PROTOCOL_VERSION: u32 = 1;
+
 /// Payload bytes per `Data` frame.
 pub const CHUNK: usize = 64 << 10;
 
-/// Capability bit advertised in [`K8sMsg::CapabilitiesInfo`] when the guest
+/// Capability bit advertised in [`K8sMsg::HelloAck`] when the guest
 /// supports non-empty `extra_args` and `config_yaml` payloads on [`K8sMsg::Start`].
 pub const CAP_START_CONFIG: u32 = 1 << 0;
 
-/// Reserved `Progress` text emitted on plain resets (`images == false`) as soon
-/// as active cluster data has been removed or atomically detached, before
-/// deferred disk reclamation completes.
-///
-/// Reusing the existing `Progress` frame kind (`0x810`) keeps plain-reset
-/// replies readable by older daemons (which only recognize kinds `0x801`–`0x810`),
-/// while newer daemons match this exact string on plain resets to record
-/// confirmed deletion and disable Kubernetes auto-start immediately.
-pub const RESET_DATA_CLEARED_PROGRESS: &str = "cluster data deleted";
-
-/// Reserved `Progress` text emitted by compatible guests as the very first
-/// reply to a plain reset (`images == false`), before waiting for the guest
-/// operation lock or touching any state.
-///
-/// Older guests never send it and mutate state without an explicit
-/// acceptance, so newer daemons treat a plain reset as started by default.
-/// Seeing this marker tells the daemon the guest will announce
-/// [`RESET_STARTED_PROGRESS`] before mutating anything, so a connection that
-/// closes while the reset is still queued leaves host state untouched.
-pub const RESET_QUEUED_PROGRESS: &str = "Kubernetes cluster reset queued";
-
-/// Reserved `Progress` text emitted by compatible guests on plain resets once
-/// the guest operation lock is held and immediately before k3s is stopped or
-/// any cluster state is mutated (the plain-reset counterpart of
-/// [`K8sMsg::ResetAccepted`], carried in a legacy `Progress` frame so older
-/// daemons can still decode it).
-pub const RESET_STARTED_PROGRESS: &str = "starting Kubernetes cluster reset";
-
-/// Reserved prefix on [`K8sMsg::Error`] replies emitted by compatible guests
-/// when a reset fails before acquiring the guest operation lock (or before
-/// stopping k3s / touching cluster state), such as on a guest `op_lock` wait
-/// timeout or VM shutdown while queued.
-///
-/// Carrying this marker inside the legacy `Error` frame (`0x80f`) keeps replies
-/// readable by older daemons while letting newer daemons preserve host
-/// kubeconfig and runtime state on plain resets that never started.
-pub const RESET_NOT_STARTED_PREFIX: &str = "reset not started: ";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum K8sMsg {
+    Hello {
+        version: u32,
+        capabilities: u32,
+    },
+    HelloAck {
+        version: u32,
+        capabilities: u32,
+    },
     Status,
     Install {
         version: String,
@@ -102,28 +76,26 @@ pub enum K8sMsg {
     MarkDatastoreVersion {
         version: String,
     },
-    /// Query guest Kubernetes service capabilities (see `CAP_*`).
-    Capabilities,
     Data(Vec<u8>),
     DataEnd,
     StatusInfo(K8sInfo),
     KubeconfigData(String),
-    CapabilitiesInfo(u32),
     Done,
     Error(String),
     Progress(String),
-    /// Emitted by compatible guests before mutating state on `Reset { images: true }`
-    /// so the host can distinguish an accepted reset from an older guest closing
-    /// the connection after rejecting the flag byte.
+    /// Emitted by the guest as the first reply to `Reset` before waiting for
+    /// the guest operation lock or touching any state.
+    ResetQueued,
+    /// Emitted by the guest once the operation lock is held and before mutating
+    /// any cluster state on `Reset`.
     ResetAccepted,
-    /// Emitted by compatible guests on `Reset { images: true }` as soon as
-    /// active cluster data has been removed or atomically detached, before
-    /// deferred disk reclamation or image cleanup runs, so the host disables
-    /// Kubernetes auto-start immediately and reports a partial outcome even if
-    /// reclamation, image purge, or the guest connection fails afterwards.
-    /// Plain resets (`images == false`) emit `Progress(RESET_DATA_CLEARED_PROGRESS)`
-    /// at the same checkpoint so older daemons can still decode every reply frame.
+    /// Emitted by the guest on `Reset` as soon as active cluster data has been
+    /// removed or atomically detached, before any image cleanup runs, so the
+    /// host disables Kubernetes auto-start immediately.
     ResetDataCleared,
+    /// Emitted by the guest when `Reset` fails before acquiring the guest
+    /// operation lock or touching any cluster state.
+    ResetNotStarted(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -158,10 +130,12 @@ mod kind {
     pub const ERROR: u16 = 0x80f;
     pub const PROGRESS: u16 = 0x810;
     pub const MARK_DATASTORE_VERSION: u16 = 0x811;
-    pub const CAPABILITIES: u16 = 0x812;
-    pub const CAPABILITIES_INFO: u16 = 0x813;
     pub const RESET_ACCEPTED: u16 = 0x814;
     pub const RESET_DATA_CLEARED: u16 = 0x815;
+    pub const HELLO: u16 = 0x816;
+    pub const HELLO_ACK: u16 = 0x817;
+    pub const RESET_QUEUED: u16 = 0x818;
+    pub const RESET_NOT_STARTED: u16 = 0x819;
 }
 
 fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) {
@@ -182,24 +156,26 @@ impl K8sMsg {
         )
     }
 
-    /// Wire frame emitted by the guest at the active-data-cleared checkpoint.
-    ///
-    /// Image resets use the explicit [`K8sMsg::ResetDataCleared`] frame
-    /// (`0x815`), while plain resets emit the reserved
-    /// [`RESET_DATA_CLEARED_PROGRESS`] text inside a legacy [`K8sMsg::Progress`]
-    /// frame (`0x810`) so older daemons decode the entire reply stream cleanly.
-    pub fn reset_data_cleared(remove_images: bool) -> Self {
-        if remove_images {
-            Self::ResetDataCleared
-        } else {
-            Self::Progress(RESET_DATA_CLEARED_PROGRESS.into())
-        }
-    }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = vec![0u8; HEADER];
         let b = &mut buf;
         let k = match self {
+            K8sMsg::Hello {
+                version,
+                capabilities,
+            } => {
+                put_u32(b, *version);
+                put_u32(b, *capabilities);
+                kind::HELLO
+            }
+            K8sMsg::HelloAck {
+                version,
+                capabilities,
+            } => {
+                put_u32(b, *version);
+                put_u32(b, *capabilities);
+                kind::HELLO_ACK
+            }
             K8sMsg::Status => kind::STATUS,
             K8sMsg::Install { version } => {
                 put_str(b, version);
@@ -245,7 +221,6 @@ impl K8sMsg {
                 put_str(b, version);
                 kind::MARK_DATASTORE_VERSION
             }
-            K8sMsg::Capabilities => kind::CAPABILITIES,
             K8sMsg::Data(d) => {
                 put_bytes(b, d);
                 kind::DATA
@@ -263,10 +238,6 @@ impl K8sMsg {
                 put_str(b, yaml);
                 kind::KUBECONFIG_DATA
             }
-            K8sMsg::CapabilitiesInfo(flags) => {
-                put_u32(b, *flags);
-                kind::CAPABILITIES_INFO
-            }
             K8sMsg::Done => kind::DONE,
             K8sMsg::Error(e) => {
                 put_str(b, e);
@@ -276,8 +247,13 @@ impl K8sMsg {
                 put_str(b, p);
                 kind::PROGRESS
             }
+            K8sMsg::ResetQueued => kind::RESET_QUEUED,
             K8sMsg::ResetAccepted => kind::RESET_ACCEPTED,
             K8sMsg::ResetDataCleared => kind::RESET_DATA_CLEARED,
+            K8sMsg::ResetNotStarted(reason) => {
+                put_str(b, reason);
+                kind::RESET_NOT_STARTED
+            }
         };
         let len = (buf.len() - 4) as u32;
         buf[0..4].copy_from_slice(&len.to_le_bytes());
@@ -295,6 +271,14 @@ impl K8sMsg {
             }
         };
         let msg = match kind {
+            kind::HELLO => K8sMsg::Hello {
+                version: c.u32()?,
+                capabilities: c.u32()?,
+            },
+            kind::HELLO_ACK => K8sMsg::HelloAck {
+                version: c.u32()?,
+                capabilities: c.u32()?,
+            },
             kind::STATUS => K8sMsg::Status,
             kind::INSTALL => K8sMsg::Install {
                 version: c.string()?,
@@ -343,7 +327,6 @@ impl K8sMsg {
             kind::MARK_DATASTORE_VERSION => K8sMsg::MarkDatastoreVersion {
                 version: c.string()?,
             },
-            kind::CAPABILITIES => K8sMsg::Capabilities,
             kind::DATA => {
                 let n = c.u32()? as usize;
                 K8sMsg::Data(c.take(n)?.to_vec())
@@ -357,12 +340,13 @@ impl K8sMsg {
                 error: c.string()?,
             }),
             kind::KUBECONFIG_DATA => K8sMsg::KubeconfigData(c.string()?),
-            kind::CAPABILITIES_INFO => K8sMsg::CapabilitiesInfo(c.u32()?),
             kind::DONE => K8sMsg::Done,
             kind::ERROR => K8sMsg::Error(c.string()?),
             kind::PROGRESS => K8sMsg::Progress(c.string()?),
+            kind::RESET_QUEUED => K8sMsg::ResetQueued,
             kind::RESET_ACCEPTED => K8sMsg::ResetAccepted,
             kind::RESET_DATA_CLEARED => K8sMsg::ResetDataCleared,
+            kind::RESET_NOT_STARTED => K8sMsg::ResetNotStarted(c.string()?),
             other => return Err(ProtoError::UnknownKind(other)),
         };
         if !c.buf.is_empty() {
@@ -1152,7 +1136,14 @@ mod tests {
             K8sMsg::MarkDatastoreVersion {
                 version: "v1.37.2+k3s1".into(),
             },
-            K8sMsg::Capabilities,
+            K8sMsg::Hello {
+                version: PROTOCOL_VERSION,
+                capabilities: CAP_START_CONFIG,
+            },
+            K8sMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                capabilities: CAP_START_CONFIG,
+            },
             K8sMsg::Data(vec![1, 2, 3, 4]),
             K8sMsg::DataEnd,
             K8sMsg::StatusInfo(K8sInfo {
@@ -1163,12 +1154,13 @@ mod tests {
                 error: String::new(),
             }),
             K8sMsg::KubeconfigData("apiVersion: v1\n".into()),
-            K8sMsg::CapabilitiesInfo(CAP_START_CONFIG),
             K8sMsg::Done,
             K8sMsg::Error("failed".into()),
             K8sMsg::Progress("starting k3s".into()),
+            K8sMsg::ResetQueued,
             K8sMsg::ResetAccepted,
             K8sMsg::ResetDataCleared,
+            K8sMsg::ResetNotStarted("timed out waiting for op_lock".into()),
         ];
         let mut wire = Vec::new();
         for m in &msgs {
@@ -1218,17 +1210,25 @@ mod tests {
             K8sMsg::MarkDatastoreVersion {
                 version: String::new(),
             },
-            K8sMsg::Capabilities,
+            K8sMsg::Hello {
+                version: PROTOCOL_VERSION,
+                capabilities: CAP_START_CONFIG,
+            },
+            K8sMsg::HelloAck {
+                version: PROTOCOL_VERSION,
+                capabilities: CAP_START_CONFIG,
+            },
             K8sMsg::Data(vec![]),
             K8sMsg::DataEnd,
             K8sMsg::StatusInfo(K8sInfo::default()),
             K8sMsg::KubeconfigData(String::new()),
-            K8sMsg::CapabilitiesInfo(CAP_START_CONFIG),
             K8sMsg::Done,
             K8sMsg::Error(String::new()),
             K8sMsg::Progress(String::new()),
+            K8sMsg::ResetQueued,
             K8sMsg::ResetAccepted,
             K8sMsg::ResetDataCleared,
+            K8sMsg::ResetNotStarted(String::new()),
         ] {
             let f = m.encode();
             let k = u16::from_le_bytes([f[4], f[5]]);
@@ -1318,51 +1318,38 @@ mod tests {
             Err(ProtoError::TrailingBytes(1))
         );
 
-        // Plain-reset reply frames must only use legacy v0.10.0 kinds (<= 0x810)
-        // so an older daemon reading the stream reaches Done without an unknown-kind error.
-        let mut plain_stream = Vec::new();
+        let mut typed_stream = Vec::new();
         for msg in [
+            K8sMsg::ResetQueued,
+            K8sMsg::ResetAccepted,
             K8sMsg::Progress("stopping k3s".into()),
-            K8sMsg::Progress("removing cluster data".into()),
-            K8sMsg::reset_data_cleared(false),
+            K8sMsg::ResetDataCleared,
             K8sMsg::Done,
         ] {
-            let frame = msg.encode();
-            let k = u16::from_le_bytes([frame[4], frame[5]]);
-            assert!(
-                (kind::STATUS..=kind::PROGRESS).contains(&k),
-                "plain reset emitted non-legacy frame kind {k:#x} for {msg:?}"
-            );
-            plain_stream.extend_from_slice(&frame);
+            typed_stream.extend_from_slice(&msg.encode());
         }
-        let mut cursor = plain_stream.as_slice();
-        let mut seen_progress = Vec::new();
-        let mut saw_done = false;
+        let mut cursor = typed_stream.as_slice();
+        let mut seen = Vec::new();
         while let Some(m) = read(&mut cursor).unwrap() {
-            match m {
-                K8sMsg::Progress(p) => seen_progress.push(p),
-                K8sMsg::Done => {
-                    saw_done = true;
-                    break;
-                }
-                other => panic!("unexpected legacy plain-reset frame: {other:?}"),
-            }
+            seen.push(m);
         }
-        assert!(saw_done);
-        assert!(
-            seen_progress
-                .iter()
-                .any(|p| p == RESET_DATA_CLEARED_PROGRESS),
-            "got progress: {seen_progress:?}"
+        assert_eq!(
+            seen,
+            vec![
+                K8sMsg::ResetQueued,
+                K8sMsg::ResetAccepted,
+                K8sMsg::Progress("stopping k3s".into()),
+                K8sMsg::ResetDataCleared,
+                K8sMsg::Done,
+            ]
         );
-        assert_eq!(K8sMsg::reset_data_cleared(true), K8sMsg::ResetDataCleared);
 
-        // Pre-acceptance rejection fits inside a legacy Error frame (0x80f).
-        let not_started = K8sMsg::Error(format!(
-            "{RESET_NOT_STARTED_PREFIX}timed out waiting for op_lock"
-        ));
+        let not_started = K8sMsg::ResetNotStarted("timed out waiting for op_lock".into());
         let frame = not_started.encode();
-        assert_eq!(u16::from_le_bytes([frame[4], frame[5]]), kind::ERROR);
+        assert_eq!(
+            u16::from_le_bytes([frame[4], frame[5]]),
+            kind::RESET_NOT_STARTED
+        );
         assert_eq!(read(frame.as_slice()).unwrap(), Some(not_started));
     }
 

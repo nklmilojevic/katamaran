@@ -533,6 +533,18 @@ pub fn write_msg<W: Write>(w: &mut W, msg: &Msg) -> io::Result<()> {
     w.flush()
 }
 
+/// True when an `io::Error` during a `Hello`/`HelloAck` handshake represents
+/// the peer closing the connection (e.g. an older guest rejecting an unknown frame).
+pub fn is_handshake_disconnect(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::NotConnected
+    )
+}
+
 /// Read a 4-byte little-endian frame length. Returns `Ok(None)` on a clean
 /// 0-byte EOF at a frame boundary, and `Err(UnexpectedEof)` if 1–3 bytes were
 /// read before EOF.

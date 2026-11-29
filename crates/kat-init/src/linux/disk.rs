@@ -12,6 +12,7 @@
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::disk::{
@@ -21,19 +22,37 @@ use crate::disk::{
 
 /// `_IOW(0x94, 3, struct btrfs_ioctl_vol_args)` (4096-byte argument).
 const BTRFS_IOC_RESIZE: libc::c_ulong = 0x5000_9403;
+/// `_IOW(0x94, 14, struct btrfs_ioctl_vol_args)` (4096-byte argument).
+const BTRFS_IOC_SUBVOL_CREATE: libc::c_ulong = 0x5000_940E;
+/// `_IOW(0x94, 15, struct btrfs_ioctl_vol_args)` (4096-byte argument).
+const BTRFS_IOC_SNAP_DESTROY: libc::c_ulong = 0x5000_940F;
+/// `_IOW(0x94, 23, struct btrfs_ioctl_vol_args_v2)` (4096-byte argument).
+const BTRFS_IOC_SNAP_CREATE_V2: libc::c_ulong = 0x5000_9417;
 /// `_IOWR(0x94, 30, struct btrfs_ioctl_dev_info_args)` (4096-byte argument).
 const BTRFS_IOC_DEV_INFO: libc::c_ulong = 0xD000_941E;
 /// `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)` (1024-byte argument).
 const BTRFS_IOC_FS_INFO: libc::c_ulong = 0x8400_941F;
 
+const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
+const BTRFS_SUPER_MAGIC: libc::c_long = 0x9123_683E;
 const BTRFS_UUID_SIZE: usize = 16;
 const BTRFS_FSID_SIZE: usize = 16;
 const BTRFS_DEVICE_PATH_NAME_MAX: usize = 1024;
+const BTRFS_SUBVOL_NAME_MAX: usize = 4039;
 
 #[repr(C)]
 struct BtrfsIoctlVolArgs {
     fd: i64,
     name: [u8; 4088],
+}
+
+#[repr(C)]
+struct BtrfsIoctlVolArgsV2 {
+    fd: i64,
+    transid: u64,
+    flags: u64,
+    unused: [u64; 4],
+    name: [u8; BTRFS_SUBVOL_NAME_MAX + 1],
 }
 
 #[repr(C)]
@@ -64,6 +83,10 @@ struct BtrfsIoctlFsInfoArgs {
 }
 
 const _: () = assert!(std::mem::size_of::<BtrfsIoctlVolArgs>() == 4096);
+const _: () = assert!(std::mem::size_of::<BtrfsIoctlVolArgsV2>() == 4096);
+const _: () = assert!(std::mem::offset_of!(BtrfsIoctlVolArgsV2, transid) == 8);
+const _: () = assert!(std::mem::offset_of!(BtrfsIoctlVolArgsV2, flags) == 16);
+const _: () = assert!(std::mem::offset_of!(BtrfsIoctlVolArgsV2, name) == 56);
 const _: () = assert!(std::mem::size_of::<BtrfsIoctlDevInfoArgs>() == 4096);
 const _: () = assert!(std::mem::offset_of!(BtrfsIoctlDevInfoArgs, total_bytes) == 32);
 const _: () = assert!(std::mem::offset_of!(BtrfsIoctlDevInfoArgs, path) == 3072);
@@ -214,6 +237,149 @@ fn resize_args(devid: u64, plan: ResizePlan) -> Option<BtrfsIoctlVolArgs> {
     Some(args)
 }
 
+fn copy_component_name(name: &str, dst: &mut [u8]) -> io::Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\0')
+        || name.len() >= dst.len()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid btrfs subvolume name {name:?}"),
+        ));
+    }
+    dst[..name.len()].copy_from_slice(name.as_bytes());
+    Ok(())
+}
+
+pub fn is_btrfs_subvol_dir(path: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.ino() != BTRFS_FIRST_FREE_OBJECTID {
+        return Ok(false);
+    }
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 path for statfs"))?;
+    let cpath = CString::new(path_str)?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    loop {
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut st) } == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+    Ok((st.f_type as u64) == (BTRFS_SUPER_MAGIC as u64))
+}
+
+pub fn btrfs_subvol_create(parent_dir: &Path, name: &str) -> io::Result<()> {
+    let parent_str = parent_dir
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 parent path"))?;
+    let parent_fd = open_dir(parent_str)?;
+    let mut args = BtrfsIoctlVolArgs {
+        fd: 0,
+        name: [0u8; 4088],
+    };
+    copy_component_name(name, &mut args.name)?;
+    loop {
+        let rc = unsafe {
+            libc::ioctl(
+                parent_fd.as_raw_fd(),
+                BTRFS_IOC_SUBVOL_CREATE as _,
+                &args as *const BtrfsIoctlVolArgs,
+            )
+        };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("btrfs subvolume create {parent_str}/{name}: {err}"),
+            ));
+        }
+    }
+}
+
+pub fn btrfs_snap_create_v2(
+    src_subvol: &Path,
+    dst_parent: &Path,
+    dst_name: &str,
+) -> io::Result<()> {
+    let src_str = src_subvol
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 src path"))?;
+    let dst_str = dst_parent
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 dst path"))?;
+    let src_fd = open_dir(src_str)?;
+    let dst_fd = open_dir(dst_str)?;
+    let mut args = BtrfsIoctlVolArgsV2 {
+        fd: i64::from(src_fd.as_raw_fd()),
+        transid: 0,
+        flags: 0,
+        unused: [0; 4],
+        name: [0u8; BTRFS_SUBVOL_NAME_MAX + 1],
+    };
+    copy_component_name(dst_name, &mut args.name)?;
+    loop {
+        let rc = unsafe {
+            libc::ioctl(
+                dst_fd.as_raw_fd(),
+                BTRFS_IOC_SNAP_CREATE_V2 as _,
+                &args as *const BtrfsIoctlVolArgsV2,
+            )
+        };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("btrfs snapshot {src_str} -> {dst_str}/{dst_name}: {err}"),
+            ));
+        }
+    }
+}
+
+pub fn btrfs_snap_destroy(parent_dir: &Path, name: &str) -> io::Result<()> {
+    let parent_str = parent_dir
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-utf8 parent path"))?;
+    let parent_fd = open_dir(parent_str)?;
+    let mut args = BtrfsIoctlVolArgs {
+        fd: 0,
+        name: [0u8; 4088],
+    };
+    copy_component_name(name, &mut args.name)?;
+    loop {
+        let rc = unsafe {
+            libc::ioctl(
+                parent_fd.as_raw_fd(),
+                BTRFS_IOC_SNAP_DESTROY as _,
+                &args as *const BtrfsIoctlVolArgs,
+            )
+        };
+        if rc >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(io::Error::new(
+                err.kind(),
+                format!("btrfs subvolume destroy {parent_str}/{name}: {err}"),
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,19 +430,33 @@ mod tests {
         // verified directly against the kernel ABI on Linux CI.
         let program = r#"
 #include <linux/btrfs.h>
+#include <linux/btrfs_tree.h>
+#include <linux/magic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
 
 int main(void) {
-    printf("%lu %lu %lu\n",
+    printf("%lu %lu %lu %lu %lu %lu\n",
         (unsigned long)BTRFS_IOC_RESIZE,
+        (unsigned long)BTRFS_IOC_SUBVOL_CREATE,
+        (unsigned long)BTRFS_IOC_SNAP_DESTROY,
+        (unsigned long)BTRFS_IOC_SNAP_CREATE_V2,
         (unsigned long)BTRFS_IOC_DEV_INFO,
         (unsigned long)BTRFS_IOC_FS_INFO);
+    printf("%llu %lu\n",
+        (unsigned long long)BTRFS_FIRST_FREE_OBJECTID,
+        (unsigned long)BTRFS_SUPER_MAGIC);
     printf("%zu %zu %zu\n",
         sizeof(struct btrfs_ioctl_vol_args),
         offsetof(struct btrfs_ioctl_vol_args, fd),
         offsetof(struct btrfs_ioctl_vol_args, name));
+    printf("%zu %zu %zu %zu %zu\n",
+        sizeof(struct btrfs_ioctl_vol_args_v2),
+        offsetof(struct btrfs_ioctl_vol_args_v2, fd),
+        offsetof(struct btrfs_ioctl_vol_args_v2, transid),
+        offsetof(struct btrfs_ioctl_vol_args_v2, flags),
+        offsetof(struct btrfs_ioctl_vol_args_v2, name));
     printf("%zu %zu %zu %zu %zu %zu\n",
         sizeof(struct btrfs_ioctl_dev_info_args),
         offsetof(struct btrfs_ioctl_dev_info_args, devid),
@@ -319,13 +499,23 @@ int main(void) {
         );
 
         let expected = format!(
-            "{} {} {}\n{} {} {}\n{} {} {} {} {} {}\n{} {} {} {} {}\n",
+            "{} {} {} {} {} {}\n{} {}\n{} {} {}\n{} {} {} {} {}\n{} {} {} {} {} {}\n{} {} {} {} {}\n",
             BTRFS_IOC_RESIZE,
+            BTRFS_IOC_SUBVOL_CREATE,
+            BTRFS_IOC_SNAP_DESTROY,
+            BTRFS_IOC_SNAP_CREATE_V2,
             BTRFS_IOC_DEV_INFO,
             BTRFS_IOC_FS_INFO,
+            BTRFS_FIRST_FREE_OBJECTID,
+            BTRFS_SUPER_MAGIC,
             size_of::<BtrfsIoctlVolArgs>(),
             offset_of!(BtrfsIoctlVolArgs, fd),
             offset_of!(BtrfsIoctlVolArgs, name),
+            size_of::<BtrfsIoctlVolArgsV2>(),
+            offset_of!(BtrfsIoctlVolArgsV2, fd),
+            offset_of!(BtrfsIoctlVolArgsV2, transid),
+            offset_of!(BtrfsIoctlVolArgsV2, flags),
+            offset_of!(BtrfsIoctlVolArgsV2, name),
             size_of::<BtrfsIoctlDevInfoArgs>(),
             offset_of!(BtrfsIoctlDevInfoArgs, devid),
             offset_of!(BtrfsIoctlDevInfoArgs, uuid),
@@ -339,5 +529,16 @@ int main(void) {
             offset_of!(BtrfsIoctlFsInfoArgs, sectorsize),
         );
         assert_eq!(String::from_utf8(run.stdout).unwrap(), expected);
+    }
+
+    #[test]
+    fn copy_component_name_rejects_traversal_and_empty() {
+        let mut buf = [0u8; 16];
+        assert!(copy_component_name("k3s", &mut buf).is_ok());
+        assert_eq!(&buf[..4], b"k3s\0");
+        for bad in ["", ".", "..", "a/b", "a\0b", "0123456789abcdef"] {
+            let mut b = [0u8; 16];
+            assert!(copy_component_name(bad, &mut b).is_err(), "{bad:?}");
+        }
     }
 }

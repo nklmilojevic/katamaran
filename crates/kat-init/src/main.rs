@@ -18,17 +18,11 @@ mod oci_rewrite;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod unix_connect;
 
-#[cfg(target_os = "linux")]
-use linux::RMTREE_HELPER_ARG;
-#[cfg(not(target_os = "linux"))]
-const RMTREE_HELPER_ARG: &str = "rmtree";
-
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Subcommand {
     Nfsd,
     VmExecProbe,
-    Rmtree,
     Unknown,
 }
 
@@ -37,7 +31,6 @@ fn classify_subcommand(arg: Option<&str>) -> Subcommand {
     match arg {
         Some("nfsd") => Subcommand::Nfsd,
         Some("vm-exec-probe") => Subcommand::VmExecProbe,
-        Some(RMTREE_HELPER_ARG) => Subcommand::Rmtree,
         _ => Subcommand::Unknown,
     }
 }
@@ -49,7 +42,6 @@ fn main() {
         match classify_subcommand(arg.as_deref()) {
             Subcommand::Nfsd => linux::nfs::main(),
             Subcommand::VmExecProbe => linux::vm_exec::probe_main(),
-            Subcommand::Rmtree => linux::rmtree_main(),
             Subcommand::Unknown => {
                 eprintln!(
                     "kat-init: must run as PID 1 (unexpected subcommand: {})",
@@ -70,7 +62,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{RMTREE_HELPER_ARG, Subcommand, classify_subcommand};
+    use super::{Subcommand, classify_subcommand};
 
     #[test]
     fn non_pid1_subcommand_classification_rejects_missing_and_unknown() {
@@ -79,12 +71,9 @@ mod tests {
             classify_subcommand(Some("vm-exec-probe")),
             Subcommand::VmExecProbe
         );
-        assert_eq!(
-            classify_subcommand(Some(RMTREE_HELPER_ARG)),
-            Subcommand::Rmtree
-        );
         assert_eq!(classify_subcommand(None), Subcommand::Unknown);
         assert_eq!(classify_subcommand(Some("")), Subcommand::Unknown);
+        assert_eq!(classify_subcommand(Some("rmtree")), Subcommand::Unknown);
         assert_eq!(classify_subcommand(Some("bogus")), Subcommand::Unknown);
     }
 }

@@ -7,7 +7,6 @@
 //! went down start again once Docker is up, so they never delay it.
 
 mod bridge;
-pub(crate) mod cmd;
 mod exec;
 mod lxc;
 mod provision;
@@ -30,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use kat_proto::MACHINE_PORT;
 use kat_proto::machine::{self, CreateSpec, MachineInfo, MachineMsg};
 
-use super::service::{Reaper, describe_status};
+use super::reaper::{DEFAULT_PATH, Reaper, RunBoundedOpts, describe_status, drain_pipe_capped};
 use super::sys;
 
 const PORT_INTERVAL: Duration = Duration::from_millis(500);
@@ -43,85 +42,6 @@ const MAX_CONNS: usize = 64;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_TAR_OUTPUT: usize = 64 << 10;
 const MAX_ERROR_BYTES: usize = 64 << 10;
-
-/// Drain `r` to EOF, retaining at most `max_bytes` and discarding the rest so a
-/// verbose child never blocks on a full pipe. Once `wake_r` signals `wake_w`
-/// closed, wait at most `post_exit` more for remaining output so a leaked fd in
-/// a grandchild can never hang the caller forever.
-fn drain_capped_after_exit(
-    r: OwnedFd,
-    wake_r: OwnedFd,
-    max_bytes: usize,
-    post_exit: Duration,
-) -> String {
-    let _ = cmd::set_nonblocking(&r);
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut deadline: Option<Instant> = None;
-    let mut wake_open = true;
-
-    loop {
-        let timeout_ms = match deadline {
-            None => -1,
-            Some(dl) => {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                rem.as_millis().clamp(1, i32::MAX as u128) as i32
-            }
-        };
-        let mut pfds = [
-            libc::pollfd {
-                fd: r.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_r.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let nfds = if wake_open { 2 } else { 1 };
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if rc == 0 {
-            break;
-        }
-        if wake_open && pfds[1].revents != 0 {
-            wake_open = false;
-            deadline = Some(Instant::now() + post_exit);
-        }
-        if pfds[0].revents != 0 {
-            loop {
-                let n = unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-                if n > 0 {
-                    let n = n as usize;
-                    let keep = max_bytes.saturating_sub(out.len()).min(n);
-                    if keep > 0 {
-                        out.extend_from_slice(&buf[..keep]);
-                    }
-                } else if n == 0 {
-                    return String::from_utf8_lossy(&out).into_owned();
-                } else {
-                    let e = io::Error::last_os_error();
-                    match e.kind() {
-                        io::ErrorKind::Interrupted => continue,
-                        io::ErrorKind::WouldBlock => break,
-                        _ => return String::from_utf8_lossy(&out).into_owned(),
-                    }
-                }
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 /// Truncate an error message safely on a UTF-8 boundary so an encoded
 /// `MachineMsg::Error` frame can never exceed `kat_proto::MAX_FRAME`.
@@ -154,12 +74,10 @@ impl RunningMachine {
         if let Some(pidfd) = &self.pidfd {
             return sys::pidfd_alive(pidfd);
         }
-        let alive = unsafe { libc::kill(self.pid, 0) } == 0;
-        alive
-            && fs::metadata(format!("/proc/{}/ns/net", self.pid))
-                .ok()
-                .map(|m| m.ino())
-                == Some(self.netns_ino)
+        fs::metadata(format!("/proc/{}/ns/net", self.pid))
+            .ok()
+            .map(|m| m.ino())
+            == Some(self.netns_ino)
     }
 }
 
@@ -369,6 +287,47 @@ impl Machines {
                 Instant::now() + first_frame_timeout,
                 "machine handshake",
             );
+            match machine::read(&mut ds) {
+                Ok(Some(MachineMsg::Hello { version, .. })) => {
+                    if version != machine::PROTOCOL_VERSION {
+                        let _ = machine::write(
+                            &mut ds,
+                            &MachineMsg::Error(format!(
+                                "unsupported machine protocol version {version}; expected {}",
+                                machine::PROTOCOL_VERSION
+                            )),
+                        );
+                        return;
+                    }
+                    if machine::write(
+                        &mut ds,
+                        &MachineMsg::HelloAck {
+                            version: machine::PROTOCOL_VERSION,
+                            capabilities: 0,
+                        },
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+                Ok(Some(other)) => {
+                    let _ = machine::write(
+                        &mut ds,
+                        &MachineMsg::Error(truncate_error(&format!(
+                            "expected machine handshake Hello, got {other:?}"
+                        ))),
+                    );
+                    return;
+                }
+                Ok(None) => return,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => return,
+                Err(e) => {
+                    let _ =
+                        machine::write(&mut ds, &MachineMsg::Error(truncate_error(&e.to_string())));
+                    return;
+                }
+            }
             match machine::read(&mut ds) {
                 Ok(Some(m)) => m,
                 Ok(None) => return,
@@ -697,27 +656,29 @@ impl Machines {
         say("starting");
         self.start_machine_locked(name, true)?;
         say(&format!("setting up {}", spec.user));
-        let (code, out) = cmd::run_status(
-            &self.reaper,
-            Command::new("lxc-attach").args([
-                "-n",
-                name,
-                "-P",
-                store::DIR,
-                "--clear-env",
-                "--",
-                "/bin/sh",
-                "-c",
-                provision::FIRST_BOOT,
-            ]),
-            FIRST_BOOT_TIMEOUT,
-        )
-        .map_err(|e| format!("first boot setup: {e}"))?;
-        if code != 0 {
+        let out = self
+            .reaper
+            .run_bounded(
+                Command::new("lxc-attach").args([
+                    "-n",
+                    name,
+                    "-P",
+                    store::DIR,
+                    "--clear-env",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    provision::FIRST_BOOT,
+                ]),
+                RunBoundedOpts::combined(FIRST_BOOT_TIMEOUT),
+            )
+            .map_err(|e| format!("first boot setup: {e}"))?;
+        if out.code != 0 {
+            let text = out.stdout_lossy();
             say(&format!(
                 "warning: sudo could not be installed ({}): {}",
-                code,
-                out.trim()
+                out.code,
+                text.trim()
             ));
         }
         log(&format!("{name} created in {} ms", t.elapsed().as_millis()));
@@ -733,14 +694,13 @@ impl Machines {
     ) -> Result<(), String> {
         let name = spec.name.as_str();
         let rootfs = store::rootfs(name);
-        cmd::run(
-            &self.reaper,
-            Command::new("btrfs")
-                .args(["subvolume", "create"])
-                .arg(&rootfs),
-            Duration::from_secs(10),
-        )
-        .map_err(|e| e.to_string())?;
+        let mut cmd = Command::new("btrfs");
+        cmd.args(["subvolume", "create"]).arg(&rootfs);
+        let prog = cmd.get_program().to_os_string();
+        self.reaper
+            .run_bounded(&mut cmd, RunBoundedOpts::combined(Duration::from_secs(10)))
+            .and_then(|o| o.into_checked_result(&prog))
+            .map_err(|e| e.to_string())?;
         say("unpacking");
         unpack(&self.reaper, &rootfs, conn)?;
         lxc::write_identity(&rootfs, name).map_err(|e| format!("hostname: {e}"))?;
@@ -1009,7 +969,7 @@ fn unpack(reaper: &Reaper, rootfs: &std::path::Path, conn: &mut UnixStream) -> R
         "-C",
     ])
     .arg(rootfs)
-    .env("PATH", cmd::PATH);
+    .env("PATH", DEFAULT_PATH);
     unpack_with_timeouts(
         reaper,
         &mut c,
@@ -1029,10 +989,10 @@ fn unpack_with_timeouts(
     if is_shutting_down() {
         return Err("VM is shutting down".into());
     }
-    let (in_r, in_w) = cmd::pipe().map_err(|e| e.to_string())?;
-    let (out_r, out_w) = cmd::pipe().map_err(|e| e.to_string())?;
-    let (wake_r, wake_w) = cmd::pipe().map_err(|e| e.to_string())?;
-    cmd::set_nonblocking(&in_w).map_err(|e| e.to_string())?;
+    let (in_r, in_w) = sys::pipe().map_err(|e| e.to_string())?;
+    let (out_r, out_w) = sys::pipe().map_err(|e| e.to_string())?;
+    let (wake_r, wake_w) = sys::pipe().map_err(|e| e.to_string())?;
+    sys::set_nonblocking(&in_w).map_err(|e| e.to_string())?;
     c.stdin(Stdio::from(in_r))
         .stdout(Stdio::from(out_w.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(out_w));
@@ -1055,8 +1015,15 @@ fn unpack_with_timeouts(
         .stderr(Stdio::null());
     let errors = match thread::Builder::new()
         .name("tar-stderr".into())
-        .spawn(move || drain_capped_after_exit(out_r, wake_r, MAX_TAR_OUTPUT, POST_EXIT_DRAIN))
-    {
+        .spawn(move || {
+            String::from_utf8_lossy(&drain_pipe_capped(
+                out_r,
+                Some(wake_r),
+                MAX_TAR_OUTPUT,
+                POST_EXIT_DRAIN,
+            ))
+            .into_owned()
+        }) {
         Ok(h) => h,
         Err(e) => {
             drop(in_w);
@@ -1131,21 +1098,19 @@ fn remove(reaper: &Reaper, name: &str) -> io::Result<()> {
     let rootfs = store::rootfs(name);
     if rootfs.exists() {
         let t = Duration::from_secs(120);
-        let recursive = cmd::run_status(
-            reaper,
+        let recursive = reaper.run_bounded(
             Command::new("btrfs")
                 .args(["subvolume", "delete", "-R"])
                 .arg(&rootfs),
-            t,
+            RunBoundedOpts::combined(t),
         )?;
-        if recursive.0 != 0 {
-            cmd::run(
-                reaper,
-                Command::new("btrfs")
-                    .args(["subvolume", "delete"])
-                    .arg(&rootfs),
-                t,
-            )?;
+        if recursive.code != 0 {
+            let mut cmd = Command::new("btrfs");
+            cmd.args(["subvolume", "delete"]).arg(&rootfs);
+            let prog = cmd.get_program().to_os_string();
+            reaper
+                .run_bounded(&mut cmd, RunBoundedOpts::combined(t))?
+                .into_checked_result(&prog)?;
         }
     }
     match fs::remove_dir_all(store::dir(name)) {
@@ -1181,44 +1146,6 @@ mod tests {
     }
 
     #[test]
-    fn drain_capped_consumes_pipe_past_limit() {
-        let (r, w) = cmd::pipe().unwrap();
-        let (wake_r, wake_w) = cmd::pipe().unwrap();
-        let total = MAX_TAR_OUTPUT * 4;
-        let writer = thread::spawn(move || {
-            let mut wf = File::from(w);
-            let chunk = vec![b'x'; 8192];
-            let mut left = total;
-            while left > 0 {
-                let n = left.min(chunk.len());
-                wf.write_all(&chunk[..n]).unwrap();
-                left -= n;
-            }
-        });
-        let captured = drain_capped_after_exit(r, wake_r, MAX_TAR_OUTPUT, POST_EXIT_DRAIN);
-        drop(wake_w);
-        writer.join().unwrap();
-        assert_eq!(captured.len(), MAX_TAR_OUTPUT);
-        assert!(captured.bytes().all(|b| b == b'x'));
-    }
-
-    #[test]
-    fn drain_capped_after_exit_bounds_leaked_grandchild_fd() {
-        let (r, w) = cmd::pipe().unwrap();
-        let (wake_r, wake_w) = cmd::pipe().unwrap();
-        let mut wf = File::from(w);
-        wf.write_all(b"partial stderr").unwrap();
-        // Keep `wf` open (simulating an escaped grandchild) and close `wake_w`.
-        drop(wake_w);
-        let t = Instant::now();
-        let captured =
-            drain_capped_after_exit(r, wake_r, MAX_TAR_OUTPUT, Duration::from_millis(80));
-        assert_eq!(captured, "partial stderr");
-        assert!(t.elapsed() < Duration::from_secs(1));
-        drop(wf);
-    }
-
-    #[test]
     fn create_user_ok_rejects_root_and_uid_zero_while_exec_allows_root() {
         assert!(!create_user_ok("root", 501));
         assert!(!create_user_ok("root", 0));
@@ -1242,6 +1169,43 @@ mod tests {
         let t = Instant::now();
         m.serve_with_timeout(server, Duration::from_millis(25));
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn machine_handshake_rejects_version_mismatch_and_non_hello() {
+        let m = Arc::new(Machines {
+            reaper: Reaper::shared_for_tests(),
+            dns: None,
+            bridge: Mutex::new(None),
+            locks: Mutex::new(HashMap::new()),
+            alloc: Mutex::new(HashSet::new()),
+            running: Mutex::new(BTreeMap::new()),
+        });
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let m2 = m.clone();
+        let t = thread::spawn(move || m2.serve_with_timeout(server, Duration::from_secs(2)));
+        machine::write(
+            &mut client,
+            &MachineMsg::Hello {
+                version: machine::PROTOCOL_VERSION + 1,
+                capabilities: 0,
+            },
+        )
+        .unwrap();
+        match machine::read(&mut client).unwrap().unwrap() {
+            MachineMsg::Error(e) => assert!(e.contains("unsupported machine protocol"), "{e}"),
+            other => panic!("expected error, got {other:?}"),
+        }
+        t.join().unwrap();
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || m.serve_with_timeout(server, Duration::from_secs(2)));
+        machine::write(&mut client, &MachineMsg::List).unwrap();
+        match machine::read(&mut client).unwrap().unwrap() {
+            MachineMsg::Error(e) => assert!(e.contains("expected machine handshake Hello"), "{e}"),
+            other => panic!("expected error, got {other:?}"),
+        }
+        t.join().unwrap();
     }
 
     #[test]

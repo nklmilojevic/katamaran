@@ -10,6 +10,7 @@ mod memory;
 mod net;
 pub mod nfs;
 mod ports;
+mod reaper;
 mod relay;
 mod service;
 mod shutdown;
@@ -20,6 +21,7 @@ pub mod vm_exec;
 
 use std::fs::File;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -28,31 +30,31 @@ use std::time::Duration;
 use kat_proto::{CONTROL_PORT, DOCKER_PORT, Hello, K8S_API_PORT, Msg, PROTOCOL_VERSION, read_msg};
 
 use nfs::Nfsd;
-use service::{DockerStack, Notifier, Reaper};
-
-/// `/init rmtree <path>` helper used by Kubernetes reset to remove detached
-/// cluster data in a killable child process.
-pub fn rmtree_main() -> ! {
-    k8s::rmtree_main()
-}
-
-/// argv[1] selecting [`rmtree_main`].
-pub const RMTREE_HELPER_ARG: &str = k8s::RMTREE_HELPER_ARG;
+use reaper::Reaper;
+use service::{DockerStack, Notifier};
 
 const HOST_CID: u32 = 2;
 const DIAL_ATTEMPTS: u32 = 2000;
 
 /// The system image (read-only EROFS) and the data disk (btrfs).
 const SYSTEM_DISK: &str = "/dev/vda";
-const DATA_DISK: &str = "/dev/vdb";
+pub(crate) const DATA_DISK: &str = "/dev/vdb";
 const NEW_ROOT: &str = "/mnt/root";
+const DATA_ROOT_MNT: &str = "/mnt/data-root";
 /// Data-disk subvolumes and where they are mounted in the system image.
-const DATA_MOUNTS: [(&str, &str); 3] = [
+/// `"katamaran"` MUST precede `"k3s"` because `/var/lib/katamaran/k3s/data`
+/// is nested inside `/var/lib/katamaran`.
+pub(crate) const DATA_MOUNTS: [(&str, &str); 4] = [
     ("katamaran", "/var/lib/katamaran"),
     ("docker", "/var/lib/docker"),
     ("containerd", "/var/lib/containerd"),
+    ("k3s", "/var/lib/katamaran/k3s/data"),
 ];
 static DATA_MOUNTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_data_mounted() -> bool {
+    DATA_MOUNTED.load(Ordering::Acquire)
+}
 
 struct SetupOutcome {
     system: bool,
@@ -166,6 +168,158 @@ fn parse_shares(cmdline: &str) -> Vec<(&str, &str, Option<&str>)> {
         .collect()
 }
 
+struct DataRootGuard<'a> {
+    path: &'a str,
+    mounted: bool,
+}
+
+impl<'a> DataRootGuard<'a> {
+    fn mount(path: &'a str) -> io::Result<Self> {
+        sys::mount(
+            DATA_DISK,
+            path,
+            "btrfs",
+            libc::MS_NOATIME,
+            Some("subvolid=5"),
+        )?;
+        Ok(Self {
+            path,
+            mounted: true,
+        })
+    }
+
+    fn unmount(mut self) -> io::Result<()> {
+        sys::umount(self.path)?;
+        self.mounted = false;
+        Ok(())
+    }
+}
+
+impl Drop for DataRootGuard<'_> {
+    fn drop(&mut self) {
+        if self.mounted {
+            let _ = sys::umount_detach(self.path);
+        }
+    }
+}
+
+fn mount_data_subvol(subvol: &str, target: &str) -> io::Result<()> {
+    let opts = format!("subvol={subvol},discard=async");
+    let mount_path = format!("{NEW_ROOT}{target}");
+    match sys::mount(
+        DATA_DISK,
+        &mount_path,
+        "btrfs",
+        libc::MS_NOATIME,
+        Some(&opts),
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if subvol == "k3s" && e.kind() == io::ErrorKind::NotFound => {
+            log("creating/migrating dedicated k3s btrfs subvolume");
+            migrate_k3s_subvolume()?;
+            sys::mount(
+                DATA_DISK,
+                &mount_path,
+                "btrfs",
+                libc::MS_NOATIME,
+                Some(&opts),
+            )
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn migrate_k3s_subvolume() -> io::Result<()> {
+    let guard = DataRootGuard::mount(DATA_ROOT_MNT)?;
+    let root = Path::new(DATA_ROOT_MNT);
+    migrate_k3s_subvolume_in(
+        root,
+        disk::is_btrfs_subvol_dir,
+        disk::btrfs_subvol_create,
+        disk::btrfs_snap_create_v2,
+        disk::btrfs_snap_destroy,
+    )?;
+    guard.unmount()
+}
+
+fn unique_cleanup_path(parent: &Path, base: &str) -> io::Result<std::path::PathBuf> {
+    for idx in 1..=1024u32 {
+        let candidate = parent.join(format!("{base}.{idx}"));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("too many stale {base} directories in {}", parent.display()),
+    ))
+}
+
+fn migrate_k3s_subvolume_in(
+    root: &Path,
+    is_btrfs_subvol: impl Fn(&Path) -> io::Result<bool>,
+    subvol_create: impl Fn(&Path, &str) -> io::Result<()>,
+    snap_create_v2: impl Fn(&Path, &Path, &str) -> io::Result<()>,
+    snap_destroy: impl Fn(&Path, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    let k3s_subvol = root.join("k3s");
+    if k3s_subvol.exists() {
+        return Ok(());
+    }
+    let legacy_parent = root.join("katamaran/k3s");
+    let legacy = legacy_parent.join("data");
+    if !legacy.exists() {
+        subvol_create(root, "k3s")?;
+    } else if is_btrfs_subvol(&legacy)? {
+        let migrating = root.join("k3s.migrating");
+        if migrating.exists() {
+            let _ = snap_destroy(root, "k3s.migrating");
+        }
+        snap_create_v2(&legacy, root, "k3s.migrating")?;
+        std::fs::rename(&migrating, &k3s_subvol)?;
+        if let Err(e) = snap_destroy(&legacy_parent, "data") {
+            log(&format!(
+                "deferring nested k3s data subvolume cleanup after switch_root: {e}"
+            ));
+            let cleanup = legacy_parent.join(k8s::DATA_MIGRATED_CLEANUP_NAME);
+            match std::fs::symlink_metadata(&cleanup) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        let _ = std::fs::remove_file(&cleanup);
+                    } else if is_btrfs_subvol(&cleanup).unwrap_or(false) {
+                        let _ = snap_destroy(&legacy_parent, k8s::DATA_MIGRATED_CLEANUP_NAME);
+                    } else {
+                        let _ = std::fs::remove_dir_all(&cleanup);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let dst = match std::fs::symlink_metadata(&cleanup) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => cleanup,
+                Ok(_) => unique_cleanup_path(&legacy_parent, k8s::DATA_MIGRATED_CLEANUP_NAME)?,
+                Err(e) => return Err(e),
+            };
+            std::fs::rename(&legacy, &dst)?;
+        }
+    } else {
+        // Stage plain legacy `data` into `DATA_MIGRATING_NAME` before creating
+        // the `k3s` subvolume so a crash between the two steps cannot leave an
+        // empty `k3s` subvolume shadowing unmigrated `katamaran/k3s/data`.
+        let migrate_src = legacy_parent.join(k8s::DATA_MIGRATING_NAME);
+        if matches!(
+            std::fs::symlink_metadata(&migrate_src),
+            Err(ref e) if e.kind() == io::ErrorKind::NotFound
+        ) {
+            std::fs::rename(&legacy, &migrate_src)?;
+        }
+        subvol_create(root, "k3s")?;
+    }
+    Ok(())
+}
+
 /// System image as an overlay (read-only EROFS lower, tmpfs upper), data disk
 /// subvolumes inside it, then switch root. Returns a nonfatal data-disk resize
 /// error (if any) so `serve` can surface it to the host after `Hello`.
@@ -193,14 +347,7 @@ fn mount_system(cmdline: &str) -> io::Result<Option<String>> {
     let has_data = sys::exists(DATA_DISK);
     if has_data {
         for (subvol, target) in DATA_MOUNTS {
-            let opts = format!("subvol={subvol},discard=async");
-            sys::mount(
-                DATA_DISK,
-                &format!("{NEW_ROOT}{target}"),
-                "btrfs",
-                libc::MS_NOATIME,
-                Some(&opts),
-            )?;
+            mount_data_subvol(subvol, target)?;
         }
         if let Some(target_bytes) = crate::disk::target_bytes_from_cmdline(cmdline) {
             let mount = format!("{NEW_ROOT}{}", DATA_MOUNTS[0].1);
@@ -337,6 +484,10 @@ fn serve_inner(
         if let Err(e) = vm_exec::start(reaper.clone()) {
             notifier.failed("vm-exec", e.to_string());
         }
+        if let Err(e) = k8s::finalize_boot_migration(&reaper) {
+            log(&format!("k3s subvolume migration failed: {e}"));
+            notifier.failed("k8s", format!("k3s data migration failed: {e}"));
+        }
         let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let containerd_config = if k8s::enabled_in_cmdline(&cmdline) {
             match k8s::ensure_containerd_cri(&reaper) {
@@ -471,12 +622,63 @@ fn log(msg: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Notifier, parse_mem_total, parse_shares, report_boot_errors};
+    use super::{
+        Notifier, k8s, migrate_k3s_subvolume_in, parse_mem_total, parse_shares, report_boot_errors,
+    };
     use kat_proto::{Msg, read_msg};
-    use std::fs::File;
+    use std::fs::{self, File};
+    use std::io;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn create(prefix: &str) -> Self {
+            use std::os::unix::ffi::OsStringExt;
+            let template = std::env::temp_dir().join(format!("{prefix}-XXXXXX"));
+            let mut bytes = template.into_os_string().into_vec();
+            bytes.push(0);
+            let ptr = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+            assert!(
+                !ptr.is_null(),
+                "mkdtemp failed: {}",
+                io::Error::last_os_error()
+            );
+            bytes.pop();
+            Self(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn copy_tree(src: &Path, dst: &Path) -> Result<(), String> {
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let target = dst.join(entry.file_name());
+            if entry.path().is_dir() {
+                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                copy_tree(&entry.path(), &target)?;
+            } else {
+                fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_tree(p: &Path) -> Result<(), String> {
+        if p.is_dir() {
+            fs::remove_dir_all(p).map_err(|e| e.to_string())
+        } else {
+            fs::remove_file(p).map_err(|e| e.to_string())
+        }
+    }
 
     #[test]
     fn parses_shares_from_cmdline() {
@@ -514,5 +716,114 @@ mod tests {
             })
         );
         assert_eq!(read_msg(&mut rx_file).unwrap(), None);
+    }
+
+    #[test]
+    fn plain_dir_k3s_migration_stages_shared_name_before_subvol_create_and_finalizes() {
+        let guard = TempDirGuard::create("kat-plain-mig");
+        let btrfs_root = guard.0.as_path();
+        let legacy_parent = btrfs_root.join("katamaran/k3s");
+        let legacy_data = legacy_parent.join("data");
+        fs::create_dir_all(legacy_data.join("server/db")).unwrap();
+        fs::write(legacy_data.join("server/db/state.db"), b"cluster-state").unwrap();
+
+        // Simulate crash right inside `subvol_create`: legacy data must ALREADY
+        // be moved to `DATA_MIGRATING_NAME` and `k3s` subvolume must NOT exist.
+        let err = migrate_k3s_subvolume_in(
+            btrfs_root,
+            |_| Ok(false),
+            |parent, name| {
+                assert!(
+                    parent
+                        .join("katamaran/k3s")
+                        .join(k8s::DATA_MIGRATING_NAME)
+                        .is_dir(),
+                    "legacy data must be staged to DATA_MIGRATING_NAME before creating k3s subvol"
+                );
+                assert!(!parent.join("katamaran/k3s/data").exists());
+                assert!(!parent.join(name).exists());
+                Err(io::Error::other(
+                    "simulated power loss before subvol create",
+                ))
+            },
+            |_, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated power loss"));
+        assert!(!btrfs_root.join("k3s").exists());
+
+        // Retry on next boot: `legacy` is gone, so `subvol_create` creates `k3s`.
+        migrate_k3s_subvolume_in(
+            btrfs_root,
+            |_| Ok(false),
+            |parent, name| fs::create_dir(parent.join(name)),
+            |_, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        let k3s_subvol = btrfs_root.join("k3s");
+        assert!(k3s_subvol.is_dir());
+        assert!(legacy_parent.join(k8s::DATA_MIGRATING_NAME).is_dir());
+
+        // Post-switch_root: `finalize_boot_migration_at` finds the exact same
+        // `DATA_MIGRATING_NAME` staged by `migrate_k3s_subvolume_in` and copies
+        // the cluster data onto the mounted `k3s` subvolume.
+        k8s::finalize_boot_migration_at(&legacy_parent, &k3s_subvol, &copy_tree, &remove_tree)
+            .unwrap();
+        assert_eq!(
+            fs::read(k3s_subvol.join("server/db/state.db")).unwrap(),
+            b"cluster-state"
+        );
+        assert!(!legacy_parent.join(k8s::DATA_MIGRATING_NAME).exists());
+        assert!(!legacy_parent.join(k8s::DATA_MIGRATED_CLEANUP_NAME).exists());
+    }
+
+    #[test]
+    fn legacy_subvol_k3s_migration_uses_unique_fallback_when_cleanup_dir_persists() {
+        let guard = TempDirGuard::create("kat-subvol-mig");
+        let btrfs_root = guard.0.as_path();
+        let legacy_parent = btrfs_root.join("katamaran/k3s");
+        let legacy_data = legacy_parent.join("data");
+        fs::create_dir_all(legacy_data.join("server")).unwrap();
+        fs::write(legacy_data.join("server/token"), b"old-subvol").unwrap();
+
+        // Pre-existing `.data-migrated-cleanup` that fails to be removed (e.g.,
+        // an undeletable nested subvol from an interrupted boot): `legacy` must
+        // still be moved to a unique fallback so it is never shadowed under `k3s`.
+        let stale_cleanup = legacy_parent.join(k8s::DATA_MIGRATED_CLEANUP_NAME);
+        fs::create_dir_all(stale_cleanup.join("nested")).unwrap();
+
+        migrate_k3s_subvolume_in(
+            btrfs_root,
+            |p| Ok(p == legacy_data || p == stale_cleanup),
+            |_, _| unreachable!(),
+            |src, dst_parent, dst_name| {
+                let dst = dst_parent.join(dst_name);
+                fs::create_dir_all(&dst)?;
+                copy_tree(src, &dst).map_err(io::Error::other)
+            },
+            |_parent, _name| Err(io::Error::other("EBUSY")),
+        )
+        .unwrap();
+
+        assert!(!legacy_data.exists(), "legacy data must not stay shadowed");
+        let fallback = legacy_parent.join(format!("{}.1", k8s::DATA_MIGRATED_CLEANUP_NAME));
+        assert!(fallback.is_dir(), "expected unique fallback {fallback:?}");
+        assert_eq!(
+            fs::read(btrfs_root.join("k3s/server/token")).unwrap(),
+            b"old-subvol"
+        );
+
+        // Post-switch_root cleanup sweeps both `.data-migrated-cleanup` and `.1`.
+        k8s::finalize_boot_migration_at(
+            &legacy_parent,
+            &btrfs_root.join("k3s"),
+            &copy_tree,
+            &remove_tree,
+        )
+        .unwrap();
+        assert!(!stale_cleanup.exists());
+        assert!(!fallback.exists());
     }
 }

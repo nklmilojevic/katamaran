@@ -15,9 +15,9 @@ use std::time::Duration;
 
 use kat_proto::machine::{self, CHUNK, ExecSpec, MachineMsg};
 
-use super::super::service::{ChildTarget, Reaper};
+use super::super::reaper::{ChildTarget, DEFAULT_PATH, Reaper};
 use super::super::sys;
-use super::{cmd, lxc, truncate_error};
+use super::{lxc, truncate_error};
 
 struct ExecWriter {
     stream: UnixStream,
@@ -333,7 +333,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
         .filter(|t| !t.is_empty());
     let args = lxc::attach_args(&spec.machine, user, term, &script);
     let mut c = Command::new(&args[0]);
-    c.args(&args[1..]).env_clear().env("PATH", cmd::PATH);
+    c.args(&args[1..]).env_clear().env("PATH", DEFAULT_PATH);
     if let Some(t) = term {
         c.env("TERM", t);
     }
@@ -346,7 +346,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
     let (target, exited, stdin, master, out_fds) = match &spec.tty {
         Some(t) => {
             let (master, slave) = sys::openpty(t.rows, t.cols)?;
-            cmd::set_nonblocking(&master)?;
+            sys::set_nonblocking(&master)?;
             c.stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
@@ -371,10 +371,10 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
             )
         }
         None => {
-            let (in_r, in_w) = cmd::pipe()?;
-            cmd::set_nonblocking(&in_w)?;
-            let (out_r, out_w) = cmd::pipe()?;
-            let (err_r, err_w) = cmd::pipe()?;
+            let (in_r, in_w) = sys::pipe()?;
+            sys::set_nonblocking(&in_w)?;
+            let (out_r, out_w) = sys::pipe()?;
+            let (err_r, err_w) = sys::pipe()?;
             c.stdin(Stdio::from(in_r))
                 .stdout(Stdio::from(out_w))
                 .stderr(Stdio::from(err_w));
@@ -398,7 +398,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
 
     let target = Arc::new(Mutex::new(Some(target)));
 
-    let (cancel_r, cancel_w) = match cmd::pipe() {
+    let (cancel_r, cancel_w) = match sys::pipe() {
         Ok(p) => p,
         Err(e) => {
             signal_child(reaper, &target, libc::SIGKILL);
@@ -558,8 +558,8 @@ mod tests {
     fn stdin_worker_wakes_on_cancel_pipe_even_with_partial_frame_and_joins_without_sighup() {
         let reaper = Reaper::shared_for_tests();
         let (mut host, guest) = UnixStream::pair().unwrap();
-        let (cancel_r, cancel_w) = cmd::pipe().unwrap();
-        let (in_r, in_w) = cmd::pipe().unwrap();
+        let (cancel_r, cancel_w) = sys::pipe().unwrap();
+        let (in_r, in_w) = sys::pipe().unwrap();
         let target = Arc::new(Mutex::new(None));
         let target2 = target.clone();
         let h = thread::spawn(move || {
@@ -591,8 +591,8 @@ mod tests {
     fn stdin_worker_decodes_split_frames_and_clamps_resize() {
         let reaper = Reaper::shared_for_tests();
         let (mut host, guest) = UnixStream::pair().unwrap();
-        let (cancel_r, cancel_w) = cmd::pipe().unwrap();
-        let (in_r, in_w) = cmd::pipe().unwrap();
+        let (cancel_r, cancel_w) = sys::pipe().unwrap();
+        let (in_r, in_w) = sys::pipe().unwrap();
         let Ok((master, slave)) = sys::openpty(24, 80) else {
             return;
         };
@@ -640,9 +640,9 @@ mod tests {
     fn stdin_worker_exits_promptly_on_cancel_while_stalled_writing_large_stdin_without_sighup() {
         let reaper = Reaper::shared_for_tests();
         let (mut host, guest) = UnixStream::pair().unwrap();
-        let (cancel_r, cancel_w) = cmd::pipe().unwrap();
-        let (in_r, in_w) = cmd::pipe().unwrap();
-        cmd::set_nonblocking(&in_w).unwrap();
+        let (cancel_r, cancel_w) = sys::pipe().unwrap();
+        let (in_r, in_w) = sys::pipe().unwrap();
+        sys::set_nonblocking(&in_w).unwrap();
 
         let mut child_cmd = Command::new("/bin/sh");
         child_cmd.args(["-c", "sleep 30"]);
@@ -700,8 +700,8 @@ mod tests {
     #[test]
     fn pump_reads_nonblocking_fd_across_wouldblock_and_exits_on_eof_or_eio() {
         // 1. Non-blocking pipe: waits across WouldBlock and exits cleanly on EOF.
-        let (out_r, out_w) = cmd::pipe().unwrap();
-        cmd::set_nonblocking(&out_r).unwrap();
+        let (out_r, out_w) = sys::pipe().unwrap();
+        sys::set_nonblocking(&out_r).unwrap();
         let (mut host, guest) = UnixStream::pair().unwrap();
         let w = Arc::new(Mutex::new(ExecWriter {
             stream: guest,
@@ -733,7 +733,7 @@ mod tests {
         let Ok((master, slave)) = sys::openpty(24, 80) else {
             return;
         };
-        cmd::set_nonblocking(&master).unwrap();
+        sys::set_nonblocking(&master).unwrap();
         let (mut pty_host, pty_guest) = UnixStream::pair().unwrap();
         let pw = Arc::new(Mutex::new(ExecWriter {
             stream: pty_guest,

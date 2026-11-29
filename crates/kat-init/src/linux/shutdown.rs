@@ -160,15 +160,7 @@ fn detach_data_submounts() -> String {
         Ok(t) => t,
         Err(e) => return format!("read /proc/self/mountinfo: {e}"),
     };
-    let mounts = sys::submounts_for_shutdown(
-        &text,
-        &[
-            "/var/lib/katamaran",
-            "/var/lib/docker",
-            "/var/lib/containerd",
-        ],
-        &["/run/containerd/io.containerd.runtime.v2.task"],
-    );
+    let mounts = data_submounts_to_detach(&text);
     let mut failed = 0usize;
     for mp in &mounts {
         if let Err(e) = sys::umount_detach(mp) {
@@ -177,6 +169,21 @@ fn detach_data_submounts() -> String {
         }
     }
     format!("{} detached, {failed} failed", mounts.len() - failed)
+}
+
+fn data_submounts_to_detach(mountinfo: &str) -> Vec<String> {
+    let mut mounts = sys::submounts_for_shutdown(
+        mountinfo,
+        &[
+            "/var/lib/katamaran",
+            "/var/lib/docker",
+            "/var/lib/containerd",
+            "/var/lib/katamaran/k3s/data",
+        ],
+        &["/run/containerd/io.containerd.runtime.v2.task"],
+    );
+    mounts.retain(|mp| !super::DATA_MOUNTS.iter().any(|(_, target)| mp == target));
+    mounts
 }
 
 fn step(name: &str, f: impl FnOnce() -> String) {
@@ -574,5 +581,26 @@ mod tests {
         drop(stream);
         drop(listener);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn data_submounts_to_detach_preserves_k3s_data_mountpoint_for_unmount_data() {
+        let mountinfo = "\
+22 1 0:21 /katamaran /var/lib/katamaran rw,relatime - btrfs /dev/vdb rw
+23 22 0:21 /k3s /var/lib/katamaran/k3s/data rw,relatime - btrfs /dev/vdb rw
+24 23 0:22 / /var/lib/katamaran/k3s/data/agent/kubelet/pods/p1/volumes/kubernetes.io~empty-dir/d rw - tmpfs tmpfs rw
+25 1 0:21 /docker /var/lib/docker rw,relatime - btrfs /dev/vdb rw
+26 25 0:23 / /var/lib/docker/overlay2/abc/merged rw - overlay overlay rw
+27 1 0:24 / /run/containerd/io.containerd.runtime.v2.task/k8s.io/pod1/rootfs rw - overlay overlay rw
+";
+        let got = data_submounts_to_detach(mountinfo);
+        assert_eq!(
+            got,
+            vec![
+                "/var/lib/katamaran/k3s/data/agent/kubelet/pods/p1/volumes/kubernetes.io~empty-dir/d",
+                "/run/containerd/io.containerd.runtime.v2.task/k8s.io/pod1/rootfs",
+                "/var/lib/docker/overlay2/abc/merged",
+            ]
+        );
     }
 }
