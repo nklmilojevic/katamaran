@@ -533,6 +533,35 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(elapsed2 < .seconds(1.5))
 }
 
+@Test func testSocketInheritsNoSigPipeWhenPeerClosesBeforeAccept() throws {
+    let (path, fd) = try TestSocket.bindUnix(prefix: "kat-sigpipe", backlog: 1)
+    defer {
+        close(fd)
+        unlink(path)
+    }
+    do {
+        _ = try UnixSocket(path: path, timeout: 2)
+    }
+    let c = TestSocket.acceptClient(fd, timeout: 2)
+    try #require(c >= 0)
+    defer { close(c) }
+    var noSigPipe: Int32 = 0
+    var len = socklen_t(MemoryLayout<Int32>.size)
+    #expect(getsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, &len) == 0)
+    #expect(noSigPipe != 0)
+    // Peer already closed before accept(): write must fail with EPIPE, not kill the runner with SIGPIPE.
+    // Retry briefly in case a concurrent Process spawn's fdcopy() held the peer fd open for a moment.
+    var sawBrokenPipe = false
+    for _ in 0..<20 {
+        if !TestSocket.writeAll(c, "hello") {
+            sawBrokenPipe = true
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    #expect(sawBrokenPipe)
+}
+
 @Test func removeImagePercentEncodesWithAndWithoutForce() throws {
     func captureRequest(force: Bool, id: String) throws -> String {
         let (path, fd) = try TestSocket.bindUnix(prefix: "kat-rm", backlog: 1)

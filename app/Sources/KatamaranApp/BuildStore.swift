@@ -117,7 +117,7 @@ struct BuildxCLI: Sendable {
 /// for a running one.
 @MainActor
 final class BuildLog {
-    static let maxLines = 10_000
+    nonisolated static let maxLines = 10_000
 
     let maxLines: Int
     private(set) var parser = BuildProgressParser()

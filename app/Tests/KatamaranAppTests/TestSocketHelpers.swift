@@ -23,9 +23,10 @@ final class LockedBox<T>: @unchecked Sendable {
 }
 
 enum TestSocket {
-    static func setNoSigPipe(_ fd: Int32) {
+    @discardableResult
+    static func setNoSigPipe(_ fd: Int32) -> Bool {
         var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0
     }
 
     static func bindUnix(prefix: String, backlog: Int32 = 8) throws -> (String, Int32) {
@@ -34,6 +35,15 @@ enum TestSocket {
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw SocketError.io(errno) }
+        // Set SO_NOSIGPIPE on the listening socket so accepted sockets inherit it atomically;
+        // calling setsockopt(c, SO_NOSIGPIPE) after accept() fails with EINVAL on macOS if the
+        // peer already closed, which would otherwise kill the test runner with SIGPIPE (signal 13).
+        guard setNoSigPipe(fd) else {
+            let err = errno
+            close(fd)
+            throw SocketError.io(err)
+        }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
@@ -67,6 +77,7 @@ enum TestSocket {
                 return -1
             }
             setNoSigPipe(c)
+            _ = fcntl(c, F_SETFD, FD_CLOEXEC)
             return c
         }
     }
