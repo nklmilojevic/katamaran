@@ -17,12 +17,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::Ipv4Addr;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +35,8 @@ use super::sys;
 const PORT_INTERVAL: Duration = Duration::from_millis(500);
 const FIRST_BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const UNPACK_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+const UNPACK_FINISH_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNS: usize = 64;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_TAR_OUTPUT: usize = 64 << 10;
@@ -108,7 +110,10 @@ struct IpReservation<'a> {
 
 impl Drop for IpReservation<'_> {
     fn drop(&mut self) {
-        self.alloc.lock().unwrap().remove(&self.ip);
+        self.alloc
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.ip);
     }
 }
 
@@ -129,11 +134,23 @@ pub struct Machines {
 /// [`forwarded_ports`]).
 static FORWARDED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 static SERVICE: OnceLock<Arc<Machines>> = OnceLock::new();
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn begin_shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+}
+
+fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst)
+}
 
 /// Machine ports currently DNATed from eth0; the port watcher reports them
 /// to the host along with the root namespace's.
 pub fn forwarded_ports() -> BTreeSet<u16> {
-    FORWARDED.lock().unwrap().clone()
+    FORWARDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Serve the machine port and start the machines marked for autostart.
@@ -202,8 +219,15 @@ pub fn start(reaper: Reaper, dns: Option<Ipv4Addr>) -> io::Result<Arc<Machines>>
 /// Stop every running machine in parallel (VM shutdown). Their autostart
 /// marks stay, so they come back with the VM.
 pub fn stop_all() -> usize {
+    begin_shutdown();
     let Some(m) = SERVICE.get() else { return 0 };
-    let names: Vec<String> = m.running.lock().unwrap().keys().cloned().collect();
+    let names: Vec<String> = m
+        .running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect();
     let mut workers = Vec::with_capacity(names.len());
     for n in &names {
         let (m2, n2) = (m.clone(), n.clone());
@@ -247,10 +271,14 @@ impl Machines {
     fn lock_for(&self, name: &str) -> Arc<Mutex<()>> {
         self.locks
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(name.to_string())
             .or_default()
             .clone()
+    }
+
+    fn prune_lock_for(&self, name: &str, held_lock: &Arc<Mutex<()>>) {
+        prune_lock_in(&self.locks, name, held_lock, |k| store::dir(k).exists());
     }
 
     /// An empty name is the default machine.
@@ -271,6 +299,10 @@ impl Machines {
     }
 
     fn serve_with_timeout(self: Arc<Self>, mut conn: UnixStream, first_frame_timeout: Duration) {
+        if is_shutting_down() {
+            let _ = machine::write(&mut conn, &MachineMsg::Error("VM is shutting down".into()));
+            return;
+        }
         let req = {
             let mut ds = sys::DeadlineStream::new(
                 &mut conn,
@@ -347,7 +379,8 @@ impl Machines {
                 Err(e) => Err(e),
                 Ok(name) => {
                     let target = {
-                        let mut running = self.running.lock().unwrap();
+                        let mut running =
+                            self.running.lock().unwrap_or_else(PoisonError::into_inner);
                         match running.get(&name) {
                             Some(entry) if entry.is_alive() => {
                                 Some((entry.netns.clone(), entry.ip))
@@ -391,7 +424,7 @@ impl Machines {
     }
 
     fn is_running(&self, name: &str) -> bool {
-        let mut running = self.running.lock().unwrap();
+        let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         match running.get(name) {
             Some(entry) if entry.is_alive() => true,
             Some(_) => {
@@ -407,7 +440,10 @@ impl Machines {
         let (state, _) = lxc::info(&self.reaper, name);
         let running = state == "RUNNING";
         if !running {
-            self.running.lock().unwrap().remove(name);
+            self.running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(name);
         }
         MachineInfo {
             name: name.into(),
@@ -430,7 +466,7 @@ impl Machines {
     /// The bridge and dnsmasq, set up on first use, with the DHCP table
     /// refreshed.
     fn network(&self) -> io::Result<u32> {
-        let mut b = self.bridge.lock().unwrap();
+        let mut b = self.bridge.lock().unwrap_or_else(PoisonError::into_inner);
         let hosts: Vec<(String, Ipv4Addr)> = store::names()
             .into_iter()
             .filter_map(|n| Some((n.clone(), store::load(&n).ok()?.ip?)))
@@ -449,7 +485,14 @@ impl Machines {
 
     fn start_machine(&self, name: &str, mark: bool) -> Result<(), String> {
         let lock = self.lock_for(name);
-        let _g = lock.lock().unwrap();
+        let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.start_machine_locked(name, mark)
+    }
+
+    fn start_machine_locked(&self, name: &str, mark: bool) -> Result<(), String> {
+        if is_shutting_down() {
+            return Err("VM is shutting down".into());
+        }
         let mut meta = store::load(name).map_err(|e| format!("{name}: {e}"))?;
         let ip = meta.ip.ok_or(format!("{name} has no address"))?;
         let t = Instant::now();
@@ -486,7 +529,10 @@ impl Machines {
             if !entry.is_alive() || lxc::info(&self.reaper, name).1 != Some(pid) {
                 return Err(format!("{name} did not stay up"));
             }
-            self.running.lock().unwrap().insert(name.into(), entry);
+            self.running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(name.into(), entry);
             log(&format!("{name} started in {} ms", t.elapsed().as_millis()));
         }
         if mark && !meta.autostart {
@@ -498,10 +544,13 @@ impl Machines {
 
     fn stop_machine(&self, name: &str) -> Result<(), String> {
         let lock = self.lock_for(name);
-        let _g = lock.lock().unwrap();
+        let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let t = Instant::now();
         lxc::stop(&self.reaper, name, false).map_err(|e| format!("stop {name}: {e}"))?;
-        self.running.lock().unwrap().remove(name);
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
         log(&format!("{name} stopped in {} ms", t.elapsed().as_millis()));
         let mut meta = store::load(name).map_err(|e| e.to_string())?;
         if meta.autostart {
@@ -513,14 +562,18 @@ impl Machines {
 
     fn delete(&self, name: &str) -> Result<(), String> {
         let lock = self.lock_for(name);
-        let _g = lock.lock().unwrap();
+        let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
         lxc::stop(&self.reaper, name, true).map_err(|e| format!("stop {name}: {e}"))?;
-        self.running.lock().unwrap().remove(name);
+        self.running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
         remove(&self.reaper, name).map_err(|e| format!("delete {name}: {e}"))?;
         if store::default_machine().is_none() {
             let next = store::names().into_iter().next();
             let _ = store::set_default(next.as_deref());
         }
+        self.prune_lock_for(name, &lock);
         Ok(())
     }
 
@@ -532,6 +585,9 @@ impl Machines {
         conn: &mut UnixStream,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
+        if is_shutting_down() {
+            return Err("VM is shutting down".into());
+        }
         let name = spec.name.as_str();
         if !machine::name_ok(name) {
             return Err(format!(
@@ -543,9 +599,12 @@ impl Machines {
         }
         let t = Instant::now();
         let lock = self.lock_for(name);
-        let _g = lock.lock().unwrap();
+        let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if is_shutting_down() {
+            return Err("VM is shutting down".into());
+        }
         let ip_reservation = {
-            let mut reserved = self.alloc.lock().unwrap();
+            let mut reserved = self.alloc.lock().unwrap_or_else(PoisonError::into_inner);
             if store::dir(name).exists() {
                 return Err(format!("a machine named {name} already exists"));
             }
@@ -575,9 +634,8 @@ impl Machines {
         if store::default_machine().is_none() {
             let _ = store::set_default(Some(name));
         }
-        drop(_g);
         say("starting");
-        self.start_machine(name, true)?;
+        self.start_machine_locked(name, true)?;
         say(&format!("setting up {}", spec.user));
         let (code, out) = cmd::run_status(
             &self.reaper,
@@ -647,6 +705,9 @@ impl Machines {
     /// Start the machines that were running when the VM last stopped, once
     /// Docker is up (or after a while without it).
     fn autostart(&self) {
+        if is_shutting_down() {
+            return;
+        }
         let names: Vec<String> = store::names()
             .into_iter()
             .filter(|n| store::load(n).is_ok_and(|m| m.autostart))
@@ -655,11 +716,17 @@ impl Machines {
             return;
         }
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !docker_answers() && Instant::now() < deadline {
+        while !is_shutting_down() && !docker_answers() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(50));
+        }
+        if is_shutting_down() {
+            return;
         }
         thread::scope(|s| {
             for n in &names {
+                if is_shutting_down() {
+                    break;
+                }
                 let spawned = thread::Builder::new()
                     .name(format!("autostart-{n}"))
                     .spawn_scoped(s, move || {
@@ -683,10 +750,13 @@ impl Machines {
     fn watch_ports(&self) {
         let mut active: BTreeMap<u16, Ipv4Addr> = BTreeMap::new();
         loop {
+            if is_shutting_down() {
+                return;
+            }
             let running: Vec<(String, RunningMachine)> = self
                 .running
                 .lock()
-                .unwrap()
+                .unwrap_or_else(PoisonError::into_inner)
                 .iter()
                 .map(|(n, r)| (n.clone(), r.clone()))
                 .collect();
@@ -695,12 +765,15 @@ impl Machines {
                 continue;
             }
             thread::sleep(PORT_INTERVAL);
+            if is_shutting_down() {
+                return;
+            }
             let root = super::ports::listening();
             let k8s_forwarded = super::k8s::forwarded_ports();
             let mut want: BTreeMap<u16, Ipv4Addr> = BTreeMap::new();
             for (name, entry) in &running {
                 if !entry.is_alive() {
-                    let mut map = self.running.lock().unwrap();
+                    let mut map = self.running.lock().unwrap_or_else(PoisonError::into_inner);
                     if map
                         .get(name)
                         .is_some_and(|e| e.pid == entry.pid && e.netns_ino == entry.netns_ino)
@@ -753,9 +826,112 @@ impl Machines {
                     Err(e) => log(&format!("forward {port} to {ip}: {e}")),
                 }
             }
-            *FORWARDED.lock().unwrap() = active.keys().copied().collect();
+            *FORWARDED.lock().unwrap_or_else(PoisonError::into_inner) =
+                active.keys().copied().collect();
         }
     }
+}
+
+fn prune_lock_in(
+    locks: &Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    name: &str,
+    held_lock: &Arc<Mutex<()>>,
+    mut still_exists: impl FnMut(&str) -> bool,
+) {
+    let mut map = locks.lock().unwrap_or_else(PoisonError::into_inner);
+    if map
+        .get(name)
+        .is_some_and(|entry| Arc::ptr_eq(entry, held_lock))
+        && Arc::strong_count(held_lock) == 2
+    {
+        map.remove(name);
+    }
+    map.retain(|k, v| Arc::strong_count(v) > 1 || still_exists(k));
+}
+
+fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn write_pipe_with_timeout(
+    fd: std::os::fd::RawFd,
+    data: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut off = 0usize;
+    while off < data.len() {
+        if is_shutting_down() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "VM is shutting down",
+            ));
+        }
+        let rc = unsafe { libc::write(fd, data[off..].as_ptr().cast(), data.len() - off) };
+        if rc > 0 {
+            off += rc as usize;
+            continue;
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write to tar stdin",
+            ));
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "tar stdin write timed out",
+                    ));
+                }
+                let timeout_ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let prc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if prc < 0 {
+                    let pe = io::Error::last_os_error();
+                    if pe.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(pe);
+                }
+                if prc == 0 {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "tar stdin write timed out",
+                        ));
+                    }
+                    continue;
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                    && (pfd.revents & libc::POLLOUT) == 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "tar closed stdin",
+                    ));
+                }
+            }
+            _ => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Whether dockerd answers `/_ping` (the socket exists well before that).
@@ -773,8 +949,6 @@ fn docker_answers() -> bool {
 
 /// Pipe the `Data` frames on `conn` into `tar -xJ` in `rootfs`.
 fn unpack(reaper: &Reaper, rootfs: &std::path::Path, conn: &mut UnixStream) -> Result<(), String> {
-    let (in_r, in_w) = cmd::pipe().map_err(|e| e.to_string())?;
-    let (out_r, out_w) = cmd::pipe().map_err(|e| e.to_string())?;
     let mut c = Command::new("tar");
     c.args([
         "-xJ",
@@ -786,14 +960,36 @@ fn unpack(reaper: &Reaper, rootfs: &std::path::Path, conn: &mut UnixStream) -> R
         "-C",
     ])
     .arg(rootfs)
-    .env("PATH", cmd::PATH)
-    .stdin(Stdio::from(in_r))
-    .stdout(Stdio::from(out_w.try_clone().map_err(|e| e.to_string())?))
-    .stderr(Stdio::from(out_w));
-    let (target, exited) = reaper
-        .spawn_pidfd(&mut c)
-        .map_err(|e| format!("tar: {e}"))?;
-    drop(c);
+    .env("PATH", cmd::PATH);
+    unpack_with_timeouts(
+        reaper,
+        &mut c,
+        conn,
+        UNPACK_WRITE_TIMEOUT,
+        UNPACK_FINISH_TIMEOUT,
+    )
+}
+
+fn unpack_with_timeouts(
+    reaper: &Reaper,
+    c: &mut Command,
+    conn: &mut UnixStream,
+    write_timeout: Duration,
+    finish_timeout: Duration,
+) -> Result<(), String> {
+    if is_shutting_down() {
+        return Err("VM is shutting down".into());
+    }
+    let (in_r, in_w) = cmd::pipe().map_err(|e| e.to_string())?;
+    let (out_r, out_w) = cmd::pipe().map_err(|e| e.to_string())?;
+    set_nonblocking(&in_w).map_err(|e| e.to_string())?;
+    c.stdin(Stdio::from(in_r))
+        .stdout(Stdio::from(out_w.try_clone().map_err(|e| e.to_string())?))
+        .stderr(Stdio::from(out_w));
+    let (target, exited) = reaper.spawn_pidfd(c).map_err(|e| format!("tar: {e}"))?;
+    c.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let errors = match thread::Builder::new()
         .name("tar-stderr".into())
         .spawn(move || drain_capped(File::from(out_r), MAX_TAR_OUTPUT))
@@ -809,12 +1005,18 @@ fn unpack(reaper: &Reaper, rootfs: &std::path::Path, conn: &mut UnixStream) -> R
     let mut tar_in = Some(File::from(in_w));
     let mut bytes = 0u64;
     let stream = loop {
+        if is_shutting_down() {
+            break Err("VM is shutting down".to_string());
+        }
         match machine::read(conn) {
             Ok(Some(MachineMsg::Data(d))) => {
                 bytes += d.len() as u64;
-                if let Some(t) = tar_in.as_mut()
-                    && t.write_all(&d).is_err()
+                if let Some(t) = tar_in.as_ref()
+                    && let Err(e) = write_pipe_with_timeout(t.as_raw_fd(), &d, write_timeout)
                 {
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        break Err(format!("unpacking the image ({bytes} bytes): {e}"));
+                    }
                     tar_in = None;
                 }
             }
@@ -825,9 +1027,25 @@ fn unpack(reaper: &Reaper, rootfs: &std::path::Path, conn: &mut UnixStream) -> R
         }
     };
     drop(tar_in);
-    let status = exited.recv().unwrap_or(-1);
+    if let Err(err) = stream {
+        reaper.signal_target(&target, libc::SIGKILL);
+        let _ = exited.recv_timeout(Duration::from_secs(2));
+        let _ = errors.join();
+        return Err(err);
+    }
+    let status = match exited.recv_timeout(finish_timeout) {
+        Ok(s) => s,
+        Err(_) => {
+            reaper.signal_target(&target, libc::SIGKILL);
+            let _ = exited.recv_timeout(Duration::from_secs(2));
+            let out = errors.join().unwrap_or_default();
+            return Err(format!(
+                "unpacking the image ({bytes} bytes): tar timed out: {}",
+                out.trim()
+            ));
+        }
+    };
     let out = errors.join().unwrap_or_default();
-    stream?;
     if status != 0 {
         return Err(format!(
             "unpacking the image ({bytes} bytes): tar {}: {}",
@@ -936,5 +1154,100 @@ mod tests {
         let t = Instant::now();
         m.serve_with_timeout(server, Duration::from_millis(25));
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn prune_lock_in_removes_idle_entries_and_preserves_contenders() {
+        let locks: Mutex<HashMap<String, Arc<Mutex<()>>>> = Mutex::new(HashMap::new());
+        let l_idle = locks
+            .lock()
+            .unwrap()
+            .entry("idle".into())
+            .or_default()
+            .clone();
+        let l_contended = locks
+            .lock()
+            .unwrap()
+            .entry("contended".into())
+            .or_default()
+            .clone();
+        let contender_arc = l_contended.clone();
+        let _l_stale_existing = locks
+            .lock()
+            .unwrap()
+            .entry("still-exists".into())
+            .or_default()
+            .clone();
+        drop(_l_stale_existing);
+        let _l_stale_gone = locks
+            .lock()
+            .unwrap()
+            .entry("already-gone".into())
+            .or_default()
+            .clone();
+        drop(_l_stale_gone);
+
+        prune_lock_in(&locks, "idle", &l_idle, |k| k == "still-exists");
+        prune_lock_in(&locks, "contended", &l_contended, |k| k == "still-exists");
+        drop(contender_arc);
+
+        let map = locks.lock().unwrap();
+        assert!(!map.contains_key("idle"));
+        assert!(!map.contains_key("already-gone"));
+        assert!(map.contains_key("still-exists"));
+        assert!(map.contains_key("contended"));
+    }
+
+    #[test]
+    fn unpack_with_timeouts_kills_hanging_child_on_exit_wait_and_stalled_stdin() {
+        let reaper = Reaper::shared_for_tests();
+
+        // 1. Child ignores stdin and sleeps past `finish_timeout` after EOF.
+        let (mut host, mut guest) = UnixStream::pair().unwrap();
+        let writer = thread::spawn(move || {
+            machine::write(&mut host, &MachineMsg::Data(b"hello".to_vec())).unwrap();
+            machine::write(&mut host, &MachineMsg::DataEnd).unwrap();
+        });
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "sleep 30"]);
+        let t = Instant::now();
+        let err = unpack_with_timeouts(
+            &reaper,
+            &mut c,
+            &mut guest,
+            Duration::from_secs(2),
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        writer.join().unwrap();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(t.elapsed() < Duration::from_secs(2));
+
+        // 2. Child stops reading stdin while large frames are written: write timeout triggers and kills child.
+        let (mut host2, mut guest2) = UnixStream::pair().unwrap();
+        let writer2 = thread::spawn(move || {
+            let big = vec![b'a'; 256 * 1024];
+            for _ in 0..8 {
+                if machine::write(&mut host2, &MachineMsg::Data(big.clone())).is_err() {
+                    break;
+                }
+            }
+            let _ = machine::write(&mut host2, &MachineMsg::DataEnd);
+        });
+        let mut c2 = Command::new("/bin/sh");
+        c2.args(["-c", "sleep 30"]);
+        let t2 = Instant::now();
+        let err2 = unpack_with_timeouts(
+            &reaper,
+            &mut c2,
+            &mut guest2,
+            Duration::from_millis(60),
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        drop(guest2);
+        let _ = writer2.join();
+        assert!(err2.contains("timed out"), "{err2}");
+        assert!(t2.elapsed() < Duration::from_secs(2));
     }
 }

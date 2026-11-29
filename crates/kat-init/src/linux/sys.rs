@@ -73,6 +73,102 @@ pub fn umount(target: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub fn umount_detach(target: &str) -> io::Result<()> {
+    let c = CString::new(target)?;
+    if unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } < 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("umount(MNT_DETACH) {target}: {e}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Unescape octal escape sequences (`\040`, `\011`, `\012`, `\134`) used in
+/// `/proc/self/mountinfo` mount point paths.
+pub fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d0 = bytes[i + 1];
+            let d1 = bytes[i + 2];
+            let d2 = bytes[i + 3];
+            if (b'0'..=b'3').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn is_under_prefix(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn is_strict_submount(path: &str, prefix: &str) -> bool {
+    let prefix = prefix.trim_end_matches('/');
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Parse `/proc/self/mountinfo` and return all mount points matching any of
+/// `prefixes` (retaining repeated/stacked mounts), sorted deepest nested mount
+/// first and topmost stacked mount first.
+pub fn mounts_under_prefixes(mountinfo: &str, prefixes: &[&str]) -> Vec<String> {
+    let mut mounts: Vec<(usize, String)> = Vec::new();
+    for (idx, line) in mountinfo.lines().enumerate() {
+        let Some(raw_mp) = line.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mp = unescape_mountinfo_path(raw_mp);
+        if prefixes.iter().any(|p| is_under_prefix(&mp, p)) {
+            mounts.push((idx, mp));
+        }
+    }
+    mounts.sort_by(|(ia, a), (ib, b)| b.len().cmp(&a.len()).then_with(|| ib.cmp(ia)));
+    mounts.into_iter().map(|(_, mp)| mp).collect()
+}
+
+/// Parse `/proc/self/mountinfo` and return mount points strictly nested under
+/// `strict_prefixes` (excluding the prefix mount point itself) OR matching/under
+/// `inclusive_prefixes`, sorted deepest nested mount first and topmost stacked
+/// mount first.
+pub fn submounts_for_shutdown(
+    mountinfo: &str,
+    strict_prefixes: &[&str],
+    inclusive_prefixes: &[&str],
+) -> Vec<String> {
+    let mut mounts: Vec<(usize, String)> = Vec::new();
+    for (idx, line) in mountinfo.lines().enumerate() {
+        let Some(raw_mp) = line.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mp = unescape_mountinfo_path(raw_mp);
+        if strict_prefixes.iter().any(|p| is_strict_submount(&mp, p))
+            || inclusive_prefixes.iter().any(|p| is_under_prefix(&mp, p))
+        {
+            mounts.push((idx, mp));
+        }
+    }
+    mounts.sort_by(|(ia, a), (ib, b)| b.len().cmp(&a.len()).then_with(|| ib.cmp(ia)));
+    mounts.into_iter().map(|(_, mp)| mp).collect()
+}
+
 /// Make `new_root` the root of the filesystem, as `switch_root` does: move it
 /// over `/` and chroot into it. The initramfs stays underneath, unreachable.
 /// Unlike pivot_root this works from an initramfs, and because the new root
@@ -124,8 +220,19 @@ pub fn sethostname(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+pub fn validate_ifname(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.bytes().any(|b| b == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid interface name {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Bring a network interface up (`ip link set <name> up`).
 pub fn link_up(name: &str) -> io::Result<()> {
+    validate_ifname(name)?;
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
         if fd < 0 {
@@ -486,6 +593,48 @@ pub fn pidfd_alive(pidfd: &OwnedFd) -> bool {
     }
 }
 
+/// Linux signals are `1..=64` (`_NSIG - 1`, i.e. up to `SIGRTMAX`).
+pub fn valid_signal(sig: i32) -> bool {
+    (1..=64).contains(&sig)
+}
+
+pub fn winsize(rows: u16, cols: u16) -> libc::winsize {
+    libc::winsize {
+        ws_row: rows.max(1),
+        ws_col: cols.max(1),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+/// Allocate a PTY master/slave pair with `O_CLOEXEC` set atomically on both
+/// descriptors so concurrent forks in other threads can never inherit them.
+pub fn openpty(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let master_raw = unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) };
+    if master_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+
+    let unlock: libc::c_int = 0;
+    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSPTLCK as _, &unlock) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let slave_raw = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTPEER as _, flags) };
+    if slave_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+    let ws = winsize(rows, cols);
+    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((master, slave))
+}
+
 fn vsock_socket() -> io::Result<OwnedFd> {
     let fd = unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
@@ -594,5 +743,87 @@ mod tests {
         assert!(!poll_readable(local.as_raw_fd(), Duration::from_millis(15)).unwrap());
         peer.write_all(b"x").unwrap();
         assert!(poll_readable(local.as_raw_fd(), Duration::from_millis(100)).unwrap());
+    }
+
+    #[test]
+    fn validate_ifname_enforces_ifnamsiz_nonempty_and_no_nul() {
+        assert!(validate_ifname("lo").is_ok());
+        assert!(validate_ifname(&"a".repeat(libc::IFNAMSIZ - 1)).is_ok());
+        assert_eq!(
+            validate_ifname("").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_ifname(&"a".repeat(libc::IFNAMSIZ))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            validate_ifname("eth0\0").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            link_up(&"a".repeat(libc::IFNAMSIZ)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn winsize_clamps_and_openpty_sets_cloexec_atomically() {
+        let ws = winsize(0, 0);
+        assert_eq!(ws.ws_row, 1);
+        assert_eq!(ws.ws_col, 1);
+        assert!(valid_signal(1));
+        assert!(valid_signal(64));
+        assert!(!valid_signal(0));
+        assert!(!valid_signal(-1));
+        assert!(!valid_signal(65));
+
+        let Ok((master, slave)) = openpty(0, 0) else {
+            return;
+        };
+        let mf = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFD) };
+        let sf = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFD) };
+        assert!(mf >= 0 && (mf & libc::FD_CLOEXEC) != 0);
+        assert!(sf >= 0 && (sf & libc::FD_CLOEXEC) != 0);
+        let mut got: libc::winsize = unsafe { mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGWINSZ as _, &mut got) },
+            0
+        );
+        assert_eq!(got.ws_row, 1);
+        assert_eq!(got.ws_col, 1);
+    }
+
+    #[test]
+    fn submounts_for_shutdown_excludes_exact_strict_prefixes_and_sorts_deepest_first() {
+        let mountinfo = "\
+22 1 0:21 /katamaran /var/lib/katamaran rw,relatime - btrfs /dev/vdb rw
+23 1 0:21 /docker /var/lib/docker rw,relatime - btrfs /dev/vdb rw
+24 23 0:22 / /var/lib/docker/overlay2/abc/merged rw - overlay overlay rw
+25 22 0:23 / /var/lib/katamaran/machines/dev/rootfs/proc rw - proc proc rw
+26 1 0:24 / /run/containerd/io.containerd.runtime.v2.task rw - tmpfs tmpfs rw
+27 26 0:25 / /run/containerd/io.containerd.runtime.v2.task/moby/abc/rootfs rw - overlay overlay rw
+28 1 0:26 / /var/lib/docker-other/sub rw - tmpfs tmpfs rw
+";
+        let got = submounts_for_shutdown(
+            mountinfo,
+            &[
+                "/var/lib/katamaran",
+                "/var/lib/docker",
+                "/var/lib/containerd",
+            ],
+            &["/run/containerd/io.containerd.runtime.v2.task"],
+        );
+        assert_eq!(
+            got,
+            vec![
+                "/run/containerd/io.containerd.runtime.v2.task/moby/abc/rootfs",
+                "/var/lib/katamaran/machines/dev/rootfs/proc",
+                "/run/containerd/io.containerd.runtime.v2.task",
+                "/var/lib/docker/overlay2/abc/merged",
+            ]
+        );
     }
 }

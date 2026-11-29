@@ -144,7 +144,7 @@ fn spawn_dnsmasq(reaper: &Reaper) -> io::Result<Receiver<i32>> {
     c.args(["--keep-in-foreground", &format!("--conf-file={CONF}")])
         .env("PATH", cmd::PATH)
         .stdin(std::process::Stdio::null());
-    let (_pid, exited) = reaper.spawn(&mut c)?;
+    let (_target, exited) = reaper.spawn_pidfd(&mut c)?;
     Ok(exited)
 }
 

@@ -19,13 +19,44 @@ mod oci_rewrite;
 mod unix_connect;
 
 #[cfg(target_os = "linux")]
+use linux::RMTREE_HELPER_ARG;
+#[cfg(not(target_os = "linux"))]
+const RMTREE_HELPER_ARG: &str = "rmtree";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Subcommand {
+    Nfsd,
+    VmExecProbe,
+    Rmtree,
+    Unknown,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify_subcommand(arg: Option<&str>) -> Subcommand {
+    match arg {
+        Some("nfsd") => Subcommand::Nfsd,
+        Some("vm-exec-probe") => Subcommand::VmExecProbe,
+        Some(RMTREE_HELPER_ARG) => Subcommand::Rmtree,
+        _ => Subcommand::Unknown,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn main() {
     if std::process::id() != 1 {
-        match std::env::args().nth(1).as_deref() {
-            Some("nfsd") => linux::nfs::main(),
-            Some("vm-exec-probe") => linux::vm_exec::probe_main(),
-            Some(linux::RMTREE_HELPER_ARG) => linux::rmtree_main(),
-            _ => {}
+        let arg = std::env::args().nth(1);
+        match classify_subcommand(arg.as_deref()) {
+            Subcommand::Nfsd => linux::nfs::main(),
+            Subcommand::VmExecProbe => linux::vm_exec::probe_main(),
+            Subcommand::Rmtree => linux::rmtree_main(),
+            Subcommand::Unknown => {
+                eprintln!(
+                    "kat-init: must run as PID 1 (unexpected subcommand: {})",
+                    arg.as_deref().unwrap_or("<none>")
+                );
+                std::process::exit(2);
+            }
         }
     }
     linux::run()
@@ -35,4 +66,25 @@ fn main() {
 fn main() {
     eprintln!("kat-init only runs inside the Linux guest");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RMTREE_HELPER_ARG, Subcommand, classify_subcommand};
+
+    #[test]
+    fn non_pid1_subcommand_classification_rejects_missing_and_unknown() {
+        assert_eq!(classify_subcommand(Some("nfsd")), Subcommand::Nfsd);
+        assert_eq!(
+            classify_subcommand(Some("vm-exec-probe")),
+            Subcommand::VmExecProbe
+        );
+        assert_eq!(
+            classify_subcommand(Some(RMTREE_HELPER_ARG)),
+            Subcommand::Rmtree
+        );
+        assert_eq!(classify_subcommand(None), Subcommand::Unknown);
+        assert_eq!(classify_subcommand(Some("")), Subcommand::Unknown);
+        assert_eq!(classify_subcommand(Some("bogus")), Subcommand::Unknown);
+    }
 }

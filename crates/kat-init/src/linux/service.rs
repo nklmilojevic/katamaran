@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,8 +52,8 @@ impl WatchTable {
 }
 
 /// Reaps all children. PID 1 inherits every orphan, so something must wait
-/// for them; processes started through [`Reaper::spawn`] also get their exit
-/// status delivered on a channel.
+/// for them; processes started through [`Reaper::spawn_pidfd`] also get their
+/// exit status delivered on a channel.
 #[derive(Clone)]
 pub struct Reaper {
     watched: Arc<Mutex<WatchTable>>,
@@ -89,17 +89,38 @@ pub enum ChildTarget {
     Exited,
 }
 
+fn is_unreaped_pidfd(pidfd: &OwnedFd) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                pidfd.as_raw_fd() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        let e = last_errno();
+        if e == libc::EINTR {
+            continue;
+        }
+        return !matches!(e, libc::ECHILD | libc::ESRCH);
+    }
+}
+
 impl Reaper {
-    pub fn start() -> Reaper {
+    pub fn start() -> io::Result<Reaper> {
         let r = Reaper {
             watched: Arc::new(Mutex::new(WatchTable::default())),
         };
         let watched = r.watched.clone();
         thread::Builder::new()
             .name("reaper".into())
-            .spawn(move || reap_loop(&watched))
-            .expect("spawn reaper thread");
-        r
+            .spawn(move || reap_loop(&watched))?;
+        Ok(r)
     }
 
     /// Process-wide shared [`Reaper`] for unit tests. Only reaps PIDs
@@ -120,14 +141,6 @@ impl Reaper {
             r
         });
         TEST_REAPER.clone()
-    }
-
-    /// Spawn `cmd` and return its pid plus a channel that yields its wait
-    /// status. The lock is held across spawn and registration so an
-    /// immediate exit cannot be reaped before it is watched.
-    pub fn spawn(&self, cmd: &mut Command) -> io::Result<(i32, Receiver<i32>)> {
-        let (target, rx) = self.spawn_pgrp(cmd)?;
-        Ok((target.pid, rx))
     }
 }
 
@@ -400,10 +413,33 @@ impl Reaper {
 
         // SAFETY: The child branch runs strictly async-signal-safe syscalls
         // using pre-allocated slices and exits via `_exit(127)` on any error.
-        let pid = unsafe { libc::fork() };
-        if pid < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let mut pidfd_raw: libc::c_int = -1;
+        let mut cl_args: libc::clone_args = unsafe { std::mem::zeroed() };
+        cl_args.flags = libc::CLONE_PIDFD as u64;
+        cl_args.pidfd = (&mut pidfd_raw as *mut libc::c_int) as u64;
+        cl_args.exit_signal = libc::SIGCHLD as u64;
+        let clone_rc = unsafe {
+            libc::syscall(
+                libc::SYS_clone3,
+                &mut cl_args as *mut libc::clone_args,
+                std::mem::size_of::<libc::clone_args>(),
+            )
+        };
+        let pid = if clone_rc >= 0 {
+            clone_rc as libc::pid_t
+        } else {
+            let e = last_errno();
+            if e == libc::ENOSYS || e == libc::EPERM {
+                pidfd_raw = -1;
+                let fpid = unsafe { libc::fork() };
+                if fpid < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                fpid
+            } else {
+                return Err(io::Error::from_raw_os_error(e));
+            }
+        };
         if pid == 0 {
             unsafe {
                 let r_err = dup_ge7(err_w_raw, err_w_raw);
@@ -536,8 +572,14 @@ impl Reaper {
             }
         }
 
-        // Parent: drop child-side descriptors immediately so only the child
-        // holds `err_w` and `go_r`.
+        // Wrap the `clone3(CLONE_PIDFD)` descriptor immediately so it cannot
+        // leak on any path, and drop child-side descriptors immediately so only
+        // the child holds `err_w` and `go_r`.
+        let clone_pidfd = if pidfd_raw >= 0 {
+            Some(unsafe { OwnedFd::from_raw_fd(pidfd_raw) })
+        } else {
+            None
+        };
         drop(go_r);
         drop(err_w);
         drop(spec);
@@ -546,21 +588,46 @@ impl Reaper {
             hook(pid);
         }
 
-        // Hold `self.watched` ONLY for the microsecond registration + pidfd_open,
-        // never across `chdir`, `cgroup.procs`, or `execve`.
+        // Hold `self.watched` ONLY for the microsecond liveness check +
+        // registration, never across `chdir`, `cgroup.procs`, or `execve`.
+        // Because `reap_loop` waits with `WNOWAIT` and only reaps under
+        // `self.watched`, `waitid(P_PIDFD, WNOWAIT)` returning `0` proves the
+        // child has not been reaped and `pid` cannot have been recycled.
         let (target, pgrp, rx) = {
-            let mut table = self.watched.lock().unwrap();
-            let (token, rx) = table.register(pid);
-            let target = if pty {
-                match sys::pidfd_open(pid) {
-                    Ok(fd) => ChildTarget::PidFd(fd),
-                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => ChildTarget::Exited,
-                    Err(_) => ChildTarget::Pid { pid, token },
+            let mut table = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+            match clone_pidfd {
+                Some(fd) => {
+                    if is_unreaped_pidfd(&fd) {
+                        let (token, rx) = table.register(pid);
+                        (ChildTarget::PidFd(fd), PgrpTarget { pid, token }, rx)
+                    } else {
+                        let (_tx, rx) = mpsc::channel();
+                        (ChildTarget::Exited, PgrpTarget { pid, token: 0 }, rx)
+                    }
                 }
-            } else {
-                ChildTarget::Pid { pid, token }
-            };
-            (target, PgrpTarget { pid, token }, rx)
+                None => match sys::pidfd_open(pid) {
+                    Ok(fd) if is_unreaped_pidfd(&fd) => {
+                        let (token, rx) = table.register(pid);
+                        (ChildTarget::PidFd(fd), PgrpTarget { pid, token }, rx)
+                    }
+                    Ok(_) => {
+                        let (_tx, rx) = mpsc::channel();
+                        (ChildTarget::Exited, PgrpTarget { pid, token: 0 }, rx)
+                    }
+                    Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+                        let (_tx, rx) = mpsc::channel();
+                        (ChildTarget::Exited, PgrpTarget { pid, token: 0 }, rx)
+                    }
+                    Err(_) => {
+                        let (token, rx) = table.register(pid);
+                        (
+                            ChildTarget::Pid { pid, token },
+                            PgrpTarget { pid, token },
+                            rx,
+                        )
+                    }
+                },
+            }
         };
 
         // Release the child with an explicit byte so any unrelated concurrent
@@ -716,7 +783,7 @@ impl Reaper {
         if !matches!(target, ChildTarget::Exited) {
             let _ = rx.recv_timeout(Duration::from_millis(500));
         }
-        let mut table = self.watched.lock().unwrap();
+        let mut table = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
         if table.matches(pgrp.pid, pgrp.token) {
             table.children.remove(&pgrp.pid);
         }
@@ -724,20 +791,9 @@ impl Reaper {
 }
 
 impl Reaper {
-    /// Spawn `cmd` and return a token-pinned [`PgrpTarget`] plus a channel
-    /// yielding its wait status. The lock is held across spawn and
-    /// registration so an immediate exit cannot be reaped before it is watched.
-    pub fn spawn_pgrp(&self, cmd: &mut Command) -> io::Result<(PgrpTarget, Receiver<i32>)> {
-        let mut table = self.watched.lock().unwrap();
-        let child = cmd.spawn()?;
-        let pid = child.id() as i32;
-        let (token, rx) = table.register(pid);
-        Ok((PgrpTarget { pid, token }, rx))
-    }
-
-    /// Like [`Reaper::spawn`], also opening a `pidfd` while the watch table
-    /// lock is held. Because `reap_loop` waits with `WNOWAIT` and only reaps
-    /// under `self.watched`, the child cannot be reaped or its PID recycled
+    /// Spawn `cmd`, opening a `pidfd` while the watch table lock is held.
+    /// Because `reap_loop` waits with `WNOWAIT` and only reaps under
+    /// `self.watched`, the child cannot be reaped or its PID recycled
     /// before `pidfd_open` and registration complete.
     pub fn spawn_pidfd(&self, cmd: &mut Command) -> io::Result<(ChildTarget, Receiver<i32>)> {
         let (target, _, rx) = self.spawn_pidfd_pgrp(cmd)?;
@@ -750,7 +806,7 @@ impl Reaper {
         &self,
         cmd: &mut Command,
     ) -> io::Result<(ChildTarget, PgrpTarget, Receiver<i32>)> {
-        let mut table = self.watched.lock().unwrap();
+        let mut table = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
         let child = cmd.spawn()?;
         let pid = child.id() as i32;
         let (token, rx) = table.register(pid);
@@ -773,22 +829,12 @@ impl Reaper {
                 let _ = sys::pidfd_send_signal(fd, sig);
             }
             ChildTarget::Pid { pid, token } => {
-                let table = self.watched.lock().unwrap();
+                let table = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
                 if table.matches(*pid, *token) {
                     unsafe { libc::kill(*pid, sig) };
                 }
             }
             ChildTarget::Exited => {}
-        }
-    }
-
-    /// Signal process group `-pid` only while `pid` is still registered in
-    /// `self.watched`. Prefer [`Self::signal_pgrp_target`] for callers that
-    /// may signal concurrently with child exit and reaping.
-    pub fn signal_pgrp(&self, pid: i32, sig: i32) {
-        let table = self.watched.lock().unwrap();
-        if table.children.contains_key(&pid) {
-            unsafe { libc::kill(-pid, sig) };
         }
     }
 
@@ -798,7 +844,7 @@ impl Reaper {
     /// `self.watched`, holding the lock guarantees neither the PID nor its
     /// PGID can be reused before `kill(-target.pid, sig)` runs.
     pub fn signal_pgrp_target(&self, target: PgrpTarget, sig: i32) -> bool {
-        let table = self.watched.lock().unwrap();
+        let table = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
         if table.matches(target.pid, target.token) {
             unsafe { libc::kill(-target.pid, sig) };
             true
@@ -829,7 +875,7 @@ fn reap_loop(watched: &Mutex<WatchTable>) {
         }
         let mut status = 0;
         let tx = {
-            let mut table = watched.lock().unwrap();
+            let mut table = watched.lock().unwrap_or_else(PoisonError::into_inner);
             let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
             if reaped > 0 {
                 table.children.remove(&reaped).map(|w| w.tx)
@@ -848,7 +894,7 @@ fn reap_loop_watched(watched: &Mutex<WatchTable>) {
     loop {
         let mut done = Vec::new();
         {
-            let mut table = watched.lock().unwrap();
+            let mut table = watched.lock().unwrap_or_else(PoisonError::into_inner);
             let pids: Vec<i32> = table.children.keys().copied().collect();
             for pid in pids {
                 let mut status = 0;
@@ -886,7 +932,7 @@ pub struct Notifier(pub Arc<Mutex<File>>);
 
 impl Notifier {
     pub fn send(&self, msg: &Msg) {
-        let mut conn = self.0.lock().unwrap();
+        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(e) = kat_proto::write_msg(&mut *conn, msg) {
             eprintln!("kat-init: failed to notify host: {e}");
         }
@@ -932,15 +978,18 @@ impl ExitState {
     }
 
     fn has_exited(&self) -> bool {
-        self.status.lock().unwrap().is_some()
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     fn wait_timeout(&self, timeout: Duration) -> bool {
-        let guard = self.status.lock().unwrap();
+        let guard = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         let (guard, _) = self
             .notify
             .wait_timeout_while(guard, timeout, |s| s.is_none())
-            .unwrap();
+            .unwrap_or_else(PoisonError::into_inner);
         guard.is_some()
     }
 }
@@ -983,7 +1032,7 @@ impl Service {
             .name(format!("{name}-wait"))
             .spawn(move || {
                 if let Ok(status) = status_rx.recv() {
-                    *exit2.status.lock().unwrap() = Some(status);
+                    *exit2.status.lock().unwrap_or_else(PoisonError::into_inner) = Some(status);
                     exit2.notify.notify_all();
                     let _ = exits.send((index, status));
                 }
@@ -1094,26 +1143,39 @@ impl DockerStack {
         reaper: Reaper,
         notifier: Notifier,
         containerd_config: Option<String>,
-    ) -> DockerStack {
+    ) -> io::Result<DockerStack> {
         let stack = DockerStack::default();
-        stack.inner.containerd_config.lock().unwrap().path = containerd_config;
+        stack
+            .inner
+            .containerd_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .path = containerd_config;
         let inner = stack.inner.clone();
         thread::Builder::new()
             .name("docker-supervisor".into())
-            .spawn(move || supervise(&reaper, &notifier, &inner))
-            .expect("spawn docker supervisor");
-        stack
+            .spawn(move || supervise(&reaper, &notifier, &inner))?;
+        Ok(stack)
     }
 
     /// The runtime config override currently configured for containerd, or
     /// `None` when using the stock `/etc/containerd/config.toml`.
     pub fn containerd_config(&self) -> Option<String> {
-        self.inner.containerd_config.lock().unwrap().path.clone()
+        self.inner
+            .containerd_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .path
+            .clone()
     }
 
     fn stop_containerd_for_reload(&self) {
         let service = {
-            let services = self.inner.services.lock().unwrap();
+            let services = self
+                .inner
+                .services
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             match &services[CONTAINERD] {
                 Some(s) if !s.has_exited() => {
                     self.inner
@@ -1142,7 +1204,11 @@ impl DockerStack {
         }
         let (tx, rx) = mpsc::channel();
         let target_generation = {
-            let mut cfg = self.inner.containerd_config.lock().unwrap();
+            let mut cfg = self
+                .inner
+                .containerd_config
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             cfg.generation += 1;
             cfg.path = config;
             cfg.proven_ready = false;
@@ -1157,7 +1223,11 @@ impl DockerStack {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let rolled_back_path = {
-                    let mut cfg = self.inner.containerd_config.lock().unwrap();
+                    let mut cfg = self
+                        .inner
+                        .containerd_config
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
                     if cfg
                         .waiter
                         .as_ref()
@@ -1196,7 +1266,13 @@ impl DockerStack {
     pub fn stop(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
         fail_containerd_waiter(&self.inner, "docker stack is stopping".into());
-        let services = { self.inner.services.lock().unwrap().clone() };
+        let services = {
+            self.inner
+                .services
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
         for i in [DOCKERD, CONTAINERD] {
             if let Some(s) = &services[i] {
                 s.stop(STOP_TIMEOUT[i]);
@@ -1215,7 +1291,10 @@ impl Drop for SuperviseExit<'_> {
 
 fn mark_containerd_ready(inner: &Inner, generation: u64) {
     let waiter = {
-        let mut cfg = inner.containerd_config.lock().unwrap();
+        let mut cfg = inner
+            .containerd_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if cfg.generation == generation {
             cfg.proven_ready = true;
         }
@@ -1236,7 +1315,10 @@ fn mark_containerd_ready(inner: &Inner, generation: u64) {
 
 fn notify_containerd_waiter(inner: &Inner, generation: u64, result: Result<(), String>) {
     let waiter = {
-        let mut cfg = inner.containerd_config.lock().unwrap();
+        let mut cfg = inner
+            .containerd_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if cfg
             .waiter
             .as_ref()
@@ -1253,7 +1335,12 @@ fn notify_containerd_waiter(inner: &Inner, generation: u64, result: Result<(), S
 }
 
 fn fail_containerd_waiter(inner: &Inner, reason: String) {
-    let waiter = inner.containerd_config.lock().unwrap().waiter.take();
+    let waiter = inner
+        .containerd_config
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .waiter
+        .take();
     if let Some(w) = waiter {
         let _ = w.tx.send(Err(reason));
     }
@@ -1263,7 +1350,10 @@ fn fail_containerd_waiter(inner: &Inner, reason: String) {
 /// `/etc/containerd/config.toml` if no newer config change has superseded
 /// `failed_generation` and this override has not already been proven ready.
 fn rollback_containerd_config(inner: &Inner, failed_generation: u64) -> Option<String> {
-    let mut cfg = inner.containerd_config.lock().unwrap();
+    let mut cfg = inner
+        .containerd_config
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if cfg.generation == failed_generation && cfg.path.is_some() && !cfg.proven_ready {
         cfg.generation += 1;
         cfg.proven_ready = false;
@@ -1361,7 +1451,10 @@ fn supervise(reaper: &Reaper, notifier: &Notifier, inner: &Inner) {
                 retry_at[CONTAINERD] = Some(Instant::now());
                 return;
             }
-            let ran_for = inner.services.lock().unwrap()[i]
+            let ran_for = inner
+                .services
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)[i]
                 .as_ref()
                 .map_or(Duration::ZERO, |s| s.started.elapsed());
             let delay = backoff[i].next(ran_for);
@@ -1402,7 +1495,10 @@ fn supervise(reaper: &Reaper, notifier: &Notifier, inner: &Inner) {
             handle_exit(i, status, &mut backoff, &mut retry_at);
         }
 
-        let containerd_alive = inner.services.lock().unwrap()[CONTAINERD]
+        let containerd_alive = inner
+            .services
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)[CONTAINERD]
             .as_ref()
             .is_some_and(|s| !s.has_exited());
         if let Some(i) = pick_due_start(
@@ -1490,7 +1586,10 @@ fn start_one(
     i: usize,
 ) -> (StartOutcome, Option<ContainerdRun>) {
     let dockerd_args = super::net::dockerd_args();
-    let mut services = inner.services.lock().unwrap();
+    let mut services = inner
+        .services
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     // Checked under the lock, so stop() never misses a service.
     if inner.stopping.load(Ordering::SeqCst) {
         return (StartOutcome::Stopping, None);
@@ -1498,7 +1597,10 @@ fn start_one(
     // Read containerd_config under `services` lock so a concurrent
     // reload_containerd_config cannot miss a spawn that picked up a stale config.
     let (containerd_cfg_path, containerd_run) = if i == CONTAINERD {
-        let cfg = inner.containerd_config.lock().unwrap();
+        let cfg = inner
+            .containerd_config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let path = cfg.path.clone();
         let run = ContainerdRun {
             used_override: path.is_some(),
@@ -1774,9 +1876,9 @@ mod tests {
             "unlocked child retained an unrelated inherited fd while paused at gate"
         );
 
-        // Meanwhile, a concurrent `reaper.spawn` (holding `self.watched`) must
+        // Meanwhile, a concurrent `reaper.spawn_pidfd` (holding `self.watched`) must
         // complete cleanly without deadlocking against the paused unlocked child.
-        let (_, rx_other) = reaper.spawn(&mut Command::new("/bin/true")).unwrap();
+        let (_, rx_other) = reaper.spawn_pidfd(&mut Command::new("/bin/true")).unwrap();
         let status_other = rx_other.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(status_other, 0);
 
@@ -1807,8 +1909,54 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
         }
         // Reaper continues handling ordinary spawns cleanly after failed execs.
-        let (_, rx) = reaper.spawn(&mut Command::new("/bin/true")).unwrap();
+        let (_, rx) = reaper.spawn_pidfd(&mut Command::new("/bin/true")).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+    }
+
+    #[test]
+    fn spawn_unlocked_skips_registration_when_child_already_reaped_before_lock() {
+        let reaper = Reaper::shared_for_tests();
+        let spec = UnlockedSpawnSpec {
+            program: "/bin/true".into(),
+            args: vec![],
+            env: vec![("PATH".into(), PATH.into())],
+            stdin: open_devnull_fd(),
+            stdout: open_devnull_fd(),
+            stderr: open_devnull_fd(),
+            cwd: c"/".into(),
+            cgroup_procs_fd: None,
+            pty: false,
+            cancel_fd: None,
+        };
+        let (pid_tx, pid_rx) = mpsc::channel();
+        let err = match reaper.spawn_unlocked_inner(
+            spec,
+            Some(Box::new(move |pid| {
+                let _ = pid_tx.send(pid);
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    let mut st = 0;
+                    while libc::waitpid(pid, &mut st, 0) < 0 {
+                        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                            break;
+                        }
+                    }
+                }
+            })),
+        ) {
+            Ok(_) => panic!("already-reaped child must not report spawn success"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+        let observed_pid = pid_rx.recv().unwrap();
+        assert!(
+            !reaper
+                .watched
+                .lock()
+                .unwrap()
+                .children
+                .contains_key(&observed_pid)
+        );
     }
 
     #[test]

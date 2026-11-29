@@ -149,11 +149,16 @@ pub fn plan(
     root: &BTreeSet<u16>,
     published: &BTreeSet<(IpAddr, u16)>,
     loopback: &BTreeMap<u16, Route>,
+    internal_ports: &[u16],
     namespaces: &[Namespace],
     current: &BTreeMap<u16, Route>,
 ) -> BTreeMap<u16, Route> {
     let route = |ns: &Namespace, port: u16| -> Option<Route> {
-        if port < FIRST_UNPRIVILEGED_PORT || root.contains(&port) || loopback.contains_key(&port) {
+        if port < FIRST_UNPRIVILEGED_PORT
+            || root.contains(&port)
+            || internal_ports.contains(&port)
+            || loopback.contains_key(&port)
+        {
             return None;
         }
         let mapped = ns.addrs.iter().any(|a| published.contains(&(*a, port)))
@@ -170,6 +175,7 @@ pub fn plan(
         })
     };
     let mut out = loopback.clone();
+    out.retain(|port, _| !internal_ports.contains(port));
     for (port, old) in current {
         if old.ns == ROOT_NS {
             continue;
@@ -260,6 +266,7 @@ pub const NLMSG_DONE: u16 = 3;
 pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const NLM_F_REQUEST: u16 = 1;
 const NLM_F_DUMP: u16 = 0x300;
+pub const NLM_F_DUMP_INTR: u16 = 0x10;
 pub const AF_INET: u8 = 2;
 pub const AF_INET6: u8 = 10;
 pub const IPPROTO_TCP: u8 = 6;
@@ -297,13 +304,20 @@ pub enum DiagEnd {
 }
 
 /// Append the sockets in one netlink datagram of a dump to `out`, ignoring
-/// messages whose sequence number does not match `expected_seq`.
-pub fn parse_diag(buf: &[u8], expected_seq: u32, out: &mut Vec<Listener>) -> DiagEnd {
+/// messages whose sequence number does not match `expected_seq`. Sets
+/// `*interrupted = true` if any matching message carries [`NLM_F_DUMP_INTR`].
+pub fn parse_diag_checked(
+    buf: &[u8],
+    expected_seq: u32,
+    out: &mut Vec<Listener>,
+    interrupted: &mut bool,
+) -> DiagEnd {
     let mut rest = buf;
     while rest.len() >= NLMSG_HDR {
-        let len = u32::from_ne_bytes(rest[0..4].try_into().unwrap()) as usize;
-        let kind = u16::from_ne_bytes(rest[4..6].try_into().unwrap());
-        let seq = u32::from_ne_bytes(rest[8..12].try_into().unwrap());
+        let len = u32::from_ne_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        let kind = u16::from_ne_bytes([rest[4], rest[5]]);
+        let flags = u16::from_ne_bytes([rest[6], rest[7]]);
+        let seq = u32::from_ne_bytes([rest[8], rest[9], rest[10], rest[11]]);
         if len < NLMSG_HDR || len > rest.len() {
             return DiagEnd::Error(EPROTO);
         }
@@ -311,26 +325,37 @@ pub fn parse_diag(buf: &[u8], expected_seq: u32, out: &mut Vec<Listener>) -> Dia
             rest = rest.get((len + 3) & !3..).unwrap_or(&[]);
             continue;
         }
+        if flags & NLM_F_DUMP_INTR != 0 {
+            *interrupted = true;
+        }
         let body = &rest[NLMSG_HDR..len];
         match kind {
             NLMSG_DONE => return DiagEnd::Done,
             NLMSG_ERROR => {
                 let err = body
                     .get(0..4)
-                    .map_or(0, |b| i32::from_ne_bytes(b.try_into().unwrap()));
+                    .map_or(0, |b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
                 return if err == 0 {
                     DiagEnd::Done
+                } else if err < 0 {
+                    match err.checked_neg() {
+                        Some(code) => DiagEnd::Error(code),
+                        None => DiagEnd::Error(EPROTO),
+                    }
                 } else {
-                    DiagEnd::Error(-err)
+                    DiagEnd::Error(EPROTO)
                 };
             }
             SOCK_DIAG_BY_FAMILY if body.len() >= MSG_LEN => {
                 let port = u16::from_be_bytes([body[4], body[5]]);
-                let inode = u32::from_ne_bytes(body[68..72].try_into().unwrap());
-                let src = &body[8..24];
+                let inode = u32::from_ne_bytes([body[68], body[69], body[70], body[71]]);
                 let addr = match body[0] {
-                    AF_INET => Some(IpAddr::from(<[u8; 4]>::try_from(&src[..4]).unwrap())),
-                    AF_INET6 => Some(IpAddr::from(<[u8; 16]>::try_from(src).unwrap())),
+                    AF_INET => Some(IpAddr::from([body[8], body[9], body[10], body[11]])),
+                    AF_INET6 => {
+                        let mut ip6 = [0u8; 16];
+                        ip6.copy_from_slice(&body[8..24]);
+                        Some(IpAddr::from(ip6))
+                    }
                     _ => None,
                 };
                 if let Some(addr) = addr
@@ -344,6 +369,12 @@ pub fn parse_diag(buf: &[u8], expected_seq: u32, out: &mut Vec<Listener>) -> Dia
         rest = rest.get((len + 3) & !3..).unwrap_or(&[]);
     }
     DiagEnd::More
+}
+
+#[cfg(test)]
+pub fn parse_diag(buf: &[u8], expected_seq: u32, out: &mut Vec<Listener>) -> DiagEnd {
+    let mut interrupted = false;
+    parse_diag_checked(buf, expected_seq, out, &mut interrupted)
 }
 
 const EPROTO: i32 = 71;
@@ -402,6 +433,7 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &BTreeMap::new(),
+            &[],
             &[a, b],
             &BTreeMap::new(),
         );
@@ -443,6 +475,7 @@ mod tests {
             &BTreeSet::new(),
             &BTreeSet::new(),
             &lo,
+            &[],
             &[a],
             &BTreeMap::new(),
         );
@@ -473,6 +506,7 @@ mod tests {
             &root,
             &published,
             &BTreeMap::new(),
+            &[],
             &[a, b],
             &BTreeMap::new(),
         );
@@ -489,6 +523,7 @@ mod tests {
                 &BTreeSet::new(),
                 &published,
                 &BTreeMap::new(),
+                &[],
                 &[a],
                 &BTreeMap::new()
             )
@@ -505,6 +540,7 @@ mod tests {
             &none,
             &BTreeSet::new(),
             &BTreeMap::new(),
+            &[],
             &[a.clone(), b.clone()],
             &BTreeMap::new(),
         );
@@ -515,12 +551,13 @@ mod tests {
             &none,
             &BTreeSet::new(),
             &BTreeMap::new(),
+            &[],
             &[b.clone(), a],
             &first,
         );
         assert_eq!(again[&8000].ns, 1);
         // a stops: b takes over, and the port never leaves the Mac.
-        let after = plan(&none, &BTreeSet::new(), &BTreeMap::new(), &[b], &again);
+        let after = plan(&none, &BTreeSet::new(), &BTreeMap::new(), &[], &[b], &again);
         assert_eq!(
             after[&8000],
             Route {
@@ -637,6 +674,7 @@ mod tests {
             &none,
             &BTreeSet::new(),
             &BTreeMap::new(),
+            &[],
             std::slice::from_ref(&a),
             &BTreeMap::new(),
         );
@@ -646,12 +684,20 @@ mod tests {
             &none,
             &BTreeSet::new(),
             &lo,
+            &[],
             std::slice::from_ref(&a),
             &before,
         );
         assert_eq!(during, lo);
         assert_eq!(diff(&before, &during), (vec![], vec![]));
-        let after = plan(&none, &BTreeSet::new(), &BTreeMap::new(), &[a], &during);
+        let after = plan(
+            &none,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &[],
+            &[a],
+            &during,
+        );
         assert_eq!(after[&8080].ns, 1);
         assert_eq!(after[&8080].target, sa("127.0.0.1:8080"));
     }
@@ -662,9 +708,9 @@ mod tests {
         // if the planner's previous routes still hold it.
         let lo = BTreeMap::from([(18098, root_route("172.17.0.2:80"))]);
         let none = BTreeSet::new();
-        let during = plan(&none, &BTreeSet::new(), &lo, &[], &BTreeMap::new());
+        let during = plan(&none, &BTreeSet::new(), &lo, &[], &[], &BTreeMap::new());
         assert_eq!(during, lo);
-        let after = plan(&none, &BTreeSet::new(), &BTreeMap::new(), &[], &during);
+        let after = plan(&none, &BTreeSet::new(), &BTreeMap::new(), &[], &[], &during);
         assert!(after.is_empty());
         assert_eq!(diff(&during, &after), (vec![18098], vec![]));
     }
@@ -906,6 +952,73 @@ mod tests {
                 inode: 2222,
                 ..l("0.0.0.0", 2222)
             }]
+        );
+    }
+
+    #[test]
+    fn plan_filters_internal_k8s_ports_from_containers_and_loopback() {
+        let a = ns(
+            1,
+            "172.17.0.2",
+            &[l("0.0.0.0", 6443), l("0.0.0.0", 10250), l("0.0.0.0", 8080)],
+        );
+        let lo = BTreeMap::from([
+            (6444, root_route("172.17.0.3:6444")),
+            (18098, root_route("172.17.0.3:80")),
+        ]);
+        let internal = [6443, 6444, 10250, 10256, 10257, 10259];
+        let planned = plan(
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &lo,
+            &internal,
+            &[a],
+            &BTreeMap::new(),
+        );
+        assert_eq!(planned.keys().copied().collect::<Vec<_>>(), [8080, 18098]);
+    }
+
+    #[test]
+    fn parse_diag_checked_detects_nlm_f_dump_intr() {
+        let mut msg = nlmsg(
+            SOCK_DIAG_BY_FAMILY,
+            9,
+            &diag_msg(AF_INET, &[127, 0, 0, 1], 8080),
+        );
+        msg[6..8].copy_from_slice(&NLM_F_DUMP_INTR.to_ne_bytes());
+        msg.extend(nlmsg(NLMSG_DONE, 9, &[0; 4]));
+        let mut out = Vec::new();
+        let mut interrupted = false;
+        assert_eq!(
+            parse_diag_checked(&msg, 9, &mut out, &mut interrupted),
+            DiagEnd::Done
+        );
+        assert!(interrupted);
+
+        let mut done_intr = nlmsg(NLMSG_DONE, 10, &[0; 4]);
+        done_intr[6..8].copy_from_slice(&NLM_F_DUMP_INTR.to_ne_bytes());
+        let mut out2 = Vec::new();
+        let mut interrupted2 = false;
+        assert_eq!(
+            parse_diag_checked(&done_intr, 10, &mut out2, &mut interrupted2),
+            DiagEnd::Done
+        );
+        assert!(interrupted2);
+    }
+
+    #[test]
+    fn parse_diag_checked_handles_nlmsg_error_i32_min_and_positive_without_panic() {
+        let mut out = Vec::new();
+        let mut interrupted = false;
+        let min_err = nlmsg(NLMSG_ERROR, 1, &i32::MIN.to_ne_bytes());
+        assert_eq!(
+            parse_diag_checked(&min_err, 1, &mut out, &mut interrupted),
+            DiagEnd::Error(EPROTO)
+        );
+        let pos_err = nlmsg(NLMSG_ERROR, 1, &42i32.to_ne_bytes());
+        assert_eq!(
+            parse_diag_checked(&pos_err, 1, &mut out, &mut interrupted),
+            DiagEnd::Error(EPROTO)
         );
     }
 }

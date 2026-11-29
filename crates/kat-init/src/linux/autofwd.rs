@@ -19,11 +19,11 @@
 //! `route_localnet` traffic in the VM reaches and nothing listens to find.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -103,6 +103,7 @@ pub struct AutoForward {
     proxies: Proxies,
     read_proxies: fn() -> Proxies,
     last_root: BTreeSet<u16>,
+    last_internal: &'static [u16],
     loopback: Vec<Listener>,
     /// Loopback listeners no docker-proxy held yet, with when they appeared.
     unmatched: BTreeMap<Listener, Instant>,
@@ -143,6 +144,7 @@ impl AutoForward {
             proxies: Proxies::default(),
             read_proxies,
             last_root: BTreeSet::new(),
+            last_internal: &[],
             loopback: Vec::new(),
             unmatched: BTreeMap::new(),
             settling: SETTLING,
@@ -156,6 +158,15 @@ impl AutoForward {
     /// Rescan, given the root namespace's ports listening on every address
     /// and its loopback listeners.
     pub fn tick(&mut self, root: &BTreeSet<u16>, loopback: &[Listener]) -> Changes {
+        self.tick_with_internal_ports(root, loopback, super::k8s::active_internal_ports())
+    }
+
+    fn tick_with_internal_ports(
+        &mut self,
+        root: &BTreeSet<u16>,
+        loopback: &[Listener],
+        internal_ports: &'static [u16],
+    ) -> Changes {
         let namespaces_changed = self.containers && self.refresh_namespaces();
         let mut listeners_changed = false;
         let t = Instant::now();
@@ -214,6 +225,7 @@ impl AutoForward {
             && !loopback_changed
             && !proxy_pending
             && *root == self.last_root
+            && internal_ports == self.last_internal
         {
             return Changes::default();
         }
@@ -233,6 +245,7 @@ impl AutoForward {
             }
         }
         self.last_root = root.clone();
+        self.last_internal = internal_ports;
 
         let mut order: Vec<&Netns> = self.by_path.values().collect();
         order.sort_by_key(|n| n.seen);
@@ -245,7 +258,14 @@ impl AutoForward {
             })
             .collect();
         let loopback = autofwd::published_loopback(root, &self.loopback, &self.proxies.loopback);
-        let next = autofwd::plan(root, &self.proxies.targets, &loopback, &input, &self.routes);
+        let next = autofwd::plan(
+            root,
+            &self.proxies.targets,
+            &loopback,
+            internal_ports,
+            &input,
+            &self.routes,
+        );
         let (removed, added) = autofwd::diff(&self.routes, &next);
         let loopback_removed = removed
             .iter()
@@ -286,22 +306,30 @@ impl AutoForward {
 
     /// Open new namespaces and forget vanished ones. True if any changed.
     fn refresh_namespaces(&mut self) -> bool {
+        self.refresh_namespaces_in(&NETNS_DIRS)
+    }
+
+    fn refresh_namespaces_in(&mut self, dirs: &[&str]) -> bool {
         let mut paths = BTreeSet::new();
-        for dir in NETNS_DIRS {
+        for dir in dirs {
             if let Ok(entries) = fs::read_dir(dir) {
                 paths.extend(entries.flatten().map(|e| e.path()));
             }
         }
         let before = self.by_path.len();
         self.by_path.retain(|p, ns| {
-            paths.contains(p) && fs::metadata(p).ok().map(|m| m.ino()) == Some(ns.key)
+            paths.contains(p) && fs::symlink_metadata(p).ok().map(|m| m.ino()) == Some(ns.key)
         });
         let mut changed = before != self.by_path.len();
         for path in paths {
             if self.by_path.contains_key(&path) {
                 continue;
             }
-            let Ok(file) = File::open(&path) else {
+            let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+            else {
                 continue;
             };
             // Not a namespace yet: Docker creates the file, then mounts it.
@@ -394,23 +422,18 @@ pub(super) fn diag_socket() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+const MAX_DUMP_RETRIES: usize = 4;
+
 /// TCP listeners of the namespace `diag` was created in, sorted.
 pub(super) fn listeners(
     diag: &OwnedFd,
     seq: &mut u32,
     buf: &mut [u8],
 ) -> io::Result<Vec<Listener>> {
-    let mut out = Vec::new();
-    for family in [autofwd::AF_INET, autofwd::AF_INET6] {
-        *seq = seq.wrapping_add(1);
-        let expected = *seq;
-        let req = autofwd::diag_request(
-            family,
-            autofwd::IPPROTO_TCP,
-            1 << autofwd::TCP_LISTEN,
-            expected,
-        );
-        loop {
+    listeners_with(
+        seq,
+        buf,
+        |req| loop {
             let sent = unsafe {
                 libc::send(
                     diag.as_raw_fd(),
@@ -420,15 +443,15 @@ pub(super) fn listeners(
                 )
             };
             if sent >= 0 {
-                break;
+                return Ok(());
             }
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(e);
-        }
-        loop {
+        },
+        |buf| loop {
             let n = unsafe { libc::recv(diag.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
             if n < 0 {
                 let e = io::Error::last_os_error();
@@ -443,13 +466,67 @@ pub(super) fn listeners(
                     "netlink sock_diag closed",
                 ));
             }
-            match autofwd::parse_diag(&buf[..n as usize], expected, &mut out) {
-                DiagEnd::More => continue,
-                DiagEnd::Done => break,
-                DiagEnd::Error(errno) if errno == libc::EAFNOSUPPORT || errno == libc::ENOENT => {
-                    break;
+            return Ok(n as usize);
+        },
+    )
+}
+
+fn listeners_with<S, R>(
+    seq: &mut u32,
+    buf: &mut [u8],
+    mut send_req: S,
+    mut recv_msg: R,
+) -> io::Result<Vec<Listener>>
+where
+    S: FnMut(&[u8]) -> io::Result<()>,
+    R: FnMut(&mut [u8]) -> io::Result<usize>,
+{
+    let mut out = Vec::new();
+    for family in [autofwd::AF_INET, autofwd::AF_INET6] {
+        for attempt in 0..MAX_DUMP_RETRIES {
+            *seq = seq.wrapping_add(1);
+            let expected = *seq;
+            let req = autofwd::diag_request(
+                family,
+                autofwd::IPPROTO_TCP,
+                1 << autofwd::TCP_LISTEN,
+                expected,
+            );
+            send_req(&req)?;
+            let mut family_out = Vec::new();
+            let mut interrupted = false;
+            let mut unsupported = false;
+            loop {
+                let n = recv_msg(buf)?;
+                match autofwd::parse_diag_checked(
+                    &buf[..n],
+                    expected,
+                    &mut family_out,
+                    &mut interrupted,
+                ) {
+                    DiagEnd::More => continue,
+                    DiagEnd::Done => break,
+                    DiagEnd::Error(errno)
+                        if errno == libc::EAFNOSUPPORT || errno == libc::ENOENT =>
+                    {
+                        unsupported = true;
+                        break;
+                    }
+                    DiagEnd::Error(errno) => return Err(io::Error::from_raw_os_error(errno)),
                 }
-                DiagEnd::Error(errno) => return Err(io::Error::from_raw_os_error(errno)),
+            }
+            if unsupported {
+                break;
+            }
+            if !interrupted {
+                out.extend(family_out);
+                break;
+            }
+            if attempt + 1 == MAX_DUMP_RETRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "netlink sock_diag dump interrupted",
+                ));
             }
         }
     }
@@ -1250,5 +1327,168 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn refresh_namespaces_skips_symlinks_and_fifos_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kat-autofwd-netns-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fifo = dir.join("my-fifo");
+        let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+        let target = dir.join("regular");
+        fs::write(&target, b"").unwrap();
+        let link = dir.join("my-link");
+        symlink(&target, &link).unwrap();
+
+        let mut fwd = AutoForward::new(Routes::default(), true, fake_proxies);
+        let dir_str = dir.to_str().unwrap();
+        let t = Instant::now();
+        assert!(!fwd.refresh_namespaces_in(&[dir_str]));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(fwd.by_path.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn listeners_with_retries_on_nlm_f_dump_intr_and_errors_when_exhausted() {
+        let nlmsg = |kind: u16, flags: u16, seq: u32, body: &[u8]| -> Vec<u8> {
+            let mut m = Vec::new();
+            m.extend_from_slice(&((autofwd::NLMSG_HDR + body.len()) as u32).to_ne_bytes());
+            m.extend_from_slice(&kind.to_ne_bytes());
+            m.extend_from_slice(&flags.to_ne_bytes());
+            m.extend_from_slice(&seq.to_ne_bytes());
+            m.extend_from_slice(&[0; 4]);
+            m.extend_from_slice(body);
+            while m.len() % 4 != 0 {
+                m.push(0);
+            }
+            m
+        };
+        let diag_msg = |family: u8, port: u16| -> Vec<u8> {
+            let mut b = vec![0u8; 72];
+            b[0] = family;
+            b[1] = autofwd::TCP_LISTEN as u8;
+            b[4..6].copy_from_slice(&port.to_be_bytes());
+            b[8..12].copy_from_slice(&[127, 0, 0, 1]);
+            b[68..72].copy_from_slice(&u32::from(port).to_ne_bytes());
+            b
+        };
+
+        // Attempt 1 for AF_INET sets NLM_F_DUMP_INTR (stale port 1111 must be discarded);
+        // Attempt 2 for AF_INET succeeds cleanly (port 2222);
+        // AF_INET6 returns empty NLMSG_DONE.
+        let req_seqs = std::cell::RefCell::new(Vec::new());
+        let mut seq = 0u32;
+        let mut buf = vec![0u8; 4096];
+        let call_idx = std::cell::Cell::new(0usize);
+        let got = listeners_with(
+            &mut seq,
+            &mut buf,
+            |req| {
+                req_seqs
+                    .borrow_mut()
+                    .push(u32::from_ne_bytes(req[8..12].try_into().unwrap()));
+                Ok(())
+            },
+            |out_buf| {
+                let cur_seq = *req_seqs.borrow().last().unwrap();
+                let idx = call_idx.get() + 1;
+                call_idx.set(idx);
+                let msg = match idx {
+                    1 => {
+                        let mut m = nlmsg(
+                            autofwd::SOCK_DIAG_BY_FAMILY,
+                            autofwd::NLM_F_DUMP_INTR,
+                            cur_seq,
+                            &diag_msg(autofwd::AF_INET, 1111),
+                        );
+                        m.extend(nlmsg(autofwd::NLMSG_DONE, 0, cur_seq, &[0; 4]));
+                        m
+                    }
+                    2 => {
+                        let mut m = nlmsg(
+                            autofwd::SOCK_DIAG_BY_FAMILY,
+                            0,
+                            cur_seq,
+                            &diag_msg(autofwd::AF_INET, 2222),
+                        );
+                        m.extend(nlmsg(autofwd::NLMSG_DONE, 0, cur_seq, &[0; 4]));
+                        m
+                    }
+                    _ => nlmsg(autofwd::NLMSG_DONE, 0, cur_seq, &[0; 4]),
+                };
+                out_buf[..msg.len()].copy_from_slice(&msg);
+                Ok(msg.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(*req_seqs.borrow(), vec![1, 2, 3]);
+        assert_eq!(
+            got,
+            vec![Listener {
+                addr: "127.0.0.1".parse().unwrap(),
+                port: 2222,
+                inode: 2222,
+            }]
+        );
+
+        // Exhausting MAX_DUMP_RETRIES returns Interrupted.
+        let mut seq2 = 0u32;
+        let last_seq = std::cell::Cell::new(0u32);
+        let err = listeners_with(
+            &mut seq2,
+            &mut buf,
+            |req| {
+                last_seq.set(u32::from_ne_bytes(req[8..12].try_into().unwrap()));
+                Ok(())
+            },
+            |out_buf| {
+                let m = nlmsg(
+                    autofwd::NLMSG_DONE,
+                    autofwd::NLM_F_DUMP_INTR,
+                    last_seq.get(),
+                    &[0; 4],
+                );
+                out_buf[..m.len()].copy_from_slice(&m);
+                Ok(m.len())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn tick_with_internal_ports_filters_and_replans_when_internal_ports_change() {
+        let shared = Routes::default();
+        let mut fwd = AutoForward::new(shared.clone(), false, fake_proxies);
+        let listeners = [lo("127.0.0.1", 6444, 1), lo("127.0.0.1", 18098, 2)];
+        set_proxies(&[
+            (listeners[0], "172.17.0.2:6444"),
+            (listeners[1], "172.17.0.2:80"),
+        ]);
+        // Before k8s starts, internal_ports is empty; both are planned.
+        let c1 = fwd.tick_with_internal_ports(&BTreeSet::new(), &listeners, &[]);
+        assert_eq!(c1.added, vec![6444, 18098]);
+        // Once k8s starts, internal_ports changes -> dirty check triggers replanning and removes 6444.
+        let c2 = fwd.tick_with_internal_ports(&BTreeSet::new(), &listeners, &[6444]);
+        assert_eq!(c2.removed, vec![6444]);
+        assert!(c2.added.is_empty());
+        assert_eq!(route(&shared, 6444), None);
+        assert!(route(&shared, 18098).is_some());
     }
 }

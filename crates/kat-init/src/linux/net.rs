@@ -56,9 +56,16 @@ pub fn setup(cmdline: &str) -> io::Result<Option<NetConfig>> {
     fs::write("/etc/resolv.conf", resolv_conf(&cfg))?;
     let hosts = fs::read_to_string("/etc/hosts").unwrap_or_default();
     fs::write("/etc/hosts", with_host_entry(&hosts, &cfg))?;
+    enable_ip_forward();
     disable_bridge_netfilter();
     let _ = CONFIG.set(cfg);
     Ok(Some(cfg))
+}
+
+fn enable_ip_forward() {
+    if let Err(e) = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n") {
+        eprintln!("kat-init: enable ip_forward: {e}");
+    }
 }
 
 /// Keep L2 bridged traffic between containers on the same bridge out of the

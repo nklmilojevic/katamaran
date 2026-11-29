@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::hash::Hasher;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ use kat_proto::{K8S_PORT, Msg};
 
 use super::machines::cmd::{pipe, run_status as run_reaped};
 use super::service::{
-    CONTAINERD_SOCKET, DOCKER_SOCKET, DockerStack, Notifier, Reaper, describe_status,
+    CONTAINERD_SOCKET, ChildTarget, DOCKER_SOCKET, DockerStack, Notifier, Reaper, describe_status,
 };
 use super::sys::{self, ConnGuard};
 use crate::containerd_grpc;
@@ -253,13 +253,24 @@ pub fn is_internal_port(port: u16) -> bool {
     ACTIVE.load(Ordering::Relaxed) && INTERNAL_PORTS.contains(&port)
 }
 
+pub fn active_internal_ports() -> &'static [u16] {
+    if ACTIVE.load(Ordering::Acquire) {
+        &INTERNAL_PORTS
+    } else {
+        &[]
+    }
+}
+
 /// NodePort and LoadBalancer ports exposed by Kubernetes services, reported
 /// to the host by `ports::watch` so `127.0.0.1:<port>` reaches the cluster.
 pub fn forwarded_ports() -> BTreeSet<u16> {
     if !ACTIVE.load(Ordering::Relaxed) {
         return BTreeSet::new();
     }
-    FORWARDED.lock().unwrap().clone()
+    FORWARDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// The `k8s_args` and canonical JSON output of `k3s-config.yaml` (or `None`
@@ -282,6 +293,7 @@ fn check_running_settings_match(
 
 struct Running {
     pid: i32,
+    target: Arc<ChildTarget>,
     settings: StartSettings,
     exit_rx: Receiver<()>,
     exited: Arc<Mutex<Option<i32>>>,
@@ -373,14 +385,14 @@ fn detach_paths_under(prefixes: &[&str]) -> Result<(), String> {
     let text = fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
     let mut failures = Vec::new();
-    for mp in mounts_under_prefixes(&text, prefixes) {
-        if let Err(e) = umount_detach(&mp) {
+    for mp in sys::mounts_under_prefixes(&text, prefixes) {
+        if let Err(e) = sys::umount_detach(&mp) {
             failures.push(e.to_string());
         }
     }
     let after = fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| format!("re-read /proc/self/mountinfo: {e}"))?;
-    let remaining = mounts_under_prefixes(&after, prefixes);
+    let remaining = sys::mounts_under_prefixes(&after, prefixes);
     if remaining.is_empty() {
         return Ok(());
     }
@@ -401,10 +413,11 @@ pub fn detach_mounts_for_shutdown() -> String {
         Ok(t) => t,
         Err(e) => return format!("read /proc/self/mountinfo: {e}"),
     };
-    let mounts = mounts_under_prefixes(&text, &[DATA_DIR, LEGACY_KUBELET_DIR, K8S_TASK_STATE_DIR]);
+    let mounts =
+        sys::mounts_under_prefixes(&text, &[DATA_DIR, LEGACY_KUBELET_DIR, K8S_TASK_STATE_DIR]);
     let mut failed = 0usize;
     for mp in &mounts {
-        if let Err(e) = umount_detach(mp) {
+        if let Err(e) = sys::umount_detach(mp) {
             log(&format!("shutdown: {e}"));
             failed += 1;
         }
@@ -2209,7 +2222,7 @@ impl K8s {
     }
 
     fn info(&self) -> K8sInfo {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let installed = Path::new(BIN).is_file();
         let version = fs::read_to_string(VERSION_FILE)
             .unwrap_or_default()
@@ -2237,13 +2250,13 @@ impl K8s {
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err("aborted: VM is shutting down".into());
         }
-        let _guard = self.op_lock.lock().unwrap();
+        let _guard = self.op_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err("aborted: VM is shutting down".into());
         }
         ensure_no_unreaped_k3s()?;
         {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.running.is_some()
                 || matches!(st.phase.as_str(), "starting" | "running" | "stopping")
             {
@@ -2268,13 +2281,19 @@ impl K8s {
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err("aborted: VM is shutting down".into());
         }
-        let _guard = self.op_lock.lock().unwrap();
+        let _guard = self.op_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err("aborted: VM is shutting down".into());
         }
         ensure_no_unreaped_k3s()?;
         validate_k3s_release_tag(version)?;
-        if self.state.lock().unwrap().running.is_some() {
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .running
+            .is_some()
+        {
             return Err("stop Kubernetes before installing a new k3s binary".into());
         }
         check_datastore_compatible_with(
@@ -2348,7 +2367,7 @@ impl K8s {
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err("aborted: VM is shutting down".into());
         }
-        let _guard = self.op_lock.lock().unwrap();
+        let _guard = self.op_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return Err("aborted: VM is shutting down".into());
         }
@@ -2365,7 +2384,7 @@ impl K8s {
             None => None,
         };
         {
-            let st = self.state.lock().unwrap();
+            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.phase == "running" && st.api_ready {
                 // Never report success while silently ignoring new settings.
                 let cmp = match st.running.as_ref() {
@@ -2505,7 +2524,7 @@ impl K8s {
         // Mark active before spawning k3s so ports::watch ignores internal
         // control-plane ports (e.g. 6443) from the moment k3s binds them.
         ACTIVE.store(true, Ordering::SeqCst);
-        let (pid, status_rx) = match self.reaper.spawn(&mut cmd) {
+        let (target, pgrp, status_rx) = match self.reaper.spawn_pidfd_pgrp(&mut cmd) {
             Ok(v) => v,
             Err(e) => {
                 ACTIVE.store(false, Ordering::SeqCst);
@@ -2514,18 +2533,21 @@ impl K8s {
                 return Err(format!("spawn k3s: {e}"));
             }
         };
+        let pid = pgrp.id();
+        let target = Arc::new(target);
         let exited = Arc::new(Mutex::new(None));
         let (exit_tx, exit_rx) = mpsc::channel();
         let sync_stop = Arc::new(AtomicBool::new(false));
 
         let my_gen = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.generation += 1;
             st.phase = "starting".into();
             st.api_ready = false;
             st.error.clear();
             st.running = Some(Running {
                 pid,
+                target: Arc::clone(&target),
                 settings: (extra_args.to_vec(), managed_config),
                 exit_rx,
                 exited: exited.clone(),
@@ -2545,20 +2567,27 @@ impl K8s {
             if let Err(e) = thread::Builder::new()
                 .name("k3s-watch".into())
                 .spawn(move || {
-                    let rx = status_rx_watch.lock().unwrap().take();
+                    let rx = status_rx_watch
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
                     if let Some(rx) = rx
                         && let Ok(status) = rx.recv()
                     {
-                        *exited2.lock().unwrap() = Some(status);
+                        *exited2.lock().unwrap_or_else(PoisonError::into_inner) = Some(status);
                         sync_stop2.store(true, Ordering::SeqCst);
                         let _ = exit_tx.send(());
                         // Serialize crash cleanup with start_inner/stop_inner so a
                         // replacement cluster cannot launch while this watcher is
                         // tearing down workloads or restoring sysctls. Safe against
                         // deadlock because exited2 and exit_tx were signaled above.
-                        let _op = svc_ref.op_lock.lock().unwrap();
+                        let _op = svc_ref
+                            .op_lock
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
                         let (crashed, running) = {
-                            let mut st = svc_ref.state.lock().unwrap();
+                            let mut st =
+                                svc_ref.state.lock().unwrap_or_else(PoisonError::into_inner);
                             // Ignore stale watchers or startup exits already handled
                             // by start_inner/stop_inner.
                             if st.generation != my_gen || st.phase != "running" {
@@ -2577,7 +2606,10 @@ impl K8s {
                         }
                         stop_k8s_workloads(&svc_ref.reaper);
                         ACTIVE.store(false, Ordering::SeqCst);
-                        FORWARDED.lock().unwrap().clear();
+                        FORWARDED
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clear();
                         restore_bridge_netfilter();
                         svc_ref.notifier.failed("k8s", crashed);
                     }
@@ -2585,8 +2617,11 @@ impl K8s {
             {
                 let err = format!("spawn k3s-watch: {e}");
                 sync_stop.store(true, Ordering::SeqCst);
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-                let rx = status_rx_slot.lock().unwrap().take();
+                self.reaper.signal_target(&target, libc::SIGTERM);
+                let rx = status_rx_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
                 let reaped = match rx {
                     Some(rx) => {
                         if rx.recv_timeout(STOP_TIMEOUT).is_ok() {
@@ -2595,7 +2630,7 @@ impl K8s {
                             log(
                                 "k3s did not stop in time after k3s-watch spawn failure, killing it",
                             );
-                            unsafe { libc::kill(pid, libc::SIGKILL) };
+                            self.reaper.signal_target(&target, libc::SIGKILL);
                             let done = rx.recv_timeout(Duration::from_secs(3)).is_ok();
                             if !done {
                                 // Keep the reaper's own exit channel for this child.
@@ -2619,7 +2654,10 @@ impl K8s {
                         );
                     }
                     ACTIVE.store(false, Ordering::SeqCst);
-                    FORWARDED.lock().unwrap().clear();
+                    FORWARDED
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clear();
                     restore_bridge_netfilter();
                 } else {
                     log(&format!(
@@ -2631,7 +2669,7 @@ impl K8s {
                 } else {
                     format!("{err} (k3s pid {pid} did not exit within timeout)")
                 };
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if st.generation == my_gen {
                     st.phase = "failed".into();
                     st.api_ready = false;
@@ -2647,12 +2685,12 @@ impl K8s {
         let abort_for_shutdown = || -> Result<K8sInfo, String> {
             let err = "aborted: VM is shutting down".to_string();
             let running = {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 st.phase = "stopping".into();
                 st.api_ready = false;
                 st.running.take()
             };
-            let reaped = running.is_none_or(terminate_running);
+            let reaped = running.is_none_or(|r| terminate_running(&self.reaper, r));
             stop_k8s_workloads(&self.reaper);
             if reaped {
                 rollback_versions_if_untouched(
@@ -2662,9 +2700,12 @@ impl K8s {
                 );
             }
             ACTIVE.store(false, Ordering::SeqCst);
-            FORWARDED.lock().unwrap().clear();
+            FORWARDED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             restore_bridge_netfilter();
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.generation == my_gen {
                 st.phase = "stopped".into();
                 st.api_ready = false;
@@ -2684,7 +2725,7 @@ impl K8s {
                 before_datastore.as_ref(),
                 restore_versions,
             );
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.generation == my_gen {
                 st.phase = "failed".into();
                 st.api_ready = false;
@@ -2692,7 +2733,10 @@ impl K8s {
                 st.running = None;
             }
             ACTIVE.store(false, Ordering::SeqCst);
-            FORWARDED.lock().unwrap().clear();
+            FORWARDED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             restore_bridge_netfilter();
             Err(err)
         };
@@ -2702,12 +2746,12 @@ impl K8s {
         // before restoring sysctls.
         let fail_running_startup = |err: String| -> Result<K8sInfo, String> {
             let running = {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 st.phase = "stopping".into();
                 st.api_ready = false;
                 st.running.take()
             };
-            let reaped = running.is_none_or(terminate_running);
+            let reaped = running.is_none_or(|r| terminate_running(&self.reaper, r));
             stop_k8s_workloads(&self.reaper);
             if reaped {
                 rollback_versions_if_untouched(
@@ -2717,9 +2761,12 @@ impl K8s {
                 );
             }
             ACTIVE.store(false, Ordering::SeqCst);
-            FORWARDED.lock().unwrap().clear();
+            FORWARDED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
             restore_bridge_netfilter();
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.generation == my_gen {
                 st.phase = "failed".into();
                 st.error = err.clone();
@@ -2737,7 +2784,7 @@ impl K8s {
             if SHUTTING_DOWN.load(Ordering::SeqCst) {
                 return abort_for_shutdown();
             }
-            if let Some(status) = *exited.lock().unwrap() {
+            if let Some(status) = *exited.lock().unwrap_or_else(PoisonError::into_inner) {
                 return cleanup_startup_exit(status);
             }
             if api_is_ready(&self.reaper) {
@@ -2766,8 +2813,8 @@ impl K8s {
             ));
         }
         {
-            let mut st = self.state.lock().unwrap();
-            if let Some(status) = *exited.lock().unwrap() {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(status) = *exited.lock().unwrap_or_else(PoisonError::into_inner) {
                 drop(st);
                 return cleanup_startup_exit(status);
             }
@@ -2784,7 +2831,7 @@ impl K8s {
         spawn_image_sync(self.reaper.clone(), sync_stop.clone());
         let proxy_thread = spawn_api_proxy(self.reaper.clone(), sync_stop.clone());
         if let Some(t) = proxy_thread {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.generation == my_gen
                 && let Some(r) = st.running.as_mut()
             {
@@ -2825,7 +2872,7 @@ impl K8s {
     }
 
     fn stop_inner(&self, conn: Option<&mut UnixStream>) -> Result<(), String> {
-        let _guard = self.op_lock.lock().unwrap();
+        let _guard = self.op_lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.stop_locked(conn)
     }
 
@@ -2959,7 +3006,7 @@ impl K8s {
 
     fn stop_locked_with_progress(&self, progress: &mut dyn FnMut(&str)) -> Result<(), String> {
         let (running, needs_cleanup) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let needs_cleanup = st.running.is_some() || st.phase != "stopped";
             if !needs_cleanup {
                 st.api_ready = false;
@@ -2972,15 +3019,18 @@ impl K8s {
         };
         progress("stopping k3s");
         if let Some(r) = running {
-            let _ = terminate_running(r);
+            let _ = terminate_running(&self.reaper, r);
         }
         if needs_cleanup {
             stop_k8s_workloads_with_progress(&self.reaper, progress);
         }
         ACTIVE.store(false, Ordering::SeqCst);
-        FORWARDED.lock().unwrap().clear();
+        FORWARDED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         restore_bridge_netfilter();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.phase = "stopped".into();
         st.api_ready = false;
         st.error.clear();
@@ -3202,22 +3252,25 @@ fn prepare_dirs_and_sysctls(reaper: &Reaper) -> Result<(), String> {
     Ok(())
 }
 
-const BRIDGE_NF_SYSCTLS: [&str; 3] = [
-    "/proc/sys/net/ipv4/ip_forward",
+const BRIDGE_NF_SYSCTLS: [&str; 2] = [
     "/proc/sys/net/bridge/bridge-nf-call-iptables",
     "/proc/sys/net/bridge/bridge-nf-call-ip6tables",
 ];
-static SAVED_BRIDGE_NF: Mutex<Option<[Option<String>; 3]>> = Mutex::new(None);
+static SAVED_BRIDGE_NF: Mutex<Option<[Option<String>; 2]>> = Mutex::new(None);
 
 fn enable_bridge_netfilter() -> Result<(), String> {
-    let mut saved = SAVED_BRIDGE_NF.lock().unwrap();
+    if let Err(e) = fs::write("/proc/sys/net/ipv4/ip_forward", "1\n") {
+        return Err(format!("enable /proc/sys/net/ipv4/ip_forward: {e}"));
+    }
+    let mut saved = SAVED_BRIDGE_NF
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let prev = match *saved {
         Some(ref p) => p.clone(),
         None => {
             let p = [
                 fs::read_to_string(BRIDGE_NF_SYSCTLS[0]).ok(),
                 fs::read_to_string(BRIDGE_NF_SYSCTLS[1]).ok(),
-                fs::read_to_string(BRIDGE_NF_SYSCTLS[2]).ok(),
             ];
             *saved = Some(p.clone());
             p
@@ -3240,7 +3293,11 @@ fn enable_bridge_netfilter() -> Result<(), String> {
 }
 
 fn restore_bridge_netfilter() {
-    let Some(prev) = SAVED_BRIDGE_NF.lock().unwrap().take() else {
+    let Some(prev) = SAVED_BRIDGE_NF
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+    else {
         return;
     };
     for (path, val) in BRIDGE_NF_SYSCTLS.iter().zip(prev) {
@@ -3252,12 +3309,17 @@ fn restore_bridge_netfilter() {
     }
 }
 
-fn terminate_running(mut r: Running) -> bool {
+fn terminate_running(reaper: &Reaper, mut r: Running) -> bool {
     r.sync_stop.store(true, Ordering::SeqCst);
-    let reaped = if r.exited.lock().unwrap().is_some() {
+    let reaped = if r
+        .exited
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .is_some()
+    {
         true
     } else {
-        unsafe { libc::kill(r.pid, libc::SIGTERM) };
+        reaper.signal_target(&r.target, libc::SIGTERM);
         let grace = if SHUTTING_DOWN.load(Ordering::SeqCst) {
             SHUTDOWN_K3S_STOP_TIMEOUT
         } else {
@@ -3267,84 +3329,24 @@ fn terminate_running(mut r: Running) -> bool {
             true
         } else {
             log("k3s did not stop in time, killing it");
-            unsafe { libc::kill(r.pid, libc::SIGKILL) };
+            reaper.signal_target(&r.target, libc::SIGKILL);
             r.exit_rx.recv_timeout(Duration::from_secs(3)).is_ok()
         }
     };
     if !reaped {
         // The k3s-watch thread records the reaper's exit status in `exited`.
         let exited = Arc::clone(&r.exited);
-        note_unreaped_k3s(r.pid, move || exited.lock().unwrap().is_some());
+        note_unreaped_k3s(r.pid, move || {
+            exited
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        });
     }
     if let Some(t) = r.proxy_thread.take() {
         let _ = t.join();
     }
     reaped
-}
-
-/// Unescape octal escape sequences (`\040`, `\011`, `\012`, `\134`) used in
-/// `/proc/self/mountinfo` mount point paths.
-fn unescape_mountinfo_path(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            let d0 = bytes[i + 1];
-            let d1 = bytes[i + 2];
-            let d2 = bytes[i + 3];
-            if (b'0'..=b'3').contains(&d0)
-                && (b'0'..=b'7').contains(&d1)
-                && (b'0'..=b'7').contains(&d2)
-            {
-                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
-                out.push(val);
-                i += 4;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn is_under_prefix(path: &str, prefix: &str) -> bool {
-    let prefix = prefix.trim_end_matches('/');
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-/// Parse `/proc/self/mountinfo` and return all mount points matching any of
-/// `prefixes` (retaining repeated/stacked mounts), sorted deepest nested mount
-/// first and topmost stacked mount first.
-fn mounts_under_prefixes(mountinfo: &str, prefixes: &[&str]) -> Vec<String> {
-    let mut mounts: Vec<(usize, String)> = Vec::new();
-    for (idx, line) in mountinfo.lines().enumerate() {
-        let Some(raw_mp) = line.split_whitespace().nth(4) else {
-            continue;
-        };
-        let mp = unescape_mountinfo_path(raw_mp);
-        if prefixes.iter().any(|p| is_under_prefix(&mp, p)) {
-            mounts.push((idx, mp));
-        }
-    }
-    mounts.sort_by(|(ia, a), (ib, b)| b.len().cmp(&a.len()).then_with(|| ib.cmp(ia)));
-    mounts.into_iter().map(|(_, mp)| mp).collect()
-}
-
-fn umount_detach(target: &str) -> io::Result<()> {
-    let c = CString::new(target)?;
-    if unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } < 0 {
-        let e = io::Error::last_os_error();
-        return Err(io::Error::new(
-            e.kind(),
-            format!("umount(MNT_DETACH) {target}: {e}"),
-        ));
-    }
-    Ok(())
 }
 
 /// Stop and remove `k8s.io` tasks and containers one `ctr` call at a time.
@@ -3648,7 +3650,13 @@ fn path_exists_checked(path: &Path) -> Result<bool, String> {
 }
 
 fn next_stale_data_dir(parent: &Path) -> Result<std::path::PathBuf, String> {
-    let parent = &reset_trash_dir(parent, true)?.expect("created");
+    let Some(parent_dir) = reset_trash_dir(parent, true)? else {
+        return Err(format!(
+            "failed to create reset trash directory under {}",
+            parent.display()
+        ));
+    };
+    let parent = &parent_dir;
     for _ in 0..16 {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let suffix = fs::read_to_string("/proc/sys/kernel/random/uuid")
@@ -4069,11 +4077,10 @@ struct DirFrame {
 }
 
 impl DirFrame {
-    /// Descriptor of the open stream; callers ensure the frame is open.
-    fn fd(&self) -> std::os::fd::RawFd {
-        let dir = self.dir.expect("directory frame is open");
+    /// Descriptor of the open stream, or `None` if already closed.
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
         // SAFETY: `dir` is a live stream owned by this frame.
-        unsafe { libc::dirfd(dir.as_ptr()) }
+        self.dir.map(|dir| unsafe { libc::dirfd(dir.as_ptr()) })
     }
 
     fn close(&mut self) {
@@ -4147,7 +4154,9 @@ fn reopen_frames(
         let parent_fd = if j == 0 {
             root_parent
         } else {
-            stack[j - 1].fd()
+            stack[j - 1]
+                .fd()
+                .ok_or_else(|| format!("reopen {}: parent frame closed", stack[j].path.display()))?
         };
         let dir = open_dir_nofollow(parent_fd, &stack[j].name)
             .map_err(|e| format!("reopen {}: {e}", stack[j].path.display()))?;
@@ -4293,7 +4302,10 @@ fn remove_tree_nofollow_with(
             id: (0, 0),
             saw_entry: false,
         };
-        let m = mount_key(frame.fd()).map_err(|e| format!("stat {}: {e}", frame.path.display()))?;
+        let fd = frame
+            .fd()
+            .ok_or_else(|| format!("stat {}: directory frame closed", frame.path.display()))?;
+        let m = mount_key(fd).map_err(|e| format!("stat {}: {e}", frame.path.display()))?;
         if m != mount {
             return Err(format!(
                 "remove {}: refusing to cross a mount point",
@@ -4320,7 +4332,12 @@ fn remove_tree_nofollow_with(
             reopen_frames(&mut stack, top_idx, parent_fd, max_open)?;
         }
         let top = &mut stack[top_idx];
-        let dir = top.dir.expect("top frame is open");
+        let Some(dir) = top.dir else {
+            return Err(format!(
+                "read {}: directory frame closed",
+                top.path.display()
+            ));
+        };
         let ent = loop {
             // SAFETY: errno is thread-local; reset it before each attempt so a
             // NULL return distinguishes end-of-stream from an error.
@@ -4346,7 +4363,9 @@ fn remove_tree_nofollow_with(
                 unsafe { libc::rewinddir(dir.as_ptr()) };
                 continue;
             }
-            let frame = stack.pop().expect("non-empty stack");
+            let Some(frame) = stack.pop() else {
+                break;
+            };
             let (name, path) = (frame.name.clone(), frame.path.clone());
             drop(frame);
             let pfd = match stack.len().checked_sub(1) {
@@ -4354,7 +4373,9 @@ fn remove_tree_nofollow_with(
                     if stack[i].dir.is_none() {
                         reopen_frames(&mut stack, i, parent_fd, max_open)?;
                     }
-                    stack[i].fd()
+                    stack[i]
+                        .fd()
+                        .ok_or_else(|| format!("read {}: parent frame closed", path.display()))?
                 }
                 None => parent_fd,
             };
@@ -4375,7 +4396,9 @@ fn remove_tree_nofollow_with(
             continue;
         }
         top.saw_entry = true;
-        let fd = top.fd();
+        let fd = top
+            .fd()
+            .ok_or_else(|| format!("read {}: directory frame closed", top.path.display()))?;
         let child = top.path.join(std::ffi::OsStr::from_bytes(bytes));
         check(&child)?;
         let mut try_dir = d_type == libc::DT_DIR || d_type == libc::DT_UNKNOWN;
@@ -4698,7 +4721,10 @@ fn api_is_ready(reaper: &Reaper) -> bool {
     if !Path::new(KUBECONFIG).is_file() {
         return false;
     }
-    if TcpStream::connect_timeout(&API_ADDR.parse().unwrap(), Duration::from_secs(1)).is_err() {
+    let Ok(addr) = API_ADDR.parse() else {
+        return false;
+    };
+    if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err() {
         return false;
     }
     let mut cmd = Command::new(BIN);
@@ -4785,7 +4811,7 @@ fn spawn_api_proxy(reaper: Reaper, stop: Arc<AtomicBool>) -> Option<thread::Join
                         Ok(())
                     });
                 }
-                let (pid, status_rx) = match reaper.spawn(&mut cmd) {
+                let (target, status_rx) = match reaper.spawn_pidfd(&mut cmd) {
                     Ok(v) => v,
                     Err(e) => {
                         log(&format!("spawn kubectl proxy: {e}"));
@@ -4796,9 +4822,9 @@ fn spawn_api_proxy(reaper: Reaper, stop: Arc<AtomicBool>) -> Option<thread::Join
                 loop {
                     if stop.load(Ordering::Acquire) {
                         if status_rx.try_recv().is_err() {
-                            unsafe { libc::kill(pid, libc::SIGTERM) };
+                            reaper.signal_target(&target, libc::SIGTERM);
                             if status_rx.recv_timeout(Duration::from_secs(3)).is_err() {
-                                unsafe { libc::kill(pid, libc::SIGKILL) };
+                                reaper.signal_target(&target, libc::SIGKILL);
                                 let _ = status_rx.recv_timeout(Duration::from_secs(1));
                             }
                         }
@@ -4842,9 +4868,9 @@ fn spawn_service_port_watcher(svc: Arc<K8s>, my_gen: u64, stop: Arc<AtomicBool>)
         .name("k8s-ports".into())
         .spawn(move || {
             let update_if_current = |ports: Option<BTreeSet<u16>>| {
-                let st = svc.state.lock().unwrap();
+                let st = svc.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if ACTIVE.load(Ordering::SeqCst) && st.generation == my_gen {
-                    let mut fwd = FORWARDED.lock().unwrap();
+                    let mut fwd = FORWARDED.lock().unwrap_or_else(PoisonError::into_inner);
                     match ports {
                         Some(p) => *fwd = p,
                         None => fwd.clear(),
@@ -4979,6 +5005,120 @@ fn watch_docker_image_events(
     })
 }
 
+const MAX_EVENT_HEADER_BYTES: usize = 16 << 10;
+const MAX_EVENT_HEADERS: usize = 128;
+const MAX_EVENT_LINE_BYTES: usize = 256 << 10;
+const MAX_COALESCED_EVENTS: usize = 256;
+
+struct EventLineReader {
+    stream: UnixStream,
+    buf: Vec<u8>,
+    eof: bool,
+}
+
+enum ReadLineStatus {
+    Line(String),
+    WouldBlock,
+    EofOrStopped,
+}
+
+impl EventLineReader {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+            eof: false,
+        }
+    }
+
+    fn take_buffered_line(&mut self, max_bytes: usize) -> io::Result<Option<String>> {
+        if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            if pos + 1 > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Docker /events line exceeded {max_bytes} bytes"),
+                ));
+            }
+            let line = String::from_utf8_lossy(&self.buf[..pos + 1]).into_owned();
+            self.buf.drain(..pos + 1);
+            return Ok(Some(line));
+        }
+        if self.buf.len() >= max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Docker /events line exceeded {max_bytes} bytes"),
+            ));
+        }
+        if self.eof && !self.buf.is_empty() {
+            let line = String::from_utf8_lossy(&self.buf).into_owned();
+            self.buf.clear();
+            return Ok(Some(line));
+        }
+        Ok(None)
+    }
+
+    fn read_line(
+        &mut self,
+        max_bytes: usize,
+        stop: &AtomicBool,
+        nonblock: bool,
+    ) -> io::Result<ReadLineStatus> {
+        let mut tmp = [0u8; 8192];
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Ok(ReadLineStatus::EofOrStopped);
+            }
+            if let Some(line) = self.take_buffered_line(max_bytes)? {
+                return Ok(ReadLineStatus::Line(line));
+            }
+            if self.eof {
+                return Ok(ReadLineStatus::EofOrStopped);
+            }
+            let room = max_bytes.saturating_sub(self.buf.len()).min(tmp.len());
+            let read_res = if nonblock {
+                let rc = unsafe {
+                    libc::recv(
+                        self.stream.as_raw_fd(),
+                        tmp.as_mut_ptr().cast(),
+                        room,
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if rc >= 0 {
+                    Ok(rc as usize)
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            } else {
+                self.stream.read(&mut tmp[..room])
+            };
+            match read_res {
+                Ok(0) => {
+                    self.eof = true;
+                    if let Some(line) = self.take_buffered_line(max_bytes)? {
+                        return Ok(ReadLineStatus::Line(line));
+                    }
+                    return Ok(ReadLineStatus::EofOrStopped);
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if nonblock {
+                        return Ok(ReadLineStatus::WouldBlock);
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 fn watch_docker_image_events_with(
     socket_path: &Path,
     stop: &AtomicBool,
@@ -4996,17 +5136,17 @@ fn watch_docker_image_events_with(
         "GET /events?filters=%7B%22type%22%3A%5B%22image%22%5D%7D HTTP/1.0\r\nHost: docker\r\n\r\n"
     )?;
     stream.flush()?;
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+    let mut reader = EventLineReader::new(stream);
     // Read HTTP response status line and headers before running the initial
     // sync so we never sync against a failed subscription and never miss a
     // Docker change made while the sync runs.
     let mut saw_status = false;
+    let mut header_count = 0usize;
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return Ok(()),
-            Ok(_) if !saw_status => {
+        match reader.read_line(MAX_EVENT_HEADER_BYTES, stop, false)? {
+            ReadLineStatus::EofOrStopped => return Ok(()),
+            ReadLineStatus::WouldBlock => continue,
+            ReadLineStatus::Line(line) if !saw_status => {
                 saw_status = true;
                 if line.split_whitespace().nth(1) != Some("200") {
                     return Err(io::Error::other(format!(
@@ -5015,17 +5155,16 @@ fn watch_docker_image_events_with(
                     )));
                 }
             }
-            Ok(_) if line == "\r\n" || line == "\n" => break,
-            Ok(_) => continue,
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
+            ReadLineStatus::Line(line) if line == "\r\n" || line == "\n" => break,
+            ReadLineStatus::Line(_) => {
+                header_count += 1;
+                if header_count > MAX_EVENT_HEADERS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "too many Docker /events response headers",
+                    ));
                 }
-                continue;
             }
-            Err(e) => return Err(e),
         }
     }
     if stop.load(Ordering::Relaxed) {
@@ -5035,23 +5174,33 @@ fn watch_docker_image_events_with(
     // while this sync runs buffer as events on this stream.
     on_sync();
     loop {
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return Ok(()),
-            Ok(_) => {
-                if is_docker_image_sync_event(&line) {
-                    on_sync();
+        match reader.read_line(MAX_EVENT_LINE_BYTES, stop, false)? {
+            ReadLineStatus::EofOrStopped => return Ok(()),
+            ReadLineStatus::WouldBlock => continue,
+            ReadLineStatus::Line(line) => {
+                if !is_docker_image_sync_event(&line) {
+                    continue;
+                }
+                let mut drained = 0usize;
+                let mut eof_after_sync = false;
+                while drained < MAX_COALESCED_EVENTS {
+                    match reader.read_line(MAX_EVENT_LINE_BYTES, stop, true)? {
+                        ReadLineStatus::Line(next_line) => {
+                            let _ = is_docker_image_sync_event(&next_line);
+                            drained += 1;
+                        }
+                        ReadLineStatus::WouldBlock => break,
+                        ReadLineStatus::EofOrStopped => {
+                            eof_after_sync = true;
+                            break;
+                        }
+                    }
+                }
+                on_sync();
+                if eof_after_sync {
+                    return Ok(());
                 }
             }
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-            {
-                continue;
-            }
-            Err(e) => return Err(e),
         }
     }
 }
@@ -5207,12 +5356,13 @@ fn sync_moby_images_inner(reaper: &Reaper, stop: Option<&AtomicBool>) -> Result<
                 NATIVE_ARCH,
             );
             let dest_probe =
-                needs_dest_native_probe(&name, &img, k8s_img, native, emulation, NATIVE_ARCH).then(
-                    || {
-                        let k = k8s_img.expect("destination probe requires k8s_img");
+                if needs_dest_native_probe(&name, &img, k8s_img, native, emulation, NATIVE_ARCH) {
+                    k8s_img.map(|k| {
                         probe_native_complete(reaper, "k8s.io", &name, &k.digest, NATIVE_ARCH)
-                    },
-                );
+                    })
+                } else {
+                    None
+                };
             let dest_native =
                 classify_dest_native_availability(k8s_img, dest_probe.as_ref(), NATIVE_ARCH);
             match plan_sync_action(
@@ -6000,6 +6150,8 @@ impl MobyContentMeta for GrpcNamespaceMeta<'_> {
 /// batches; never `Content.List`) so unrelated blobs in `moby` never slow or
 /// block a rewrite. Rejects over-budget metadata blobs before running
 /// `ctr content get`, keeping the bounded stdout read as a backstop.
+const MAX_MOBY_CACHE_ENTRIES: usize = oci_rewrite::MAX_STAT_LOOKUPS;
+
 struct MobyContentStore<M, F, C> {
     cache: HashMap<String, Option<u64>>,
     meta: M,
@@ -6021,6 +6173,12 @@ where
             inspect_config,
         }
     }
+
+    fn cache_insert(&mut self, digest: &str, size: Option<u64>) {
+        if self.cache.len() < MAX_MOBY_CACHE_ENTRIES || self.cache.contains_key(digest) {
+            self.cache.insert(digest.to_string(), size);
+        }
+    }
 }
 
 impl<M, F, C> oci_rewrite::BlobStore for MobyContentStore<M, F, C>
@@ -6034,7 +6192,7 @@ where
             return Ok(cached);
         }
         let size = self.meta.blob_size(digest)?;
-        self.cache.insert(digest.to_string(), size);
+        self.cache_insert(digest, size);
         Ok(size)
     }
 
@@ -6057,7 +6215,7 @@ where
             let found = self.meta.batch_blob_sizes(&uncached)?;
             for digest in uncached {
                 let size = found.get(digest).copied();
-                self.cache.insert(digest.to_string(), size);
+                self.cache_insert(digest, size);
                 if let Some(sz) = size {
                     out.insert(digest.to_string(), sz);
                 }
@@ -6115,8 +6273,8 @@ fn inspect_ctr_config_platform(
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_w))
         .stderr(Stdio::from(err_w));
-    let (pid, exited) = reaper
-        .spawn(&mut cmd)
+    let (target, exited) = reaper
+        .spawn_pidfd(&mut cmd)
         .map_err(|e| format!("spawn ctr content get {digest}: {e}"))?;
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
@@ -6126,7 +6284,7 @@ fn inspect_ctr_config_platform(
     {
         Ok(h) => h,
         Err(e) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Err(format!("spawn config stream reader: {e}"));
         }
@@ -6137,7 +6295,7 @@ fn inspect_ctr_config_platform(
     {
         Ok(h) => h,
         Err(e) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             let _ = out_t.join();
             return Err(format!("spawn config stderr reader: {e}"));
@@ -6147,7 +6305,7 @@ fn inspect_ctr_config_platform(
     let status = match exited.recv_timeout(Duration::from_secs(15)) {
         Ok(s) => s,
         Err(RecvTimeoutError::Timeout) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             let _ = out_t.join();
             let _ = err_t.join();
@@ -6233,8 +6391,8 @@ fn run_reaped_bytes(
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_w))
         .stderr(Stdio::from(err_w));
-    let (pid, exited) = reaper
-        .spawn(cmd)
+    let (target, exited) = reaper
+        .spawn_pidfd(cmd)
         .map_err(|e| RunBytesError::Other(format!("spawn: {e}")))?;
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
 
@@ -6244,7 +6402,7 @@ fn run_reaped_bytes(
     {
         Ok(h) => h,
         Err(e) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Err(RunBytesError::Other(format!("spawn stdout reader: {e}")));
         }
@@ -6255,7 +6413,7 @@ fn run_reaped_bytes(
     {
         Ok(h) => h,
         Err(e) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             let _ = out_t.join();
             return Err(RunBytesError::Other(format!("spawn stderr reader: {e}")));
@@ -6265,7 +6423,7 @@ fn run_reaped_bytes(
     let status = match exited.recv_timeout(timeout) {
         Ok(s) => s,
         Err(RecvTimeoutError::Timeout) => {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             let _ = out_t.join();
             let _ = err_t.join();
@@ -6832,6 +6990,17 @@ fn parse_ctr_platforms(stdout: &str) -> HashMap<String, CtrPlatformRow> {
     map
 }
 
+const IMPORT_COMMIT_GRACE: Duration = Duration::from_secs(5);
+const IMPORT_ABORT_GRACE: Duration = Duration::from_secs(2);
+
+fn import_wait_grace(exp_res: &Result<i32, String>) -> Duration {
+    if matches!(exp_res, Ok(0)) {
+        IMPORT_COMMIT_GRACE
+    } else {
+        IMPORT_ABORT_GRACE
+    }
+}
+
 /// Stream a native image from `moby` to `k8s.io` via two Reaper-managed `ctr`
 /// processes connected by an OS pipe, verifying both exit statuses.
 fn mirror_native_image(reaper: &Reaper, name: &str) -> Result<(), String> {
@@ -6870,8 +7039,8 @@ fn mirror_native_image(reaper: &Reaper, name: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::from(pipe_w))
         .stderr(Stdio::from(exp_err_w));
-    let (exp_pid, exp_rx) = reaper
-        .spawn(&mut exp)
+    let (exp_target, exp_rx) = reaper
+        .spawn_pidfd(&mut exp)
         .map_err(|e| format!("spawn ctr export: {e}"))?;
     exp.stdout(Stdio::null()).stderr(Stdio::null());
 
@@ -6881,10 +7050,10 @@ fn mirror_native_image(reaper: &Reaper, name: &str) -> Result<(), String> {
         .stdin(Stdio::from(pipe_r))
         .stdout(Stdio::null())
         .stderr(Stdio::from(imp_err_w));
-    let (imp_pid, imp_rx) = match reaper.spawn(&mut imp) {
+    let (imp_target, imp_rx) = match reaper.spawn_pidfd(&mut imp) {
         Ok(v) => v,
         Err(e) => {
-            unsafe { libc::kill(exp_pid, libc::SIGKILL) };
+            reaper.signal_target(&exp_target, libc::SIGKILL);
             let _ = exp_rx.recv_timeout(Duration::from_secs(2));
             return Err(format!("spawn ctr import: {e}"));
         }
@@ -6892,10 +7061,8 @@ fn mirror_native_image(reaper: &Reaper, name: &str) -> Result<(), String> {
     imp.stdin(Stdio::null()).stderr(Stdio::null());
 
     let kill_both = || {
-        unsafe {
-            libc::kill(exp_pid, libc::SIGKILL);
-            libc::kill(imp_pid, libc::SIGKILL);
-        }
+        reaper.signal_target(&exp_target, libc::SIGKILL);
+        reaper.signal_target(&imp_target, libc::SIGKILL);
         let _ = exp_rx.recv_timeout(Duration::from_secs(2));
         let _ = imp_rx.recv_timeout(Duration::from_secs(2));
     };
@@ -6929,32 +7096,31 @@ fn mirror_native_image(reaper: &Reaper, name: &str) -> Result<(), String> {
     };
 
     let deadline = Instant::now() + timeout;
-    let wait_one =
-        |pid: i32, rx: &Receiver<i32>, label: &str, min_grace: Duration| -> Result<i32, String> {
-            let left = deadline
-                .saturating_duration_since(Instant::now())
-                .max(min_grace);
-            match rx.recv_timeout(left) {
-                Ok(s) => Ok(if libc::WIFEXITED(s) {
-                    libc::WEXITSTATUS(s)
-                } else {
-                    128 + libc::WTERMSIG(s)
-                }),
-                Err(_) => {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                    let _ = rx.recv_timeout(Duration::from_secs(2));
-                    Err(format!("{label} timed out"))
-                }
+    let wait_one = |target: &ChildTarget,
+                    rx: &Receiver<i32>,
+                    label: &str,
+                    min_grace: Duration|
+     -> Result<i32, String> {
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .max(min_grace);
+        match rx.recv_timeout(left) {
+            Ok(s) => Ok(if libc::WIFEXITED(s) {
+                libc::WEXITSTATUS(s)
+            } else {
+                128 + libc::WTERMSIG(s)
+            }),
+            Err(_) => {
+                reaper.signal_target(target, libc::SIGKILL);
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+                Err(format!("{label} timed out"))
             }
-        };
-
-    let exp_res = wait_one(exp_pid, &exp_rx, "ctr export", Duration::ZERO);
-    let imp_grace = if exp_res.is_err() {
-        Duration::from_secs(2)
-    } else {
-        Duration::ZERO
+        }
     };
-    let imp_res = wait_one(imp_pid, &imp_rx, "ctr import", imp_grace);
+
+    let exp_res = wait_one(&exp_target, &exp_rx, "ctr export", Duration::ZERO);
+    let imp_grace = import_wait_grace(&exp_res);
+    let imp_res = wait_one(&imp_target, &imp_rx, "ctr import", imp_grace);
     let exp_err = exp_err_t.join().unwrap_or_default();
     let imp_err = imp_err_t.join().unwrap_or_default();
 
@@ -7007,6 +7173,7 @@ fn log(msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
 
     fn temp_dir(name: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -8144,6 +8311,73 @@ docker.io/library/app:single application/vnd.docker.distribution.manifest.v2+jso
         );
     }
 
+    #[test]
+    fn docker_event_watcher_coalesces_bursts_preserves_partial_lines_and_caps_oversized() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = temp_dir("events-harden");
+        let sock = dir.join("docker.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = thread::spawn(move || {
+            // 1. Burst of 20 tag events in one write -> coalesced into 1 sync after initial.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut req = [0u8; 256];
+            let _ = s1.read(&mut req);
+            let mut burst = b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n".to_vec();
+            for _ in 0..20 {
+                burst.extend_from_slice(b"{\"Action\":\"tag\"}\n");
+            }
+            s1.write_all(&burst).unwrap();
+            drop(s1);
+
+            // 2. Partial line split across a delay -> preserved and processed intact.
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = s2.read(&mut req);
+            s2.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"Action\":")
+                .unwrap();
+            thread::sleep(Duration::from_millis(30));
+            s2.write_all(b"\"pull\"}\n").unwrap();
+            drop(s2);
+
+            // 3. Oversized event line exceeding MAX_EVENT_LINE_BYTES without newline -> InvalidData.
+            let (mut s3, _) = listener.accept().unwrap();
+            let _ = s3.read(&mut req);
+            s3.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+            let big = vec![b'a'; MAX_EVENT_LINE_BYTES + 1024];
+            let _ = s3.write_all(&big);
+            drop(s3);
+        });
+
+        let stop = AtomicBool::new(false);
+        let mut burst_syncs = 0usize;
+        watch_docker_image_events_with(&sock, &stop, || burst_syncs += 1).unwrap();
+        assert_eq!(burst_syncs, 2);
+
+        let mut split_syncs = 0usize;
+        watch_docker_image_events_with(&sock, &stop, || split_syncs += 1).unwrap();
+        assert_eq!(split_syncs, 2);
+
+        let mut oversized_syncs = 0usize;
+        let err =
+            watch_docker_image_events_with(&sock, &stop, || oversized_syncs += 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert_eq!(oversized_syncs, 1);
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_nf_sysctls_exclude_ip_forward_and_import_grace_is_bounded() {
+        assert!(
+            !BRIDGE_NF_SYSCTLS.contains(&"/proc/sys/net/ipv4/ip_forward"),
+            "restore_bridge_netfilter must never touch ip_forward"
+        );
+        assert!(import_wait_grace(&Ok(0)) >= Duration::from_secs(5));
+        assert!(import_wait_grace(&Err("export failed".into())) > Duration::ZERO);
+    }
+
     /// Regression test: `MobyContentStore` queries authoritative sizes lazily
     /// (single-digest `Content.Info` + bounded digest-filtered `Content.List`
     /// batches), never enumerates unrelated `moby` blobs, caches lookups across
@@ -8228,8 +8462,8 @@ docker.io/library/app:single application/vnd.docker.distribution.manifest.v2+jso
             serde_json::json!({"mediaType": "application/vnd.oci.image.index.v1+json", "digest": huge_a, "size": 10}),
             serde_json::json!({"mediaType": "application/vnd.oci.image.index.v1+json", "digest": huge_b, "size": 10}),
         ];
-        // Prepend 511 distinct absent amd64 siblings before the only locally complete manifest.
-        for i in 0..511u64 {
+        // Prepend 256 distinct absent amd64 siblings before the only locally complete manifest.
+        for i in 0..256u64 {
             manifests.push(serde_json::json!({
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
                 "digest": format!("sha256:aaaa{i:060x}"),
@@ -8308,7 +8542,7 @@ docker.io/library/app:single application/vnd.docker.distribution.manifest.v2+jso
             oci_rewrite::prepare_rewrite_from_store(&root_d, "arm64", &mut store).unwrap()
         else {
             panic!(
-                "expected Ready plan for complete sibling after 511 absent + oversized siblings"
+                "expected Ready plan for complete sibling after 256 absent + oversized siblings"
             );
         };
         assert_eq!(plan.layer_digests, vec![layer_d.clone()]);
@@ -8711,7 +8945,7 @@ disabled_plugins = [ # note
 23 10 0:5 / /var/lib/kubelet/pods/my\\040pod/vol rw - tmpfs tmpfs rw
 24 10 0:6 / /var/lib/kubelet2/unrelated rw - tmpfs tmpfs rw
 ";
-        let got = mounts_under_prefixes(mountinfo, &[DATA_DIR, LEGACY_KUBELET_DIR]);
+        let got = sys::mounts_under_prefixes(mountinfo, &[DATA_DIR, LEGACY_KUBELET_DIR]);
         assert_eq!(
             got,
             vec![
@@ -11540,7 +11774,7 @@ LoadBalancer TCP:8080:31080 TCP:6443:31443
             }
         }
 
-        let reaper = Reaper::start();
+        let reaper = Reaper::start().unwrap();
         let log_file = File::create(&log_path).unwrap();
         let log_err = log_file.try_clone().unwrap();
         let mut containerd_cmd = Command::new(&containerd_bin);

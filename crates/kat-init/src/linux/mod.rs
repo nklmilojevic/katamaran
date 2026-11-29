@@ -20,12 +20,14 @@ pub mod vm_exec;
 
 use std::fs::File;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use kat_proto::{CONTROL_PORT, DOCKER_PORT, Hello, K8S_API_PORT, Msg, PROTOCOL_VERSION, read_msg};
 
+use nfs::Nfsd;
 use service::{DockerStack, Notifier, Reaper};
 
 /// `/init rmtree <path>` helper used by Kubernetes reset to remove detached
@@ -50,6 +52,7 @@ const DATA_MOUNTS: [(&str, &str); 3] = [
     ("docker", "/var/lib/docker"),
     ("containerd", "/var/lib/containerd"),
 ];
+static DATA_MOUNTED: AtomicBool = AtomicBool::new(false);
 
 struct SetupOutcome {
     system: bool,
@@ -187,7 +190,8 @@ fn mount_system(cmdline: &str) -> io::Result<Option<String>> {
     )?;
 
     let mut disk_error = None;
-    if sys::exists(DATA_DISK) {
+    let has_data = sys::exists(DATA_DISK);
+    if has_data {
         for (subvol, target) in DATA_MOUNTS {
             let opts = format!("subvol={subvol},discard=async");
             sys::mount(
@@ -224,6 +228,9 @@ fn mount_system(cmdline: &str) -> io::Result<Option<String>> {
         sys::move_mount(m, &format!("{NEW_ROOT}{m}"))?;
     }
     sys::switch_root(NEW_ROOT)?;
+    if has_data {
+        DATA_MOUNTED.store(true, Ordering::Release);
+    }
     Ok(disk_error)
 }
 
@@ -281,6 +288,32 @@ fn serve(
     setup_error: Option<String>,
     disk_error: Option<String>,
 ) -> io::Result<()> {
+    let mut stack = None;
+    let mut nfs = None;
+    let result = serve_inner(
+        init_start_ns,
+        system,
+        setup_error,
+        disk_error,
+        &mut stack,
+        &mut nfs,
+    );
+    shutdown::run(
+        stack.as_ref(),
+        nfs.as_ref(),
+        system || DATA_MOUNTED.load(Ordering::Acquire),
+    );
+    result
+}
+
+fn serve_inner(
+    init_start_ns: u64,
+    system: bool,
+    setup_error: Option<String>,
+    disk_error: Option<String>,
+    stack_slot: &mut Option<DockerStack>,
+    nfs_slot: &mut Option<Nfsd>,
+) -> io::Result<()> {
     let conn = dial_host(CONTROL_PORT)?;
     let notifier = Notifier(Arc::new(Mutex::new(conn.try_clone()?)));
     notifier.send(&Msg::Hello(Hello {
@@ -299,8 +332,8 @@ fn serve(
     memory::tune();
     memory::start();
 
-    let docker = if system {
-        let reaper = Reaper::start();
+    if system {
+        let reaper = Reaper::start()?;
         if let Err(e) = vm_exec::start(reaper.clone()) {
             notifier.failed("vm-exec", e.to_string());
         }
@@ -318,20 +351,18 @@ fn serve(
         };
         relay::serve_unix_on_vsock(DOCKER_PORT, service::DOCKER_SOCKET)?;
         relay::serve_tcp_on_vsock(K8S_API_PORT, k8s::API_ADDR)?;
-        let nfs = nfs::Nfsd::start(reaper.clone(), notifier.clone())?;
+        *nfs_slot = Some(Nfsd::start(reaper.clone(), notifier.clone())?);
         let dns = net::parse(&cmdline).map(|n| n.gateway);
         if let Err(e) = machines::start(reaper.clone(), dns) {
             notifier.failed("machines", e.to_string());
         }
         trim::start_periodic();
-        let stack = DockerStack::start(reaper.clone(), notifier.clone(), containerd_config);
-        if let Err(e) = k8s::start_service(reaper, notifier.clone(), stack.clone()) {
+        let stack = DockerStack::start(reaper.clone(), notifier.clone(), containerd_config)?;
+        *stack_slot = Some(stack.clone());
+        if let Err(e) = k8s::start_service(reaper, notifier.clone(), stack) {
             notifier.failed("k8s", e.to_string());
         }
-        Some((stack, nfs))
-    } else {
-        None
-    };
+    }
 
     let shares = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let mounts = fsnotify::share_mounts(parse_shares(&shares).into_iter().map(|(_, p, _)| p));
@@ -346,9 +377,7 @@ fn serve(
         fscache::start(f.device(), paths.collect());
     }
 
-    let result = control_loop(conn, &notifier, fsnotify.as_ref());
-    shutdown::run(docker.as_ref().map(|(d, nfs)| (d, nfs)), system);
-    result
+    control_loop(conn, &notifier, fsnotify.as_ref())
 }
 
 /// eth0 takes a few ioctls, so it is configured inline: dockerd must find

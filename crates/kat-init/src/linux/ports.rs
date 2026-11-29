@@ -36,19 +36,22 @@ pub fn watch(notifier: Notifier, mut auto: Option<AutoForward>) {
         let mut known = BTreeSet::new();
         loop {
             let scan = root_listeners();
+            let machines_fwd = super::machines::forwarded_ports();
+            let k8s_fwd = super::k8s::forwarded_ports();
+            let mut root_all = scan.wildcard.clone();
+            root_all.extend(machines_fwd.iter().copied());
+            root_all.extend(k8s_fwd.iter().copied());
+
             let mut now = scan.wildcard;
-            now.extend(super::machines::forwarded_ports());
+            now.extend(machines_fwd);
             now.retain(|p| !super::k8s::is_internal_port(*p));
-            now.extend(super::k8s::forwarded_ports());
+            now.extend(k8s_fwd);
             let (added, removed) = diff(&known, &now);
             // An auto-forward gives way before the published port is added.
-            let mut auto_changes = auto
+            let auto_changes = auto
                 .as_mut()
-                .map(|a| a.tick(&now, &scan.loopback))
+                .map(|a| a.tick(&root_all, &scan.loopback))
                 .unwrap_or_default();
-            auto_changes
-                .added
-                .retain(|p| !super::k8s::is_internal_port(*p));
             for m in autofwd::change_messages(&auto_changes, false) {
                 notifier.send(&m);
             }

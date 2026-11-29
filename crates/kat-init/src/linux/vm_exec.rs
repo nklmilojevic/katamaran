@@ -16,16 +16,18 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use kat_proto::VM_EXEC_PORT;
-use kat_proto::vm_exec::{self, CHUNK, ExecSpec, Tty, VmExecMsg};
+#[cfg(test)]
+use kat_proto::vm_exec::Tty;
+use kat_proto::vm_exec::{self, CHUNK, ExecSpec, VmExecMsg};
 
 use super::machines::cmd;
 use super::service::{ChildTarget, PgrpTarget, Reaper, UnlockedSpawnSpec};
-use super::sys::{self, ConnGuard, DeadlineStream};
+use super::sys::{self, ConnGuard, DeadlineStream, openpty, valid_signal, winsize};
 
 const DEFAULT_SHELL: &str = "/bin/sh";
 const DEFAULT_HOME: &str = "/root";
@@ -304,7 +306,7 @@ impl GuestWriter {
         deadline: Option<Instant>,
     ) -> io::Result<Option<usize>> {
         let idx = stream as usize;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if st.closed {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "exec closed"));
@@ -322,14 +324,17 @@ impl GuestWriter {
             }
             match deadline {
                 None => {
-                    st = self.cv.wait(st).unwrap();
+                    st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
                 }
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
                         return Ok(None);
                     }
-                    let (guard, _) = self.cv.wait_timeout(st, rem).unwrap();
+                    let (guard, _) = self
+                        .cv
+                        .wait_timeout(st, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
                     st = guard;
                 }
             }
@@ -343,7 +348,7 @@ impl GuestWriter {
         payload_len: usize,
     ) -> io::Result<()> {
         let idx = stream as usize;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.closed {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "exec closed"));
         }
@@ -361,7 +366,7 @@ impl GuestWriter {
         if idx >= 2 || bytes == 0 {
             return;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.closed {
             return;
         }
@@ -372,12 +377,12 @@ impl GuestWriter {
     }
 
     fn ctrl_has_space(&self) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         !st.closed && st.ctrl.len() < GUEST_CTRL_QUEUE_CAP
     }
 
     fn send_ctrl(&self, frame: Vec<u8>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.closed || st.ctrl.len() >= GUEST_CTRL_QUEUE_CAP {
             return;
         }
@@ -389,7 +394,11 @@ impl GuestWriter {
     /// True when the host negotiated flow control (`ExecSpec::output_window`),
     /// which also bounds unacknowledged stdin to [`vm_exec::INPUT_WINDOW`].
     fn windowed(&self) -> bool {
-        self.state.lock().unwrap().windows[0].is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .windows[0]
+            .is_some()
     }
 
     /// Queue (coalesced) stdin credit for the host in windowed sessions. Sent
@@ -399,7 +408,7 @@ impl GuestWriter {
         if bytes == 0 {
             return;
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.closed {
             return;
         }
@@ -409,7 +418,7 @@ impl GuestWriter {
     }
 
     fn request_probe(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.closed {
             return;
         }
@@ -421,7 +430,7 @@ impl GuestWriter {
     /// Enable post-exit peer disconnect probes and wake any pump waiting on
     /// window/queue capacity so it transitions to its post-exit drain window.
     fn mark_post_exit(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.closed {
             return;
         }
@@ -433,7 +442,7 @@ impl GuestWriter {
     }
 
     fn finish_with(&self, final_frame: Option<Vec<u8>>) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.closed {
             return;
         }
@@ -446,7 +455,7 @@ impl GuestWriter {
     }
 
     fn abort(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.closed = true;
         st.ctrl.clear();
         st.queues[0].clear();
@@ -478,7 +487,7 @@ fn guest_writer_worker(
             out_off = 0;
             let mut wake_ctrl_space = false;
             {
-                let mut st = writer.state.lock().unwrap();
+                let mut st = writer.state.lock().unwrap_or_else(PoisonError::into_inner);
                 if st.closed {
                     return;
                 }
@@ -564,7 +573,7 @@ fn guest_writer_worker(
 
         let need_write = out_off < out_buf.len();
         let (post_exit, finishing) = {
-            let st = writer.state.lock().unwrap();
+            let st = writer.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.closed {
                 return;
             }
@@ -613,7 +622,12 @@ fn guest_writer_worker(
         }
         if pfds[0].revents != 0 {
             drain_wake(&wake_r);
-            if writer.state.lock().unwrap().closed {
+            if writer
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed
+            {
                 return;
             }
         }
@@ -628,7 +642,7 @@ fn guest_writer_worker(
 
     if failed {
         host_disconnected.store(true, Ordering::Release);
-        let mut st = writer.state.lock().unwrap();
+        let mut st = writer.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.closed = true;
         st.ctrl.clear();
         st.queues[0].clear();
@@ -698,7 +712,7 @@ impl ChildHandle {
 }
 
 fn signal_handle(reaper: &Reaper, handle: &Mutex<Option<ChildHandle>>, sig: i32) {
-    let guard = handle.lock().unwrap();
+    let guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(h) = guard.as_ref() {
         h.signal(reaper, sig);
     }
@@ -708,7 +722,7 @@ fn signal_handle(reaper: &Reaper, handle: &Mutex<Option<ChildHandle>>, sig: i32)
 /// all master descriptors close immediately and Linux `pty_close` hangs up the
 /// slave (delivering EOF/EIO and `SIGHUP` to the foreground process group).
 fn close_pty_master(handle: &Mutex<Option<ChildHandle>>) {
-    let mut guard = handle.lock().unwrap();
+    let mut guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(ChildHandle::Pty { tty, .. }) = guard.as_mut() {
         tty.take();
     }
@@ -989,11 +1003,6 @@ impl Drop for SessionCgroup {
     }
 }
 
-/// Linux signals are `1..=64` (`_NSIG - 1`, i.e. up to `SIGRTMAX`).
-fn valid_signal(sig: i32) -> bool {
-    (1..=64).contains(&sig)
-}
-
 fn truncate_error(s: &str) -> String {
     if s.len() <= MAX_ERROR_BYTES {
         return s.to_string();
@@ -1009,15 +1018,6 @@ fn truncate_error(s: &str) -> String {
     out
 }
 
-fn winsize(rows: u16, cols: u16) -> libc::winsize {
-    libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    }
-}
-
 fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     if flags < 0 {
@@ -1027,34 +1027,6 @@ fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-/// Allocate a PTY master/slave pair with `O_CLOEXEC` set atomically on both
-/// descriptors so concurrent forks in other threads can never inherit them.
-fn openpty(t: &Tty) -> io::Result<(OwnedFd, OwnedFd)> {
-    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
-    let master_raw = unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) };
-    if master_raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
-
-    let unlock: libc::c_int = 0;
-    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSPTLCK as _, &unlock) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    let slave_raw = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGPTPEER as _, flags) };
-    if slave_raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
-
-    let ws = winsize(t.rows.max(1), t.cols.max(1));
-    if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ as _, &ws) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((master, slave))
 }
 
 /// Verify that an accepted vsock peer address is a complete `AF_VSOCK`
@@ -2233,7 +2205,7 @@ fn exec_with_timeouts(
 
     let (handle, exited, stdin, master, out_specs) = match &spec.tty {
         Some(t) => {
-            let (master, slave) = openpty(t).map_err(|e| format!("openpty: {e}"))?;
+            let (master, slave) = openpty(t.rows, t.cols).map_err(|e| format!("openpty: {e}"))?;
             set_nonblocking(&master).map_err(|e| format!("pty nonblocking: {e}"))?;
             let out = master
                 .try_clone()
@@ -2364,7 +2336,7 @@ fn exec_with_timeouts(
             if let Some(cg) = &cgroup {
                 cg.kill_or_log();
             }
-            *handle.lock().unwrap() = None;
+            *handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Ok(());
         }
@@ -2390,7 +2362,7 @@ fn exec_with_timeouts(
             if let Some(cg) = &cgroup {
                 cg.kill_or_log();
             }
-            *handle.lock().unwrap() = None;
+            *handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Ok(());
         }
@@ -2428,7 +2400,7 @@ fn exec_with_timeouts(
             if let Some(cg) = &cgroup {
                 cg.kill_or_log();
             }
-            *handle.lock().unwrap() = None;
+            *handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
             writer.finish_with(Some(
                 VmExecMsg::Error(truncate_error(&format!("spawn stdin thread: {e}"))).encode(),
             ));
@@ -2456,7 +2428,7 @@ fn exec_with_timeouts(
                 if let Some(cg) = &cgroup {
                     cg.kill_or_log();
                 }
-                *handle.lock().unwrap() = None;
+                *handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 // Same two-stage shutdown as a normal exit: keep `stdin_worker`
                 // reading `OutputWindow` credits (and host disconnects) until
                 // the already-started pumps have drained, THEN stop it.
@@ -2487,7 +2459,7 @@ fn exec_with_timeouts(
     // Clear the handle and transition `stdin_thread` into post-exit mode
     // (dropping `stdin`/`master` immediately while continuing to read
     // `OutputWindow` credits and peer disconnects until all output pumps drain).
-    *handle.lock().unwrap() = None;
+    *handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
     enter_post_exit(&stdin_cancel_w, &writer);
 
     // Signal output pumps that the main child has exited, then join every
@@ -3549,11 +3521,7 @@ mod tests {
 
     #[test]
     fn openpty_sets_cloexec_atomically() {
-        let Ok((master, slave)) = openpty(&Tty {
-            term: "xterm".into(),
-            rows: 24,
-            cols: 80,
-        }) else {
+        let Ok((master, slave)) = openpty(24, 80) else {
             return;
         };
         let mf = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFD) };

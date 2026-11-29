@@ -1,6 +1,6 @@
 //! Running helper programs (lxc-*, ip, iptables, btrfs, tar) under PID 1's
 //! reaper: its `waitpid(-1)` loop would steal the exit status from
-//! `Command::output`, so every child goes through [`Reaper::spawn`].
+//! `Command::output`, so every child goes through [`Reaper::spawn_pidfd`].
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -150,7 +150,7 @@ pub fn run_status(
             Ok(())
         });
     }
-    let (pid, exited) = reaper.spawn(cmd)?;
+    let (target, pgrp, exited) = reaper.spawn_pidfd_pgrp(cmd)?;
     // The Command keeps copies of the write end until it is replaced.
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     let reader = match thread::Builder::new()
@@ -159,7 +159,8 @@ pub fn run_status(
     {
         Ok(h) => h,
         Err(e) => {
-            reaper.signal_pgrp(pid, libc::SIGKILL);
+            reaper.signal_pgrp_target(pgrp, libc::SIGKILL);
+            reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Err(e);
         }
@@ -167,7 +168,8 @@ pub fn run_status(
     let status = match exited.recv_timeout(timeout) {
         Ok(s) => s,
         Err(RecvTimeoutError::Timeout) => {
-            reaper.signal_pgrp(pid, libc::SIGKILL);
+            reaper.signal_pgrp_target(pgrp, libc::SIGKILL);
+            reaper.signal_target(&target, libc::SIGKILL);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             drop(wake_w);
             let _ = reader.join();

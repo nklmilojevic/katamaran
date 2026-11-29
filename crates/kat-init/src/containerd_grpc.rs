@@ -163,6 +163,7 @@ enum CreateOutcome {
     AlreadyExists,
 }
 
+#[derive(Debug)]
 struct GrpcResponse {
     grpc_status: String,
     grpc_message: String,
@@ -758,6 +759,7 @@ struct GrpcConn {
     peer_conn_window: i64,
     peer_initial_stream_window: i64,
     peer_max_frame_size: usize,
+    broken: bool,
 }
 
 impl GrpcConn {
@@ -806,13 +808,51 @@ impl GrpcConn {
             peer_conn_window: DEFAULT_H2_WINDOW,
             peer_initial_stream_window: DEFAULT_H2_WINDOW,
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            broken: false,
         })
     }
 
-    fn alloc_stream_id(&mut self) -> u32 {
+    fn alloc_stream_id(&mut self) -> Result<u32, String> {
+        if self.next_stream_id > 0x7fff_ffff {
+            self.broken = true;
+            return Err("containerd HTTP/2 stream ID space exhausted".into());
+        }
         let sid = self.next_stream_id;
-        self.next_stream_id = self.next_stream_id.wrapping_add(2);
-        sid
+        self.next_stream_id += 2;
+        Ok(sid)
+    }
+
+    fn send_control_frame(
+        &mut self,
+        frame_type: u8,
+        flags: u8,
+        sid: u32,
+        payload: &[u8],
+        op: &str,
+        ignore_peer_close: bool,
+    ) -> Result<(), String> {
+        if let Err(e) = self.apply_write_timeout(op) {
+            self.broken = true;
+            return Err(e);
+        }
+        let write_res = write_frame(&mut self.stream, frame_type, flags, sid, payload)
+            .and_then(|()| self.stream.flush());
+        match write_res {
+            Ok(()) => Ok(()),
+            Err(e)
+                if ignore_peer_close
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+            {
+                Ok(())
+            }
+            Err(e) => {
+                self.broken = true;
+                Err(format!("write h2 control frame for {op}: {e}"))
+            }
+        }
     }
 
     fn apply_write_timeout(&self, op: &str) -> Result<Duration, String> {
@@ -877,9 +917,11 @@ impl GrpcConn {
     }
 
     fn send_rst_stream_cancel(&mut self, sid: u32) {
-        let _ = self
-            .stream
-            .set_write_timeout(Some(Duration::from_millis(100)));
+        let timeout = self
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_millis(100));
+        let _ = self.stream.set_write_timeout(Some(timeout));
         let _ = write_frame(
             &mut self.stream,
             FRAME_RST_STREAM,
@@ -910,11 +952,20 @@ impl GrpcConn {
         max_response_bytes: usize,
         rpc_timeout: Option<Duration>,
     ) -> Result<GrpcResponse, String> {
+        if self.broken {
+            return Err("containerd HTTP/2 connection is closed or desynchronized".into());
+        }
         let saved_deadline = self.deadline;
         if let Some(t) = rpc_timeout {
             self.deadline = self.deadline.min(Instant::now() + t);
         }
-        let sid = self.alloc_stream_id();
+        let sid = match self.alloc_stream_id() {
+            Ok(sid) => sid,
+            Err(e) => {
+                self.deadline = saved_deadline;
+                return Err(e);
+            }
+        };
         let res = (|| {
             self.send_request_headers_with_timeout(sid, path, namespace, lease, rpc_timeout)?;
             let framed = frame_grpc_message(req_proto)?;
@@ -928,6 +979,7 @@ impl GrpcConn {
         })();
         self.deadline = saved_deadline;
         if res.is_err() {
+            self.broken = true;
             self.send_rst_stream_cancel(sid);
         }
         res
@@ -1015,14 +1067,53 @@ impl GrpcConn {
         })
     }
 
+    fn read_header_block(
+        &mut self,
+        sid: u32,
+        payload: &[u8],
+        flags: u8,
+        op: &str,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let end_stream = flags & FLAG_END_STREAM != 0;
+        let mut block = strip_headers_framing(payload, flags)?;
+        if block.len() > MAX_HEADER_BLOCK {
+            return Err("HTTP/2 header block exceeded limit".into());
+        }
+        let mut cur_flags = flags;
+        while cur_flags & FLAG_END_HEADERS == 0 {
+            self.apply_read_timeout(op)?;
+            let (ct, cf, cs, cp) = read_frame(&mut self.stream)?;
+            if ct != FRAME_CONTINUATION || cs != sid {
+                return Err(format!(
+                    "expected CONTINUATION on stream {sid}, got type {ct} on stream {cs}"
+                ));
+            }
+            if block.len().saturating_add(cp.len()) > MAX_HEADER_BLOCK {
+                return Err("HTTP/2 header block exceeded limit".into());
+            }
+            block.extend_from_slice(&cp);
+            cur_flags = cf;
+        }
+        Ok((block, end_stream))
+    }
+
     fn read_one_frame(&mut self, state: &mut StreamState, op: &str) -> Result<(), String> {
         self.apply_read_timeout(op)?;
-        let (frame_type, flags, stream_id, payload) = read_frame(&mut self.stream)?;
+        let (frame_type, flags, stream_id, payload) = match read_frame(&mut self.stream) {
+            Ok(f) => f,
+            Err(e) => {
+                self.broken = true;
+                return Err(e);
+            }
+        };
         match frame_type {
             FRAME_SETTINGS => {
-                if flags & FLAG_ACK == 0 {
+                if flags & FLAG_ACK != 0 {
+                    self.decoder.cap_to(0);
+                } else {
                     let (chunks, rem) = payload.as_chunks::<6>();
                     if !rem.is_empty() {
+                        self.broken = true;
                         return Err("invalid HTTP/2 SETTINGS payload length".into());
                     }
                     for chunk in chunks {
@@ -1030,6 +1121,10 @@ impl GrpcConn {
                         let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
                         match id {
                             SETTINGS_INITIAL_WINDOW_SIZE => {
+                                if val > 0x7fff_ffff {
+                                    self.broken = true;
+                                    return Err("HTTP/2 INITIAL_WINDOW_SIZE exceeded 2^31-1".into());
+                                }
                                 let new_win = val as i64;
                                 let delta = new_win - self.peer_initial_stream_window;
                                 self.peer_initial_stream_window = new_win;
@@ -1044,28 +1139,47 @@ impl GrpcConn {
                     // Best-effort ACK: a peer that already sent the full
                     // response and closed its socket may return EPIPE while
                     // response frames remain buffered for us to read.
-                    let _ = write_frame(&mut self.stream, FRAME_SETTINGS, FLAG_ACK, 0, &[]);
-                    let _ = self.stream.flush();
+                    self.send_control_frame(FRAME_SETTINGS, FLAG_ACK, 0, &[], op, true)?;
                 }
             }
             FRAME_PING => {
                 if flags & FLAG_ACK == 0 && payload.len() == 8 {
-                    let _ = write_frame(&mut self.stream, FRAME_PING, FLAG_ACK, 0, &payload);
-                    let _ = self.stream.flush();
+                    self.send_control_frame(FRAME_PING, FLAG_ACK, 0, &payload, op, true)?;
                 }
             }
             FRAME_WINDOW_UPDATE => {
                 if payload.len() == 4 {
                     let inc = (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
                         & 0x7fff_ffff) as i64;
+                    if inc == 0 {
+                        self.broken = true;
+                        return Err("HTTP/2 WINDOW_UPDATE with zero increment".into());
+                    }
                     if stream_id == 0 {
-                        self.peer_conn_window += inc;
+                        let next = self
+                            .peer_conn_window
+                            .checked_add(inc)
+                            .filter(|&w| w <= 0x7fff_ffff)
+                            .ok_or_else(|| {
+                                self.broken = true;
+                                "HTTP/2 connection flow-control window overflow".to_string()
+                            })?;
+                        self.peer_conn_window = next;
                     } else if stream_id == state.sid {
-                        state.peer_window += inc;
+                        let next = state
+                            .peer_window
+                            .checked_add(inc)
+                            .filter(|&w| w <= 0x7fff_ffff)
+                            .ok_or_else(|| {
+                                self.broken = true;
+                                "HTTP/2 stream flow-control window overflow".to_string()
+                            })?;
+                        state.peer_window = next;
                     }
                 }
             }
             FRAME_GOAWAY => {
+                self.broken = true;
                 let last_stream_id = if payload.len() >= 4 {
                     u32::from_be_bytes([payload[0] & 0x7f, payload[1], payload[2], payload[3]])
                 } else {
@@ -1088,6 +1202,7 @@ impl GrpcConn {
                 }
             }
             FRAME_RST_STREAM if stream_id == state.sid => {
+                self.broken = true;
                 let code = if payload.len() >= 4 {
                     u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
                 } else {
@@ -1100,52 +1215,58 @@ impl GrpcConn {
             }
             FRAME_DATA if stream_id == state.sid => {
                 let flow_len = payload.len() as u32;
-                let data = strip_data_padding(&payload, flags)?;
+                let data = strip_data_padding(&payload, flags).inspect_err(|_| {
+                    self.broken = true;
+                })?;
                 let end_stream = flags & FLAG_END_STREAM != 0;
                 if flow_len > 0 {
-                    let _ = write_frame(
-                        &mut self.stream,
+                    self.send_control_frame(
                         FRAME_WINDOW_UPDATE,
                         0,
                         0,
                         &flow_len.to_be_bytes(),
-                    );
+                        op,
+                        true,
+                    )?;
                     if !end_stream {
-                        let _ = write_frame(
-                            &mut self.stream,
+                        self.send_control_frame(
                             FRAME_WINDOW_UPDATE,
                             0,
                             state.sid,
                             &flow_len.to_be_bytes(),
-                        );
+                            op,
+                            true,
+                        )?;
                     }
-                    let _ = self.stream.flush();
                 }
                 state.push_data(data, op)?;
                 if end_stream {
                     state.ended = true;
                 }
             }
-            FRAME_HEADERS if stream_id == state.sid => {
-                let end_stream = flags & FLAG_END_STREAM != 0;
-                let mut block = strip_headers_framing(&payload, flags)?;
-                let mut cur_flags = flags;
-                while cur_flags & FLAG_END_HEADERS == 0 {
-                    self.apply_read_timeout(op)?;
-                    let (ct, cf, cs, cp) = read_frame(&mut self.stream)?;
-                    if ct != FRAME_CONTINUATION || cs != state.sid {
-                        return Err(format!(
-                            "expected CONTINUATION on stream {}, got type {ct} on stream {cs}",
-                            state.sid
-                        ));
-                    }
-                    if block.len() + cp.len() > MAX_HEADER_BLOCK {
-                        return Err("HTTP/2 header block exceeded limit".into());
-                    }
-                    block.extend_from_slice(&cp);
-                    cur_flags = cf;
+            FRAME_DATA => {
+                let flow_len = payload.len() as u32;
+                if flow_len > 0 {
+                    self.send_control_frame(
+                        FRAME_WINDOW_UPDATE,
+                        0,
+                        0,
+                        &flow_len.to_be_bytes(),
+                        op,
+                        true,
+                    )?;
                 }
-                for (k, v) in self.decoder.decode(&block)? {
+            }
+            FRAME_HEADERS if stream_id == state.sid => {
+                let (block, end_stream) = self
+                    .read_header_block(state.sid, &payload, flags, op)
+                    .inspect_err(|_| {
+                        self.broken = true;
+                    })?;
+                let decoded = self.decoder.decode(&block).inspect_err(|_| {
+                    self.broken = true;
+                })?;
+                for (k, v) in decoded {
                     match k.as_str() {
                         ":status" => state.http_status = Some(v),
                         "grpc-status" => state.grpc_status = Some(v),
@@ -1156,6 +1277,22 @@ impl GrpcConn {
                 if end_stream {
                     state.ended = true;
                 }
+            }
+            FRAME_HEADERS => {
+                let (block, _) = self
+                    .read_header_block(stream_id, &payload, flags, op)
+                    .inspect_err(|_| {
+                        self.broken = true;
+                    })?;
+                let _ = self.decoder.decode(&block).inspect_err(|_| {
+                    self.broken = true;
+                })?;
+            }
+            FRAME_CONTINUATION => {
+                self.broken = true;
+                return Err(format!(
+                    "unexpected HTTP/2 CONTINUATION frame on stream {stream_id}"
+                ));
             }
             _ => {}
         }
@@ -1505,7 +1642,10 @@ impl GrpcConn {
             };
         }
 
-        let sid = self.alloc_stream_id();
+        if self.broken {
+            return Err("containerd HTTP/2 connection is closed or desynchronized".into());
+        }
+        let sid = self.alloc_stream_id()?;
         let res = (|| {
             self.send_request_headers(sid, op, namespace, Some(lease))?;
             let mut state = StreamState::new(
@@ -1555,6 +1695,7 @@ impl GrpcConn {
         let resp = match res {
             Ok(resp) => resp,
             Err(e) => {
+                self.broken = true;
                 self.send_rst_stream_cancel(sid);
                 return Err(e);
             }
@@ -2305,40 +2446,63 @@ struct HpackDecoder {
     dynamic: VecDeque<(String, String)>,
     dynamic_bytes: usize,
     max_size: usize,
+    max_allowed: usize,
 }
 
 impl HpackDecoder {
-    fn new(max_size: usize) -> Self {
+    fn new(max_allowed: usize) -> Self {
         Self {
             dynamic: VecDeque::new(),
             dynamic_bytes: 0,
-            max_size,
+            max_size: max_allowed,
+            max_allowed,
+        }
+    }
+
+    fn cap_to(&mut self, limit: usize) {
+        self.max_allowed = limit;
+        if self.max_size > limit {
+            self.max_size = limit;
+            self.evict();
         }
     }
 
     fn decode(&mut self, mut input: &[u8]) -> Result<Vec<(String, String)>, String> {
         let mut out = Vec::new();
+        let mut saw_header = false;
         while !input.is_empty() {
             let b = input[0];
             if b & 0x80 != 0 {
                 // Indexed Header Field (§6.1)
+                saw_header = true;
                 let (idx, rest) = decode_hpack_int(input, 7)?;
                 input = rest;
                 out.push(self.lookup(idx)?);
             } else if b & 0x40 != 0 {
                 // Literal Header Field with Incremental Indexing (§6.2.1)
+                saw_header = true;
                 let (name, val, rest) = self.decode_literal(input, 6)?;
                 input = rest;
                 self.insert(name.clone(), val.clone());
                 out.push((name, val));
             } else if b & 0x20 != 0 {
-                // Dynamic Table Size Update (§6.3)
+                // Dynamic Table Size Update (§6.3 / §4.2)
+                if saw_header {
+                    return Err("HPACK dynamic table size update after header field".into());
+                }
                 let (new_max, rest) = decode_hpack_int(input, 5)?;
+                if new_max > self.max_allowed {
+                    return Err(format!(
+                        "HPACK dynamic table size {new_max} exceeds limit {}",
+                        self.max_allowed
+                    ));
+                }
                 input = rest;
                 self.max_size = new_max;
                 self.evict();
             } else {
                 // Literal without Indexing (§6.2.2) or Never Indexed (§6.2.3)
+                saw_header = true;
                 let (name, val, rest) = self.decode_literal(input, 4)?;
                 input = rest;
                 out.push((name, val));
@@ -2378,14 +2542,14 @@ impl HpackDecoder {
     }
 
     fn insert(&mut self, name: String, value: String) {
-        let entry_size = name.len() + value.len() + 32;
+        let entry_size = name.len().saturating_add(value.len()).saturating_add(32);
         if entry_size > self.max_size {
             self.dynamic.clear();
             self.dynamic_bytes = 0;
             return;
         }
         self.dynamic.push_front((name, value));
-        self.dynamic_bytes += entry_size;
+        self.dynamic_bytes = self.dynamic_bytes.saturating_add(entry_size);
         self.evict();
     }
 
@@ -5345,6 +5509,189 @@ mod tests {
             rewritten.manifest
         );
 
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grpc_conn_refuses_reuse_after_rst_stream() {
+        let (dir, sock) = temp_sock("rst-broken");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut preface = [0u8; CLIENT_PREFACE.len()];
+            s.read_exact(&mut preface).unwrap();
+            write_frame(&mut s, FRAME_SETTINGS, 0, 0, &[]).unwrap();
+            write_frame(&mut s, FRAME_SETTINGS, FLAG_ACK, 0, &[]).unwrap();
+            s.flush().unwrap();
+            loop {
+                let (ft, _fl, sid, _p) = read_frame(&mut s).unwrap();
+                if ft == FRAME_DATA {
+                    write_frame(
+                        &mut s,
+                        FRAME_RST_STREAM,
+                        0,
+                        sid,
+                        &H2_ERR_CANCEL.to_be_bytes(),
+                    )
+                    .unwrap();
+                    s.flush().unwrap();
+                    break;
+                }
+            }
+            // Expect RST_STREAM cancel from client, then EOF (no second RPC headers).
+            while let Ok((ft, _, sid, _)) = read_frame(&mut s) {
+                assert_ne!(
+                    (ft, sid),
+                    (FRAME_HEADERS, 3),
+                    "broken GrpcConn must not send a second RPC"
+                );
+            }
+        });
+
+        let mut conn = GrpcConn::connect(&sock, Instant::now() + Duration::from_secs(5)).unwrap();
+        let err = conn
+            .unary_rpc(
+                "/test/Call",
+                "k8s.io",
+                None,
+                &[],
+                DEFAULT_UNARY_RESPONSE_LIMIT,
+            )
+            .unwrap_err();
+        assert!(err.contains("reset HTTP/2 stream"), "{err}");
+        assert!(conn.broken);
+        let err2 = conn
+            .unary_rpc(
+                "/test/Call",
+                "k8s.io",
+                None,
+                &[],
+                DEFAULT_UNARY_RESPONSE_LIMIT,
+            )
+            .unwrap_err();
+        assert!(err2.contains("closed or desynchronized"), "{err2}");
+        drop(conn);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_one_frame_decodes_ignored_headers_and_updates_conn_window_on_ignored_data() {
+        let (dir, sock) = temp_sock("ignored-stream");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let saw_win_update = Arc::new(Mutex::new(None::<u32>));
+        let saw_win_update2 = Arc::clone(&saw_win_update);
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut preface = [0u8; CLIENT_PREFACE.len()];
+            s.read_exact(&mut preface).unwrap();
+            write_frame(&mut s, FRAME_SETTINGS, 0, 0, &[]).unwrap();
+            write_frame(&mut s, FRAME_SETTINGS, FLAG_ACK, 0, &[]).unwrap();
+            s.flush().unwrap();
+
+            // Wait for stream 1 request DATA.
+            loop {
+                let (ft, fl, sid, _) = read_frame(&mut s).unwrap();
+                if ft == FRAME_DATA && sid == 1 && (fl & FLAG_END_STREAM != 0) {
+                    break;
+                }
+            }
+            // Send an ignored HEADERS (literal without indexing: `x-ignored: 1`)
+            // and 64-byte DATA on unrelated stream 99 before replying on stream 1.
+            let ignored_hdrs = encode_request_headers(&[(":status", "200"), ("x-ignored", "1")]);
+            write_frame(&mut s, FRAME_HEADERS, FLAG_END_HEADERS, 99, &ignored_hdrs).unwrap();
+            let data_payload = vec![b'z'; 64];
+            write_frame(&mut s, FRAME_DATA, FLAG_END_STREAM, 99, &data_payload).unwrap();
+            s.flush().unwrap();
+
+            // Client must emit a stream-0 WINDOW_UPDATE(64) for the ignored DATA.
+            loop {
+                let (ft, _, sid, payload) = read_frame(&mut s).unwrap();
+                if ft == FRAME_WINDOW_UPDATE && sid == 0 && payload.len() == 4 {
+                    let inc = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                    *saw_win_update2.lock().unwrap() = Some(inc);
+                    break;
+                }
+            }
+
+            // Now reply cleanly on stream 1.
+            let ok_hdrs = encode_request_headers(&[(":status", "200"), ("grpc-status", "0")]);
+            write_frame(
+                &mut s,
+                FRAME_HEADERS,
+                FLAG_END_HEADERS | FLAG_END_STREAM,
+                1,
+                &ok_hdrs,
+            )
+            .unwrap();
+            s.flush().unwrap();
+        });
+
+        let mut conn = GrpcConn::connect(&sock, Instant::now() + Duration::from_secs(5)).unwrap();
+        let resp = conn
+            .unary_rpc(
+                "/test/Call",
+                "k8s.io",
+                None,
+                &[],
+                DEFAULT_UNARY_RESPONSE_LIMIT,
+            )
+            .unwrap();
+        assert_eq!(resp.grpc_status, "0");
+        assert_eq!(*saw_win_update.lock().unwrap(), Some(64));
+        drop(conn);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hpack_rejects_dynamic_table_size_update_above_settings_limit_and_after_headers() {
+        let mut dec = HpackDecoder::new(DEFAULT_DYNAMIC_TABLE_SIZE);
+        // 4096 = 0x20 | 31, 0xe1, 0x1f (5-bit prefix: 31 + 4065 = 4096) -> allowed before ACK.
+        assert!(dec.decode(&[0x3f, 0xe1, 0x1f]).is_ok());
+
+        // 4097 = 31 + 4066 -> exceeds max_allowed (4096).
+        let err = dec.decode(&[0x3f, 0xe2, 0x1f]).unwrap_err();
+        assert!(err.contains("exceeds limit"), "{err}");
+
+        // After SETTINGS ACK, max_allowed drops to 0: size update to 1 must fail.
+        dec.cap_to(0);
+        let err_zero = dec.decode(&[0x21]).unwrap_err();
+        assert!(err_zero.contains("exceeds limit"), "{err_zero}");
+
+        // Size update (even 0) appearing AFTER a header field violates RFC 7541 §4.2.
+        // Indexed static header #2 (`:method: GET` = 0x82) followed by size update 0 (0x20).
+        let err_order = dec.decode(&[0x82, 0x20]).unwrap_err();
+        assert!(err_order.contains("after header field"), "{err_order}");
+    }
+
+    #[test]
+    fn control_frame_writes_fail_promptly_on_expired_deadline() {
+        let (dir, sock) = temp_sock("ctrl-timeout");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut preface = [0u8; CLIENT_PREFACE.len()];
+            s.read_exact(&mut preface).unwrap();
+            let mut drain = [0u8; 64];
+            while let Ok(n) = s.read(&mut drain) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let mut conn = GrpcConn::connect(&sock, Instant::now() + Duration::from_secs(5)).unwrap();
+        // Force an expired deadline before sending a control frame.
+        conn.deadline = Instant::now() - Duration::from_millis(1);
+        let err = conn
+            .send_control_frame(FRAME_PING, FLAG_ACK, 0, &[0; 8], "test ping ack", true)
+            .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(conn.broken);
+        drop(conn);
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }

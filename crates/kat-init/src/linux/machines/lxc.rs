@@ -170,7 +170,7 @@ pub fn attach_args(name: &str, user: &str, term: Option<&str>, script: &str) -> 
         a.extend(["-v".into(), format!("TERM={t}")]);
     }
     a.extend(
-        ["--", "su", "-l", "-c", script, user]
+        ["--", "su", "-l", "-s", "/bin/sh", "-c", script, user]
             .iter()
             .map(|s| s.to_string()),
     );
@@ -197,9 +197,11 @@ fn is_valid_env_name(k: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// The script `su -c` runs: export the environment, change to `cwd` if it
-/// exists (else stay in the home `su -l` chose), then run `argv`, or the
-/// login shell.
+const LOGIN_SHELL_SCRIPT: &str = "_sh=\"\"; _un=\"${USER:-}\"; if [ -n \"$_un\" ] && [ -r /etc/passwd ]; then while IFS=: read -r _u _ _ _ _ _ _s; do [ \"$_u\" = \"$_un\" ] && { _sh=\"$_s\"; break; }; done < /etc/passwd; fi; [ -n \"$_sh\" ] && [ -x \"$_sh\" ] || _sh=/bin/sh; SHELL=\"$_sh\" exec \"$_sh\" -l";
+
+/// The script `su -s /bin/sh -c` runs: export the environment, change to `cwd`
+/// if it exists (else stay in the home `su -l` chose), then run `argv`, or
+/// the user's `/etc/passwd` login shell (falling back to `/bin/sh`).
 pub fn script(cwd: &str, env: &[(String, String)], argv: &[String]) -> String {
     let mut s = String::new();
     for (k, v) in env {
@@ -211,7 +213,7 @@ pub fn script(cwd: &str, env: &[(String, String)], argv: &[String]) -> String {
         s.push_str(&format!("cd -- {} 2>/dev/null; ", quote(cwd)));
     }
     if argv.is_empty() {
-        s.push_str("exec \"$SHELL\" -l");
+        s.push_str(LOGIN_SHELL_SCRIPT);
     } else {
         let cmd: Vec<String> = argv.iter().map(|a| quote(a)).collect();
         s.push_str(&format!("exec -- {}", cmd.join(" ")));
@@ -271,6 +273,16 @@ mod tests {
             script("-dir", &[], &["-cmd".into()]),
             "cd -- -dir 2>/dev/null; exec -- -cmd"
         );
-        assert_eq!(script("", &[], &[]), "exec \"$SHELL\" -l");
+        assert_eq!(script("", &[], &[]), LOGIN_SHELL_SCRIPT);
+    }
+
+    #[test]
+    fn attach_args_forces_posix_sh_for_su() {
+        let args = attach_args("dev", "me", Some("xterm-256color"), "echo ok");
+        let pos = args.iter().position(|a| a == "su").unwrap();
+        assert_eq!(
+            &args[pos..],
+            ["su", "-l", "-s", "/bin/sh", "-c", "echo ok", "me"]
+        );
     }
 }

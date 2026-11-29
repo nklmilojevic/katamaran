@@ -5,17 +5,18 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use kat_proto::machine::{self, CHUNK, ExecSpec, MachineMsg, Tty};
+use kat_proto::machine::{self, CHUNK, ExecSpec, MachineMsg};
 
 use super::super::service::{ChildTarget, Reaper};
+use super::super::sys;
 use super::{cmd, lxc, truncate_error};
 
 struct ExecWriter {
@@ -26,7 +27,7 @@ struct ExecWriter {
 type Writer = Arc<Mutex<ExecWriter>>;
 
 fn send(w: &Writer, m: &MachineMsg) -> io::Result<()> {
-    let mut guard = w.lock().unwrap();
+    let mut guard = w.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.closed {
         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "exec closed"));
     }
@@ -34,47 +35,172 @@ fn send(w: &Writer, m: &MachineMsg) -> io::Result<()> {
 }
 
 fn send_exit_and_close(w: &Writer, code: i32) -> io::Result<()> {
-    let mut guard = w.lock().unwrap();
+    let mut guard = w.lock().unwrap_or_else(PoisonError::into_inner);
     guard.closed = true;
     machine::write(&mut guard.stream, &MachineMsg::Exit { code })
 }
 
 fn signal_child(reaper: &Reaper, target: &Mutex<Option<ChildTarget>>, sig: i32) {
-    let guard = target.lock().unwrap();
+    let guard = target.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(t) = guard.as_ref() {
         reaper.signal_target(t, sig);
     }
 }
 
-fn winsize(rows: u16, cols: u16) -> libc::winsize {
-    libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
+enum PollFrame {
+    Msg(MachineMsg),
+    WouldBlock,
+    Eof,
+}
+
+/// Incremental nonblocking frame decoder using per-call `MSG_DONTWAIT` so the
+/// shared socket file description stays blocking for `ExecWriter` writes.
+#[derive(Default)]
+struct FrameReader {
+    len_buf: [u8; 4],
+    len_read: usize,
+    body: Vec<u8>,
+    body_read: usize,
+}
+
+impl FrameReader {
+    fn poll_frame(&mut self, fd: RawFd) -> io::Result<PollFrame> {
+        while self.len_read < 4 {
+            match recv_nonblock(fd, &mut self.len_buf[self.len_read..])? {
+                None => return Ok(PollFrame::WouldBlock),
+                Some(0) if self.len_read == 0 => return Ok(PollFrame::Eof),
+                Some(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated frame length",
+                    ));
+                }
+                Some(n) => self.len_read += n,
+            }
+            if self.len_read == 4 {
+                let len = u32::from_le_bytes(self.len_buf) as usize;
+                if len < 2 {
+                    return Err(kat_proto::ProtoError::Truncated.into());
+                }
+                if len > kat_proto::MAX_FRAME {
+                    return Err(kat_proto::ProtoError::FrameTooLarge(len).into());
+                }
+                self.body = vec![0u8; len];
+                self.body_read = 0;
+            }
+        }
+        while self.body_read < self.body.len() {
+            match recv_nonblock(fd, &mut self.body[self.body_read..])? {
+                None => return Ok(PollFrame::WouldBlock),
+                Some(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated frame body",
+                    ));
+                }
+                Some(n) => self.body_read += n,
+            }
+        }
+        let k = u16::from_le_bytes([self.body[0], self.body[1]]);
+        let msg = MachineMsg::decode(k, &self.body[2..])?;
+        self.len_read = 0;
+        self.body.clear();
+        self.body_read = 0;
+        Ok(PollFrame::Msg(msg))
     }
 }
 
-fn openpty(t: &Tty) -> io::Result<(OwnedFd, OwnedFd)> {
-    let (mut master, mut slave) = (0, 0);
-    let ws = winsize(t.rows.max(1), t.cols.max(1));
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            &ws,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
+fn recv_nonblock(fd: RawFd, buf: &mut [u8]) -> io::Result<Option<usize>> {
+    loop {
+        let rc = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        if rc >= 0 {
+            return Ok(Some(rc as usize));
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return Ok(None),
+            _ => return Err(e),
+        }
     }
-    unsafe {
-        libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
-        libc::fcntl(slave, libc::F_SETFD, libc::FD_CLOEXEC);
-        Ok((OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)))
+}
+
+fn stdin_worker(
+    reader: UnixStream,
+    cancel_r: OwnedFd,
+    mut stdin: Option<File>,
+    master: Option<OwnedFd>,
+    tty: bool,
+    reaper: Reaper,
+    target: Arc<Mutex<Option<ChildTarget>>>,
+) {
+    let mut frames = FrameReader::default();
+    'outer: loop {
+        let mut pfds = [
+            libc::pollfd {
+                fd: cancel_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if pfds[0].revents != 0 {
+            // Child already exited (or spawn failed): drop `stdin`/`master`
+            // cleanly without sending SIGHUP.
+            return;
+        }
+        if pfds[1].revents != 0 {
+            loop {
+                match frames.poll_frame(reader.as_raw_fd()) {
+                    Ok(PollFrame::Msg(m)) => match m {
+                        MachineMsg::Data(d) => {
+                            if let Some(s) = stdin.as_mut()
+                                && s.write_all(&d).is_err()
+                            {
+                                stdin = None;
+                            }
+                        }
+                        // A pty has no EOF of its own; the line discipline's ^D
+                        // is the closest.
+                        MachineMsg::DataEnd if tty => {
+                            if let Some(s) = stdin.as_mut() {
+                                let _ = s.write_all(&[4]);
+                            }
+                        }
+                        MachineMsg::DataEnd => stdin = None,
+                        MachineMsg::Resize { rows, cols } => {
+                            if let Some(m) = &master {
+                                let ws = sys::winsize(rows, cols);
+                                unsafe { libc::ioctl(m.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
+                            }
+                        }
+                        MachineMsg::Signal { signal } if sys::valid_signal(signal) => {
+                            signal_child(&reaper, &target, signal);
+                        }
+                        _ => {}
+                    },
+                    Ok(PollFrame::WouldBlock) => break,
+                    Ok(PollFrame::Eof) | Err(_) => break 'outer,
+                }
+            }
+        }
     }
+    drop(stdin);
+    drop(master);
+    // The client went away: hang up the session like a closed terminal,
+    // unless the child has already been reaped.
+    signal_child(&reaper, &target, libc::SIGHUP);
 }
 
 /// Copy `from` into `kind` frames until EOF (or EIO: a pty whose last
@@ -112,11 +238,11 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
         stream: conn.try_clone()?,
         closed: false,
     }));
-    let mut reader = conn;
+    let reader = conn;
 
     let (target, exited, stdin, master, out_fds) = match &spec.tty {
         Some(t) => {
-            let (master, slave) = openpty(t)?;
+            let (master, slave) = sys::openpty(t.rows, t.cols)?;
             c.stdin(Stdio::from(slave.try_clone()?))
                 .stdout(Stdio::from(slave.try_clone()?))
                 .stderr(Stdio::from(slave));
@@ -167,6 +293,16 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
 
     let target = Arc::new(Mutex::new(Some(target)));
 
+    let (cancel_r, cancel_w) = match cmd::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            signal_child(reaper, &target, libc::SIGKILL);
+            *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            let _ = exited.recv_timeout(Duration::from_secs(2));
+            return Err(e);
+        }
+    };
+
     // Input from the host until it hangs up or the child exits.
     let tty = spec.tty.is_some();
     let target_in = target.clone();
@@ -174,44 +310,18 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
     let stdin_thread = thread::Builder::new()
         .name("exec-in".into())
         .spawn(move || {
-            let mut stdin = stdin;
-            while let Ok(Some(m)) = machine::read(&mut reader) {
-                match m {
-                    MachineMsg::Data(d) => {
-                        if let Some(s) = stdin.as_mut()
-                            && s.write_all(&d).is_err()
-                        {
-                            stdin = None;
-                        }
-                    }
-                    // A pty has no EOF of its own; the line discipline's ^D
-                    // is the closest.
-                    MachineMsg::DataEnd if tty => {
-                        if let Some(s) = stdin.as_mut() {
-                            let _ = s.write_all(&[4]);
-                        }
-                    }
-                    MachineMsg::DataEnd => stdin = None,
-                    MachineMsg::Resize { rows, cols } => {
-                        if let Some(m) = &master {
-                            let ws = winsize(rows, cols);
-                            unsafe { libc::ioctl(m.as_raw_fd(), libc::TIOCSWINSZ, &ws) };
-                        }
-                    }
-                    MachineMsg::Signal { signal } => signal_child(&reaper_in, &target_in, signal),
-                    _ => {}
-                }
-            }
-            // The client went away: hang up the session like a closed terminal,
-            // unless the child has already been reaped.
-            signal_child(&reaper_in, &target_in, libc::SIGHUP);
+            stdin_worker(reader, cancel_r, stdin, master, tty, reaper_in, target_in);
         });
-    if let Err(e) = stdin_thread {
-        signal_child(reaper, &target, libc::SIGKILL);
-        *target.lock().unwrap() = None;
-        let _ = exited.recv_timeout(Duration::from_secs(2));
-        return Err(e);
-    }
+    let stdin_thread = match stdin_thread {
+        Ok(h) => h,
+        Err(e) => {
+            signal_child(reaper, &target, libc::SIGKILL);
+            *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            drop(cancel_w);
+            let _ = exited.recv_timeout(Duration::from_secs(2));
+            return Err(e);
+        }
+    };
 
     let mut outputs = Vec::with_capacity(out_fds.len());
     for (out, kind) in out_fds {
@@ -223,12 +333,10 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
             Ok(h) => outputs.push(h),
             Err(e) => {
                 signal_child(reaper, &target, libc::SIGKILL);
-                *target.lock().unwrap() = None;
-                {
-                    let mut guard = w.lock().unwrap();
-                    guard.closed = true;
-                    let _ = guard.stream.shutdown(Shutdown::Read);
-                }
+                *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                w.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+                drop(cancel_w);
+                let _ = stdin_thread.join();
                 let _ = exited.recv_timeout(Duration::from_secs(2));
                 return Err(e);
             }
@@ -238,8 +346,9 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
     let status = exited.recv().unwrap_or(-1);
     // Clear the child handle before waking the stdin reader so it never sends
     // SIGHUP or Signal after the reaper has reaped the process.
-    *target.lock().unwrap() = None;
-    let _ = w.lock().unwrap().stream.shutdown(Shutdown::Read);
+    *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    drop(cancel_w);
+    let _ = stdin_thread.join();
 
     // A pty's reader ends when the last slave closes, which background
     // processes in the machine can delay; don't wait for it forever.
@@ -333,4 +442,92 @@ pub fn connect(conn: UnixStream, netns: Arc<OwnedFd>, ip: Ipv4Addr, port: u16) -
     let _ = send(&w, &MachineMsg::DataEnd);
     let _ = up.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn stdin_worker_wakes_on_cancel_pipe_even_with_partial_frame_and_joins_without_sighup() {
+        let reaper = Reaper::shared_for_tests();
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let (cancel_r, cancel_w) = cmd::pipe().unwrap();
+        let (in_r, in_w) = cmd::pipe().unwrap();
+        let target = Arc::new(Mutex::new(None));
+        let target2 = target.clone();
+        let h = thread::spawn(move || {
+            stdin_worker(
+                guest,
+                cancel_r,
+                Some(File::from(in_w)),
+                None,
+                false,
+                reaper,
+                target2,
+            );
+        });
+        // Send only 2 bytes of a 4-byte frame length prefix so FrameReader sits
+        // mid-frame, then close the cancel pipe without closing `host`.
+        host.write_all(&[10, 0]).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let t = Instant::now();
+        drop(cancel_w);
+        h.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // `in_w` must have been dropped when `stdin_worker` exited.
+        let mut buf = [0u8; 1];
+        assert_eq!(File::from(in_r).read(&mut buf).unwrap(), 0);
+        drop(host);
+    }
+
+    #[test]
+    fn stdin_worker_decodes_split_frames_and_clamps_resize() {
+        let reaper = Reaper::shared_for_tests();
+        let (mut host, guest) = UnixStream::pair().unwrap();
+        let (cancel_r, cancel_w) = cmd::pipe().unwrap();
+        let (in_r, in_w) = cmd::pipe().unwrap();
+        let Ok((master, slave)) = sys::openpty(24, 80) else {
+            return;
+        };
+        let master_check = master.try_clone().unwrap();
+        let target = Arc::new(Mutex::new(None));
+        let h = thread::spawn(move || {
+            stdin_worker(
+                guest,
+                cancel_r,
+                Some(File::from(in_w)),
+                Some(master),
+                false,
+                reaper,
+                target,
+            );
+        });
+
+        let data_frame = MachineMsg::Data(b"hi".to_vec()).encode();
+        host.write_all(&data_frame[..3]).unwrap();
+        thread::sleep(Duration::from_millis(10));
+        host.write_all(&data_frame[3..]).unwrap();
+
+        let mut got = [0u8; 2];
+        File::from(in_r).read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hi");
+
+        let resize_frame = MachineMsg::Resize { rows: 0, cols: 0 }.encode();
+        host.write_all(&resize_frame).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::ioctl(master_check.as_raw_fd(), libc::TIOCGWINSZ as _, &mut ws) },
+            0
+        );
+        assert_eq!(ws.ws_row, 1);
+        assert_eq!(ws.ws_col, 1);
+
+        drop(cancel_w);
+        h.join().unwrap();
+        drop(slave);
+        drop(host);
+    }
 }
