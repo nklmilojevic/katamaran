@@ -18,195 +18,21 @@
 //! and goes stale when the server restarts, an anchor is retired, or a leaf
 //! node is evicted from the bounded cache.
 
-use std::collections::HashMap;
-use std::os::fd::OwnedFd;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::fsops;
 
-pub type Id = u64;
-pub type Ident = (u64, u64);
-
-pub const HANDLE_LEN: usize = 16;
-/// Maximum dynamic nodes kept in the table before leaf-LRU eviction runs.
-pub const MAX_NODES: usize = 65_536;
-/// Deepest path rebuilt; deeper (or cyclic) chains answer `STALE`.
-const MAX_DEPTH: usize = 4096;
-const FIRST_DYNAMIC: Id = 16;
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum VDir {
-    Root = 1,
-    Docker = 2,
-    Volumes = 3,
-    Containers = 4,
-    Machines = 5,
-}
-
-impl VDir {
-    pub const ALL: [VDir; 5] = [
-        VDir::Root,
-        VDir::Docker,
-        VDir::Volumes,
-        VDir::Containers,
-        VDir::Machines,
-    ];
-
-    pub fn id(self) -> Id {
-        self as Id
-    }
-
-    pub fn from_id(id: Id) -> Option<VDir> {
-        VDir::ALL.into_iter().find(|v| v.id() == id)
-    }
-
-    pub fn parent(self) -> VDir {
-        match self {
-            VDir::Root | VDir::Docker | VDir::Machines => VDir::Root,
-            VDir::Volumes | VDir::Containers => VDir::Docker,
-        }
-    }
-
-    /// Fixed subdirectories, by name.
-    pub fn subdirs(self) -> &'static [(&'static str, VDir)] {
-        match self {
-            VDir::Root => &[("docker", VDir::Docker), ("machines", VDir::Machines)],
-            VDir::Docker => &[("containers", VDir::Containers), ("volumes", VDir::Volumes)],
-            _ => &[],
-        }
-    }
-}
-
-/// Empty read-only files in the root: their names tell Spotlight never to
-/// index the mount.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum VFile {
-    NeverIndex = 6,
-    NeverIndexUnlessRootfs = 7,
-    NeverIndexDash = 8,
-}
-
-impl VFile {
-    pub const ALL: [VFile; 3] = [
-        VFile::NeverIndex,
-        VFile::NeverIndexUnlessRootfs,
-        VFile::NeverIndexDash,
-    ];
-
-    pub fn id(self) -> Id {
-        self as Id
-    }
-
-    pub fn from_id(id: Id) -> Option<VFile> {
-        VFile::ALL.into_iter().find(|f| f.id() == id)
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            VFile::NeverIndex => ".metadata_never_index",
-            VFile::NeverIndexUnlessRootfs => ".metadata_never_index_unless_rootfs",
-            VFile::NeverIndexDash => ".metadata-never-index",
-        }
-    }
-
-    /// The files in a virtual directory.
-    pub fn in_dir(v: VDir) -> &'static [VFile] {
-        match v {
-            VDir::Root => &VFile::ALL,
-            _ => &[],
-        }
-    }
-}
-
-/// Whether `id` is a fixed node, the same in every instance.
-fn fixed(id: Id) -> bool {
-    VDir::from_id(id).is_some() || VFile::from_id(id).is_some()
-}
-
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub enum AnchorKey {
-    Volume(String),
-    Container(String),
-    Machine(String),
-}
-
-impl AnchorKey {
-    pub fn vdir(&self) -> VDir {
-        match self {
-            AnchorKey::Volume(_) => VDir::Volumes,
-            AnchorKey::Container(_) => VDir::Containers,
-            AnchorKey::Machine(_) => VDir::Machines,
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        match self {
-            AnchorKey::Volume(n) | AnchorKey::Container(n) | AnchorKey::Machine(n) => n,
-        }
-    }
-
-    pub fn for_vdir(v: VDir, name: &str) -> Option<AnchorKey> {
-        match v {
-            VDir::Volumes => Some(AnchorKey::Volume(name.into())),
-            VDir::Containers => Some(AnchorKey::Container(name.into())),
-            VDir::Machines => Some(AnchorKey::Machine(name.into())),
-            _ => None,
-        }
-    }
-}
-
-/// A pinned anchor directory descriptor (plus optional container `pidfd` and
-/// container instance tag).
-#[derive(Clone, Debug)]
-pub struct AnchorTarget {
-    pub fd: Arc<OwnedFd>,
-    pub pidfd: Option<Arc<OwnedFd>>,
-    pub instance_tag: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub enum Kind {
-    Virtual(VDir),
-    VirtualFile(VFile),
-    Anchor {
-        key: AnchorKey,
-        target: AnchorTarget,
-    },
-    Child {
-        anchor: Id,
-        parent: Id,
-        name: Vec<u8>,
-    },
-}
-
-#[derive(Clone, Debug)]
-pub struct Node {
-    pub kind: Kind,
-    pub ident: Ident,
-    pub ftype: u32,
-    children: u32,
-    prev: Option<Id>,
-    next: Option<Id>,
-}
-
-/// Where a real node lives: a pinned anchor descriptor and the names below it.
-#[derive(Debug)]
-pub struct Path {
-    pub anchor: Id,
-    pub anchor_key: AnchorKey,
-    pub anchor_fd: Arc<OwnedFd>,
-    pub anchor_pidfd: Option<Arc<OwnedFd>>,
-    pub anchor_ident: Ident,
-    pub names: Vec<Vec<u8>>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum HandleError {
-    /// Not one of ours at all.
-    Bad,
-    /// Ours, but from another instance or forgotten.
-    Stale,
-}
+pub use types::{
+    AnchorKey, AnchorTarget, HANDLE_LEN, HandleError, Id, Ident, Kind, MAX_NODES, Node, Path, VDir,
+    VFile,
+};
+use types::{FIRST_DYNAMIC, MAX_DEPTH, fixed};
 
 pub struct Nodes {
     instance: u64,
@@ -216,8 +42,12 @@ pub struct Nodes {
     by_ident: HashMap<Id, HashMap<(u32, Ident), Id>>,
     /// Per-anchor `(parent, name) -> Id` for every `Kind::Child` under `anchor`.
     by_path: HashMap<Id, HashMap<(Id, Vec<u8>), Id>>,
+    /// Non-empty set of direct children for each parent `Id` (`Kind::Anchor` or
+    /// `Kind::Child`). Empty sets are removed immediately so
+    /// `!children_of.contains_key(&id)` is an O(1) leaf check.
+    children_of: HashMap<Id, HashSet<Id>>,
     anchors: HashMap<AnchorKey, Id>,
-    /// Intrusive O(1) doubly-linked LRU of `Kind::Child` leaves (`children == 0`).
+    /// Intrusive O(1) doubly-linked LRU of `Kind::Child` leaves (`!children_of.contains_key(&id)`).
     lru_head: Option<Id>,
     lru_tail: Option<Id>,
     next: Id,
@@ -235,6 +65,7 @@ impl Nodes {
             nodes: HashMap::new(),
             by_ident: HashMap::new(),
             by_path: HashMap::new(),
+            children_of: HashMap::new(),
             anchors: HashMap::new(),
             lru_head: None,
             lru_tail: None,
@@ -351,30 +182,45 @@ impl Nodes {
         let is_leaf = self
             .nodes
             .get(&id)
-            .is_some_and(|n| matches!(n.kind, Kind::Child { .. }) && n.children == 0);
+            .is_some_and(|n| matches!(n.kind, Kind::Child { .. }))
+            && !self.children_of.contains_key(&id);
         if is_leaf && self.lru_head != Some(id) {
             self.lru_remove(id);
             self.lru_push_front(id);
         }
     }
 
-    fn inc_children(&mut self, parent_id: Id) {
-        let Some(p) = self.nodes.get_mut(&parent_id) else {
+    fn link_child(&mut self, parent_id: Id, child_id: Id) {
+        let Some(p) = self.nodes.get(&parent_id) else {
             return;
         };
-        let was_leaf = matches!(p.kind, Kind::Child { .. }) && p.children == 0;
-        p.children = p.children.saturating_add(1);
-        if was_leaf {
+        let parent_is_child = matches!(p.kind, Kind::Child { .. });
+        let entry = self.children_of.entry(parent_id).or_default();
+        let was_empty = entry.is_empty();
+        entry.insert(child_id);
+        if parent_is_child && was_empty {
             self.lru_remove(parent_id);
         }
     }
 
-    fn dec_children(&mut self, parent_id: Id) {
-        let Some(p) = self.nodes.get_mut(&parent_id) else {
-            return;
+    fn unlink_child(&mut self, parent_id: Id, child_id: Id) {
+        let became_empty = if let Some(set) = self.children_of.get_mut(&parent_id) {
+            let removed = set.remove(&child_id);
+            if set.is_empty() {
+                self.children_of.remove(&parent_id);
+                removed
+            } else {
+                false
+            }
+        } else {
+            false
         };
-        p.children = p.children.saturating_sub(1);
-        if matches!(p.kind, Kind::Child { .. }) && p.children == 0 {
+        if became_empty
+            && self
+                .nodes
+                .get(&parent_id)
+                .is_some_and(|p| matches!(p.kind, Kind::Child { .. }))
+        {
             self.lru_push_front(parent_id);
         }
     }
@@ -433,7 +279,6 @@ impl Nodes {
                 },
                 ident,
                 ftype,
-                children: 0,
                 prev: None,
                 next: None,
             },
@@ -451,8 +296,10 @@ impl Nodes {
         };
         self.anchors.remove(&key);
         self.by_ident.remove(&anchor_id);
+        self.children_of.remove(&anchor_id);
         if let Some(children) = self.by_path.remove(&anchor_id) {
             for (_, child_id) in children {
+                self.children_of.remove(&child_id);
                 self.lru_remove(child_id);
                 self.nodes.remove(&child_id);
             }
@@ -567,8 +414,10 @@ impl Nodes {
                     pm.remove(&(old_parent, old_name));
                     pm.insert((parent, name.to_vec()), id);
                 }
-                self.dec_children(old_parent);
-                self.inc_children(parent);
+                if old_parent != parent {
+                    self.unlink_child(old_parent, id);
+                    self.link_child(parent, id);
+                }
                 if let Some(node) = self.nodes.get_mut(&id) {
                     node.kind = Kind::Child {
                         anchor: anchor_id,
@@ -588,7 +437,7 @@ impl Nodes {
         }
         let id = self.next;
         self.next += 1;
-        self.inc_children(parent);
+        self.link_child(parent, id);
         self.nodes.insert(
             id,
             Node {
@@ -599,7 +448,6 @@ impl Nodes {
                 },
                 ident,
                 ftype,
-                children: 0,
                 prev: None,
                 next: None,
             },
@@ -651,6 +499,7 @@ impl Nodes {
     ) {
         self.lru_remove(id);
         self.nodes.remove(&id);
+        self.children_of.remove(&id);
         if let Some(pm) = self.by_path.get_mut(&anchor)
             && pm.get(&(parent, name.to_vec())) == Some(&id)
         {
@@ -661,7 +510,7 @@ impl Nodes {
         {
             im.remove(&(ftype, ident));
         }
-        self.dec_children(parent);
+        self.unlink_child(parent, id);
     }
 
     pub fn forget(&mut self, id: Id) {
@@ -676,23 +525,19 @@ impl Nodes {
         else {
             return;
         };
-        let (ident, ftype, has_children) = (node.ident, node.ftype, node.children > 0);
-        if !has_children {
+        let (ident, ftype) = (node.ident, node.ftype);
+        if !self.children_of.contains_key(&id) {
             let name = name.clone();
             self.forget_leaf(id, anchor, parent, &name, ident, ftype);
             return;
         }
         let mut doomed = vec![id];
-        if let Some(pm) = self.by_path.get(&anchor) {
-            let mut idx = 0;
-            while idx < doomed.len() {
-                let p = doomed[idx];
-                idx += 1;
-                for (&(child_parent, _), &child_id) in pm {
-                    if child_parent == p {
-                        doomed.push(child_id);
-                    }
-                }
+        let mut idx = 0;
+        while idx < doomed.len() {
+            let p = doomed[idx];
+            idx += 1;
+            if let Some(children) = self.children_of.get(&p) {
+                doomed.extend(children.iter().copied());
             }
         }
         for cid in doomed.into_iter().rev() {
@@ -754,12 +599,20 @@ impl Nodes {
             && displaced != id
         {
             self.forget(displaced);
+            if !self.nodes.contains_key(&id)
+                || !self.nodes.contains_key(&from)
+                || !self.nodes.contains_key(&to)
+            {
+                return;
+            }
         }
         if let Some(pm) = self.by_path.get_mut(&from_anchor) {
             pm.remove(&(from, fname.to_vec()));
         }
-        self.dec_children(from);
-        self.inc_children(to);
+        if from != to {
+            self.unlink_child(from, id);
+            self.link_child(to, id);
+        }
 
         let (ident, ftype) = match self.nodes.get_mut(&id) {
             Some(node) if matches!(node.kind, Kind::Child { .. }) => {
@@ -788,33 +641,38 @@ impl Nodes {
                     .insert((ftype, ident), id);
             }
             // Re-home any cached descendants under `id` to `to_anchor`.
-            let mut moved_descendants = Vec::new();
-            if let Some(pm) = self.by_path.get(&from_anchor) {
-                let mut queue = vec![id];
+            if self.children_of.contains_key(&id) {
+                let mut descendants = Vec::new();
+                if let Some(children) = self.children_of.get(&id) {
+                    descendants.extend(children.iter().copied());
+                }
                 let mut idx = 0;
-                while idx < queue.len() {
-                    let p = queue[idx];
+                while idx < descendants.len() {
+                    let p = descendants[idx];
                     idx += 1;
-                    for (&(cp, ref cn), &cid) in pm {
-                        if cp == p {
-                            queue.push(cid);
-                            moved_descendants.push((cp, cn.clone(), cid));
+                    if let Some(children) = self.children_of.get(&p) {
+                        descendants.extend(children.iter().copied());
+                    }
+                }
+                for cid in descendants {
+                    let Some(cnode) = self.nodes.get_mut(&cid) else {
+                        continue;
+                    };
+                    let key = match &mut cnode.kind {
+                        Kind::Child {
+                            anchor,
+                            parent,
+                            name,
+                        } => {
+                            *anchor = to_anchor;
+                            (*parent, name.clone())
                         }
+                        _ => continue,
+                    };
+                    if let Some(pm) = self.by_path.get_mut(&from_anchor) {
+                        pm.remove(&key);
                     }
-                }
-            }
-            for (cp, cn, cid) in moved_descendants {
-                if let Some(pm) = self.by_path.get_mut(&from_anchor) {
-                    pm.remove(&(cp, cn.clone()));
-                }
-                self.by_path
-                    .entry(to_anchor)
-                    .or_default()
-                    .insert((cp, cn), cid);
-                if let Some(cnode) = self.nodes.get_mut(&cid) {
-                    if let Kind::Child { anchor, .. } = &mut cnode.kind {
-                        *anchor = to_anchor;
-                    }
+                    self.by_path.entry(to_anchor).or_default().insert(key, cid);
                     if let Some(im) = self.by_ident.get_mut(&from_anchor)
                         && im.get(&(cnode.ftype, cnode.ident)) == Some(&cid)
                     {
@@ -872,217 +730,5 @@ impl Nodes {
             }
         }
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const REG: u32 = fsops::TYPE_REG;
-    const DIR: u32 = fsops::TYPE_DIR;
-
-    fn vol(n: &str) -> AnchorKey {
-        AnchorKey::Volume(n.into())
-    }
-
-    fn dummy_target() -> AnchorTarget {
-        let fd = fsops::open_root_dir(std::path::Path::new("/")).unwrap();
-        AnchorTarget {
-            fd: Arc::new(fd),
-            pidfd: None,
-            instance_tag: None,
-        }
-    }
-
-    fn tagged_target(tag: &str) -> AnchorTarget {
-        let fd = fsops::open_root_dir(std::path::Path::new("/")).unwrap();
-        AnchorTarget {
-            fd: Arc::new(fd),
-            pidfd: None,
-            instance_tag: Some(tag.into()),
-        }
-    }
-
-    #[test]
-    fn virtual_handles_survive_restarts() {
-        let a = Nodes::new(7);
-        let b = Nodes::new(8);
-        let h = a.handle(VDir::Volumes.id());
-        assert_eq!(&h[..8], &[0; 8]);
-        assert_eq!(b.resolve(&h), Ok(VDir::Volumes.id()));
-        assert_eq!(b.resolve(&[0; 15]), Err(HandleError::Bad));
-        let mut bad = [0u8; 16];
-        bad[15] = 99;
-        assert_eq!(b.resolve(&bad), Err(HandleError::Bad));
-    }
-
-    #[test]
-    fn dynamic_handles_are_per_instance() {
-        let mut a = Nodes::new(7);
-        let (v, h) = a.anchor(vol("db"), dummy_target(), (1, 2), DIR);
-        assert_eq!(a.resolve(&h), Ok(v));
-        assert_eq!(Nodes::new(8).resolve(&h), Err(HandleError::Stale));
-        a.forget(v); // anchors are not forgotten via Child forget
-        assert_eq!(a.resolve(&h), Ok(v));
-    }
-
-    #[test]
-    fn paths_rebuild_through_parents() {
-        let mut n = Nodes::new(1);
-        let (v, _) = n.anchor(vol("db"), dummy_target(), (1, 2), DIR);
-        let (d, _) = n.child(v, b"dir", DIR, (1, 3), 2).unwrap();
-        let (f, _) = n.child(d, b"file", REG, (1, 4), 1).unwrap();
-        let p = n.path(f).unwrap();
-        assert_eq!(p.anchor, v);
-        assert_eq!(p.names, vec![b"dir".to_vec(), b"file".to_vec()]);
-        assert_eq!(n.path(v).unwrap().names, Vec::<Vec<u8>>::new());
-        assert!(n.path(VDir::Root.id()).is_none());
-        assert_eq!(n.parent(f), Some(d));
-        assert_eq!(n.parent(v), Some(VDir::Volumes.id()));
-        assert_eq!(n.parent(VDir::Volumes.id()), Some(VDir::Docker.id()));
-        assert_eq!(n.parent(VDir::Root.id()), Some(VDir::Root.id()));
-    }
-
-    #[test]
-    fn same_inode_keeps_its_node_and_follows_renames() {
-        let mut n = Nodes::new(1);
-        let (v, _) = n.anchor(vol("a"), dummy_target(), (1, 1), DIR);
-        let (d1, _) = n.child(v, b"d1", DIR, (1, 2), 2).unwrap();
-        let (d2, _) = n.child(v, b"d2", DIR, (1, 3), 2).unwrap();
-        let (f, _) = n.child(d1, b"f", REG, (1, 4), 1).unwrap();
-        // Renamed by someone else and looked up again under the new name.
-        assert_eq!(n.child(d2, b"g", REG, (1, 4), 1).unwrap().0, f);
-        assert_eq!(
-            n.path(f).unwrap().names,
-            vec![b"d2".to_vec(), b"g".to_vec()]
-        );
-        // A rename we made moves the whole subtree.
-        n.moved_child(v, b"d2", d1, b"inner", DIR, (1, 3));
-        assert_eq!(
-            n.path(f).unwrap().names,
-            vec![b"d1".to_vec(), b"inner".to_vec(), b"g".to_vec()]
-        );
-        assert_eq!(n.parent(d2), Some(d1));
-    }
-
-    #[test]
-    fn moves_that_would_make_cycles_are_ignored() {
-        let mut n = Nodes::new(1);
-        let (v, _) = n.anchor(vol("a"), dummy_target(), (1, 1), DIR);
-        let (d, _) = n.child(v, b"d", DIR, (1, 2), 2).unwrap();
-        let (sub, _) = n.child(d, b"sub", DIR, (1, 3), 2).unwrap();
-        // `d` seen again inside its own subtree (a bind mount of itself).
-        assert_eq!(n.child(sub, b"again", DIR, (1, 2), 2).unwrap().0, d);
-        assert_eq!(n.path(d).unwrap().names, vec![b"d".to_vec()]);
-        n.moved_child(v, b"d", sub, b"x", DIR, (1, 2));
-        assert_eq!(n.path(d).unwrap().names, vec![b"d".to_vec()]);
-    }
-
-    #[test]
-    fn recreating_anchor_retires_old_handles() {
-        let mut n = Nodes::new(1);
-        let (v1, hv1) = n.anchor(vol("data"), dummy_target(), (1, 9), DIR);
-        let (d1, hd1) = n.child(v1, b"sub", DIR, (1, 11), 2).unwrap();
-        let (_, hf1) = n.child(d1, b"file", REG, (1, 12), 1).unwrap();
-
-        // Recreating volume with a new inode retires v1 and all its children.
-        let (v2, hv2) = n.anchor(vol("data"), dummy_target(), (1, 10), DIR);
-        assert_ne!(v2, v1);
-        assert_ne!(hv2, hv1);
-        assert_eq!(n.resolve(&hv1), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hd1), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hf1), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hv2), Ok(v2));
-
-        // Recreating container with same inode but new instance_tag also retires old anchor.
-        let (c1, hc1) = n.anchor(
-            AnchorKey::Container("web".into()),
-            tagged_target("id-old"),
-            (2, 1),
-            DIR,
-        );
-        let (_, hcf1) = n.child(c1, b"app", REG, (2, 2), 1).unwrap();
-        let (c2, hc2) = n.anchor(
-            AnchorKey::Container("web".into()),
-            tagged_target("id-new"),
-            (2, 1),
-            DIR,
-        );
-        assert_ne!(c2, c1);
-        assert_ne!(hc2, hc1);
-        assert_eq!(n.resolve(&hc1), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hcf1), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hc2), Ok(c2));
-    }
-
-    #[test]
-    fn by_ident_isolated_across_anchors_and_hard_links() {
-        let mut n = Nodes::new(1);
-        let (v, hv) = n.anchor(vol("data"), dummy_target(), (1, 9), DIR);
-        let (c, hc) = n.anchor(
-            AnchorKey::Container("web".into()),
-            tagged_target("cid-1"),
-            (2, 1),
-            DIR,
-        );
-        // Container mounts the volume at /data: must NOT reuse volume anchor Id!
-        let (c_data, hc_data) = n.child(c, b"data", DIR, (1, 9), 2).unwrap();
-        assert_ne!(c_data, v);
-        assert_eq!(n.parent(c_data), Some(c));
-        assert!(matches!(n.kind(v), Some(Kind::Anchor { .. })));
-
-        // Retiring container leaves volume intact.
-        n.retire_anchor_id(c);
-        assert_eq!(n.resolve(&hc), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hc_data), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hv), Ok(v));
-
-        // Hard links (nlink > 1) keep independent (parent, name) entries.
-        let (a, ha) = n.child(v, b"a", REG, (1, 50), 2).unwrap();
-        let (b, hb) = n.child(v, b"b", REG, (1, 50), 2).unwrap();
-        assert_ne!(a, b);
-        n.forget_child(v, b"b");
-        assert_eq!(n.resolve(&hb), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&ha), Ok(a));
-
-        // Same (dev, ino) reused with a different ftype retires old node.
-        let (f, hf) = n.child(v, b"reused", REG, (1, 99), 1).unwrap();
-        let (d, hd) = n.child(v, b"reused", DIR, (1, 99), 2).unwrap();
-        assert_ne!(f, d);
-        assert_eq!(n.resolve(&hf), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hd), Ok(d));
-    }
-
-    #[test]
-    fn forgotten_and_orphaned_nodes() {
-        let mut n = Nodes::new(1);
-        let (v, _) = n.anchor(vol("a"), dummy_target(), (1, 1), DIR);
-        let (f, h) = n.child(v, b"f", REG, (1, 2), 1).unwrap();
-        assert_eq!(n.resolve(&h), Ok(f));
-        n.forget_child(v, b"f");
-        assert_eq!(n.resolve(&h), Err(HandleError::Stale));
-        assert_eq!(n.child(999, b"x", REG, (1, 5), 1), None);
-    }
-
-    #[test]
-    fn leaf_lru_evicts_leaves_without_breaking_parents_or_anchors() {
-        let mut n = Nodes::with_capacity(1, 4);
-        let (v, hv) = n.anchor(vol("a"), dummy_target(), (1, 1), DIR);
-        let (d, hd) = n.child(v, b"d", DIR, (1, 2), 2).unwrap();
-        let (_, hf1) = n.child(d, b"f1", REG, (1, 3), 1).unwrap();
-        let (f2, hf2) = n.child(v, b"f2", REG, (1, 4), 1).unwrap();
-        assert_eq!(n.len(), 4);
-
-        // Inserting f3 evicts oldest leaf f1, leaving anchor v, interior dir d, f2, and f3 valid.
-        let (f3, hf3) = n.child(v, b"f3", REG, (1, 5), 1).unwrap();
-        assert_eq!(n.len(), 4);
-        assert_eq!(n.instance(), 1);
-        assert_eq!(n.resolve(&hf1), Err(HandleError::Stale));
-        assert_eq!(n.resolve(&hv), Ok(v));
-        assert_eq!(n.resolve(&hd), Ok(d));
-        assert_eq!(n.resolve(&hf2), Ok(f2));
-        assert_eq!(n.resolve(&hf3), Ok(f3));
-        assert_eq!(n.resolve(&n.handle(VDir::Root.id())), Ok(VDir::Root.id()));
     }
 }
