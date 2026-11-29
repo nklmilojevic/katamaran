@@ -851,12 +851,18 @@ pub struct SetattrIn {
 }
 unsafe impl ByteValued for SetattrIn {}
 
-impl From<SetattrIn> for bindings::stat64 {
-    #[allow(clippy::useless_conversion)]
-    fn from(sai: SetattrIn) -> bindings::stat64 {
+impl TryFrom<SetattrIn> for bindings::stat64 {
+    type Error = ();
+
+    #[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
+    fn try_from(sai: SetattrIn) -> Result<bindings::stat64, Self::Error> {
         let mut out: bindings::stat64 = unsafe { mem::zeroed() };
-        // We need this conversion on macOS.
-        out.st_mode = sai.mode.try_into().unwrap();
+        // We need this conversion on macOS where st_mode is u16.
+        out.st_mode = if sai.valid & FATTR_MODE != 0 {
+            sai.mode.try_into().map_err(|_| ())?
+        } else {
+            0
+        };
         out.st_uid = sai.uid;
         out.st_gid = sai.gid;
         out.st_size = sai.size as i64;
@@ -867,7 +873,7 @@ impl From<SetattrIn> for bindings::stat64 {
         out.st_mtime_nsec = sai.mtimensec.into();
         out.st_ctime_nsec = sai.ctimensec.into();
 
-        out
+        Ok(out)
     }
 }
 

@@ -85,7 +85,7 @@ fn make_action() -> libc::sigaction {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
-        sa.sa_flags = libc::SA_RESTART;
+        sa.sa_flags = libc::SA_RESTART | libc::SA_ONSTACK;
         libc::sigemptyset(&mut sa.sa_mask);
         sa
     }
@@ -481,5 +481,31 @@ mod tests {
         let mut drain = [0u8; 4096];
         while unsafe { libc::read(read_fd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
         unsafe { libc::fcntl(read_fd, libc::F_SETFL, 0) };
+    }
+
+    #[test]
+    fn signal_handlers_set_sa_onstack_for_go_runtime_threads() {
+        let act = make_action();
+        assert_ne!(act.sa_flags & libc::SA_ONSTACK, 0);
+        assert_ne!(act.sa_flags & libc::SA_RESTART, 0);
+
+        block_signals().unwrap();
+        for sig in [PAUSE_SIGNAL, RESUME_SIGNAL] {
+            let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(sig, std::ptr::null(), &mut cur) },
+                0
+            );
+            assert_ne!(
+                cur.sa_flags & libc::SA_ONSTACK,
+                0,
+                "signal {sig} missing SA_ONSTACK"
+            );
+            assert_ne!(
+                cur.sa_flags & libc::SA_RESTART,
+                0,
+                "signal {sig} missing SA_RESTART"
+            );
+        }
     }
 }

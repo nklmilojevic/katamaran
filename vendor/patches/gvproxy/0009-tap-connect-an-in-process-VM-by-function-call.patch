@@ -11,9 +11,9 @@ side of it. Frames for the VM are written on the goroutine that made
 them, as slices with a virtio-net header, and the link offloads TCP and
 UDP checksums to the guest (NEEDS_CSUM with the pseudo-header sum).
 ---
- cmd/gvproxy/inproc.go          | 165 +++++++++++++++++++++++++++++++++
+ cmd/gvproxy/inproc.go          | 199 +++++++++++++++++++++++++++++++++
  cmd/gvproxy/inproc_hook.go     |   7 ++
- cmd/gvproxy/inproc_test.go     |  80 ++++++++++++++++
+ cmd/gvproxy/inproc_test.go     | 124 ++++++++++++++++++++++++
  cmd/gvproxy/main.go            |   4 +
  pkg/tap/callback.go            |  82 ++++++++++++++++
  pkg/tap/callback_test.go       | 138 +++++++++++++++++++++++++++
@@ -36,7 +36,7 @@ new file mode 100644
 index 0000000..aacba37
 --- /dev/null
 +++ b/cmd/gvproxy/inproc.go
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,199 @@
 +//go:build cgo && (darwin || linux)
 +
 +package main
@@ -81,14 +81,29 @@ index 0000000..aacba37
 +
 +var inprocLink atomic.Pointer[tap.CallbackLink]
 +
++const maxInprocFrameSize = 65550
++
++func validateStartArgs(argc int, argv **C.char, rx unsafe.Pointer) ([]string, syscall.Errno) {
++	if rx == nil || argc < 0 || argc > 4096 || (argc > 0 && argv == nil) {
++		return nil, syscall.EINVAL
++	}
++	args := make([]string, argc)
++	if argc > 0 {
++		for i, a := range unsafe.Slice(argv, argc) {
++			if a == nil {
++				return nil, syscall.EINVAL
++			}
++			args[i] = C.GoString(a)
++		}
++	}
++	return args, 0
++}
++
 +//export kat_gvproxy_start
 +func kat_gvproxy_start(argc C.int, argv **C.char, rx C.kat_rx_fn, rxCtx unsafe.Pointer) C.int {
-+	if rx == nil {
-+		return C.int(syscall.EINVAL)
-+	}
-+	args := make([]string, int(argc))
-+	for i, a := range unsafe.Slice(argv, int(argc)) {
-+		args[i] = C.GoString(a)
++	args, errno := validateStartArgs(int(argc), argv, unsafe.Pointer(rx))
++	if errno != 0 {
++		return C.int(errno)
 +	}
 +	err := startInproc(args, &guestWriter{rx: rx, ctx: rxCtx})
 +	if err != nil {
@@ -147,6 +162,9 @@ index 0000000..aacba37
 +
 +//export kat_gvproxy_tx
 +func kat_gvproxy_tx(iov *C.struct_iovec, iovcnt C.int) C.int {
++	if iov == nil || iovcnt <= 0 || int(iovcnt) > 1024 {
++		return C.int(syscall.EINVAL)
++	}
 +	link := inprocLink.Load()
 +	if link == nil {
 +		return C.int(syscall.ENOTCONN)
@@ -159,6 +177,12 @@ index 0000000..aacba37
 +func injectFrame(link *tap.CallbackLink, vecs []C.struct_iovec) syscall.Errno {
 +	total := 0
 +	for _, v := range vecs {
++		if v.iov_len > C.size_t(maxInprocFrameSize-total) {
++			return syscall.EMSGSIZE
++		}
++		if v.iov_len > 0 && v.iov_base == nil {
++			return syscall.EINVAL
++		}
 +		total += int(v.iov_len)
 +	}
 +	if total < header.EthernetMinimumSize {
@@ -168,6 +192,9 @@ index 0000000..aacba37
 +	frame := view.AsSlice()
 +	n := 0
 +	for _, v := range vecs {
++		if v.iov_len == 0 {
++			continue
++		}
 +		n += copy(frame[n:], unsafe.Slice((*byte)(v.iov_base), int(v.iov_len)))
 +	}
 +	link.Inject(frame, buffer.MakeWithView(view))
@@ -193,6 +220,9 @@ index 0000000..aacba37
 +		pinner.Pin(&b[0])
 +		iov = append(iov, C.struct_iovec{iov_base: unsafe.Pointer(&b[0]), iov_len: C.size_t(len(b))})
 +	}
++	if len(iov) == 0 {
++		return nil
++	}
 +	switch r := syscall.Errno(C.kat_call_rx(w.rx, w.ctx, &iov[0], C.int(len(iov)))); r {
 +	case 0, syscall.EAGAIN:
 +		// A full guest queue drops the frame, as a full NIC ring does;
@@ -201,6 +231,10 @@ index 0000000..aacba37
 +	default:
 +		return r
 +	}
++}
++
++func makeTestIovec(base unsafe.Pointer, length uintptr) C.struct_iovec {
++	return C.struct_iovec{iov_base: base, iov_len: C.size_t(length)}
 +}
 diff --git a/cmd/gvproxy/inproc_hook.go b/cmd/gvproxy/inproc_hook.go
 new file mode 100644
@@ -220,7 +254,7 @@ new file mode 100644
 index 0000000..972db5f
 --- /dev/null
 +++ b/cmd/gvproxy/inproc_test.go
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,124 @@
 +//go:build cgo && (darwin || linux)
 +
 +package main
@@ -230,8 +264,10 @@ index 0000000..972db5f
 +	"net"
 +	"os"
 +	"path/filepath"
++	"syscall"
 +	"testing"
 +	"time"
++	"unsafe"
 +
 +	"gvisor.dev/gvisor/pkg/buffer"
 +	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -299,6 +335,48 @@ index 0000000..972db5f
 +		case <-deadline:
 +			t.Fatal("no ARP reply from the gateway")
 +		}
++	}
++}
++
++func TestInprocFFIValidation(t *testing.T) {
++	var dummy byte
++	if got := kat_gvproxy_start(0, nil, nil, nil); got != _Ctype_int(syscall.EINVAL) {
++		t.Fatalf("nil rx returned %d, want EINVAL", got)
++	}
++	if _, errno := validateStartArgs(-1, nil, unsafe.Pointer(&dummy)); errno != syscall.EINVAL {
++		t.Fatalf("negative argc returned %v, want EINVAL", errno)
++	}
++	if _, errno := validateStartArgs(1, nil, unsafe.Pointer(&dummy)); errno != syscall.EINVAL {
++		t.Fatalf("nil argv with argc=1 returned %v, want EINVAL", errno)
++	}
++	if _, errno := validateStartArgs(4097, nil, unsafe.Pointer(&dummy)); errno != syscall.EINVAL {
++		t.Fatalf("argc=4097 returned %v, want EINVAL", errno)
++	}
++	if got := kat_gvproxy_tx(nil, 1); got != _Ctype_int(syscall.EINVAL) {
++		t.Fatalf("nil iov returned %d, want EINVAL", got)
++	}
++	buf := [64]byte{}
++	valid := makeTestIovec(unsafe.Pointer(&buf[0]), uintptr(len(buf)))
++	if got := kat_gvproxy_tx(&valid, 0); got != _Ctype_int(syscall.EINVAL) {
++		t.Fatalf("iovcnt=0 returned %d, want EINVAL", got)
++	}
++	if got := kat_gvproxy_tx(&valid, 1025); got != _Ctype_int(syscall.EINVAL) {
++		t.Fatalf("iovcnt=1025 returned %d, want EINVAL", got)
++	}
++	if errno := injectFrame(nil, []_Ctype_struct_iovec{makeTestIovec(unsafe.Pointer(&buf[0]), maxInprocFrameSize+1)}); errno != syscall.EMSGSIZE {
++		t.Fatalf("oversized frame returned %v, want EMSGSIZE", errno)
++	}
++	if errno := injectFrame(nil, []_Ctype_struct_iovec{makeTestIovec(unsafe.Pointer(&buf[0]), ^uintptr(0))}); errno != syscall.EMSGSIZE {
++		t.Fatalf("overflowing iov_len returned %v, want EMSGSIZE", errno)
++	}
++	if errno := injectFrame(nil, []_Ctype_struct_iovec{makeTestIovec(nil, 64)}); errno != syscall.EINVAL {
++		t.Fatalf("nil iov_base returned %v, want EINVAL", errno)
++	}
++	if errno := injectFrame(nil, []_Ctype_struct_iovec{makeTestIovec(unsafe.Pointer(&buf[0]), header.EthernetMinimumSize-1)}); errno != syscall.EINVAL {
++		t.Fatalf("runt frame returned %v, want EINVAL", errno)
++	}
++	if err := (&guestWriter{}).WritePacket(nil, nil); err != nil {
++		t.Fatalf("empty WritePacket returned %v, want nil", err)
 +	}
 +}
 diff --git a/cmd/gvproxy/main.go b/cmd/gvproxy/main.go

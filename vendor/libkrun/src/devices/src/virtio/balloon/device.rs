@@ -66,8 +66,11 @@ impl FreeRange {
         })
     }
 
-    pub(super) fn guest_end(&self) -> GuestAddress {
-        GuestAddress(self.guest_addr.0 + self.len as u64)
+    pub(super) fn guest_end(&self) -> Option<GuestAddress> {
+        self.guest_addr
+            .0
+            .checked_add(self.len as u64)
+            .map(GuestAddress)
     }
 }
 
@@ -78,11 +81,14 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
     // address.
     ranges.sort_unstable_by_key(|range| range.guest_addr);
     ranges.dedup_by(|next, prev| {
-        if prev.guest_end() != next.guest_addr {
+        if prev.guest_end() != Some(next.guest_addr) {
             return false;
         }
         // Two regions can be adjacent in guest memory without being adjacent in the VMM's.
-        let Some(merged) = FreeRange::new(mem, prev.guest_addr, prev.len + next.len) else {
+        let Some(merged_len) = prev.len.checked_add(next.len) else {
+            return false;
+        };
+        let Some(merged) = FreeRange::new(mem, prev.guest_addr, merged_len) else {
             return false;
         };
         *prev = merged;

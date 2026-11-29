@@ -3,9 +3,6 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use hvf::bindings::{
-    HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE, HV_SUCCESS, hv_return_t, hv_vm_map, hv_vm_unmap,
-};
 use utils::epoll::{EpollEvent, EventSet};
 use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender, pollable_channel};
 use utils::worker_message::{RECLAIM_BLOCK_SIZE, WorkerMessage};
@@ -91,7 +88,7 @@ impl FreePageReclaim {
         }
         let reclaim_ranges = coalesce(mem, reclaimed)
             .iter()
-            .map(|range| range.guest_addr.0..range.guest_end().0)
+            .filter_map(|range| Some(range.guest_addr.0..range.guest_end()?.0))
             .collect();
         self.submit(head, reclaim_ranges)
     }
@@ -201,27 +198,25 @@ fn reclaim(
 /// Without the hypervisor (in the tests), the pages are madvise()d with MADV_FREE_REUSABLE, which
 /// takes the pages that the VMM itself wrote to out of the footprint.
 fn release_pages(range: &FreeRange) {
-    let guest_addr = range.guest_addr.0;
-    // SAFETY: the range is guest memory, whose contents the guest has given up.
-    let unmapped = unsafe { hv_vm_unmap(guest_addr, range.len) } == HV_SUCCESS as hv_return_t;
-    let advice = if unmapped {
-        libc::MADV_FREE
-    } else {
-        libc::MADV_FREE_REUSABLE
-    };
-    // SAFETY: as above.
-    unsafe { libc::madvise(range.host_addr.cast(), range.len, advice) };
-    if !unmapped {
-        return;
-    }
-    let flags = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
-    // SAFETY: maps the range of guest memory back where it was.
-    let ret = unsafe { hv_vm_map(range.host_addr.cast(), guest_addr, range.len, flags.into()) };
-    if ret != HV_SUCCESS as hv_return_t {
+    if let Err(e) =
+        hvf::discard_guest_pages(range.guest_addr.0, range.host_addr, range.len, |unmapped| {
+            let advice = if unmapped {
+                libc::MADV_FREE
+            } else {
+                libc::MADV_FREE_REUSABLE
+            };
+            // SAFETY: the range is guest memory whose contents the guest has given up;
+            // when `unmapped` is true, Stage-2 is unmapped under the Stage-2 lock.
+            unsafe { libc::madvise(range.host_addr.cast(), range.len, advice) };
+        })
+    {
         error!(
-            "balloon: couldn't map guest memory back: guest_addr={guest_addr:x} len={} ret={ret:x}",
-            range.len
+            "balloon: Stage-2 discard failed: guest_addr={:#x} len={} err={e}",
+            range.guest_addr.0, range.len
         );
+        if matches!(e, hvf::Error::MemoryMap) {
+            std::process::abort();
+        }
     }
 }
 

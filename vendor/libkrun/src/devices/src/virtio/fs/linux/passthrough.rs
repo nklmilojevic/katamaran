@@ -1891,16 +1891,17 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        let _ = libc::off64_t::try_from(end)
+            .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        let off = libc::off64_t::try_from(offset).map_err(|_| einval())?;
+        let len = libc::off64_t::try_from(length).map_err(|_| einval())?;
+
         let fd = data.file.write().unwrap().as_raw_fd();
         // Safe because this doesn't modify any memory and we check the return value.
-        let res = unsafe {
-            libc::fallocate64(
-                fd,
-                mode as libc::c_int,
-                offset as libc::off64_t,
-                length as libc::off64_t,
-            )
-        };
+        let res = unsafe { libc::fallocate64(fd, mode as libc::c_int, off, len) };
         if res == 0 {
             Ok(())
         } else {
@@ -1972,16 +1973,21 @@ impl FileSystem for PassthroughFs {
         // Take just a read lock as we're not going to alter the file descriptor offset.
         let fd_out = data_out.file.read().unwrap().as_raw_fd();
 
-        // Safe because this will only modify `offset_in` and `offset_out` and we check
+        let mut off_in = i64::try_from(offset_in).map_err(|_| einval())?;
+        let mut off_out = i64::try_from(offset_out).map_err(|_| einval())?;
+        let copy_len: usize = len.try_into().map_err(|_| einval())?;
+        let copy_flags: u32 = flags.try_into().map_err(|_| einval())?;
+
+        // Safe because this will only modify `off_in` and `off_out` and we check
         // the return value.
         let res = unsafe {
             libc::copy_file_range(
                 fd_in,
-                &mut (offset_in as i64) as &mut _ as *mut _,
+                &mut off_in as &mut _ as *mut _,
                 fd_out,
-                &mut (offset_out as i64) as &mut _ as *mut _,
-                len.try_into().unwrap(),
-                flags.try_into().unwrap(),
+                &mut off_out as &mut _ as *mut _,
+                copy_len,
+                copy_flags,
             )
         };
         if res < 0 {
@@ -2015,11 +2021,15 @@ impl FileSystem for PassthroughFs {
             libc::PROT_READ
         };
 
-        if (moffset + len) > shm_size {
+        let end = moffset.checked_add(len).ok_or_else(einval)?;
+        if end > shm_size {
             return Err(einval());
         }
 
-        let addr = host_shm_base + moffset;
+        let addr = host_shm_base.checked_add(moffset).ok_or_else(einval)?;
+        let _ = addr.checked_add(len).ok_or_else(einval)?;
+        let map_len = usize::try_from(len).map_err(|_| einval())?;
+        let file_offset = libc::off_t::try_from(foffset).map_err(|_| einval())?;
 
         debug!("setupmapping: ino {inode:?} addr={addr:x} len={len}");
 
@@ -2029,11 +2039,11 @@ impl FileSystem for PassthroughFs {
         let ret = unsafe {
             libc::mmap(
                 addr as *mut libc::c_void,
-                len as usize,
+                map_len,
                 prot_flags,
                 libc::MAP_SHARED | libc::MAP_FIXED,
                 fd,
-                foffset as libc::off_t,
+                file_offset,
             )
         };
         if std::ptr::eq(ret, libc::MAP_FAILED) {
@@ -2051,15 +2061,18 @@ impl FileSystem for PassthroughFs {
         shm_size: u64,
     ) -> io::Result<()> {
         for req in requests {
-            let addr = host_shm_base + req.moffset;
-            if (req.moffset + req.len) > shm_size {
+            let end = req.moffset.checked_add(req.len).ok_or_else(einval)?;
+            if end > shm_size {
                 return Err(einval());
             }
+            let addr = host_shm_base.checked_add(req.moffset).ok_or_else(einval)?;
+            let _ = addr.checked_add(req.len).ok_or_else(einval)?;
+            let unmap_len = usize::try_from(req.len).map_err(|_| einval())?;
             debug!("removemapping: addr={:x} len={:?}", addr, req.len);
             let ret = unsafe {
                 libc::mmap(
                     addr as *mut libc::c_void,
-                    req.len as usize,
+                    unmap_len,
                     libc::PROT_NONE,
                     libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED,
                     -1,

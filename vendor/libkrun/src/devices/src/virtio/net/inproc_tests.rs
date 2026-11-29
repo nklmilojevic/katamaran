@@ -184,3 +184,111 @@ fn the_worker_sends_scattered_frames_without_their_header() {
     assert_eq!(SENT.with(|s| s.borrow().clone()), [frame]);
     assert_eq!(txq.used.idx.get(), 1);
 }
+
+#[test]
+fn inproc_worker_process_tx_rejects_oversized_frame_without_calling_tx() {
+    use crate::virtio::net::MAX_BUFFER_SIZE;
+
+    let mem = memory();
+    let rxq = VirtQueue::new(GuestAddress(0), &mem, 16);
+    let txq = VirtQueue::new(GuestAddress(0x8000), &mem, 16);
+    // Split a frame exceeding MAX_BUFFER_SIZE across two descriptors.
+    let part1 = 0x10000u32;
+    let part2 = (MAX_BUFFER_SIZE as u32 + 1) - part1;
+    txq.dtable[0].set(0x40000, part1, VIRTQ_DESC_F_NEXT, 1);
+    txq.dtable[1].set(0x50000, part2, 0, 0);
+    txq.avail.ring[0].set(0);
+    txq.avail.idx.set(1);
+
+    let net = Arc::new(InprocNet::new(record_tx));
+    let irqs = Arc::new(Irqs::default());
+    let event = || Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+    let mut worker = InprocWorker::new(
+        DeviceQueue::new(rxq.create_queue(), event()),
+        DeviceQueue::new(txq.create_queue(), event()),
+        InterruptTransport::from_handler(irqs),
+        mem.clone(),
+        net,
+    );
+    SENT.with(|s| s.borrow_mut().clear());
+    worker.process_tx();
+    assert!(SENT.with(|s| s.borrow().is_empty()));
+    assert_eq!(txq.used.idx.get(), 1);
+}
+
+#[test]
+fn inproc_net_rx_and_transmit_validate_pointers_and_bounds() {
+    use crate::virtio::net::MAX_BUFFER_SIZE;
+    use crate::virtio::net::worker::inline_tx::frame_iovecs;
+
+    let mem = memory();
+    let (net, rxq, _) = attached(&mem, 1);
+    let valid_buf = [1u8; 64];
+    let valid_iov = [libc::iovec {
+        iov_base: valid_buf.as_ptr() as *mut c_void,
+        iov_len: valid_buf.len(),
+    }];
+
+    // Null ctx / null iov / invalid iovcnt must return EINVAL without UB.
+    assert_eq!(
+        unsafe { inproc_net_rx(std::ptr::null_mut(), valid_iov.as_ptr(), 1) },
+        libc::EINVAL
+    );
+    assert_eq!(
+        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, std::ptr::null(), 1) },
+        libc::EINVAL
+    );
+    assert_eq!(
+        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, valid_iov.as_ptr(), 0) },
+        libc::EINVAL
+    );
+    assert_eq!(
+        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, valid_iov.as_ptr(), -1) },
+        libc::EINVAL
+    );
+    assert_eq!(
+        unsafe {
+            inproc_net_rx(
+                (&net as *const InprocNet) as *mut c_void,
+                valid_iov.as_ptr(),
+                1025,
+            )
+        },
+        libc::EINVAL
+    );
+
+    // Null iov_base with positive iov_len must return EINVAL.
+    let null_base_iov = [libc::iovec {
+        iov_base: std::ptr::null_mut(),
+        iov_len: 16,
+    }];
+    assert_eq!(
+        unsafe {
+            inproc_net_rx(
+                (&net as *const InprocNet) as *mut c_void,
+                null_base_iov.as_ptr(),
+                1,
+            )
+        },
+        libc::EINVAL
+    );
+
+    // Transmit validation: empty, null iov_base, and oversized payload.
+    assert_eq!(net.transmit(&[]), libc::EINVAL);
+    assert_eq!(net.transmit(&null_base_iov), libc::EINVAL);
+    let too_big = vec![0u8; MAX_BUFFER_SIZE - VNET_HDR_LEN + 1];
+    assert_eq!(net.transmit(&iov(&[&too_big])), libc::EMSGSIZE);
+
+    // frame_iovecs rejects guest address wrap-around via checked_add.
+    let mut out = Vec::new();
+    assert!(!frame_iovecs(
+        &mem,
+        &[(GuestAddress(u64::MAX - 4), 100)],
+        &mut out
+    ));
+
+    // RxRing::write rejects overflowing descriptor address cleanly.
+    rxq.dtable[0].set(u64::MAX - 4, 64, VIRTQ_DESC_F_WRITE, 0);
+    assert_eq!(net.deliver(&valid_iov), 0);
+    assert_eq!(rxq.used.ring[0].get().len, 0);
+}

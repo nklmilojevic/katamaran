@@ -70,16 +70,10 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
             const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
             unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
             let argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
+            let argc = c_int::try_from(argv.len()).context("too many gvproxy arguments")?;
             // SAFETY: argv holds argc valid C strings that outlive the call;
             // ctx is the InprocNet inproc_net_rx expects, kept alive above.
-            let r = unsafe {
-                start(
-                    argv.len() as c_int,
-                    argv.as_ptr(),
-                    inproc_net_rx,
-                    ctx as *mut c_void,
-                )
-            };
+            let r = unsafe { start(argc, argv.as_ptr(), inproc_net_rx, ctx as *mut c_void) };
             if r != 0 {
                 bail!(
                     "gvproxy did not start: {} (see its log)",

@@ -32,15 +32,21 @@ impl Pin {
 impl Drop for Pin {
     fn drop(&mut self) {
         self.pool.count.fetch_sub(1, Ordering::AcqRel);
-        let mut slots = self.pool.slots.lock().unwrap();
-        // The slot may already hold a newer pin of the same inode.
-        if slots
-            .get(&self.inode)
-            .and_then(Weak::upgrade)
-            .is_none_or(|slot| slot.pin.lock().unwrap().is_none())
+        let held;
         {
-            slots.remove(&self.inode);
+            let mut slots = self.pool.slots.lock().unwrap();
+            // The slot may already hold a newer pin of the same inode. Keep the
+            // upgraded Arc<PinSlot> alive until after `slots` unlocks so dropping
+            // it (and any Pin inside it) cannot re-enter Pin::drop under the lock.
+            held = slots.get(&self.inode).and_then(Weak::upgrade);
+            if held
+                .as_ref()
+                .is_none_or(|slot| slot.pin.lock().unwrap().is_none())
+            {
+                slots.remove(&self.inode);
+            }
         }
+        drop(held);
     }
 }
 
@@ -250,4 +256,47 @@ fn raise_nofile_limit() -> usize {
         }
     }
     lim.rlim_cur.min(1 << 20) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio::fs::macos::test_util::TempDir;
+
+    #[test]
+    fn pin_drop_with_last_slot_ref_and_newer_pin_does_not_deadlock() {
+        let dir = TempDir::new();
+        let c_path = CString::new(dir.0.to_str().unwrap()).unwrap();
+        let pool = Arc::new(PinPool {
+            budget: AtomicUsize::new(16),
+            count: AtomicUsize::new(0),
+            slots: Mutex::new(HashMap::new()),
+            epoch: Instant::now(),
+        });
+        let slot = Arc::new(PinSlot::default());
+
+        // Pin #1 is taken, then evicted from `slot` (simulating demote) while held by a caller.
+        let pin1 = pool.pin(&slot, 42, &c_path).expect("pin1");
+        let evicted = slot.pin.lock().unwrap().take();
+        assert!(evicted.is_some());
+
+        // Pin #2 replaces it in `slot`, then InodeData drops its strong `Arc<PinSlot>` ref
+        // (via `drop(slot)`), leaving only Weak<PinSlot> in `pool.slots` and `Pin #2` inside.
+        let pin2 = pool.pin(&slot, 42, &c_path).expect("pin2");
+        drop(pin2);
+        drop(slot);
+
+        // Dropping `pin1` upgrades the last strong ref to `PinSlot` inside `Pin::drop`.
+        // When that temporary `Arc<PinSlot>` drops, it drops `Pin #2`, which previously
+        // re-entered `Pin::drop` while `pool.slots` was locked and self-deadlocked.
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(evicted);
+            drop(pin1);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("Pin::drop deadlocked");
+        assert_eq!(pool.count(), 0);
+    }
 }

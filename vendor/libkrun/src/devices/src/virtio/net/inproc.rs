@@ -62,9 +62,28 @@ impl InprocNet {
     /// Send a frame, without its virtio-net header, to the stack. Returns
     /// the stack's 0 or errno.
     pub fn transmit(&self, iov: &[libc::iovec]) -> c_int {
-        // SAFETY: the iovecs point to readable memory that stays valid for
-        // the call; the stack copies what it keeps.
-        unsafe { (self.tx)(iov.as_ptr(), iov.len() as c_int) }
+        if iov.is_empty() {
+            return libc::EINVAL;
+        }
+        let Ok(iovcnt) = c_int::try_from(iov.len()) else {
+            return libc::EINVAL;
+        };
+        let mut total = 0usize;
+        for v in iov {
+            if v.iov_len > 0 && v.iov_base.is_null() {
+                return libc::EINVAL;
+            }
+            let Some(next) = total.checked_add(v.iov_len) else {
+                return libc::EINVAL;
+            };
+            if next > super::MAX_BUFFER_SIZE - super::VNET_HDR_LEN {
+                return libc::EMSGSIZE;
+            }
+            total = next;
+        }
+        // SAFETY: the iovecs are non-empty, bounded, and non-null for positive lengths;
+        // the stack copies what it keeps.
+        unsafe { (self.tx)(iov.as_ptr(), iovcnt) }
     }
 
     pub(crate) fn send(&self, iov: &[libc::iovec]) -> Result<(), WriteError> {
@@ -92,6 +111,16 @@ impl InprocNet {
     /// Write a frame from the stack (virtio-net header, then the frame) to
     /// the guest. Returns 0, or EAGAIN if it was dropped.
     pub fn deliver(&self, iov: &[libc::iovec]) -> c_int {
+        if iov.iter().any(|v| v.iov_len > 0 && v.iov_base.is_null()) {
+            return libc::EINVAL;
+        }
+        let Some(len) = iov
+            .iter()
+            .try_fold(0usize, |acc, v| acc.checked_add(v.iov_len))
+        else {
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return libc::EINVAL;
+        };
         let mut guard = self.rx.lock().unwrap();
         let Some(ring) = guard.as_mut() else {
             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
@@ -102,19 +131,25 @@ impl InprocNet {
             ring.signal();
             return 0;
         }
-        let len: usize = iov.iter().map(|v| v.iov_len).sum();
-        if ring.backlog_bytes + len > BACKLOG_MAX_BYTES {
+        let Some(next_backlog) = ring.backlog_bytes.checked_add(len) else {
+            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+            return libc::EAGAIN;
+        };
+        if next_backlog > BACKLOG_MAX_BYTES {
             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
             return libc::EAGAIN;
         }
         let mut frame = Vec::with_capacity(len);
         for v in iov {
-            // SAFETY: the stack passes readable memory for the call.
+            if v.iov_len == 0 {
+                continue;
+            }
+            // SAFETY: the stack passes readable non-null memory for positive lengths.
             frame.extend_from_slice(unsafe {
                 std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len)
             });
         }
-        ring.backlog_bytes += len;
+        ring.backlog_bytes = next_backlog;
         ring.backlog.push_back(frame);
         ring.arm();
         0
@@ -140,8 +175,8 @@ impl RxRing {
         let index = head.index;
         let mut written = 0usize;
         let mut ok = true;
-        let mut src = iov.iter().map(|v| {
-            // SAFETY: the stack passes readable memory for the call.
+        let mut src = iov.iter().filter(|v| v.iov_len > 0).map(|v| {
+            // SAFETY: deliver() verified non-null iov_base when iov_len > 0.
             unsafe { std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len) }
         });
         let mut chunk: &[u8] = src.next().unwrap_or_default();
@@ -160,11 +195,11 @@ impl RxRing {
                     }
                 }
                 let n = chunk.len().min(d.len as usize - off);
-                if self
-                    .mem
-                    .write_slice(&chunk[..n], d.addr.unchecked_add(off as u64))
-                    .is_err()
-                {
+                let Some(addr) = d.addr.checked_add(off as u64) else {
+                    ok = false;
+                    break 'chain;
+                };
+                if self.mem.write_slice(&chunk[..n], addr).is_err() {
                     ok = false;
                     break 'chain;
                 }
@@ -236,14 +271,20 @@ pub unsafe extern "C" fn inproc_net_rx(
     iov: *const libc::iovec,
     iovcnt: c_int,
 ) -> c_int {
-    // SAFETY: guaranteed by the caller.
-    let (net, iov) = unsafe {
-        (
-            &*(ctx as *const InprocNet),
-            std::slice::from_raw_parts(iov, iovcnt.max(0) as usize),
-        )
-    };
-    net.deliver(iov)
+    if ctx.is_null() || iov.is_null() || iovcnt <= 0 || iovcnt > 1024 {
+        return libc::EINVAL;
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ctx` and `iov` are validated non-null and `0 < iovcnt <= 1024`.
+        let (net, iov) = unsafe {
+            (
+                &*(ctx as *const InprocNet),
+                std::slice::from_raw_parts(iov, iovcnt as usize),
+            )
+        };
+        net.deliver(iov)
+    }))
+    .unwrap_or(libc::EINVAL)
 }
 
 #[cfg(test)]

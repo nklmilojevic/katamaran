@@ -1,0 +1,4268 @@
+Subject: virtio-fs, virtio-net, vsock, balloon, hvf: eliminate OOM, panic, deadlock, and Stage-2 races
+
+- virtio-fs (worker.rs, server.rs): eliminate double-fetch TOCTOU of InHeader and
+  ReadIn/WriteIn/LookupName between routing and handling; enforce in_header.len <=
+  r.available_bytes() + sizeof(InHeader) and per-opcode caps before allocating across
+  all 14 allocating handlers and peek_reader; remove guest-reachable .unwrap()/panic!
+  paths; fix direct_requests_run_without_the_queue with FUSE_INIT.
+- virtio-fs/macos (pins.rs, syncopen.rs): fix Pin::drop self-deadlock by dropping
+  upgraded Arc<PinSlot> after unlocking pool.slots; use saturating_duration_since in
+  run_bounded; decrement both idle and total on thread::spawn failure; short-circuit
+  FIFOs and mutating O_CREAT/O_TRUNC inline misses to Route::Async without wedging
+  helper threads.
+- virtio-net (inline_tx.rs, worker/inproc.rs, net/inproc.rs): replace unchecked_add
+  and unchecked .sum() with checked arithmetic; enforce VNET_HDR_LEN < len <=
+  MAX_BUFFER_SIZE and iovcnt/pointer bounds; wrap inproc_net_rx in catch_unwind.
+- vsock (unix_proxy/unix.rs): enforce CONN_TX_BUF_SIZE cap across all tx_buf.extend
+  paths and reset overflowing peers; set O_NONBLOCK and FD_CLOEXEC on listeners and
+  accepted/created sockets; replace UnixAddr::new().unwrap() with ENAMETOOLONG.
+- hvf / balloon / vmm (hvf/src/lib.rs, balloon/{macos,device}.rs, vmm/{mod,macos/vstate}.rs):
+  serialize all Stage-2 hv_vm_map/hv_vm_unmap/reclaim/discard transactions under a
+  single Mutex<Stage2State> in krun-hvf validating writable-RAM bounds and preserving
+  original mapping permissions; abort on Stage-2 remap failure instead of leaving
+  holes; remove raw hv_vm_* calls from balloon/macos.rs; use checked_add throughout.
+
+Refs: KAT-4
+
+diff --git a/src/devices/src/virtio/balloon/device.rs b/src/devices/src/virtio/balloon/device.rs
+index 96a7ebf..8f5ef37 100644
+--- a/src/devices/src/virtio/balloon/device.rs
++++ b/src/devices/src/virtio/balloon/device.rs
+@@ -66,8 +66,11 @@ impl FreeRange {
+         })
+     }
+ 
+-    pub(super) fn guest_end(&self) -> GuestAddress {
+-        GuestAddress(self.guest_addr.0 + self.len as u64)
++    pub(super) fn guest_end(&self) -> Option<GuestAddress> {
++        self.guest_addr
++            .0
++            .checked_add(self.len as u64)
++            .map(GuestAddress)
+     }
+ }
+ 
+@@ -78,11 +81,14 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
+     // address.
+     ranges.sort_unstable_by_key(|range| range.guest_addr);
+     ranges.dedup_by(|next, prev| {
+-        if prev.guest_end() != next.guest_addr {
++        if prev.guest_end() != Some(next.guest_addr) {
+             return false;
+         }
+         // Two regions can be adjacent in guest memory without being adjacent in the VMM's.
+-        let Some(merged) = FreeRange::new(mem, prev.guest_addr, prev.len + next.len) else {
++        let Some(merged_len) = prev.len.checked_add(next.len) else {
++            return false;
++        };
++        let Some(merged) = FreeRange::new(mem, prev.guest_addr, merged_len) else {
+             return false;
+         };
+         *prev = merged;
+diff --git a/src/devices/src/virtio/balloon/macos.rs b/src/devices/src/virtio/balloon/macos.rs
+index 65d82cd..ea6c004 100644
+--- a/src/devices/src/virtio/balloon/macos.rs
++++ b/src/devices/src/virtio/balloon/macos.rs
+@@ -3,9 +3,6 @@ use std::os::fd::{AsRawFd, RawFd};
+ use std::thread;
+ 
+ use crossbeam_channel::{Receiver, Sender, unbounded};
+-use hvf::bindings::{
+-    HV_MEMORY_EXEC, HV_MEMORY_READ, HV_MEMORY_WRITE, HV_SUCCESS, hv_return_t, hv_vm_map, hv_vm_unmap,
+-};
+ use utils::epoll::{EpollEvent, EventSet};
+ use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender, pollable_channel};
+ use utils::worker_message::{RECLAIM_BLOCK_SIZE, WorkerMessage};
+@@ -91,7 +88,7 @@ impl FreePageReclaim {
+         }
+         let reclaim_ranges = coalesce(mem, reclaimed)
+             .iter()
+-            .map(|range| range.guest_addr.0..range.guest_end().0)
++            .filter_map(|range| Some(range.guest_addr.0..range.guest_end()?.0))
+             .collect();
+         self.submit(head, reclaim_ranges)
+     }
+@@ -201,27 +198,25 @@ fn reclaim(
+ /// Without the hypervisor (in the tests), the pages are madvise()d with MADV_FREE_REUSABLE, which
+ /// takes the pages that the VMM itself wrote to out of the footprint.
+ fn release_pages(range: &FreeRange) {
+-    let guest_addr = range.guest_addr.0;
+-    // SAFETY: the range is guest memory, whose contents the guest has given up.
+-    let unmapped = unsafe { hv_vm_unmap(guest_addr, range.len) } == HV_SUCCESS as hv_return_t;
+-    let advice = if unmapped {
+-        libc::MADV_FREE
+-    } else {
+-        libc::MADV_FREE_REUSABLE
+-    };
+-    // SAFETY: as above.
+-    unsafe { libc::madvise(range.host_addr.cast(), range.len, advice) };
+-    if !unmapped {
+-        return;
+-    }
+-    let flags = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+-    // SAFETY: maps the range of guest memory back where it was.
+-    let ret = unsafe { hv_vm_map(range.host_addr.cast(), guest_addr, range.len, flags.into()) };
+-    if ret != HV_SUCCESS as hv_return_t {
++    if let Err(e) =
++        hvf::discard_guest_pages(range.guest_addr.0, range.host_addr, range.len, |unmapped| {
++            let advice = if unmapped {
++                libc::MADV_FREE
++            } else {
++                libc::MADV_FREE_REUSABLE
++            };
++            // SAFETY: the range is guest memory whose contents the guest has given up;
++            // when `unmapped` is true, Stage-2 is unmapped under the Stage-2 lock.
++            unsafe { libc::madvise(range.host_addr.cast(), range.len, advice) };
++        })
++    {
+         error!(
+-            "balloon: couldn't map guest memory back: guest_addr={guest_addr:x} len={} ret={ret:x}",
+-            range.len
++            "balloon: Stage-2 discard failed: guest_addr={:#x} len={} err={e}",
++            range.guest_addr.0, range.len
+         );
++        if matches!(e, hvf::Error::MemoryMap) {
++            std::process::abort();
++        }
+     }
+ }
+ 
+diff --git a/src/devices/src/virtio/fs/augment_fs.rs b/src/devices/src/virtio/fs/augment_fs.rs
+index 9cffdb1..ab4aea9 100644
+--- a/src/devices/src/virtio/fs/augment_fs.rs
++++ b/src/devices/src/virtio/fs/augment_fs.rs
+@@ -683,15 +683,20 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T>
+                 let data = vnode.data().ok_or_else(linux_errno::eisdir)?;
+                 #[cfg(target_os = "linux")]
+                 {
+-                    if (moffset + len) > shm_size {
++                    let end = moffset.checked_add(len).ok_or_else(linux_errno::einval)?;
++                    if end > shm_size {
+                         return Err(linux_errno::einval());
+                     }
+ 
+-                    let addr = host_shm_base + moffset;
++                    let addr = host_shm_base
++                        .checked_add(moffset)
++                        .ok_or_else(linux_errno::einval)?;
++                    let _ = addr.checked_add(len).ok_or_else(linux_errno::einval)?;
++                    let map_len = usize::try_from(len).map_err(|_| linux_errno::einval())?;
+                     let ret = unsafe {
+                         libc::mmap(
+                             addr as *mut libc::c_void,
+-                            len as usize,
++                            map_len,
+                             libc::PROT_READ | libc::PROT_WRITE,
+                             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                             -1,
+@@ -702,10 +707,11 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T>
+                         return Err(io::Error::last_os_error());
+                     }
+ 
+-                    let foff = foffset as usize;
+-                    if foff < data.len() {
++                    if let Ok(foff) = usize::try_from(foffset)
++                        && foff < data.len()
++                    {
+                         let available = data.len() - foff;
+-                        let to_copy = (len as usize).min(available);
++                        let to_copy = map_len.min(available);
+                         unsafe {
+                             libc::memcpy(
+                                 addr as *mut libc::c_void,
+diff --git a/src/devices/src/virtio/fs/fuse.rs b/src/devices/src/virtio/fs/fuse.rs
+index 7192609..7b9a80d 100644
+--- a/src/devices/src/virtio/fs/fuse.rs
++++ b/src/devices/src/virtio/fs/fuse.rs
+@@ -851,12 +851,18 @@ pub struct SetattrIn {
+ }
+ unsafe impl ByteValued for SetattrIn {}
+ 
+-impl From<SetattrIn> for bindings::stat64 {
+-    #[allow(clippy::useless_conversion)]
+-    fn from(sai: SetattrIn) -> bindings::stat64 {
++impl TryFrom<SetattrIn> for bindings::stat64 {
++    type Error = ();
++
++    #[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)]
++    fn try_from(sai: SetattrIn) -> Result<bindings::stat64, Self::Error> {
+         let mut out: bindings::stat64 = unsafe { mem::zeroed() };
+-        // We need this conversion on macOS.
+-        out.st_mode = sai.mode.try_into().unwrap();
++        // We need this conversion on macOS where st_mode is u16.
++        out.st_mode = if sai.valid & FATTR_MODE != 0 {
++            sai.mode.try_into().map_err(|_| ())?
++        } else {
++            0
++        };
+         out.st_uid = sai.uid;
+         out.st_gid = sai.gid;
+         out.st_size = sai.size as i64;
+@@ -867,7 +873,7 @@ impl From<SetattrIn> for bindings::stat64 {
+         out.st_mtime_nsec = sai.mtimensec.into();
+         out.st_ctime_nsec = sai.ctimensec.into();
+ 
+-        out
++        Ok(out)
+     }
+ }
+ 
+diff --git a/src/devices/src/virtio/fs/linux/passthrough.rs b/src/devices/src/virtio/fs/linux/passthrough.rs
+index dc1fdbd..29ac0b0 100644
+--- a/src/devices/src/virtio/fs/linux/passthrough.rs
++++ b/src/devices/src/virtio/fs/linux/passthrough.rs
+@@ -1891,16 +1891,17 @@ impl FileSystem for PassthroughFs {
+             .cloned()
+             .ok_or_else(ebadf)?;
+ 
++        let end = offset
++            .checked_add(length)
++            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
++        let _ = libc::off64_t::try_from(end)
++            .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
++        let off = libc::off64_t::try_from(offset).map_err(|_| einval())?;
++        let len = libc::off64_t::try_from(length).map_err(|_| einval())?;
++
+         let fd = data.file.write().unwrap().as_raw_fd();
+         // Safe because this doesn't modify any memory and we check the return value.
+-        let res = unsafe {
+-            libc::fallocate64(
+-                fd,
+-                mode as libc::c_int,
+-                offset as libc::off64_t,
+-                length as libc::off64_t,
+-            )
+-        };
++        let res = unsafe { libc::fallocate64(fd, mode as libc::c_int, off, len) };
+         if res == 0 {
+             Ok(())
+         } else {
+@@ -1972,16 +1973,21 @@ impl FileSystem for PassthroughFs {
+         // Take just a read lock as we're not going to alter the file descriptor offset.
+         let fd_out = data_out.file.read().unwrap().as_raw_fd();
+ 
+-        // Safe because this will only modify `offset_in` and `offset_out` and we check
++        let mut off_in = i64::try_from(offset_in).map_err(|_| einval())?;
++        let mut off_out = i64::try_from(offset_out).map_err(|_| einval())?;
++        let copy_len: usize = len.try_into().map_err(|_| einval())?;
++        let copy_flags: u32 = flags.try_into().map_err(|_| einval())?;
++
++        // Safe because this will only modify `off_in` and `off_out` and we check
+         // the return value.
+         let res = unsafe {
+             libc::copy_file_range(
+                 fd_in,
+-                &mut (offset_in as i64) as &mut _ as *mut _,
++                &mut off_in as &mut _ as *mut _,
+                 fd_out,
+-                &mut (offset_out as i64) as &mut _ as *mut _,
+-                len.try_into().unwrap(),
+-                flags.try_into().unwrap(),
++                &mut off_out as &mut _ as *mut _,
++                copy_len,
++                copy_flags,
+             )
+         };
+         if res < 0 {
+@@ -2015,11 +2021,15 @@ impl FileSystem for PassthroughFs {
+             libc::PROT_READ
+         };
+ 
+-        if (moffset + len) > shm_size {
++        let end = moffset.checked_add(len).ok_or_else(einval)?;
++        if end > shm_size {
+             return Err(einval());
+         }
+ 
+-        let addr = host_shm_base + moffset;
++        let addr = host_shm_base.checked_add(moffset).ok_or_else(einval)?;
++        let _ = addr.checked_add(len).ok_or_else(einval)?;
++        let map_len = usize::try_from(len).map_err(|_| einval())?;
++        let file_offset = libc::off_t::try_from(foffset).map_err(|_| einval())?;
+ 
+         debug!("setupmapping: ino {inode:?} addr={addr:x} len={len}");
+ 
+@@ -2029,11 +2039,11 @@ impl FileSystem for PassthroughFs {
+         let ret = unsafe {
+             libc::mmap(
+                 addr as *mut libc::c_void,
+-                len as usize,
++                map_len,
+                 prot_flags,
+                 libc::MAP_SHARED | libc::MAP_FIXED,
+                 fd,
+-                foffset as libc::off_t,
++                file_offset,
+             )
+         };
+         if std::ptr::eq(ret, libc::MAP_FAILED) {
+@@ -2051,15 +2061,18 @@ impl FileSystem for PassthroughFs {
+         shm_size: u64,
+     ) -> io::Result<()> {
+         for req in requests {
+-            let addr = host_shm_base + req.moffset;
+-            if (req.moffset + req.len) > shm_size {
++            let end = req.moffset.checked_add(req.len).ok_or_else(einval)?;
++            if end > shm_size {
+                 return Err(einval());
+             }
++            let addr = host_shm_base.checked_add(req.moffset).ok_or_else(einval)?;
++            let _ = addr.checked_add(req.len).ok_or_else(einval)?;
++            let unmap_len = usize::try_from(req.len).map_err(|_| einval())?;
+             debug!("removemapping: addr={:x} len={:?}", addr, req.len);
+             let ret = unsafe {
+                 libc::mmap(
+                     addr as *mut libc::c_void,
+-                    req.len as usize,
++                    unmap_len,
+                     libc::PROT_NONE,
+                     libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED,
+                     -1,
+diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
+index ce4b5a9..fa6c0c3 100644
+--- a/src/devices/src/virtio/fs/macos/passthrough.rs
++++ b/src/devices/src/virtio/fs/macos/passthrough.rs
+@@ -314,13 +314,15 @@ impl DirStream {
+     }
+ 
+     fn get_entry<'a>(&'a self, offset: u64) -> Option<(DirEntry<'a>, &'a CachedDirEntry)> {
+-        self.entries.get(offset as usize).map(|e| {
++        let idx = usize::try_from(offset).ok()?;
++        let next_offset = offset.checked_add(1)?;
++        self.entries.get(idx).map(|e| {
+             let start = e.name_start as usize;
+             let end = start + e.name_len as usize;
+             let entry = DirEntry {
+                 ino: e.ino,
+                 // offset points to the next entry, not the current one
+-                offset: offset + 1,
++                offset: next_offset,
+                 type_: u32::from(e.type_),
+                 name: &self.names[start..end],
+             };
+@@ -2173,8 +2175,7 @@ fn forget_one(
+             if data
+                 .refcount
+                 .compare_exchange(refcount, new_count, Ordering::Release, Ordering::Relaxed)
+-                .unwrap()
+-                == refcount
++                .is_ok()
+             {
+                 if new_count == 0 {
+                     // Return the removed inode so the caller closes any unlinked_fd or pin
+@@ -3353,7 +3354,9 @@ impl FileSystem for PassthroughFs {
+         }
+ 
+         if size == 0 {
+-            Ok(GetxattrReply::Count(res as u32))
++            let count = u32::try_from(res)
++                .map_err(|_| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
++            Ok(GetxattrReply::Count(count))
+         } else {
+             buf.resize(res as usize, 0);
+             Ok(GetxattrReply::Value(buf))
+@@ -3392,14 +3395,16 @@ impl FileSystem for PassthroughFs {
+ 
+             for attr in buf.split(|c| *c == 0) {
+                 if attr.starts_with(&XATTR_KEY[..XATTR_KEY.len() - 1]) {
+-                    clean_size -= XATTR_KEY.len();
++                    clean_size = clean_size.saturating_sub(XATTR_KEY.len());
+                 } else if attr.starts_with(MACOS_XATTR_PREFIX) {
+                     // attr does not include the null terminator; add 1 for it.
+-                    clean_size -= attr.len() + 1;
++                    clean_size = clean_size.saturating_sub(attr.len() + 1);
+                 }
+             }
+ 
+-            Ok(ListxattrReply::Count(clean_size as u32))
++            let count = u32::try_from(clean_size)
++                .map_err(|_| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
++            Ok(ListxattrReply::Count(count))
+         } else {
+             let mut clean_buf = Vec::new();
+ 
+@@ -3497,6 +3502,11 @@ impl FileSystem for PassthroughFs {
+ 
+         let keep_size = mode & bindings::LINUX_FALLOC_FL_KEEP_SIZE as u32 != 0;
+         let mode = mode & !bindings::LINUX_FALLOC_FL_KEEP_SIZE as u32;
++        let end = offset
++            .checked_add(length)
++            .ok_or_else(|| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
++        let new_length = i64::try_from(end)
++            .map_err(|_| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
+ 
+         match mode as i32 {
+             bindings::LINUX_FALLOC_FL_ALLOCATE_RANGE => {
+@@ -3508,11 +3518,10 @@ impl FileSystem for PassthroughFs {
+                 // This doesn't adhere to the same semantics, but should work fine (albeit
+                 // less performant) for most guest applications.
+                 let st = fstat(&ctx, self.cfg.ownership(), fd, true)?;
+-                let new_length = (offset + length) as i64;
+ 
+                 if keep_size {
+                     // Check the number of allocated blocks instead of the file size.
+-                    let disk_size = st.st_blocks * 512_i64;
++                    let disk_size = st.st_blocks.max(0).saturating_mul(512_i64);
+                     if disk_size >= new_length {
+                         return Ok(());
+                     }
+@@ -3544,11 +3553,13 @@ impl FileSystem for PassthroughFs {
+                     return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
+                 }
+ 
++                let fp_offset = i64::try_from(offset).map_err(|_| einval())?;
++                let fp_length = i64::try_from(length).map_err(|_| einval())?;
+                 let mut hole = libc::fpunchhole_t {
+-                    fp_offset: offset as i64,
++                    fp_offset,
+                     fp_flags: 0,
+                     reserved: 0,
+-                    fp_length: length as i64,
++                    fp_length,
+                 };
+ 
+                 let res = unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &mut hole as *mut _) };
+@@ -3556,7 +3567,7 @@ impl FileSystem for PassthroughFs {
+                     return Err(linux_error(io::Error::last_os_error()));
+                 }
+             }
+-            _ => unreachable!(),
++            _ => return Err(linux_error(io::Error::from_raw_os_error(libc::EOPNOTSUPP))),
+         }
+ 
+         Ok(())
+@@ -3572,6 +3583,10 @@ impl FileSystem for PassthroughFs {
+     ) -> io::Result<u64> {
+         let data = self.handle_data(inode, handle)?;
+ 
++        if matches!(whence, 0 | 3 | 4) && bindings::off64_t::try_from(offset).is_err() {
++            return Err(einval());
++        }
++
+         // SEEK_DATA and SEEK_HOLE have slightly different semantics
+         // in Linux vs. macOS, which means we can't support them.
+         let mwhence = if whence == 3 {
+@@ -3608,9 +3623,9 @@ impl FileSystem for PassthroughFs {
+         shm_size: u64,
+         map_sender: &Option<Sender<WorkerMessage>>,
+     ) -> io::Result<()> {
+-        if map_sender.is_none() {
++        let Some(sender) = map_sender.as_ref() else {
+             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
+-        }
++        };
+ 
+         let open_flags = if (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0 {
+             libc::O_RDWR
+@@ -3624,11 +3639,19 @@ impl FileSystem for PassthroughFs {
+             libc::PROT_READ
+         };
+ 
+-        if (moffset + len) > shm_size {
+-            return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
++        let end = moffset.checked_add(len).ok_or_else(einval)?;
++        if end > shm_size {
++            return Err(einval());
+         }
+ 
+-        let guest_addr = guest_shm_base + moffset;
++        let guest_addr = guest_shm_base.checked_add(moffset).ok_or_else(einval)?;
++        let _ = guest_addr.checked_add(len).ok_or_else(einval)?;
++        let map_len = usize::try_from(len).map_err(|_| einval())?;
++        let file_offset = libc::off_t::try_from(foffset).map_err(|_| einval())?;
++        let _ = foffset
++            .checked_add(len)
++            .and_then(|end| libc::off_t::try_from(end).ok())
++            .ok_or_else(einval)?;
+ 
+         debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len}");
+ 
+@@ -3639,11 +3662,11 @@ impl FileSystem for PassthroughFs {
+         let host_addr = unsafe {
+             libc::mmap(
+                 null_mut(),
+-                len as usize,
++                map_len,
+                 prot_flags,
+                 libc::MAP_SHARED,
+                 fd,
+-                foffset as libc::off_t,
++                file_offset,
+             )
+         };
+         if host_addr == libc::MAP_FAILED {
+@@ -3652,21 +3675,32 @@ impl FileSystem for PassthroughFs {
+ 
+         drop(file);
+ 
+-        // We've checked that map_sender is something above.
+-        let sender = map_sender.as_ref().unwrap();
+         let (reply_sender, reply_receiver) = unbounded();
+-        sender
++        if sender
+             .send(WorkerMessage::GpuAddMapping(
+                 reply_sender,
+                 host_addr as u64,
+                 guest_addr,
+                 len,
+             ))
+-            .unwrap();
+-        if !reply_receiver.recv().unwrap() {
+-            error!("Error requesting HVF the addition of a DAX window");
+-            unsafe { libc::munmap(host_addr, len as usize) };
+-            return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
++            .is_err()
++        {
++            error!("Channel closed requesting HVF the addition of a DAX window");
++            unsafe { libc::munmap(host_addr, map_len) };
++            return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
++        }
++        match reply_receiver.recv() {
++            Ok(true) => {}
++            Ok(false) => {
++                error!("Error requesting HVF the addition of a DAX window");
++                unsafe { libc::munmap(host_addr, map_len) };
++                return Err(einval());
++            }
++            Err(_) => {
++                error!("Channel closed waiting for HVF DAX window addition");
++                unsafe { libc::munmap(host_addr, map_len) };
++                return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
++            }
+         }
+ 
+         self.map_windows
+@@ -3685,39 +3719,52 @@ impl FileSystem for PassthroughFs {
+         shm_size: u64,
+         map_sender: &Option<Sender<WorkerMessage>>,
+     ) -> io::Result<()> {
+-        if map_sender.is_none() {
++        let Some(sender) = map_sender.as_ref() else {
+             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
+-        }
++        };
+ 
+         for req in requests {
+-            let guest_addr = guest_shm_base + req.moffset;
+-            if (req.moffset + req.len) > shm_size {
+-                return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
++            let end = req.moffset.checked_add(req.len).ok_or_else(einval)?;
++            if end > shm_size {
++                return Err(einval());
+             }
++            let guest_addr = guest_shm_base.checked_add(req.moffset).ok_or_else(einval)?;
++            let _ = guest_addr.checked_add(req.len).ok_or_else(einval)?;
++            let unmap_len = usize::try_from(req.len).map_err(|_| einval())?;
+             let host_addr = match self.map_windows.lock().unwrap().remove(&guest_addr) {
+                 Some(a) => a,
+-                None => return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL))),
++                None => return Err(einval()),
+             };
+             debug!(
+                 "removemapping: guest_addr={:x} len={:?}",
+                 guest_addr, req.len
+             );
+ 
+-            let sender = map_sender.as_ref().unwrap();
+             let (reply_sender, reply_receiver) = unbounded();
+-            sender
++            if sender
+                 .send(WorkerMessage::GpuRemoveMapping(
+                     reply_sender,
+                     guest_addr,
+                     req.len,
+                 ))
+-                .unwrap();
+-            if !reply_receiver.recv().unwrap() {
+-                error!("Error requesting HVF the removal of a DAX window");
+-                return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
++                .is_err()
++            {
++                error!("Channel closed requesting HVF the removal of a DAX window");
++                return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
++            }
++            match reply_receiver.recv() {
++                Ok(true) => {}
++                Ok(false) => {
++                    error!("Error requesting HVF the removal of a DAX window");
++                    return Err(einval());
++                }
++                Err(_) => {
++                    error!("Channel closed waiting for HVF DAX window removal");
++                    return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
++                }
+             }
+ 
+-            let ret = unsafe { libc::munmap(host_addr as *mut libc::c_void, req.len as usize) };
++            let ret = unsafe { libc::munmap(host_addr as *mut libc::c_void, unmap_len) };
+             if ret == -1 {
+                 error!("Error unmapping DAX window");
+                 return Err(linux_error(io::Error::last_os_error()));
+@@ -5846,4 +5893,138 @@ mod tests {
+         fs.release(CTX, src, 0, src_h, false, false, None).unwrap();
+         fs::remove_dir_all(&dir).unwrap();
+     }
++
++    #[test]
++    fn fallocate_setupmapping_removemapping_and_lseek_reject_overflow_and_closed_channel() {
++        let share = Share::with_file("overflow-checks");
++        let inode = share.inode("overflow-checks");
++        let handle = share.open(inode, libc::O_RDWR);
++
++        let expected_eoverflow = linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW))
++            .raw_os_error()
++            .unwrap();
++        let expected_einval = einval().raw_os_error().unwrap();
++        let expected_eio = linux_error(io::Error::from_raw_os_error(libc::EIO))
++            .raw_os_error()
++            .unwrap();
++
++        // FALLOC_FL_ALLOCATE_RANGE overflow cases
++        for (offset, length) in [(u64::MAX, 1u64), (i64::MAX as u64, 1u64)] {
++            let err = share
++                .fs
++                .fallocate(CTX, inode, handle, 0, offset, length)
++                .unwrap_err();
++            assert_eq!(err.raw_os_error(), Some(expected_eoverflow));
++        }
++
++        // FALLOC_FL_PUNCH_HOLE overflow / out-of-range i64 cases
++        let punch_mode =
++            (bindings::LINUX_FALLOC_FL_PUNCH_HOLE | bindings::LINUX_FALLOC_FL_KEEP_SIZE) as u32;
++        for (offset, length) in [
++            (u64::MAX, 1u64),
++            (i64::MAX as u64, 1u64),
++            (i64::MAX as u64 + 1, 1u64),
++            (0u64, u64::MAX),
++        ] {
++            let err = share
++                .fs
++                .fallocate(CTX, inode, handle, punch_mode, offset, length)
++                .unwrap_err();
++            assert!(
++                matches!(
++                    err.raw_os_error(),
++                    Some(e) if e == expected_eoverflow || e == expected_einval
++                ),
++                "unexpected punch_hole error for ({offset}, {length}): {err:?}"
++            );
++        }
++
++        // lseek out-of-range u64::MAX on SEEK_SET / SEEK_DATA / SEEK_HOLE
++        for whence in [0u32, 3, 4] {
++            let err = share
++                .fs
++                .lseek(CTX, inode, handle, u64::MAX, whence)
++                .unwrap_err();
++            assert_eq!(err.raw_os_error(), Some(expected_einval));
++        }
++
++        let (tx, rx) = unbounded::<WorkerMessage>();
++        let sender = Some(tx);
++
++        // SetupMapping moffset+len overflow, guest_shm_base+moffset overflow, foffset overflow
++        for (foffset, len, moffset, guest_base, shm_size) in [
++            (0u64, 0x2000u64, u64::MAX - 0x1000, 0x2_0000_0000u64, 0x10000u64),
++            (0, 0x1000, 0x2000, u64::MAX - 0x1000, 0x10000),
++            (u64::MAX, 0x1000, 0, 0x2_0000_0000, 0x10000),
++            (i64::MAX as u64, 0x1000, 0, 0x2_0000_0000, 0x10000),
++        ] {
++            let err = share
++                .fs
++                .setupmapping(
++                    CTX, inode, handle, foffset, len, 0, moffset, guest_base, shm_size, &sender,
++                )
++                .unwrap_err();
++            assert_eq!(err.raw_os_error(), Some(expected_einval));
++        }
++
++        // RemoveMapping moffset+len overflow and guest_shm_base+moffset overflow
++        for (moffset, len, guest_base, shm_size) in [
++            (u64::MAX - 0x1000, 0x2000u64, 0x2_0000_0000u64, 0x10000u64),
++            (0x2000, 0x1000, u64::MAX - 0x1000, 0x10000),
++        ] {
++            let err = share
++                .fs
++                .removemapping(
++                    CTX,
++                    vec![fuse::RemovemappingOne { moffset, len }],
++                    guest_base,
++                    shm_size,
++                    &sender,
++                )
++                .unwrap_err();
++            assert_eq!(err.raw_os_error(), Some(expected_einval));
++        }
++
++        // Closed channel on setupmapping & removemapping must return EIO without panicking.
++        drop(rx);
++        let err = share
++            .fs
++            .setupmapping(
++                CTX,
++                inode,
++                handle,
++                0,
++                4096,
++                0,
++                0,
++                0x2_0000_0000,
++                0x10000,
++                &sender,
++            )
++            .unwrap_err();
++        assert_eq!(err.raw_os_error(), Some(expected_eio));
++
++        share
++            .fs
++            .map_windows
++            .lock()
++            .unwrap()
++            .insert(0x2_0000_0000, 0);
++        let err = share
++            .fs
++            .removemapping(
++                CTX,
++                vec![fuse::RemovemappingOne {
++                    moffset: 0,
++                    len: 4096,
++                }],
++                0x2_0000_0000,
++                0x10000,
++                &sender,
++            )
++            .unwrap_err();
++        assert_eq!(err.raw_os_error(), Some(expected_eio));
++
++        share.fs.do_release(inode, handle).unwrap();
++    }
+ }
+diff --git a/src/devices/src/virtio/fs/macos/pins.rs b/src/devices/src/virtio/fs/macos/pins.rs
+index ec0f426..cc1da88 100644
+--- a/src/devices/src/virtio/fs/macos/pins.rs
++++ b/src/devices/src/virtio/fs/macos/pins.rs
+@@ -32,15 +32,21 @@ impl Pin {
+ impl Drop for Pin {
+     fn drop(&mut self) {
+         self.pool.count.fetch_sub(1, Ordering::AcqRel);
+-        let mut slots = self.pool.slots.lock().unwrap();
+-        // The slot may already hold a newer pin of the same inode.
+-        if slots
+-            .get(&self.inode)
+-            .and_then(Weak::upgrade)
+-            .is_none_or(|slot| slot.pin.lock().unwrap().is_none())
++        let held;
+         {
+-            slots.remove(&self.inode);
++            let mut slots = self.pool.slots.lock().unwrap();
++            // The slot may already hold a newer pin of the same inode. Keep the
++            // upgraded Arc<PinSlot> alive until after `slots` unlocks so dropping
++            // it (and any Pin inside it) cannot re-enter Pin::drop under the lock.
++            held = slots.get(&self.inode).and_then(Weak::upgrade);
++            if held
++                .as_ref()
++                .is_none_or(|slot| slot.pin.lock().unwrap().is_none())
++            {
++                slots.remove(&self.inode);
++            }
+         }
++        drop(held);
+     }
+ }
+ 
+@@ -251,3 +257,46 @@ fn raise_nofile_limit() -> usize {
+     }
+     lim.rlim_cur.min(1 << 20) as usize
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::virtio::fs::macos::test_util::TempDir;
++
++    #[test]
++    fn pin_drop_with_last_slot_ref_and_newer_pin_does_not_deadlock() {
++        let dir = TempDir::new();
++        let c_path = CString::new(dir.0.to_str().unwrap()).unwrap();
++        let pool = Arc::new(PinPool {
++            budget: AtomicUsize::new(16),
++            count: AtomicUsize::new(0),
++            slots: Mutex::new(HashMap::new()),
++            epoch: Instant::now(),
++        });
++        let slot = Arc::new(PinSlot::default());
++
++        // Pin #1 is taken, then evicted from `slot` (simulating demote) while held by a caller.
++        let pin1 = pool.pin(&slot, 42, &c_path).expect("pin1");
++        let evicted = slot.pin.lock().unwrap().take();
++        assert!(evicted.is_some());
++
++        // Pin #2 replaces it in `slot`, then InodeData drops its strong `Arc<PinSlot>` ref
++        // (via `drop(slot)`), leaving only Weak<PinSlot> in `pool.slots` and `Pin #2` inside.
++        let pin2 = pool.pin(&slot, 42, &c_path).expect("pin2");
++        drop(pin2);
++        drop(slot);
++
++        // Dropping `pin1` upgrades the last strong ref to `PinSlot` inside `Pin::drop`.
++        // When that temporary `Arc<PinSlot>` drops, it drops `Pin #2`, which previously
++        // re-entered `Pin::drop` while `pool.slots` was locked and self-deadlocked.
++        let (tx, rx) = std::sync::mpsc::channel();
++        thread::spawn(move || {
++            drop(evicted);
++            drop(pin1);
++            let _ = tx.send(());
++        });
++        rx.recv_timeout(Duration::from_secs(2))
++            .expect("Pin::drop deadlocked");
++        assert_eq!(pool.count(), 0);
++    }
++}
+diff --git a/src/devices/src/virtio/fs/macos/syncopen.rs b/src/devices/src/virtio/fs/macos/syncopen.rs
+index 7e3d206..e6e1867 100644
+--- a/src/devices/src/virtio/fs/macos/syncopen.rs
++++ b/src/devices/src/virtio/fs/macos/syncopen.rs
+@@ -201,10 +201,16 @@ fn reserve_helper(h: &'static Helpers) -> bool {
+         return false;
+     }
+     h.idle.fetch_add(1, Ordering::AcqRel);
+-    thread::Builder::new()
++    if thread::Builder::new()
+         .name("fs open".into())
+         .spawn(move || helper_loop(h))
+-        .is_ok()
++        .is_err()
++    {
++        h.idle.fetch_sub(1, Ordering::AcqRel);
++        h.total.fetch_sub(1, Ordering::AcqRel);
++        return false;
++    }
++    true
+ }
+ 
+ /// Run `work` on a helper thread and wait for it until `deadline`. On
+@@ -260,8 +266,11 @@ pub fn run_bounded<T: Send + 'static>(
+             }
+         }
+         let now = Instant::now();
+-        let left = end - now;
+-        if now - started < SPIN || left <= SPIN {
++        let left = end.saturating_duration_since(now);
++        if left.is_zero() {
++            continue;
++        }
++        if now.saturating_duration_since(started) < SPIN || left <= SPIN {
+             std::hint::spin_loop();
+         } else {
+             thread::park_timeout(left - SPIN);
+@@ -269,6 +278,12 @@ pub fn run_bounded<T: Send + 'static>(
+     }
+ }
+ 
++enum InlineOpen {
++    Opened(c_int, libc::stat),
++    NeedsAsync,
++    FallbackHelper(Option<c_int>),
++}
++
+ /// `open(2)`, bounded by [`DEADLINE`] inside a [`bounded_scope`].
+ ///
+ /// # Safety
+@@ -277,8 +292,19 @@ pub unsafe fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
+     if !BOUNDED.with(|b| b.get()) {
+         return unsafe { libc::open(path, flags, mode) };
+     }
+-    if let Some(fd) = unsafe { open_inline(path, flags, mode) } {
+-        return fd;
++    match unsafe { open_inline(path, flags, mode) } {
++        InlineOpen::Opened(fd, _) => return fd,
++        InlineOpen::NeedsAsync => {
++            TIMED_OUT.with(|t| t.set(true));
++            Errno::set_raw(libc::EAGAIN);
++            return -1;
++        }
++        InlineOpen::FallbackHelper(_) => {}
++    }
++    if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 {
++        TIMED_OUT.with(|t| t.set(true));
++        Errno::set_raw(libc::EAGAIN);
++        return -1;
+     }
+     HELPER_OPENS.with(|n| n.set(n.get() + 1));
+     let owned = unsafe { CStr::from_ptr(path) }.to_owned();
+@@ -291,20 +317,49 @@ pub unsafe fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
+     }
+ }
+ 
++fn set_dataless_policy(policy: c_int) -> c_int {
++    unsafe {
++        setiopolicy_np(
++            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
++            IOPOL_SCOPE_THREAD,
++            policy,
++        )
++    }
++}
++
+ /// Open on this thread if that cannot block: a dataless file fails instead of
+-/// downloading, a FIFO opens without waiting for its peer and is closed again.
+-/// `None` when the open failed or found something other than a regular file or
+-/// a directory; the caller then opens it on a helper, as it would block.
++/// downloading, a FIFO is routed to the async pool without wedging helper threads.
+ ///
+ /// # Safety
+ /// `path` must point to a NUL-terminated string.
+-unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> Option<c_int> {
+-    unsafe {
+-        open_inline_with(flags & libc::O_DIRECTORY != 0, || {
+-            libc::open(path, flags | libc::O_NONBLOCK, mode)
+-        })
++unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> InlineOpen {
++    unsafe { open_inline_with_policy(path, flags, mode, set_dataless_policy) }
++}
++
++/// # Safety
++/// `path` must point to a NUL-terminated string.
++unsafe fn open_inline_with_policy(
++    path: *const c_char,
++    flags: c_int,
++    mode: c_int,
++    policy: impl FnMut(c_int) -> c_int,
++) -> InlineOpen {
++    let res = unsafe {
++        open_inline_with(
++            flags & libc::O_DIRECTORY != 0,
++            || libc::open(path, flags | libc::O_NONBLOCK, mode),
++            policy,
++        )
++    };
++    if matches!(res, InlineOpen::FallbackHelper(Some(libc::ENXIO))) {
++        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
++        if unsafe { libc::lstat(path, st.as_mut_ptr()) } == 0
++            && (unsafe { st.assume_init() }.st_mode & libc::S_IFMT) == libc::S_IFIFO
++        {
++            return InlineOpen::NeedsAsync;
++        }
+     }
+-    .map(|(fd, _)| fd)
++    res
+ }
+ 
+ /// [`open_inline`] of `name` in the directory `dirfd` (a pinned parent): resolving one name
+@@ -318,38 +373,40 @@ pub unsafe fn open_inline_at(
+     name: *const c_char,
+     flags: c_int,
+ ) -> Option<(c_int, libc::stat)> {
+-    unsafe {
+-        open_inline_with(flags & libc::O_DIRECTORY != 0, || {
+-            libc::openat(
+-                dirfd,
+-                name,
+-                flags | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+-            )
+-        })
++    match unsafe {
++        open_inline_with(
++            flags & libc::O_DIRECTORY != 0,
++            || {
++                libc::openat(
++                    dirfd,
++                    name,
++                    flags | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
++                )
++            },
++            set_dataless_policy,
++        )
++    } {
++        InlineOpen::Opened(fd, st) => Some((fd, st)),
++        InlineOpen::NeedsAsync | InlineOpen::FallbackHelper(_) => None,
+     }
+ }
+ 
+ unsafe fn open_inline_with(
+     is_dir: bool,
+     open: impl FnOnce() -> c_int,
+-) -> Option<(c_int, libc::stat)> {
+-    let policy = |p| unsafe {
+-        setiopolicy_np(
+-            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+-            IOPOL_SCOPE_THREAD,
+-            p,
+-        )
+-    };
++    mut policy: impl FnMut(c_int) -> c_int,
++) -> InlineOpen {
+     // Directories are never dataless files, and O_DIRECTORY rejects non-directories.
+     if !is_dir && policy(IOPOL_MATERIALIZE_DATALESS_FILES_OFF) != 0 {
+-        return None;
++        return InlineOpen::FallbackHelper(None);
+     }
+     let fd = open();
++    let err = (fd < 0).then(Errno::last_raw);
+     if !is_dir {
+         policy(IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT);
+     }
+-    if fd < 0 {
+-        return None;
++    if let Some(errno) = err {
++        return InlineOpen::FallbackHelper(Some(errno));
+     }
+     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+     let plain = unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0
+@@ -368,10 +425,10 @@ unsafe fn open_inline_with(
+                 hardlinked: (st.st_mode & libc::S_IFMT) != libc::S_IFDIR && st.st_nlink > 1,
+             }))
+         });
+-        Some((fd, st))
++        InlineOpen::Opened(fd, st)
+     } else {
+         unsafe { libc::close(fd) };
+-        None
++        InlineOpen::NeedsAsync
+     }
+ }
+ 
+@@ -483,20 +540,94 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_fifo_goes_to_a_helper_and_times_out() {
++    fn a_fifo_bypasses_helpers_and_requests_async() {
+         let (_dir, path) = fifo();
+         let _scope = bounded_scope();
+         let before = helper_opens();
+-        let started = Instant::now();
+         let fd = unsafe { open(path.as_ptr(), libc::O_RDONLY, 0) };
+         assert_eq!(fd, -1);
+         assert_eq!(Errno::last_raw(), libc::EAGAIN);
+         assert!(take_timed_out());
+-        assert!(started.elapsed() >= DEADLINE);
+-        assert_eq!(helper_opens(), before + 1);
+-        let w = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY) };
+-        assert!(w >= 0);
+-        unsafe { libc::close(w) };
++        assert_eq!(helper_opens(), before);
++
++        // Writer without reader also hits ENXIO + lstat(S_IFIFO) and bypasses helpers.
++        let fd = unsafe { open(path.as_ptr(), libc::O_WRONLY, 0) };
++        assert_eq!(fd, -1);
++        assert_eq!(Errno::last_raw(), libc::EAGAIN);
++        assert!(take_timed_out());
++        assert_eq!(helper_opens(), before);
++    }
++
++    #[test]
++    fn enxio_fifo_detected_even_when_policy_clobbers_errno() {
++        let (_dir, path) = fifo();
++        let mut seen_policies = Vec::new();
++        let res = unsafe {
++            open_inline_with_policy(path.as_ptr(), libc::O_WRONLY, 0, |p| {
++                seen_policies.push(p);
++                // Simulate setiopolicy_np overwriting errno on policy restore.
++                Errno::set_raw(libc::EPERM);
++                0
++            })
++        };
++        assert!(matches!(res, InlineOpen::NeedsAsync));
++        assert_eq!(
++            seen_policies,
++            vec![
++                IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
++                IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT,
++            ]
++        );
++    }
++
++    #[test]
++    fn seventy_fifos_do_not_exhaust_helper_pool() {
++        let (_dir, path) = fifo();
++        let _scope = bounded_scope();
++        let before = helper_opens();
++        for _ in 0..75 {
++            let fd = unsafe { open(path.as_ptr(), libc::O_RDONLY, 0) };
++            assert_eq!(fd, -1);
++            assert_eq!(Errno::last_raw(), libc::EAGAIN);
++            assert!(take_timed_out());
++        }
++        assert_eq!(helper_opens(), before);
++        // Helper pool must still be completely healthy.
++        assert_eq!(run_bounded(DEADLINE, || 42, |_| {}), Some(42));
++    }
++
++    #[test]
++    fn deadline_already_expired_does_not_panic() {
++        assert_eq!(
++            run_bounded(
++                Duration::ZERO,
++                || {
++                    thread::sleep(Duration::from_millis(5));
++                    1
++                },
++                |_| {}
++            ),
++            None
++        );
++    }
++
++    #[test]
++    fn mutating_open_with_o_creat_or_o_trunc_does_not_run_on_abandoned_helper() {
++        let dir = TempDir::new();
++        let missing = CString::new(dir.0.join("missing/file").to_str().unwrap()).unwrap();
++        let _scope = bounded_scope();
++        let before = helper_opens();
++        let fd = unsafe { open(missing.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600) };
++        assert_eq!(fd, -1);
++        assert_eq!(Errno::last_raw(), libc::EAGAIN);
++        assert!(take_timed_out());
++        assert_eq!(helper_opens(), before);
++
++        let fd = unsafe { open(missing.as_ptr(), libc::O_TRUNC | libc::O_WRONLY, 0) };
++        assert_eq!(fd, -1);
++        assert_eq!(Errno::last_raw(), libc::EAGAIN);
++        assert!(take_timed_out());
++        assert_eq!(helper_opens(), before);
+     }
+ 
+     #[test]
+diff --git a/src/devices/src/virtio/fs/server.rs b/src/devices/src/virtio/fs/server.rs
+index 3df4165..333767a 100644
+--- a/src/devices/src/virtio/fs/server.rs
++++ b/src/devices/src/virtio/fs/server.rs
+@@ -33,8 +33,20 @@ use crate::virtio::VirtioShmRegion;
+ 
+ const MAX_BUFFER_SIZE: u32 = 1 << 20;
+ const BUFFER_HEADER_SIZE: u32 = 0x1000;
++pub(super) const MAX_NAME_BUF: usize = 4096;
++const MAX_PATH_BUF: usize = 4096;
++const MAX_EXT_BUF: usize = 4096;
+ const DIRENT_PADDING: [u8; 8] = [0; 8];
+ 
++/// Request header/body fields already fetched from guest memory during routing
++/// so `Server` never re-reads them from guest RAM (preventing double-fetch TOCTOU).
++pub(super) enum PeekedArgs {
++    None,
++    Read(ReadIn),
++    Write(WriteIn),
++    LookupName(Vec<u8>),
++}
++
+ struct ZCReader<'a>(Reader<'a>);
+ 
+ impl ZeroCopyReader for ZCReader<'_> {
+@@ -123,6 +135,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             .note_entry(parent, name, entry.inode, dev, st.st_ino, dir);
+     }
+ 
++    #[cfg(test)]
+     #[allow(clippy::cognitive_complexity)]
+     pub fn handle_message(
+         &self,
+@@ -134,7 +147,31 @@ impl<F: FileSystem + Sync> Server<F> {
+         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
+     ) -> Result<usize> {
+         let in_header: InHeader = r.read_obj().map_err(Error::DecodeMessage)?;
++        self.handle_message_with_header(
++            in_header,
++            PeekedArgs::None,
++            r,
++            w,
++            allow_idmap,
++            shm_region,
++            exit_code,
++            #[cfg(target_os = "macos")]
++            map_sender,
++        )
++    }
+ 
++    #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
++    pub(super) fn handle_message_with_header(
++        &self,
++        in_header: InHeader,
++        args: PeekedArgs,
++        r: Reader,
++        w: Writer,
++        allow_idmap: bool,
++        shm_region: &Option<VirtioShmRegion>,
++        exit_code: &Arc<AtomicI32>,
++        #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
++    ) -> Result<usize> {
+         if in_header.len > (MAX_BUFFER_SIZE + BUFFER_HEADER_SIZE) {
+             return reply_error(
+                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
+@@ -142,9 +179,42 @@ impl<F: FileSystem + Sync> Server<F> {
+                 w,
+             );
+         }
++        let body_len = (in_header.len as usize)
++            .checked_sub(size_of::<InHeader>())
++            .ok_or(Error::InvalidHeaderLength)?;
++        let consumed_args = match &args {
++            PeekedArgs::None => 0,
++            PeekedArgs::Read(_) => {
++                if in_header.opcode != Opcode::Read as u32 {
++                    return Err(Error::InvalidHeaderLength);
++                }
++                size_of::<ReadIn>()
++            }
++            PeekedArgs::Write(_) => {
++                if in_header.opcode != Opcode::Write as u32 {
++                    return Err(Error::InvalidHeaderLength);
++                }
++                size_of::<WriteIn>()
++            }
++            PeekedArgs::LookupName(name) => {
++                if in_header.opcode != Opcode::Lookup as u32 {
++                    return Err(Error::InvalidHeaderLength);
++                }
++                name.len()
++            }
++        };
++        let remaining_body = body_len
++            .checked_sub(consumed_args)
++            .ok_or(Error::InvalidHeaderLength)?;
++        if remaining_body > r.available_bytes() {
++            return Err(Error::DecodeMessage(io::Error::new(
++                io::ErrorKind::UnexpectedEof,
++                "FUSE request length exceeds available descriptor bytes",
++            )));
++        }
+         debug!("opcode: {}", in_header.opcode);
+         match in_header.opcode {
+-            x if x == Opcode::Lookup as u32 => self.lookup(in_header, r, w),
++            x if x == Opcode::Lookup as u32 => self.lookup(in_header, args, r, w),
+             x if x == Opcode::Forget as u32 => self.forget(in_header, r), // No reply.
+             x if x == Opcode::Getattr as u32 => self.getattr(in_header, r, w),
+             x if x == Opcode::Setattr as u32 => self.setattr(in_header, r, w),
+@@ -157,8 +227,8 @@ impl<F: FileSystem + Sync> Server<F> {
+             x if x == Opcode::Rename as u32 => self.rename(in_header, r, w),
+             x if x == Opcode::Link as u32 => self.link(in_header, r, w),
+             x if x == Opcode::Open as u32 => self.open(in_header, r, w),
+-            x if x == Opcode::Read as u32 => self.read(in_header, r, w),
+-            x if x == Opcode::Write as u32 => self.write(in_header, r, w),
++            x if x == Opcode::Read as u32 => self.read(in_header, args, r, w),
++            x if x == Opcode::Write as u32 => self.write(in_header, args, r, w),
+             x if x == Opcode::Statfs as u32 => self.statfs(in_header, w),
+             x if x == Opcode::Release as u32 => self.release(in_header, r, w),
+             x if x == Opcode::Fsync as u32 => self.fsync(in_header, r, w),
+@@ -189,37 +259,51 @@ impl<F: FileSystem + Sync> Server<F> {
+             x if x == Opcode::Rename2 as u32 => self.rename2(in_header, r, w),
+             x if x == Opcode::Lseek as u32 => self.lseek(in_header, r, w),
+             x if x == Opcode::CopyFileRange as u32 => self.copyfilerange(in_header, r, w),
+-            x if (x == Opcode::SetupMapping as u32) && shm_region.is_some() => {
+-                let shm = shm_region.as_ref().unwrap();
+-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+-                let shm_base_addr = shm.host_addr;
+-                #[cfg(target_os = "macos")]
+-                let shm_base_addr = shm.guest_addr;
+-                self.setupmapping(
+-                    in_header,
+-                    r,
+-                    w,
+-                    shm_base_addr,
+-                    shm.size as u64,
++            x if x == Opcode::SetupMapping as u32 => {
++                if let Some(shm) = shm_region.as_ref() {
++                    #[cfg(any(target_os = "linux", target_os = "windows"))]
++                    let shm_base_addr = shm.host_addr;
+                     #[cfg(target_os = "macos")]
+-                    map_sender,
+-                )
++                    let shm_base_addr = shm.guest_addr;
++                    self.setupmapping(
++                        in_header,
++                        r,
++                        w,
++                        shm_base_addr,
++                        shm.size as u64,
++                        #[cfg(target_os = "macos")]
++                        map_sender,
++                    )
++                } else {
++                    reply_error(
++                        linux_error(io::Error::from_raw_os_error(libc::ENOSYS)),
++                        in_header.unique,
++                        w,
++                    )
++                }
+             }
+-            x if (x == Opcode::RemoveMapping as u32) && shm_region.is_some() => {
+-                let shm = shm_region.as_ref().unwrap();
+-                #[cfg(any(target_os = "linux", target_os = "windows"))]
+-                let shm_base_addr = shm.host_addr;
+-                #[cfg(target_os = "macos")]
+-                let shm_base_addr = shm.guest_addr;
+-                self.removemapping(
+-                    in_header,
+-                    r,
+-                    w,
+-                    shm_base_addr,
+-                    shm.size as u64,
++            x if x == Opcode::RemoveMapping as u32 => {
++                if let Some(shm) = shm_region.as_ref() {
++                    #[cfg(any(target_os = "linux", target_os = "windows"))]
++                    let shm_base_addr = shm.host_addr;
+                     #[cfg(target_os = "macos")]
+-                    map_sender,
+-                )
++                    let shm_base_addr = shm.guest_addr;
++                    self.removemapping(
++                        in_header,
++                        r,
++                        w,
++                        shm_base_addr,
++                        shm.size as u64,
++                        #[cfg(target_os = "macos")]
++                        map_sender,
++                    )
++                } else {
++                    reply_error(
++                        linux_error(io::Error::from_raw_os_error(libc::ENOSYS)),
++                        in_header.unique,
++                        w,
++                    )
++                }
+             }
+             _ => reply_error(
+                 linux_error(io::Error::from_raw_os_error(libc::ENOSYS)),
+@@ -229,14 +313,28 @@ impl<F: FileSystem + Sync> Server<F> {
+         }
+     }
+ 
+-    fn lookup(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+-        let namelen = (in_header.len as usize)
+-            .checked_sub(size_of::<InHeader>())
+-            .ok_or(Error::InvalidHeaderLength)?;
+-
+-        let mut buf = vec![0u8; namelen];
+-
+-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++    fn lookup(
++        &self,
++        in_header: InHeader,
++        args: PeekedArgs,
++        mut r: Reader,
++        w: Writer,
++    ) -> Result<usize> {
++        let buf = match args {
++            PeekedArgs::LookupName(buf) => {
++                if buf.len() > MAX_NAME_BUF {
++                    return Err(Error::InvalidHeaderLength);
++                }
++                buf
++            }
++            PeekedArgs::None => {
++                let namelen = (in_header.len as usize)
++                    .checked_sub(size_of::<InHeader>())
++                    .ok_or(Error::InvalidHeaderLength)?;
++                read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?
++            }
++            _ => return Err(Error::InvalidHeaderLength),
++        };
+ 
+         let name = bytes_to_cstr(buf.as_ref())?;
+         if let Err(e) = validate_entry_name(name) {
+@@ -313,7 +411,9 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         let valid = SetattrValid::from_bits_truncate(setattr_in.valid);
+ 
+-        let st: bindings::stat64 = setattr_in.into();
++        let Ok(st) = bindings::stat64::try_from(setattr_in) else {
++            return reply_error(einval(), in_header.unique, w);
++        };
+ 
+         match self.fs.setattr(
+             Context::from(in_header),
+@@ -354,9 +454,7 @@ impl<F: FileSystem + Sync> Server<F> {
+         let len = (in_header.len as usize)
+             .checked_sub(size_of::<InHeader>())
+             .ok_or(Error::InvalidHeaderLength)?;
+-        let mut buf = vec![0; len];
+-
+-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++        let buf = read_bounded_vec(&mut r, len, MAX_NAME_BUF + MAX_PATH_BUF + MAX_EXT_BUF)?;
+ 
+         let mut components = buf.split_inclusive(|c| *c == b'\0');
+ 
+@@ -399,9 +497,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             .checked_sub(size_of::<InHeader>())
+             .and_then(|l| l.checked_sub(size_of::<MknodIn>()))
+             .ok_or(Error::InvalidHeaderLength)?;
+-        let mut buf = vec![0; remaining_len];
+-
+-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++        let buf = read_bounded_vec(&mut r, remaining_len, MAX_NAME_BUF + MAX_EXT_BUF)?;
+         let mut components = buf.split_inclusive(|c| *c == b'\0');
+         let name = components.next().ok_or(Error::MissingParameter)?;
+         let name_cstr = bytes_to_cstr(name)?;
+@@ -439,9 +535,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             .checked_sub(size_of::<InHeader>())
+             .and_then(|l| l.checked_sub(size_of::<MkdirIn>()))
+             .ok_or(Error::InvalidHeaderLength)?;
+-        let mut buf = vec![0; remaining_len];
+-
+-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++        let buf = read_bounded_vec(&mut r, remaining_len, MAX_NAME_BUF + MAX_EXT_BUF)?;
+         let mut components = buf.split_inclusive(|c| *c == b'\0');
+         let name = components.next().ok_or(Error::MissingParameter)?;
+         let name_cstr = bytes_to_cstr(name)?;
+@@ -475,9 +569,7 @@ impl<F: FileSystem + Sync> Server<F> {
+         let namelen = (in_header.len as usize)
+             .checked_sub(size_of::<InHeader>())
+             .ok_or(Error::InvalidHeaderLength)?;
+-        let mut name = vec![0; namelen];
+-
+-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
++        let name = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
+ 
+         let name_cstr = bytes_to_cstr(&name)?;
+         if let Err(e) = validate_entry_name(name_cstr) {
+@@ -497,9 +589,7 @@ impl<F: FileSystem + Sync> Server<F> {
+         let namelen = (in_header.len as usize)
+             .checked_sub(size_of::<InHeader>())
+             .ok_or(Error::InvalidHeaderLength)?;
+-        let mut name = vec![0; namelen];
+-
+-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
++        let name = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
+ 
+         let name_cstr = bytes_to_cstr(&name)?;
+         if let Err(e) = validate_entry_name(name_cstr) {
+@@ -528,9 +618,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             .checked_sub(size_of::<InHeader>())
+             .and_then(|l| l.checked_sub(msg_size))
+             .ok_or(Error::InvalidHeaderLength)?;
+-        let mut buf = vec![0; buflen];
+-
+-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++        let buf = read_bounded_vec(&mut r, buflen, 2 * MAX_NAME_BUF)?;
+ 
+         // We want to include the '\0' byte in the first slice.
+         let split_pos = buf
+@@ -584,9 +672,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             .checked_sub(size_of::<InHeader>())
+             .and_then(|l| l.checked_sub(size_of::<LinkIn>()))
+             .ok_or(Error::InvalidHeaderLength)?;
+-        let mut name = vec![0; namelen];
+-
+-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
++        let name = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
+ 
+         let name_cstr = bytes_to_cstr(&name)?;
+         if let Err(e) = validate_entry_name(name_cstr) {
+@@ -635,7 +721,13 @@ impl<F: FileSystem + Sync> Server<F> {
+         }
+     }
+ 
+-    fn read(&self, in_header: InHeader, mut r: Reader, mut w: Writer) -> Result<usize> {
++    fn read(
++        &self,
++        in_header: InHeader,
++        args: PeekedArgs,
++        mut r: Reader,
++        mut w: Writer,
++    ) -> Result<usize> {
+         let ReadIn {
+             fh,
+             offset,
+@@ -644,7 +736,11 @@ impl<F: FileSystem + Sync> Server<F> {
+             lock_owner,
+             flags,
+             ..
+-        } = r.read_obj().map_err(Error::DecodeMessage)?;
++        } = match args {
++            PeekedArgs::Read(read_in) => read_in,
++            PeekedArgs::None => r.read_obj().map_err(Error::DecodeMessage)?,
++            _ => return Err(Error::InvalidHeaderLength),
++        };
+ 
+         if size > MAX_BUFFER_SIZE {
+             return reply_error(
+@@ -661,7 +757,10 @@ impl<F: FileSystem + Sync> Server<F> {
+         };
+ 
+         // Split the writer into 2 pieces: one for the `OutHeader` and the rest for the data.
+-        let data_writer = ZCWriter(w.split_at(size_of::<OutHeader>()).unwrap());
++        let data_writer = ZCWriter(
++            w.split_at(size_of::<OutHeader>())
++                .map_err(Error::QueueWriter)?,
++        );
+ 
+         match self.fs.read(
+             Context::from(in_header),
+@@ -689,7 +788,7 @@ impl<F: FileSystem + Sync> Server<F> {
+         }
+     }
+ 
+-    fn write(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
++    fn write(&self, in_header: InHeader, args: PeekedArgs, mut r: Reader, w: Writer) -> Result<usize> {
+         let WriteIn {
+             fh,
+             offset,
+@@ -698,7 +797,11 @@ impl<F: FileSystem + Sync> Server<F> {
+             lock_owner,
+             flags,
+             ..
+-        } = r.read_obj().map_err(Error::DecodeMessage)?;
++        } = match args {
++            PeekedArgs::Write(write_in) => write_in,
++            PeekedArgs::None => r.read_obj().map_err(Error::DecodeMessage)?,
++            _ => return Err(Error::InvalidHeaderLength),
++        };
+ 
+         if size > MAX_BUFFER_SIZE {
+             return reply_error(
+@@ -803,14 +906,23 @@ impl<F: FileSystem + Sync> Server<F> {
+     fn setxattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+         let SetxattrIn { size, flags } = r.read_obj().map_err(Error::DecodeMessage)?;
+ 
++        if size > MAX_BUFFER_SIZE {
++            return reply_error(
++                linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
++                in_header.unique,
++                w,
++            );
++        }
++
+         // The name and value and encoded one after another and separated by a '\0' character.
+         let len = (in_header.len as usize)
+             .checked_sub(size_of::<InHeader>())
+             .and_then(|l| l.checked_sub(size_of::<SetxattrIn>()))
+             .ok_or(Error::InvalidHeaderLength)?;
+-        let mut buf = vec![0; len];
+-
+-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++        let cap = MAX_NAME_BUF
++            .checked_add(size as usize)
++            .ok_or(Error::InvalidHeaderLength)?;
++        let buf = read_bounded_vec(&mut r, len, cap)?;
+ 
+         // We want to include the '\0' byte in the first slice.
+         let split_pos = buf
+@@ -840,14 +952,6 @@ impl<F: FileSystem + Sync> Server<F> {
+     fn getxattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+         let GetxattrIn { size, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
+ 
+-        let namelen = (in_header.len as usize)
+-            .checked_sub(size_of::<InHeader>())
+-            .and_then(|l| l.checked_sub(size_of::<GetxattrIn>()))
+-            .ok_or(Error::InvalidHeaderLength)?;
+-        let mut name = vec![0; namelen];
+-
+-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+-
+         if size > MAX_BUFFER_SIZE {
+             return reply_error(
+                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
+@@ -856,6 +960,12 @@ impl<F: FileSystem + Sync> Server<F> {
+             );
+         }
+ 
++        let namelen = (in_header.len as usize)
++            .checked_sub(size_of::<InHeader>())
++            .and_then(|l| l.checked_sub(size_of::<GetxattrIn>()))
++            .ok_or(Error::InvalidHeaderLength)?;
++        let name = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
++
+         match self.fs.getxattr(
+             Context::from(in_header),
+             in_header.nodeid.into(),
+@@ -908,9 +1018,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             .checked_sub(size_of::<InHeader>())
+             .ok_or(Error::InvalidHeaderLength)?;
+ 
+-        let mut buf = vec![0; namelen];
+-
+-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++        let buf = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
+ 
+         let name = bytes_to_cstr(&buf)?;
+ 
+@@ -1068,6 +1176,11 @@ impl<F: FileSystem + Sync> Server<F> {
+         }
+ 
+         let available_bytes = w.available_bytes();
++        if available_bytes < size_of::<OutHeader>() {
++            return Err(Error::QueueWriter(
++                super::descriptor_utils::Error::SplitOutOfBounds(size_of::<OutHeader>()),
++            ));
++        }
+         if available_bytes < size as usize {
+             return reply_error(
+                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
+@@ -1077,7 +1190,9 @@ impl<F: FileSystem + Sync> Server<F> {
+         }
+ 
+         // Skip over enough bytes for the header.
+-        let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
++        let mut cursor = w
++            .split_at(size_of::<OutHeader>())
++            .map_err(Error::QueueWriter)?;
+ 
+         let res = if plus {
+             self.fs.readdirplus(
+@@ -1207,9 +1322,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             .and_then(|l| l.checked_sub(size_of::<CreateIn>()))
+             .ok_or(Error::InvalidHeaderLength)?;
+ 
+-        let mut buf = vec![0; namelen];
+-
+-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++        let buf = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF + MAX_EXT_BUF)?;
+         let mut components = buf.split_inclusive(|c| *c == b'\0');
+         let name = components.next().ok_or(Error::MissingParameter)?;
+         let name_cstr = bytes_to_cstr(name)?;
+@@ -1346,6 +1459,12 @@ impl<F: FileSystem + Sync> Server<F> {
+                     w,
+                 );
+             }
++            if size > r.available_bytes() {
++                return Err(Error::DecodeMessage(io::Error::new(
++                    io::ErrorKind::UnexpectedEof,
++                    "batch_forget count exceeds available descriptor bytes",
++                )));
++            }
+         } else {
+             return reply_error(
+                 linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
+@@ -1378,6 +1497,21 @@ impl<F: FileSystem + Sync> Server<F> {
+             ..
+         } = r.read_obj().map_err(Error::DecodeMessage)?;
+ 
++        let Some(end) = offset.checked_add(length) else {
++            return reply_error(
++                linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
++                in_header.unique,
++                w,
++            );
++        };
++        if i64::try_from(end).is_err() {
++            return reply_error(
++                linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
++                in_header.unique,
++                w,
++            );
++        }
++
+         match self.fs.fallocate(
+             Context::from(in_header),
+             in_header.nodeid.into(),
+@@ -1471,6 +1605,13 @@ impl<F: FileSystem + Sync> Server<F> {
+             moffset,
+         } = r.read_obj().map_err(Error::DecodeMessage)?;
+ 
++        let Some(end) = moffset.checked_add(len) else {
++            return reply_error(einval(), in_header.unique, w);
++        };
++        if end > shm_size || host_shm_base.checked_add(end).is_none() {
++            return reply_error(einval(), in_header.unique, w);
++        }
++
+         match self.fs.setupmapping(
+             Context::from(in_header),
+             in_header.nodeid.into(),
+@@ -1508,6 +1649,12 @@ impl<F: FileSystem + Sync> Server<F> {
+                     w,
+                 );
+             }
++            if size > r.available_bytes() {
++                return Err(Error::DecodeMessage(io::Error::new(
++                    io::ErrorKind::UnexpectedEof,
++                    "removemapping count exceeds available descriptor bytes",
++                )));
++            }
+         } else {
+             return reply_error(
+                 linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
+@@ -1518,10 +1665,16 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+         let mut requests = Vec::with_capacity(count as usize);
+         for _ in 0..count {
+-            requests.push(
+-                r.read_obj::<RemovemappingOne>()
+-                    .map_err(Error::DecodeMessage)?,
+-            );
++            let req = r
++                .read_obj::<RemovemappingOne>()
++                .map_err(Error::DecodeMessage)?;
++            let Some(end) = req.moffset.checked_add(req.len) else {
++                return reply_error(einval(), in_header.unique, w);
++            };
++            if end > shm_size || host_shm_base.checked_add(end).is_none() {
++                return reply_error(einval(), in_header.unique, w);
++            }
++            requests.push(req);
+         }
+ 
+         match self.fs.removemapping(
+@@ -1589,6 +1742,21 @@ fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
+     Ok(w.bytes_written())
+ }
+ 
++fn read_bounded_vec(r: &mut Reader, len: usize, cap: usize) -> Result<Vec<u8>> {
++    if len > cap {
++        return Err(Error::InvalidHeaderLength);
++    }
++    if len > r.available_bytes() {
++        return Err(Error::DecodeMessage(io::Error::new(
++            io::ErrorKind::UnexpectedEof,
++            "request payload exceeds available descriptor bytes",
++        )));
++    }
++    let mut buf = vec![0u8; len];
++    r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
++    Ok(buf)
++}
++
+ fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
+     // Convert to a `CStr` first so that we can drop the '\0' byte at the end
+     // and make sure there are no interior '\0' bytes.
+@@ -1738,6 +1906,10 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
+             .checked_sub(size_of::<ExtHeader>())
+             .ok_or(Error::InvalidHeaderLength)?;
+ 
++        if extension_size > remaining_bytes.len() {
++            return Err(Error::InvalidHeaderLength);
++        }
++
+         let (current_extension_bytes, next_extension_bytes) =
+             remaining_bytes.split_at(extension_size);
+ 
+@@ -1756,7 +1928,7 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
+             ExtType::SupGroups => {
+                 // We're not exposing this feature to the guest, so we shouldn't get
+                 // any messages including this extension.
+-                unimplemented!("Support for supplemental groups is not implemented");
++                return Err(Error::DecodeMessage(einval()));
+             }
+         }
+ 
+@@ -1958,6 +2130,60 @@ mod tests {
+             self.calls.fetch_add(1, Ordering::Relaxed);
+             Ok(self.copy_return.load(Ordering::Relaxed) as usize)
+         }
++
++        fn setattr(
++            &self,
++            _ctx: Context,
++            _inode: u64,
++            _attr: bindings::stat64,
++            _handle: Option<u64>,
++            _valid: SetattrValid,
++        ) -> io::Result<(bindings::stat64, std::time::Duration)> {
++            self.calls.fetch_add(1, Ordering::Relaxed);
++            Ok((dummy_entry().attr, std::time::Duration::ZERO))
++        }
++
++        fn fallocate(
++            &self,
++            _ctx: Context,
++            _inode: u64,
++            _handle: u64,
++            _mode: u32,
++            _offset: u64,
++            _length: u64,
++        ) -> io::Result<()> {
++            self.calls.fetch_add(1, Ordering::Relaxed);
++            Ok(())
++        }
++
++        fn setupmapping(
++            &self,
++            _ctx: Context,
++            _inode: u64,
++            _handle: u64,
++            _foffset: u64,
++            _len: u64,
++            _flags: u64,
++            _moffset: u64,
++            _host_shm_base: u64,
++            _shm_size: u64,
++            #[cfg(target_os = "macos")] _map_sender: &Option<Sender<WorkerMessage>>,
++        ) -> io::Result<()> {
++            self.calls.fetch_add(1, Ordering::Relaxed);
++            Ok(())
++        }
++
++        fn removemapping(
++            &self,
++            _ctx: Context,
++            _requests: Vec<RemovemappingOne>,
++            _host_shm_base: u64,
++            _shm_size: u64,
++            #[cfg(target_os = "macos")] _map_sender: &Option<Sender<WorkerMessage>>,
++        ) -> io::Result<()> {
++            self.calls.fetch_add(1, Ordering::Relaxed);
++            Ok(())
++        }
+     }
+ 
+     fn make_server() -> Server<MockFs> {
+@@ -2210,4 +2436,317 @@ mod tests {
+                 .unwrap()
+         );
+     }
++
++    #[test]
++    fn variable_length_opcodes_reject_oversized_or_truncated_lengths_without_oom() {
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
++        let exit_code = Arc::new(AtomicI32::new(0));
++        let shm = Some(VirtioShmRegion {
++            host_addr: 0,
++            guest_addr: 0x1000_0000,
++            size: 0x10000,
++        });
++
++        let dispatch_raw =
++            |s: &Server<MockFs>, opcode: Opcode, claimed_len: u32, body: &[u8]| -> Result<usize> {
++                let actual_len = (size_of::<InHeader>() + body.len()) as u32;
++                let header = InHeader {
++                    len: claimed_len,
++                    opcode: opcode as u32,
++                    unique: 99,
++                    nodeid: 1,
++                    ..Default::default()
++                };
++                mem.write_obj(header, GuestAddress(0x1000)).unwrap();
++                mem.write_slice(body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
++                    .unwrap();
++                let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), actual_len)])
++                    .unwrap();
++                let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
++                s.handle_message(
++                    r,
++                    w,
++                    false,
++                    &shm,
++                    &exit_code,
++                    #[cfg(target_os = "macos")]
++                    &None,
++                )
++            };
++
++        // Claimed in_header.len larger than available descriptor bytes across all 12 buffer ops.
++        for (op, prefix) in [
++            (Opcode::Lookup, &[][..]),
++            (Opcode::Symlink, &[][..]),
++            (Opcode::Mknod, MknodIn::default().as_slice()),
++            (Opcode::Mkdir, MkdirIn::default().as_slice()),
++            (Opcode::Unlink, &[][..]),
++            (Opcode::Rmdir, &[][..]),
++            (Opcode::Rename, RenameIn { newdir: 1 }.as_slice()),
++            (
++                Opcode::Rename2,
++                Rename2In {
++                    newdir: 1,
++                    flags: 0,
++                    padding: 0,
++                }
++                .as_slice(),
++            ),
++            (Opcode::Link, LinkIn { oldnodeid: 2 }.as_slice()),
++            (Opcode::Setxattr, SetxattrIn { size: 4, flags: 0 }.as_slice()),
++            (Opcode::Getxattr, GetxattrIn { size: 64, padding: 0 }.as_slice()),
++            (Opcode::Removexattr, &[][..]),
++            (Opcode::Create, CreateIn::default().as_slice()),
++        ] {
++            let s = make_server();
++            let claimed = (size_of::<InHeader>() + prefix.len() + 65536) as u32;
++            let res = dispatch_raw(&s, op, claimed, prefix);
++            assert!(
++                matches!(res, Err(Error::DecodeMessage(_))),
++                "{op:?} unexpectedly returned {res:?}"
++            );
++            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
++        }
++
++        // Over-cap length even when descriptor has enough bytes (e.g., > MAX_NAME_BUF).
++        let s = make_server();
++        let big_name = vec![b'a'; MAX_NAME_BUF + 1];
++        let res = dispatch_raw(
++            &s,
++            Opcode::Lookup,
++            (size_of::<InHeader>() + big_name.len()) as u32,
++            &big_name,
++        );
++        assert!(matches!(res, Err(Error::InvalidHeaderLength)));
++
++        // Setxattr with size > MAX_BUFFER_SIZE must fail before allocating name+value.
++        let s = make_server();
++        let sx = SetxattrIn {
++            size: MAX_BUFFER_SIZE + 1,
++            flags: 0,
++        };
++        let res = dispatch_raw(
++            &s,
++            Opcode::Setxattr,
++            (size_of::<InHeader>() + size_of::<SetxattrIn>()) as u32,
++            sx.as_slice(),
++        );
++        assert!(res.is_ok());
++
++        // BatchForget with huge count in a small descriptor must not allocate Vec::with_capacity(65536).
++        let s = make_server();
++        let bf = BatchForgetIn {
++            count: 65536,
++            dummy: 0,
++        };
++        let res = dispatch_raw(
++            &s,
++            Opcode::BatchForget,
++            (size_of::<InHeader>() + size_of::<BatchForgetIn>()) as u32,
++            bf.as_slice(),
++        );
++        assert!(matches!(res, Err(Error::DecodeMessage(_))));
++
++        // Removemapping with huge count in a small descriptor must not allocate.
++        let s = make_server();
++        let rm = RemovemappingIn { count: 65536 };
++        let res = dispatch_raw(
++            &s,
++            Opcode::RemoveMapping,
++            (size_of::<InHeader>() + size_of::<RemovemappingIn>()) as u32,
++            rm.as_slice(),
++        );
++        assert!(matches!(res, Err(Error::DecodeMessage(_))));
++    }
++
++    #[test]
++    fn read_and_readdir_reject_short_writer_without_panicking() {
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
++        let exit_code = Arc::new(AtomicI32::new(0));
++        let s = make_server();
++
++        for wlen in [0u32, 8, 15] {
++            for (op, body) in [
++                (
++                    Opcode::Read,
++                    ReadIn {
++                        fh: 1,
++                        offset: 0,
++                        size: 64,
++                        ..Default::default()
++                    }
++                    .as_slice()
++                    .to_vec(),
++                ),
++                (
++                    Opcode::Readdir,
++                    ReadIn {
++                        fh: 1,
++                        offset: 0,
++                        size: wlen,
++                        ..Default::default()
++                    }
++                    .as_slice()
++                    .to_vec(),
++                ),
++                (
++                    Opcode::Readdirplus,
++                    ReadIn {
++                        fh: 1,
++                        offset: 0,
++                        size: wlen,
++                        ..Default::default()
++                    }
++                    .as_slice()
++                    .to_vec(),
++                ),
++            ] {
++                let req_len = (size_of::<InHeader>() + body.len()) as u32;
++                let header = InHeader {
++                    len: req_len,
++                    opcode: op as u32,
++                    unique: 7,
++                    nodeid: 1,
++                    ..Default::default()
++                };
++                mem.write_obj(header, GuestAddress(0x1000)).unwrap();
++                mem.write_slice(&body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
++                    .unwrap();
++                let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)])
++                    .unwrap();
++                let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), wlen)]).unwrap();
++                let res = s.handle_message(
++                    r,
++                    w,
++                    false,
++                    &None,
++                    &exit_code,
++                    #[cfg(target_os = "macos")]
++                    &None,
++                );
++                assert!(
++                    matches!(res, Err(Error::QueueWriter(_))),
++                    "{op:?} wlen={wlen} returned {res:?}"
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn get_extensions_rejects_oversized_extension_and_supgroups_without_panicking() {
++        let ext = ExtHeader {
++            size: 1024,
++            ext_type: 1,
++        };
++        let res = get_extensions(FsOptions::SECURITY_CTX, 0, ext.as_slice());
++        assert!(matches!(res, Err(Error::InvalidHeaderLength)));
++
++        let sup = ExtHeader {
++            size: size_of::<ExtHeader>() as u32,
++            ext_type: 2,
++        };
++        let res = get_extensions(FsOptions::CREATE_SUPP_GROUP, 0, sup.as_slice());
++        assert!(matches!(res, Err(Error::DecodeMessage(_))));
++    }
++
++    #[test]
++    fn fallocate_setupmapping_removemapping_and_setattr_reject_overflow_without_panicking() {
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
++        let exit_code = Arc::new(AtomicI32::new(0));
++        let shm = Some(VirtioShmRegion {
++            host_addr: 0x1_0000_0000,
++            guest_addr: 0x2_0000_0000,
++            size: 0x10000,
++        });
++
++        let dispatch_with_shm = |s: &Server<MockFs>, opcode: Opcode, body: &[u8]| -> (Result<usize>, OutHeader) {
++            let req_len = (size_of::<InHeader>() + body.len()) as u32;
++            let header = InHeader {
++                len: req_len,
++                opcode: opcode as u32,
++                unique: 77,
++                nodeid: 1,
++                ..Default::default()
++            };
++            mem.write_obj(header, GuestAddress(0x1000)).unwrap();
++            mem.write_slice(body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
++                .unwrap();
++            let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)]).unwrap();
++            let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
++            let res = s.handle_message(
++                r,
++                w,
++                false,
++                &shm,
++                &exit_code,
++                #[cfg(target_os = "macos")]
++                &None,
++            );
++            let out: OutHeader = mem.read_obj(GuestAddress(0x4000)).unwrap();
++            (res, out)
++        };
++
++        let expected_eoverflow = -linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW))
++            .raw_os_error()
++            .unwrap();
++        let expected_einval = -einval().raw_os_error().unwrap();
++
++        // Fallocate u64 overflow and i64::MAX overflow
++        for (offset, length) in [(u64::MAX, 1u64), (i64::MAX as u64, 1u64)] {
++            let s = make_server();
++            let body = FallocateIn {
++                fh: 1,
++                offset,
++                length,
++                mode: 0,
++                padding: 0,
++            };
++            let (res, out) = dispatch_with_shm(&s, Opcode::Fallocate, body.as_slice());
++            assert_eq!(res.unwrap(), size_of::<OutHeader>());
++            assert_eq!(out.error, expected_eoverflow);
++            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
++        }
++
++        // SetupMapping moffset+len u64 overflow and > shm_size
++        for (moffset, len) in [(u64::MAX - 0x1000, 0x2000u64), (0x10000, 0x1000)] {
++            let s = make_server();
++            let body = SetupmappingIn {
++                fh: 1,
++                foffset: 0,
++                len,
++                flags: 0,
++                moffset,
++            };
++            let (res, out) = dispatch_with_shm(&s, Opcode::SetupMapping, body.as_slice());
++            assert_eq!(res.unwrap(), size_of::<OutHeader>());
++            assert_eq!(out.error, expected_einval);
++            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
++        }
++
++        // RemoveMapping moffset+len u64 overflow and > shm_size
++        for (moffset, len) in [(u64::MAX - 0x1000, 0x2000u64), (0x10000, 0x1000)] {
++            let s = make_server();
++            let mut body = RemovemappingIn { count: 1 }.as_slice().to_vec();
++            body.extend_from_slice(RemovemappingOne { moffset, len }.as_slice());
++            let (res, out) = dispatch_with_shm(&s, Opcode::RemoveMapping, &body);
++            assert_eq!(res.unwrap(), size_of::<OutHeader>());
++            assert_eq!(out.error, expected_einval);
++            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
++        }
++
++        // Setattr with out-of-range mode on macOS must fail cleanly without panicking.
++        #[cfg(target_os = "macos")]
++        {
++            let s = make_server();
++            let body = SetattrIn {
++                valid: SetattrValid::MODE.bits(),
++                mode: u32::from(u16::MAX) + 1,
++                ..Default::default()
++            };
++            let (res, out) = dispatch_with_shm(&s, Opcode::Setattr, body.as_slice());
++            assert_eq!(res.unwrap(), size_of::<OutHeader>());
++            assert_eq!(out.error, expected_einval);
++            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
++        }
++    }
+ }
+diff --git a/src/devices/src/virtio/fs/worker.rs b/src/devices/src/virtio/fs/worker.rs
+index d5461f2..86ab442 100644
+--- a/src/devices/src/virtio/fs/worker.rs
++++ b/src/devices/src/virtio/fs/worker.rs
+@@ -19,7 +19,7 @@ use utils::eventfd::EventFd;
+ use vm_memory::{Address, ByteValued, GuestAddress, GuestMemoryMmap};
+ 
+ use super::super::queue::read_small;
+-use super::super::{DescriptorChain, FsError, Queue};
++use super::super::{DescriptorChain, Queue};
+ use super::augment_fs::AugmentFs;
+ use super::defs::{HPQ_INDEX, REQ_INDEX};
+ use super::descriptor_utils::{Reader, Writer};
+@@ -32,7 +32,7 @@ use super::null_fs::NullFs;
+ use super::passthrough::{self, PassthroughFs};
+ use super::read_only::PassthroughFsRo;
+ use super::rosetta::Rosetta;
+-use super::server::Server;
++use super::server::{MAX_NAME_BUF, PeekedArgs, Server};
+ use super::sync_policy::{Peek, Route, SyncPolicy};
+ use super::virtual_entry::VirtualDirEntry;
+ use crate::virtio::{InterruptTransport, VirtioShmRegion};
+@@ -44,8 +44,11 @@ enum FsServer {
+ }
+ 
+ impl FsServer {
+-    fn handle_message(
++    #[allow(clippy::too_many_arguments)]
++    fn handle_message_with_header(
+         &self,
++        in_header: InHeader,
++        args: PeekedArgs,
+         r: Reader,
+         w: Writer,
+         allow_idmap: bool,
+@@ -54,7 +57,9 @@ impl FsServer {
+         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
+     ) -> super::Result<usize> {
+         match self {
+-            FsServer::ReadWrite(s) => s.handle_message(
++            FsServer::ReadWrite(s) => s.handle_message_with_header(
++                in_header,
++                args,
+                 r,
+                 w,
+                 allow_idmap,
+@@ -63,7 +68,9 @@ impl FsServer {
+                 #[cfg(target_os = "macos")]
+                 map_sender,
+             ),
+-            FsServer::ReadOnly(s) => s.handle_message(
++            FsServer::ReadOnly(s) => s.handle_message_with_header(
++                in_header,
++                args,
+                 r,
+                 w,
+                 allow_idmap,
+@@ -72,7 +79,9 @@ impl FsServer {
+                 #[cfg(target_os = "macos")]
+                 map_sender,
+             ),
+-            FsServer::Null(s) => s.handle_message(
++            FsServer::Null(s) => s.handle_message_with_header(
++                in_header,
++                args,
+                 r,
+                 w,
+                 allow_idmap,
+@@ -269,7 +278,9 @@ impl FsWorker {
+                             .position(|evt| evt.as_raw_fd() == source);
+                         match event_set {
+                             EventSet::IN if queue.is_some() => {
+-                                self.handle_event(queue.unwrap());
++                                if let Some(q) = queue {
++                                    self.handle_event(q);
++                                }
+                             }
+                             EventSet::IN if source == stop_ev_fd => {
+                                 debug!("stopping worker thread");
+@@ -407,12 +418,20 @@ pub fn note_inline(n: u64) {
+     STAT_INLINE.fetch_add(n, Ordering::Relaxed);
+ }
+ 
+-/// The parts of a request that decide where it runs.
++/// The parts of a request that decide where it runs, fetched once from guest memory.
+ struct Peeked {
+-    opcode: u32,
+-    nodeid: u64,
+-    io_size: u32,
+-    name: Option<Vec<u8>>,
++    in_header: InHeader,
++    args: PeekedArgs,
++    malformed: bool,
++}
++
++fn consumed_arg_bytes(args: &PeekedArgs) -> usize {
++    match args {
++        PeekedArgs::None => 0,
++        PeekedArgs::Read(_) => size_of::<ReadIn>(),
++        PeekedArgs::Write(_) => size_of::<WriteIn>(),
++        PeekedArgs::LookupName(name) => name.len(),
++    }
+ }
+ 
+ impl FsCore {
+@@ -440,7 +459,11 @@ impl FsCore {
+ 
+     /// Worker thread: process everything, blocking requests on the pool.
+     pub fn drain(&self, queue_index: usize) {
+-        let mut queue = self.queues[queue_index].lock().unwrap();
++        let Some(q) = self.queues.get(queue_index) else {
++            error!("fs: drain invalid queue index {queue_index}");
++            return;
++        };
++        let mut queue = q.lock().unwrap();
+         self.drain_locked(&mut queue, queue_index, false);
+     }
+ 
+@@ -489,7 +512,7 @@ impl FsCore {
+     pub fn run_direct(&self, queue_index: usize, table: u64, len: u64) -> u64 {
+         let checked =
+             direct::parse(&self.mem, table, len).and_then(|segs| direct::buffers(&self.mem, &segs));
+-        let (reader, writer) = match checked {
++        let (mut reader, writer) = match checked {
+             Ok(rw) => rw,
+             Err(e) => {
+                 if STAT_DIRECT_INVALID.fetch_add(1, Ordering::Relaxed) == 0 {
+@@ -498,13 +521,16 @@ impl FsCore {
+                 return direct::INVALID;
+             }
+         };
+-        let peeked = self.peek_reader(reader.clone(), queue_index);
+-        let Some(p) = &peeked else {
++        let Some(p) = self.peek_reader(&mut reader, queue_index) else {
+             STAT_DIRECT_INVALID.fetch_add(1, Ordering::Relaxed);
+             return direct::INVALID;
+         };
+-        let (opcode, nodeid) = (p.opcode, p.nodeid);
+-        let route = self.route(&peeked, queue_index);
++        if p.malformed {
++            STAT_DIRECT_INVALID.fetch_add(1, Ordering::Relaxed);
++            return direct::INVALID;
++        }
++        let nodeid = p.in_header.nodeid;
++        let route = self.route(Some(&p), queue_index);
+         if route == Route::Async {
+             STAT_DIRECT_DECLINED.fetch_add(1, Ordering::Relaxed);
+             return direct::DECLINED;
+@@ -512,7 +538,7 @@ impl FsCore {
+ 
+         #[cfg(target_os = "macos")]
+         let scope = (route == Route::BoundedOpen).then(syncopen::bounded_scope);
+-        let len = self.serve(reader, writer, Some(opcode));
++        let len = self.serve_decoded(p.in_header, p.args, reader, writer);
+         #[cfg(target_os = "macos")]
+         if let Some(scope) = scope {
+             drop(scope);
+@@ -541,14 +567,25 @@ impl FsCore {
+ 
+     fn drain_locked(&self, queue: &mut Queue, queue_index: usize, sync: bool) -> u64 {
+         loop {
+-            queue.disable_notification(&self.mem).unwrap();
++            if let Err(e) = queue.disable_notification(&self.mem) {
++                error!("fs: disable_notification failed: {e:?}");
++                return DRAIN_BUSY;
++            }
+             let busy = self.process_queue(queue, queue_index, sync);
+-            let more = queue.enable_notification(&self.mem).unwrap();
++            let more = match queue.enable_notification(&self.mem) {
++                Ok(more) => more,
++                Err(e) => {
++                    error!("fs: enable_notification failed: {e:?}");
++                    return DRAIN_BUSY;
++                }
++            };
+             if busy {
+                 // The guest waits for an interrupt now, also for requests this
+                 // drain already answered without one.
+-                if queue.needs_notification(&self.mem).unwrap() {
+-                    self.interrupt.signal_used_queue();
++                match queue.needs_notification(&self.mem) {
++                    Ok(true) => self.interrupt.signal_used_queue(),
++                    Ok(false) => {}
++                    Err(e) => error!("fs: needs_notification failed: {e:?}"),
+                 }
+                 return DRAIN_BUSY;
+             }
+@@ -558,38 +595,56 @@ impl FsCore {
+         }
+     }
+ 
+-    fn peek(&self, head: &DescriptorChain, queue_index: usize) -> Option<Peeked> {
++    fn peek<'a>(
++        &'a self,
++        head: &DescriptorChain<'a>,
++        queue_index: usize,
++    ) -> Option<(Peeked, Option<Reader<'a>>)> {
+         if let Some(p) = self.peek_head(head, queue_index) {
+-            return Some(p);
++            return Some((p, None));
+         }
+-        let r = Reader::new(&self.mem, head.clone()).ok()?;
+-        self.peek_reader(r, queue_index)
++        let mut r = Reader::new(&self.mem, head.clone()).ok()?;
++        let p = self.peek_reader(&mut r, queue_index)?;
++        Some((p, Some(r)))
+     }
+ 
+-    /// The parts of a request that decide where it runs, read from its input.
+-    fn peek_reader(&self, mut r: Reader, queue_index: usize) -> Option<Peeked> {
++    /// The parts of a request that decide where it runs, read once from its input.
++    /// Advances `r` past `InHeader` and any decoded `PeekedArgs`.
++    fn peek_reader(&self, r: &mut Reader, queue_index: usize) -> Option<Peeked> {
+         let h: InHeader = r.read_obj().ok()?;
+         let mut p = Peeked {
+-            opcode: h.opcode,
+-            nodeid: h.nodeid,
+-            io_size: 0,
+-            name: None,
++            in_header: h,
++            args: PeekedArgs::None,
++            malformed: false,
+         };
+         if queue_index == HPQ_INDEX {
+             return Some(p);
+         }
+         if h.opcode == Opcode::Read as u32 {
+-            p.io_size = r.read_obj::<ReadIn>().ok()?.size;
++            match r.read_obj::<ReadIn>() {
++                Ok(read_in) => p.args = PeekedArgs::Read(read_in),
++                Err(_) => p.malformed = true,
++            }
+         } else if h.opcode == Opcode::Write as u32 {
+-            p.io_size = r.read_obj::<WriteIn>().ok()?.size;
++            match r.read_obj::<WriteIn>() {
++                Ok(write_in) => p.args = PeekedArgs::Write(write_in),
++                Err(_) => p.malformed = true,
++            }
+         } else if h.opcode == Opcode::Lookup as u32 && self.policy.wants_name(h.nodeid) {
+-            let len = (h.len as usize).checked_sub(size_of::<InHeader>())?;
++            let Some(len) = (h.len as usize).checked_sub(size_of::<InHeader>()) else {
++                p.malformed = true;
++                return Some(p);
++            };
++            if len > MAX_NAME_BUF || len > r.available_bytes() {
++                p.malformed = true;
++                return Some(p);
++            }
+             let mut name = vec![0u8; len];
+-            io::Read::read_exact(&mut r, &mut name).ok()?;
+-            if let Some(nul) = name.iter().position(|&b| b == 0) {
+-                name.truncate(nul);
++            if io::Read::read_exact(r, &mut name).is_err() {
++                p.malformed = true;
++                return Some(p);
+             }
+-            p.name = Some(name);
++            p.args = PeekedArgs::LookupName(name);
+         }
+         Some(p)
+     }
+@@ -603,18 +658,17 @@ impl FsCore {
+         }
+         let h: InHeader = read_small(&self.mem, head.addr)?;
+         let mut p = Peeked {
+-            opcode: h.opcode,
+-            nodeid: h.nodeid,
+-            io_size: 0,
+-            name: None,
++            in_header: h,
++            args: PeekedArgs::None,
++            malformed: false,
+         };
+         if queue_index == HPQ_INDEX {
+             return Some(p);
+         }
+         if h.opcode == Opcode::Read as u32 {
+-            p.io_size = self.peek_args::<ReadIn>(head)?.size;
++            p.args = PeekedArgs::Read(self.peek_args::<ReadIn>(head)?);
+         } else if h.opcode == Opcode::Write as u32 {
+-            p.io_size = self.peek_args::<WriteIn>(head)?.size;
++            p.args = PeekedArgs::Write(self.peek_args::<WriteIn>(head)?);
+         } else if h.opcode == Opcode::Lookup as u32 && self.policy.wants_name(h.nodeid) {
+             return None;
+         }
+@@ -639,45 +693,116 @@ impl FsCore {
+         read_small(&self.mem, next.addr)
+     }
+ 
+-    fn route(&self, peeked: &Option<Peeked>, queue_index: usize) -> Route {
++    fn route(&self, peeked: Option<&Peeked>, queue_index: usize) -> Route {
+         let Some(p) = peeked else {
+-            // Malformed: the server answers with an error right away.
++            // Malformed: answered on this thread with 0 bytes without touching the pool.
+             return Route::Sync;
+         };
+-        if queue_index == HPQ_INDEX {
++        if p.malformed || queue_index == HPQ_INDEX {
+             return Route::Sync;
+         }
++        let io_size = match &p.args {
++            PeekedArgs::Read(r) => r.size,
++            PeekedArgs::Write(w) => w.size,
++            _ => 0,
++        };
++        let name = match &p.args {
++            PeekedArgs::LookupName(buf) => Some(
++                buf.iter()
++                    .position(|&b| b == 0)
++                    .map_or(buf.as_slice(), |nul| &buf[..nul]),
++            ),
++            _ => None,
++        };
+         self.policy.route(&Peek {
+-            opcode: p.opcode,
+-            nodeid: p.nodeid,
+-            io_size: p.io_size,
+-            name: p.name.as_deref(),
++            opcode: p.in_header.opcode,
++            nodeid: p.in_header.nodeid,
++            io_size,
++            name,
+         })
+     }
+ 
++    fn handle_peeked<'a>(
++        &'a self,
++        head: DescriptorChain<'a>,
++        peeked: Option<(Peeked, Option<Reader<'a>>)>,
++    ) -> usize {
++        let Some((p, reader_opt)) = peeked else {
++            return 0;
++        };
++        if p.malformed {
++            return 0;
++        }
++        let reader = match reader_opt {
++            Some(r) => r,
++            None => {
++                let mut r = match Reader::new(&self.mem, head.clone()) {
++                    Ok(r) => r,
++                    Err(e) => {
++                        error!("fs: invalid descriptor reader: {e:?}");
++                        return 0;
++                    }
++                };
++                let skip = size_of::<InHeader>() + consumed_arg_bytes(&p.args);
++                match r.split_at(skip) {
++                    Ok(rest) => rest,
++                    Err(e) => {
++                        error!("fs: failed to advance reader past peeked header: {e:?}");
++                        return 0;
++                    }
++                }
++            }
++        };
++        let writer = match Writer::new(&self.mem, head) {
++            Ok(w) => w,
++            Err(e) => {
++                error!("fs: invalid descriptor writer: {e:?}");
++                return 0;
++            }
++        };
++        self.serve_decoded(p.in_header, p.args, reader, writer)
++            .unwrap_or(0)
++    }
++
+     fn handle(&self, head: DescriptorChain) -> usize {
+-        let opcode = if STATS_ON.load(Ordering::Relaxed) {
+-            Reader::new(&self.mem, head.clone())
+-                .ok()
+-                .and_then(|mut r| r.read_obj::<InHeader>().ok())
+-                .map(|h| h.opcode)
+-        } else {
+-            None
++        let mut reader = match Reader::new(&self.mem, head.clone()) {
++            Ok(r) => r,
++            Err(e) => {
++                error!("fs: invalid descriptor reader: {e:?}");
++                return 0;
++            }
+         };
+-        let reader = Reader::new(&self.mem, head.clone())
+-            .map_err(FsError::QueueReader)
+-            .unwrap();
+-        let writer = Writer::new(&self.mem, head)
+-            .map_err(FsError::QueueWriter)
+-            .unwrap();
+-        self.serve(reader, writer, opcode).unwrap_or(0)
++        let in_header: InHeader = match reader.read_obj() {
++            Ok(h) => h,
++            Err(e) => {
++                error!("fs: failed to read InHeader: {e:?}");
++                return 0;
++            }
++        };
++        let writer = match Writer::new(&self.mem, head) {
++            Ok(w) => w,
++            Err(e) => {
++                error!("fs: invalid descriptor writer: {e:?}");
++                return 0;
++            }
++        };
++        self.serve_decoded(in_header, PeekedArgs::None, reader, writer)
++            .unwrap_or(0)
+     }
+ 
+-    /// Run one request through the FUSE server; the reply length, or None when the server could
+-    /// not decode it. `opcode` is for the per-opcode stats.
+-    fn serve(&self, reader: Reader, writer: Writer, opcode: Option<u32>) -> Option<usize> {
++    /// Run one request through the FUSE server using already-fetched `in_header`/`args`.
++    fn serve_decoded(
++        &self,
++        in_header: InHeader,
++        args: PeekedArgs,
++        reader: Reader,
++        writer: Writer,
++    ) -> Option<usize> {
+         let started = STATS_ON.load(Ordering::Relaxed).then(Instant::now);
+-        let len = match self.server.handle_message(
++        let opcode = in_header.opcode;
++        let len = match self.server.handle_message_with_header(
++            in_header,
++            args,
+             reader,
+             writer,
+             self.allow_idmap,
+@@ -696,9 +821,7 @@ impl FsCore {
+             let ns = started.elapsed().as_nanos() as u64;
+             STAT_REQS.fetch_add(1, Ordering::Relaxed);
+             STAT_NS.fetch_add(ns, Ordering::Relaxed);
+-            if let Some(op) = opcode {
+-                note_op(op, ns);
+-            }
++            note_op(opcode, ns);
+         }
+         len
+     }
+@@ -728,8 +851,12 @@ impl FsCore {
+         if let Err(e) = queue.add_used(&self.mem, index, len as u32) {
+             error!("failed to add used elements to the queue: {e:?}");
+         }
+-        if signal && queue.needs_notification(&self.mem).unwrap() {
+-            self.interrupt.signal_used_queue();
++        if signal {
++            match queue.needs_notification(&self.mem) {
++                Ok(true) => self.interrupt.signal_used_queue(),
++                Ok(false) => {}
++                Err(e) => error!("fs: needs_notification failed: {e:?}"),
++            }
+         }
+     }
+ 
+@@ -741,7 +868,11 @@ impl FsCore {
+             return;
+         };
+         let len = self.handle(head);
+-        let mut queue = self.queues[job.queue_index].lock().unwrap();
++        let Some(q) = self.queues.get(job.queue_index) else {
++            error!("fs pool: invalid queue index {}", job.queue_index);
++            return;
++        };
++        let mut queue = q.lock().unwrap();
+         self.add_used(&mut queue, job.head, len, true);
+     }
+ 
+@@ -749,7 +880,7 @@ impl FsCore {
+     fn process_queue(&self, queue: &mut Queue, queue_index: usize, sync: bool) -> bool {
+         while let Some(head) = queue.pop(&self.mem) {
+             let peeked = self.peek(&head, queue_index);
+-            let route = self.route(&peeked, queue_index);
++            let route = self.route(peeked.as_ref().map(|(p, _)| p), queue_index);
+             if route == Route::Async {
+                 if sync {
+                     queue.undo_pop();
+@@ -762,7 +893,8 @@ impl FsCore {
+             #[cfg(target_os = "macos")]
+             let scope = (route == Route::BoundedOpen).then(syncopen::bounded_scope);
+             let index = head.index;
+-            let len = self.handle(head.clone());
++            let nodeid = peeked.as_ref().map(|(p, _)| p.in_header.nodeid);
++            let len = self.handle_peeked(head.clone(), peeked);
+             #[cfg(target_os = "macos")]
+             if let Some(scope) = scope {
+                 drop(scope);
+@@ -771,8 +903,8 @@ impl FsCore {
+                     // sees a descriptor until it is in the used ring, and the
+                     // request's input is read again from guest memory.
+                     STAT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+-                    if let Some(p) = &peeked {
+-                        self.policy.mark_async(p.nodeid);
++                    if let Some(nodeid) = nodeid {
++                        self.policy.mark_async(nodeid);
+                     }
+                     self.dispatch(queue, queue_index, head);
+                     if sync {
+@@ -936,23 +1068,21 @@ mod tests {
+         rosetta.stop_pool();
+     }
+ 
+-    /// A KAT_FS_DIRECT table at `at` for a GETATTR of the root whose reply goes to `reply`.
+-    fn direct_getattr(mem: &GuestMemoryMmap, at: u64, reply: u64, reply_len: u32) -> u64 {
++    /// A KAT_FS_DIRECT table at `at` for `bytes` request payload whose reply goes to `reply`.
++    fn direct_request(
++        mem: &GuestMemoryMmap,
++        at: u64,
++        req_bytes: &[u8],
++        reply: u64,
++        reply_len: u32,
++    ) -> u64 {
+         let req = at + 0x100;
+-        let in_len = (size_of::<InHeader>() + size_of::<GetattrIn>()) as u32;
+-        let header = InHeader {
+-            len: in_len,
+-            opcode: Opcode::Getattr as u32,
+-            unique: 7,
+-            nodeid: super::super::fuse::ROOT_ID,
+-            ..Default::default()
+-        };
+-        mem.write_obj(header, GuestAddress(req)).unwrap();
++        mem.write_slice(req_bytes, GuestAddress(req)).unwrap();
+         let mut t = Vec::new();
+         for v in [1u16, 2, 1, 0] {
+             t.extend_from_slice(&v.to_le_bytes());
+         }
+-        for (addr, len) in [(req, in_len), (reply, reply_len)] {
++        for (addr, len) in [(req, req_bytes.len() as u32), (reply, reply_len)] {
+             t.extend_from_slice(&addr.to_le_bytes());
+             t.extend_from_slice(&len.to_le_bytes());
+             t.extend_from_slice(&0u32.to_le_bytes());
+@@ -961,9 +1091,49 @@ mod tests {
+         t.len() as u64
+     }
+ 
++    /// A KAT_FS_DIRECT table at `at` for a FUSE_INIT request whose reply goes to `reply`.
++    fn direct_init(mem: &GuestMemoryMmap, at: u64, reply: u64, reply_len: u32) -> u64 {
++        use super::super::fuse::{InitInCompat, KERNEL_MINOR_VERSION, KERNEL_VERSION};
++        let in_len = (size_of::<InHeader>() + size_of::<InitInCompat>()) as u32;
++        let header = InHeader {
++            len: in_len,
++            opcode: Opcode::Init as u32,
++            unique: 1,
++            nodeid: 0,
++            ..Default::default()
++        };
++        let init = InitInCompat {
++            major: KERNEL_VERSION,
++            minor: KERNEL_MINOR_VERSION,
++            max_readahead: 0,
++            flags: 0,
++        };
++        let mut req_bytes = Vec::with_capacity(in_len as usize);
++        req_bytes.extend_from_slice(header.as_slice());
++        req_bytes.extend_from_slice(init.as_slice());
++        direct_request(mem, at, &req_bytes, reply, reply_len)
++    }
++
++    /// A KAT_FS_DIRECT table at `at` for a GETATTR of the root whose reply goes to `reply`.
++    fn direct_getattr(mem: &GuestMemoryMmap, at: u64, reply: u64, reply_len: u32) -> u64 {
++        let in_len = (size_of::<InHeader>() + size_of::<GetattrIn>()) as u32;
++        let header = InHeader {
++            len: in_len,
++            opcode: Opcode::Getattr as u32,
++            unique: 7,
++            nodeid: super::super::fuse::ROOT_ID,
++            ..Default::default()
++        };
++        let getattr = GetattrIn::default();
++        let mut req_bytes = Vec::with_capacity(in_len as usize);
++        req_bytes.extend_from_slice(header.as_slice());
++        req_bytes.extend_from_slice(getattr.as_slice());
++        direct_request(mem, at, &req_bytes, reply, reply_len)
++    }
++
+     #[test]
+     fn direct_requests_run_without_the_queue() {
+-        use super::super::fuse::{AttrOut, OutHeader};
++        use super::super::fuse::{AttrOut, InitOut, OutHeader};
+ 
+         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
+         let core = core_with_queues(&mem, &[0x1000, 0x2000]);
+@@ -974,6 +1144,16 @@ mod tests {
+         assert_eq!(core.request_queue_at(hpq.create_queue().desc_table.0), None);
+         assert_eq!(core.request_queue_at(0xdead_0000), None);
+ 
++        // Initialize the filesystem first so ROOT_ID is registered in PassthroughFs::inodes.
++        let init_reply_len = (size_of::<OutHeader>() + size_of::<InitOut>()) as u32;
++        let init_len = direct_init(&mem, 0x10000, 0x18000, init_reply_len);
++        assert_eq!(
++            core.run_direct(REQ_INDEX, 0x10000, init_len),
++            init_reply_len as u64
++        );
++        let init_out: OutHeader = mem.read_obj(GuestAddress(0x18000)).unwrap();
++        assert_eq!(init_out.error, 0);
++
+         let reply_len = (size_of::<OutHeader>() + size_of::<AttrOut>()) as u32;
+         let len = direct_getattr(&mem, 0x10000, 0x18000, reply_len);
+         let ret = core.run_direct(REQ_INDEX, 0x10000, len);
+@@ -994,4 +1174,111 @@ mod tests {
+         assert_eq!(core.run_direct(REQ_INDEX, 0x40000, len), direct::INVALID);
+         core.stop_pool();
+     }
++
++    #[test]
++    fn peek_reader_rejects_oversized_lookup_len_without_oom() {
++        use super::super::sync_policy::Boundaries;
++        struct BoundaryRoot;
++        impl Boundaries for BoundaryRoot {
++            fn is_safe_dev(&self, _dev: u64) -> bool {
++                true
++            }
++            fn is_boundary_parent(&self, _dev: u64, _ino: u64) -> bool {
++                true
++            }
++            fn is_unsafe_mountpoint(&self, _dev: u64, _ino: u64, _name: &[u8]) -> bool {
++                false
++            }
++        }
++
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
++        let policy = Arc::new(SyncPolicy::new(Arc::new(BoundaryRoot)));
++        policy.note_root(super::super::fuse::ROOT_ID, 1, 2);
++        let inode_alloc = Arc::new(InodeAllocator::new());
++        let core = FsCore {
++            queues: vec![
++                Mutex::new(VirtQueue::new(GuestAddress(0x1000), &mem, 16).create_queue()),
++                Mutex::new(VirtQueue::new(GuestAddress(0x2000), &mem, 16).create_queue()),
++            ],
++            desc_tables: vec![0x1000, 0x2000],
++            interrupt: InterruptTransport::new(DummyIrqChip::new().into(), "fs test".into())
++                .unwrap(),
++            mem: mem.clone(),
++            allow_idmap: false,
++            shm_region: None,
++            server: FsServer::Null(Server::with_policy(
++                AugmentFs::new(NullFs, &inode_alloc, Vec::new()),
++                policy.clone(),
++            )),
++            policy,
++            pool: Mutex::new(None),
++            exit_code: Arc::new(AtomicI32::new(0)),
++            #[cfg(target_os = "macos")]
++            map_sender: None,
++        };
++
++        let header = InHeader {
++            len: u32::MAX,
++            opcode: Opcode::Lookup as u32,
++            unique: 11,
++            nodeid: super::super::fuse::ROOT_ID,
++            ..Default::default()
++        };
++        let req_bytes = [header.as_slice(), b"x\0"].concat();
++        let len = direct_request(&mem, 0x10000, &req_bytes, 0x18000, 0x100);
++        assert_eq!(core.run_direct(REQ_INDEX, 0x10000, len), direct::INVALID);
++    }
++
++    #[test]
++    fn direct_and_queue_do_not_double_fetch_in_header() {
++        use super::super::fuse::OutHeader;
++
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
++        let core = core_with_queues(&mem, &[0x1000, 0x2000]);
++        let init_len = direct_init(&mem, 0x10000, 0x18000, 0x100);
++        assert_ne!(
++            core.run_direct(REQ_INDEX, 0x10000, init_len),
++            direct::INVALID
++        );
++
++        // Verify Reader split_at used by handle_peeked skips InHeader without re-reading it:
++        // write valid FUSE_GETATTR into queue, peek it, overwrite guest RAM InHeader with
++        // an invalid opcode/len, and confirm handle_peeked still executes the peeked Getattr.
++        let vq = queue_with_getattr(&mem, 0x2000);
++        let mut queue = core.queues[REQ_INDEX].lock().unwrap();
++        let head = queue.pop(&mem).unwrap();
++        let peeked = core.peek(&head, REQ_INDEX);
++        assert!(peeked.is_some());
++        let corrupted = InHeader {
++            len: u32::MAX,
++            opcode: u32::MAX,
++            unique: 999,
++            nodeid: 999,
++            ..Default::default()
++        };
++        mem.write_obj(corrupted, GuestAddress(0x2000 + 0x8000))
++            .unwrap();
++        let written = core.handle_peeked(head, peeked);
++        assert!(written > size_of::<OutHeader>());
++        drop(vq);
++        core.stop_pool();
++    }
++
++    #[test]
++    fn handle_rejects_invalid_descriptor_chain_without_panic() {
++        use crate::virtio::queue::VIRTQ_DESC_F_WRITE;
++
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
++        let core = core_with_queues(&mem, &[0x1000, 0x2000]);
++        let vq = VirtQueue::new(GuestAddress(0x2000), &mem, 16);
++        // Point descriptor past end of guest memory.
++        vq.dtable[0].set(0x8000_0000, 64, VIRTQ_DESC_F_WRITE, 0);
++        vq.avail.ring[0].set(0);
++        vq.avail.idx.set(1);
++
++        let mut queue = core.queues[REQ_INDEX].lock().unwrap();
++        let head = queue.pop(&mem).unwrap();
++        assert_eq!(core.handle(head), 0);
++        core.stop_pool();
++    }
+ }
+diff --git a/src/devices/src/virtio/net/inproc.rs b/src/devices/src/virtio/net/inproc.rs
+index 653b08c..bd566fc 100644
+--- a/src/devices/src/virtio/net/inproc.rs
++++ b/src/devices/src/virtio/net/inproc.rs
+@@ -62,9 +62,28 @@ impl InprocNet {
+     /// Send a frame, without its virtio-net header, to the stack. Returns
+     /// the stack's 0 or errno.
+     pub fn transmit(&self, iov: &[libc::iovec]) -> c_int {
+-        // SAFETY: the iovecs point to readable memory that stays valid for
+-        // the call; the stack copies what it keeps.
+-        unsafe { (self.tx)(iov.as_ptr(), iov.len() as c_int) }
++        if iov.is_empty() {
++            return libc::EINVAL;
++        }
++        let Ok(iovcnt) = c_int::try_from(iov.len()) else {
++            return libc::EINVAL;
++        };
++        let mut total = 0usize;
++        for v in iov {
++            if v.iov_len > 0 && v.iov_base.is_null() {
++                return libc::EINVAL;
++            }
++            let Some(next) = total.checked_add(v.iov_len) else {
++                return libc::EINVAL;
++            };
++            if next > super::MAX_BUFFER_SIZE - super::VNET_HDR_LEN {
++                return libc::EMSGSIZE;
++            }
++            total = next;
++        }
++        // SAFETY: the iovecs are non-empty, bounded, and non-null for positive lengths;
++        // the stack copies what it keeps.
++        unsafe { (self.tx)(iov.as_ptr(), iovcnt) }
+     }
+ 
+     pub(crate) fn send(&self, iov: &[libc::iovec]) -> Result<(), WriteError> {
+@@ -92,6 +111,16 @@ impl InprocNet {
+     /// Write a frame from the stack (virtio-net header, then the frame) to
+     /// the guest. Returns 0, or EAGAIN if it was dropped.
+     pub fn deliver(&self, iov: &[libc::iovec]) -> c_int {
++        if iov.iter().any(|v| v.iov_len > 0 && v.iov_base.is_null()) {
++            return libc::EINVAL;
++        }
++        let Some(len) = iov
++            .iter()
++            .try_fold(0usize, |acc, v| acc.checked_add(v.iov_len))
++        else {
++            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
++            return libc::EINVAL;
++        };
+         let mut guard = self.rx.lock().unwrap();
+         let Some(ring) = guard.as_mut() else {
+             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+@@ -102,19 +131,25 @@ impl InprocNet {
+             ring.signal();
+             return 0;
+         }
+-        let len: usize = iov.iter().map(|v| v.iov_len).sum();
+-        if ring.backlog_bytes + len > BACKLOG_MAX_BYTES {
++        let Some(next_backlog) = ring.backlog_bytes.checked_add(len) else {
++            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
++            return libc::EAGAIN;
++        };
++        if next_backlog > BACKLOG_MAX_BYTES {
+             self.rx_dropped.fetch_add(1, Ordering::Relaxed);
+             return libc::EAGAIN;
+         }
+         let mut frame = Vec::with_capacity(len);
+         for v in iov {
+-            // SAFETY: the stack passes readable memory for the call.
++            if v.iov_len == 0 {
++                continue;
++            }
++            // SAFETY: the stack passes readable non-null memory for positive lengths.
+             frame.extend_from_slice(unsafe {
+                 std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len)
+             });
+         }
+-        ring.backlog_bytes += len;
++        ring.backlog_bytes = next_backlog;
+         ring.backlog.push_back(frame);
+         ring.arm();
+         0
+@@ -140,8 +175,8 @@ impl RxRing {
+         let index = head.index;
+         let mut written = 0usize;
+         let mut ok = true;
+-        let mut src = iov.iter().map(|v| {
+-            // SAFETY: the stack passes readable memory for the call.
++        let mut src = iov.iter().filter(|v| v.iov_len > 0).map(|v| {
++            // SAFETY: deliver() verified non-null iov_base when iov_len > 0.
+             unsafe { std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len) }
+         });
+         let mut chunk: &[u8] = src.next().unwrap_or_default();
+@@ -160,11 +195,11 @@ impl RxRing {
+                     }
+                 }
+                 let n = chunk.len().min(d.len as usize - off);
+-                if self
+-                    .mem
+-                    .write_slice(&chunk[..n], d.addr.unchecked_add(off as u64))
+-                    .is_err()
+-                {
++                let Some(addr) = d.addr.checked_add(off as u64) else {
++                    ok = false;
++                    break 'chain;
++                };
++                if self.mem.write_slice(&chunk[..n], addr).is_err() {
+                     ok = false;
+                     break 'chain;
+                 }
+@@ -236,14 +271,20 @@ pub unsafe extern "C" fn inproc_net_rx(
+     iov: *const libc::iovec,
+     iovcnt: c_int,
+ ) -> c_int {
+-    // SAFETY: guaranteed by the caller.
+-    let (net, iov) = unsafe {
+-        (
+-            &*(ctx as *const InprocNet),
+-            std::slice::from_raw_parts(iov, iovcnt.max(0) as usize),
+-        )
+-    };
+-    net.deliver(iov)
++    if ctx.is_null() || iov.is_null() || iovcnt <= 0 || iovcnt > 1024 {
++        return libc::EINVAL;
++    }
++    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        // SAFETY: `ctx` and `iov` are validated non-null and `0 < iovcnt <= 1024`.
++        let (net, iov) = unsafe {
++            (
++                &*(ctx as *const InprocNet),
++                std::slice::from_raw_parts(iov, iovcnt as usize),
++            )
++        };
++        net.deliver(iov)
++    }))
++    .unwrap_or(libc::EINVAL)
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/devices/src/virtio/net/inproc_tests.rs b/src/devices/src/virtio/net/inproc_tests.rs
+index 917ed99..ed4a84c 100644
+--- a/src/devices/src/virtio/net/inproc_tests.rs
++++ b/src/devices/src/virtio/net/inproc_tests.rs
+@@ -184,3 +184,111 @@ fn the_worker_sends_scattered_frames_without_their_header() {
+     assert_eq!(SENT.with(|s| s.borrow().clone()), [frame]);
+     assert_eq!(txq.used.idx.get(), 1);
+ }
++
++#[test]
++fn inproc_worker_process_tx_rejects_oversized_frame_without_calling_tx() {
++    use crate::virtio::net::MAX_BUFFER_SIZE;
++
++    let mem = memory();
++    let rxq = VirtQueue::new(GuestAddress(0), &mem, 16);
++    let txq = VirtQueue::new(GuestAddress(0x8000), &mem, 16);
++    // Split a frame exceeding MAX_BUFFER_SIZE across two descriptors.
++    let part1 = 0x10000u32;
++    let part2 = (MAX_BUFFER_SIZE as u32 + 1) - part1;
++    txq.dtable[0].set(0x40000, part1, VIRTQ_DESC_F_NEXT, 1);
++    txq.dtable[1].set(0x50000, part2, 0, 0);
++    txq.avail.ring[0].set(0);
++    txq.avail.idx.set(1);
++
++    let net = Arc::new(InprocNet::new(record_tx));
++    let irqs = Arc::new(Irqs::default());
++    let event = || Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
++    let mut worker = InprocWorker::new(
++        DeviceQueue::new(rxq.create_queue(), event()),
++        DeviceQueue::new(txq.create_queue(), event()),
++        InterruptTransport::from_handler(irqs),
++        mem.clone(),
++        net,
++    );
++    SENT.with(|s| s.borrow_mut().clear());
++    worker.process_tx();
++    assert!(SENT.with(|s| s.borrow().is_empty()));
++    assert_eq!(txq.used.idx.get(), 1);
++}
++
++#[test]
++fn inproc_net_rx_and_transmit_validate_pointers_and_bounds() {
++    use crate::virtio::net::MAX_BUFFER_SIZE;
++    use crate::virtio::net::worker::inline_tx::frame_iovecs;
++
++    let mem = memory();
++    let (net, rxq, _) = attached(&mem, 1);
++    let valid_buf = [1u8; 64];
++    let valid_iov = [libc::iovec {
++        iov_base: valid_buf.as_ptr() as *mut c_void,
++        iov_len: valid_buf.len(),
++    }];
++
++    // Null ctx / null iov / invalid iovcnt must return EINVAL without UB.
++    assert_eq!(
++        unsafe { inproc_net_rx(std::ptr::null_mut(), valid_iov.as_ptr(), 1) },
++        libc::EINVAL
++    );
++    assert_eq!(
++        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, std::ptr::null(), 1) },
++        libc::EINVAL
++    );
++    assert_eq!(
++        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, valid_iov.as_ptr(), 0) },
++        libc::EINVAL
++    );
++    assert_eq!(
++        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, valid_iov.as_ptr(), -1) },
++        libc::EINVAL
++    );
++    assert_eq!(
++        unsafe {
++            inproc_net_rx(
++                (&net as *const InprocNet) as *mut c_void,
++                valid_iov.as_ptr(),
++                1025,
++            )
++        },
++        libc::EINVAL
++    );
++
++    // Null iov_base with positive iov_len must return EINVAL.
++    let null_base_iov = [libc::iovec {
++        iov_base: std::ptr::null_mut(),
++        iov_len: 16,
++    }];
++    assert_eq!(
++        unsafe {
++            inproc_net_rx(
++                (&net as *const InprocNet) as *mut c_void,
++                null_base_iov.as_ptr(),
++                1,
++            )
++        },
++        libc::EINVAL
++    );
++
++    // Transmit validation: empty, null iov_base, and oversized payload.
++    assert_eq!(net.transmit(&[]), libc::EINVAL);
++    assert_eq!(net.transmit(&null_base_iov), libc::EINVAL);
++    let too_big = vec![0u8; MAX_BUFFER_SIZE - VNET_HDR_LEN + 1];
++    assert_eq!(net.transmit(&iov(&[&too_big])), libc::EMSGSIZE);
++
++    // frame_iovecs rejects guest address wrap-around via checked_add.
++    let mut out = Vec::new();
++    assert!(!frame_iovecs(
++        &mem,
++        &[(GuestAddress(u64::MAX - 4), 100)],
++        &mut out
++    ));
++
++    // RxRing::write rejects overflowing descriptor address cleanly.
++    rxq.dtable[0].set(u64::MAX - 4, 64, VIRTQ_DESC_F_WRITE, 0);
++    assert_eq!(net.deliver(&valid_iov), 0);
++    assert_eq!(rxq.used.ring[0].get().len, 0);
++}
+diff --git a/src/devices/src/virtio/net/worker/inline_tx.rs b/src/devices/src/virtio/net/worker/inline_tx.rs
+index ddafb49..fa3837b 100644
+--- a/src/devices/src/virtio/net/worker/inline_tx.rs
++++ b/src/devices/src/virtio/net/worker/inline_tx.rs
+@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
+ 
+ use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+ 
+-use crate::virtio::net::VNET_HDR_LEN;
+ use crate::virtio::net::backend::WriteError;
+ use crate::virtio::net::inproc::InprocNet;
+ use crate::virtio::net::unixgram::send_iov;
++use crate::virtio::net::{MAX_BUFFER_SIZE, VNET_HDR_LEN};
+ use crate::virtio::queue::DescriptorChain;
+ use crate::virtio::{DeviceQueue, InterruptTransport};
+ 
+@@ -68,13 +68,24 @@ pub fn frame_iovecs(
+ ) -> bool {
+     out.clear();
+     let mut skip = VNET_HDR_LEN;
++    let mut total = 0usize;
+     for &(addr, len) in chain {
+         if len <= skip {
+             skip -= len;
+             continue;
+         }
+         let len = len - skip;
+-        let Ok(slice) = mem.get_slice(addr.unchecked_add(skip as u64), len) else {
++        let Some(next_total) = total.checked_add(len) else {
++            return false;
++        };
++        if next_total > MAX_BUFFER_SIZE - VNET_HDR_LEN || out.len() >= 1024 {
++            return false;
++        }
++        total = next_total;
++        let Some(start) = addr.checked_add(skip as u64) else {
++            return false;
++        };
++        let Ok(slice) = mem.get_slice(start, len) else {
+             return false;
+         };
+         out.push(libc::iovec {
+@@ -161,7 +172,18 @@ impl InlineTx {
+             };
+             let index = head.index;
+             read_chain(head, &mut tx.chain);
+-            let len: usize = tx.chain.iter().map(|&(_, l)| l).sum();
++            let Some(len) = tx
++                .chain
++                .iter()
++                .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l))
++            else {
++                log::error!("Dropping transmit frame with overflowing descriptor lengths");
++                if tx.q.queue.add_used(&self.mem, index, 0).is_err() {
++                    break Sent::HandOff;
++                }
++                used = true;
++                continue;
++            };
+             if len > INLINE_TX_MAX + VNET_HDR_LEN
+                 || !frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0)
+             {
+diff --git a/src/devices/src/virtio/net/worker/inproc.rs b/src/devices/src/virtio/net/worker/inproc.rs
+index 8baf779..9ad7457 100644
+--- a/src/devices/src/virtio/net/worker/inproc.rs
++++ b/src/devices/src/virtio/net/worker/inproc.rs
+@@ -119,12 +119,21 @@ impl InprocWorker {
+             while let Some(head) = tx.q.queue.pop(&self.mem) {
+                 let index = head.index;
+                 read_chain(head, &mut tx.chain);
+-                let result = if frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0)
+-                    && !tx.host_iov.0.is_empty()
+-                {
+-                    self.net.send(&tx.host_iov.0)
+-                } else {
+-                    self.send_copy(&tx.chain)
++                let total = tx
++                    .chain
++                    .iter()
++                    .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l));
++                let result = match total {
++                    Some(len) if len > VNET_HDR_LEN && len <= MAX_BUFFER_SIZE => {
++                        if frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0)
++                            && !tx.host_iov.0.is_empty()
++                        {
++                            self.net.send(&tx.host_iov.0)
++                        } else {
++                            self.send_copy(&tx.chain)
++                        }
++                    }
++                    _ => Err(WriteError::Internal(nix::Error::EINVAL)),
+                 };
+                 if let Err(e) = result {
+                     log::error!("Dropping a frame the network stack refused: {e:?}");
+@@ -145,7 +154,12 @@ impl InprocWorker {
+ 
+     /// Send a frame through a copy, for buffers [`frame_iovecs`] can't map.
+     fn send_copy(&mut self, chain: &[(vm_memory::GuestAddress, usize)]) -> Result<(), WriteError> {
+-        let len: usize = chain.iter().map(|&(_, l)| l).sum();
++        let Some(len) = chain
++            .iter()
++            .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l))
++        else {
++            return Err(WriteError::Internal(nix::Error::EINVAL));
++        };
+         if len <= VNET_HDR_LEN || len > MAX_BUFFER_SIZE {
+             return Err(WriteError::Internal(nix::Error::EINVAL));
+         }
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/unix.rs b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+index f4cd77e..3b5db2f 100644
+--- a/src/devices/src/virtio/vsock/unix_proxy/unix.rs
++++ b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+@@ -8,7 +8,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
+ use std::path::Path;
+ 
+ use nix::errno::Errno;
+-use nix::fcntl::{FcntlArg, OFlag, fcntl};
++use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+ use nix::sys::socket::{
+     AddressFamily, Backlog, MsgFlags, Shutdown, SockFlag, SockType, UnixAddr, accept, bind,
+     connect, listen, send, shutdown, socket,
+@@ -38,6 +38,18 @@ fn set_nonblock(fd: &OwnedFd, id: u64) {
+     }
+ }
+ 
++fn set_cloexec(fd: &OwnedFd, id: u64) {
++    match fcntl(fd, FcntlArg::F_GETFD) {
++        Ok(flags) => {
++            let flags = FdFlag::from_bits_truncate(flags);
++            if let Err(e) = fcntl(fd, FcntlArg::F_SETFD(flags | FdFlag::FD_CLOEXEC)) {
++                warn!("error setting FD_CLOEXEC: id={id}, err={e}");
++            }
++        }
++        Err(e) => error!("couldn't obtain fd close-on-exec flags id={id}, err={e}"),
++    }
++}
++
+ fn set_nosigpipe(fd: &OwnedFd) {
+     #[cfg(target_os = "macos")]
+     {
+@@ -65,9 +77,9 @@ pub(crate) fn create_socket(id: u64) -> Result<PlatformHandle, ProxyError> {
+         None,
+     )
+     .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+-
+-    // macOS forces us to do this here instead of just using SockFlag::SOCK_NONBLOCK above.
++    // macOS lacks SockFlag::SOCK_NONBLOCK and SockFlag::SOCK_CLOEXEC on socket(2).
+     set_nonblock(&fd, id);
++    set_cloexec(&fd, id);
+     set_nosigpipe(&fd);
+ 
+     Ok(fd)
+@@ -99,7 +111,18 @@ pub(crate) fn do_connect(
+ ) -> ProxyUpdate {
+     let mut update = ProxyUpdate::default();
+ 
+-    let addr = UnixAddr::new(&proxy.path).unwrap();
++    let Ok(addr) = UnixAddr::new(&proxy.path) else {
++        debug!(
++            "do_connect: Unix socket path exceeds sun_path limit: {}",
++            proxy.path.display()
++        );
++        #[cfg(target_os = "macos")]
++        let errno = -linux_errno_raw(libc::ENAMETOOLONG);
++        #[cfg(target_os = "linux")]
++        let errno = -libc::ENAMETOOLONG;
++        push_connect_rsp(proxy, errno);
++        return update;
++    };
+ 
+     let result = match connect(proxy.fd.as_raw_fd(), &addr) {
+         Ok(()) => {
+@@ -260,6 +283,38 @@ fn flush_tx(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
+     }
+ }
+ 
++fn push_tx_buf(proxy: &mut super::UnixProxy, data: &[u8], update: &mut ProxyUpdate) -> bool {
++    let can_fit = proxy
++        .tx_buf
++        .len()
++        .checked_add(data.len())
++        .is_some_and(|n| n <= super::defs::CONN_TX_BUF_SIZE);
++    if !can_fit {
++        warn!(
++            "vsock tx_buf overflow id={}: buffered={} incoming={} cap={}; resetting connection",
++            proxy.id,
++            proxy.tx_buf.len(),
++            data.len(),
++            super::defs::CONN_TX_BUF_SIZE
++        );
++        proxy.tx_buf.clear();
++        proxy.tx_buf.shrink_to_fit();
++        proxy.pending_peer_shutdown_send = false;
++        proxy.local_recv_shutdown = true;
++        proxy.local_shutdown = true;
++        if proxy.status != ProxyStatus::Closed {
++            proxy.push_reset();
++            proxy.status = ProxyStatus::Closed;
++        }
++        update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
++        update.signal_queue = true;
++        update.remove_proxy = ProxyRemoval::Deferred;
++        return false;
++    }
++    proxy.tx_buf.extend(data);
++    true
++}
++
+ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
+     let mut update = ProxyUpdate::default();
+     if proxy.local_recv_shutdown || proxy.status == ProxyStatus::Closed {
+@@ -276,7 +331,7 @@ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyU
+     let data = &buf[..pkt_len];
+ 
+     if proxy.status == ProxyStatus::Connecting {
+-        proxy.tx_buf.extend(data);
++        push_tx_buf(proxy, data, &mut update);
+         return update;
+     }
+ 
+@@ -286,21 +341,23 @@ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyU
+         match send_nonblock(proxy.fd.as_raw_fd(), data) {
+             Ok(sent) => {
+                 proxy.tx_cnt += Wrapping(sent as u32);
+-                if sent < data.len() {
+-                    proxy.tx_buf.extend(&data[sent..]);
++                if sent < data.len() && !push_tx_buf(proxy, &data[sent..], &mut update) {
++                    return update;
+                 }
+                 maybe_send_credit_update(proxy, false, &mut update);
+             }
+             Err(Errno::EAGAIN) => {
+-                proxy.tx_buf.extend(data);
++                if !push_tx_buf(proxy, data, &mut update) {
++                    return update;
++                }
+             }
+             Err(err) => {
+                 debug!("sendmsg: host send error id={}, err={err}", proxy.id);
+                 on_host_send_error(proxy, &mut update);
+             }
+         }
+-    } else {
+-        proxy.tx_buf.extend(data);
++    } else if !push_tx_buf(proxy, data, &mut update) {
++        return update;
+     }
+ 
+     let next_interest = proxy.poll_interest();
+@@ -539,6 +596,8 @@ pub(crate) fn new_acceptor_proxy(
+         None,
+     )
+     .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
++    set_nonblock(&fd, id);
++    set_cloexec(&fd, id);
+     let addr = UnixAddr::new(path)
+         .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+     let bound = bind(fd.as_raw_fd(), &addr);
+@@ -579,9 +638,12 @@ fn new_loopback_tcp_acceptor(
+         .and_then(|()| fs::rename(&tmp, path))
+         .map_err(ProxyError::CreatingSocket)?;
+     let metadata = fs::symlink_metadata(path).map_err(ProxyError::CreatingSocket)?;
++    let fd = OwnedFd::from(listener);
++    set_nonblock(&fd, id);
++    set_cloexec(&fd, id);
+     Ok(super::UnixAcceptorProxy {
+         id,
+-        fd: OwnedFd::from(listener),
++        fd,
+         peer_port,
+         path: path.to_path_buf(),
+         identity: (metadata.dev(), metadata.ino()),
+@@ -681,6 +743,7 @@ pub(crate) fn process_acceptor_event(
+                 // Safe because we've just obtained the FD from the `accept` call above.
+                 let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
+                 set_nonblock(&new_fd, proxy.id);
++                set_cloexec(&new_fd, proxy.id);
+                 set_nosigpipe(&new_fd);
+                 set_stream_buffers(&new_fd);
+                 if kernel_peer::is_loopback_tcp(&proxy.path) {
+@@ -693,6 +756,9 @@ pub(crate) fn process_acceptor_event(
+                     NewProxyType::Unix,
+                 ));
+             }
++            Err(Errno::EAGAIN) => {
++                debug!("acceptor EAGAIN (spurious/reset before accept): id={}", proxy.id);
++            }
+             Err(e) => warn!("error accepting connection: id={}, err={}", proxy.id, e),
+         };
+         update.signal_queue = true;
+@@ -736,8 +802,11 @@ pub(crate) fn as_raw_acceptor_fd(proxy: &super::UnixAcceptorProxy) -> RawFd {
+ mod tests {
+     use super::*;
+     use std::os::unix::net::{UnixListener, UnixStream};
++    #[cfg(target_os = "linux")]
+     use std::sync::mpsc;
++    #[cfg(target_os = "linux")]
+     use std::thread;
++    #[cfg(target_os = "linux")]
+     use std::time::Duration;
+     use std::time::{SystemTime, UNIX_EPOCH};
+ 
+@@ -1250,4 +1319,117 @@ mod tests {
+         }
+         assert_eq!(saw_update, Some(1234));
+     }
++
++    #[test]
++    fn sendmsg_resets_connection_when_tx_buf_exceeds_cap() {
++        use super::super::super::defs::{CONN_TX_BUF_SIZE, uapi};
++        use super::super::super::proxy::Proxy;
++
++        // 1) Connected proxy with nearly full tx_buf overflows on next sendmsg.
++        let (mut proxy, _peer, rxq, mem) = connected_pair();
++        proxy.tx_buf.resize(CONN_TX_BUF_SIZE - 8, b'a');
++        let pkt = make_tx_pkt(&mem, uapi::VSOCK_OP_RW, 0, 256 * 1024, 0, &[b'b'; 16]);
++        let upd = proxy.sendmsg(&pkt);
++        assert!(proxy.tx_buf.is_empty());
++        assert_eq!(proxy.status, ProxyStatus::Closed);
++        assert_eq!(upd.polling.map(|p| p.2), Some(EventSet::empty()));
++        assert!(matches!(upd.remove_proxy, ProxyRemoval::Deferred));
++        let mut saw_reset = false;
++        while let Some(item) = rxq.lock().unwrap().pop() {
++            if matches!(item, MuxerRx::Reset { .. }) {
++                saw_reset = true;
++            }
++        }
++        assert!(saw_reset, "expected MuxerRx::Reset on connected tx_buf overflow");
++
++        // Subsequent OP_RW is ignored.
++        let upd2 = proxy.sendmsg(&pkt);
++        assert!(proxy.tx_buf.is_empty());
++        assert!(upd2.polling.is_none());
++
++        // 2) Connecting proxy also enforces CONN_TX_BUF_SIZE cap.
++        let (mut proxy2, _peer2, rxq2, mem2) = connected_pair();
++        proxy2.status = ProxyStatus::Connecting;
++        proxy2.tx_buf.resize(CONN_TX_BUF_SIZE - 4, b'x');
++        let pkt2 = make_tx_pkt(&mem2, uapi::VSOCK_OP_RW, 0, 256 * 1024, 0, &[b'y'; 8]);
++        let upd3 = proxy2.sendmsg(&pkt2);
++        assert!(proxy2.tx_buf.is_empty());
++        assert_eq!(proxy2.status, ProxyStatus::Closed);
++        assert_eq!(upd3.polling.map(|p| p.2), Some(EventSet::empty()));
++        assert!(matches!(upd3.remove_proxy, ProxyRemoval::Deferred));
++        let mut saw_reset2 = false;
++        while let Some(item) = rxq2.lock().unwrap().pop() {
++            if matches!(item, MuxerRx::Reset { .. }) {
++                saw_reset2 = true;
++            }
++        }
++        assert!(saw_reset2, "expected MuxerRx::Reset on connecting tx_buf overflow");
++    }
++
++    #[test]
++    fn acceptors_set_nonblock_and_cloexec_and_ignore_eagain() {
++        use super::super::super::proxy::Proxy;
++
++        // Unix domain acceptor
++        let unix_path = socket_path("nonblock-unix");
++        let mut unix_acc = new_acceptor_proxy(10, &unix_path, 2222).unwrap();
++        let u_fl = fcntl(&unix_acc.fd, FcntlArg::F_GETFL).unwrap();
++        let u_fd = fcntl(&unix_acc.fd, FcntlArg::F_GETFD).unwrap();
++        assert_ne!(u_fl & libc::O_NONBLOCK, 0);
++        assert_ne!(u_fd & libc::FD_CLOEXEC, 0);
++        // Spurious EventSet::IN with no pending client must return immediately (EAGAIN).
++        let u_upd = unix_acc.process_event(EventSet::IN);
++        assert!(u_upd.new_proxy.is_none());
++
++        // Loopback TCP acceptor
++        let tcp_path = socket_path("nonblock-tcp.port");
++        let mut tcp_acc = new_loopback_tcp_acceptor(11, &tcp_path, 3333).unwrap();
++        let t_fl = fcntl(&tcp_acc.fd, FcntlArg::F_GETFL).unwrap();
++        let t_fd = fcntl(&tcp_acc.fd, FcntlArg::F_GETFD).unwrap();
++        assert_ne!(t_fl & libc::O_NONBLOCK, 0);
++        assert_ne!(t_fd & libc::FD_CLOEXEC, 0);
++        let t_upd = tcp_acc.process_event(EventSet::IN);
++        assert!(t_upd.new_proxy.is_none());
++    }
++
++    #[test]
++    fn do_connect_with_overlong_path_returns_enametoolong_without_panicking() {
++        use super::super::super::muxer_rxq::MuxerRxQ;
++        use super::super::super::packet::TsiConnectReq;
++        use super::super::super::proxy::Proxy;
++        use std::sync::{Arc, Mutex};
++        use vm_memory::GuestAddress;
++
++        let mem = test_mem();
++        let queue = Arc::new(Mutex::new(crate::virtio::Queue::new(16)));
++        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
++        let long_path = std::path::PathBuf::from(format!("/tmp/{}", "a".repeat(512)));
++        let fd = create_socket(99).unwrap();
++        let fl_flags = fcntl(&fd, FcntlArg::F_GETFL).unwrap();
++        assert_ne!(fl_flags & libc::O_NONBLOCK, 0);
++        let fd_flags = fcntl(&fd, FcntlArg::F_GETFD).unwrap();
++        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
++        let mut proxy =
++            super::super::UnixProxy::new_reverse(99, 3, 5000, 1025, fd, mem.clone(), queue, rxq.clone());
++        proxy.path = long_path;
++
++        let pkt = make_tx_pkt(&mem, 0, 0, 256 * 1024, 0, &[]);
++        let _ = GuestAddress(0);
++        let req = TsiConnectReq {
++            peer_port: 5000,
++            addr: unsafe { std::mem::zeroed() },
++        };
++        let upd = proxy.connect(&pkt, req);
++        assert!(upd.polling.is_none());
++        let mut result = None;
++        while let Some(item) = rxq.lock().unwrap().pop() {
++            if let MuxerRx::ConnResponse { result: r, .. } = item {
++                result = Some(r);
++            }
++        }
++        #[cfg(target_os = "macos")]
++        assert_eq!(result, Some(-linux_errno_raw(libc::ENAMETOOLONG)));
++        #[cfg(target_os = "linux")]
++        assert_eq!(result, Some(-libc::ENAMETOOLONG));
++    }
+ }
+diff --git a/src/hvf/src/lib.rs b/src/hvf/src/lib.rs
+index 97a46e9..8bbc1fb 100644
+--- a/src/hvf/src/lib.rs
++++ b/src/hvf/src/lib.rs
+@@ -27,7 +27,7 @@ use std::cell::Cell;
+ 
+ use std::convert::TryInto;
+ use std::fmt::{Display, Formatter};
+-use std::sync::{Arc, LazyLock};
++use std::sync::{Arc, LazyLock, Mutex};
+ use std::time::Duration;
+ 
+ use arch::ArchMemoryInfo;
+@@ -249,6 +249,188 @@ pub fn check_nested_virt() -> Result<bool, Error> {
+     Ok(el2_supported)
+ }
+ 
++pub const DEFAULT_MEM_FLAGS: u64 = (HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) as u64;
++const RW_MEM_FLAGS: u64 = (HV_MEMORY_READ | HV_MEMORY_WRITE) as u64;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Stage2Mapping {
++    guest_start: u64,
++    len: u64,
++    host_start: u64,
++    flags: u64,
++    is_writable_ram: bool,
++}
++
++#[derive(Default)]
++struct Stage2State {
++    active: bool,
++    mappings: Vec<Stage2Mapping>,
++}
++
++impl Stage2State {
++    fn activate(&mut self) {
++        self.active = true;
++        self.mappings.clear();
++    }
++
++    fn validate_writable_ram(
++        &self,
++        guest_addr: u64,
++        len: u64,
++        expected_host_addr: Option<u64>,
++    ) -> Result<Stage2Mapping, Error> {
++        if len == 0 {
++            return Err(Error::MemoryUnmap);
++        }
++        let end = guest_addr.checked_add(len).ok_or(Error::MemoryUnmap)?;
++        for m in &self.mappings {
++            if !m.is_writable_ram || (m.flags & RW_MEM_FLAGS) != RW_MEM_FLAGS {
++                continue;
++            }
++            let Some(m_end) = m.guest_start.checked_add(m.len) else {
++                continue;
++            };
++            if guest_addr >= m.guest_start && end <= m_end {
++                if let Some(h) = expected_host_addr {
++                    let expected = m
++                        .host_start
++                        .checked_add(guest_addr - m.guest_start)
++                        .ok_or(Error::MemoryUnmap)?;
++                    if expected != h {
++                        return Err(Error::MemoryUnmap);
++                    }
++                }
++                return Ok(*m);
++            }
++        }
++        Err(Error::MemoryUnmap)
++    }
++
++    fn record_unmap(&mut self, guest_start: u64, len: u64) {
++        let Some(unmap_end) = guest_start.checked_add(len) else {
++            return;
++        };
++        let mut updated = Vec::with_capacity(self.mappings.len());
++        for m in self.mappings.drain(..) {
++            let Some(m_end) = m.guest_start.checked_add(m.len) else {
++                continue;
++            };
++            if unmap_end <= m.guest_start || guest_start >= m_end {
++                updated.push(m);
++                continue;
++            }
++            if m.guest_start < guest_start {
++                updated.push(Stage2Mapping {
++                    guest_start: m.guest_start,
++                    len: guest_start - m.guest_start,
++                    host_start: m.host_start,
++                    flags: m.flags,
++                    is_writable_ram: m.is_writable_ram,
++                });
++            }
++            if unmap_end < m_end {
++                updated.push(Stage2Mapping {
++                    guest_start: unmap_end,
++                    len: m_end - unmap_end,
++                    host_start: m.host_start + (unmap_end - m.guest_start),
++                    flags: m.flags,
++                    is_writable_ram: m.is_writable_ram,
++                });
++            }
++        }
++        self.mappings = updated;
++    }
++
++    fn record_map(
++        &mut self,
++        guest_start: u64,
++        len: u64,
++        host_start: u64,
++        flags: u64,
++        is_writable_ram: bool,
++    ) {
++        self.record_unmap(guest_start, len);
++        self.mappings.push(Stage2Mapping {
++            guest_start,
++            len,
++            host_start,
++            flags,
++            is_writable_ram,
++        });
++    }
++
++    fn transact_ram_range(
++        &mut self,
++        guest_addr: u64,
++        len: u64,
++        host_addr: u64,
++        unmap_fn: impl FnOnce(u64, usize) -> hv_return_t,
++        body_fn: impl FnOnce() -> bool,
++        map_fn: impl FnOnce(*mut core::ffi::c_void, u64, usize, u64) -> hv_return_t,
++    ) -> Result<bool, Error> {
++        let mapping = self.validate_writable_ram(guest_addr, len, Some(host_addr))?;
++        let len_usize: usize = len.try_into().map_err(|_| Error::MemoryUnmap)?;
++        if unmap_fn(guest_addr, len_usize) != HV_SUCCESS as hv_return_t {
++            return Err(Error::MemoryUnmap);
++        }
++        let ok = body_fn();
++        if map_fn(
++            host_addr as *mut core::ffi::c_void,
++            guest_addr,
++            len_usize,
++            mapping.flags,
++        ) != HV_SUCCESS as hv_return_t
++        {
++            self.record_unmap(guest_addr, len);
++            return Err(Error::MemoryMap);
++        }
++        Ok(ok)
++    }
++}
++
++static STAGE2: Mutex<Stage2State> = Mutex::new(Stage2State {
++    active: false,
++    mappings: Vec::new(),
++});
++
++/// Discards `len` guest RAM pages at `(guest_addr, host_addr)` while serialized
++/// with all Stage-2 memory operations. Calls `discard(true)` while Stage-2 is
++/// unmapped when an HVF VM is active, or `discard(false)` without Stage-2 ops
++/// when no HVF VM is active (e.g. unit tests).
++pub fn discard_guest_pages(
++    guest_addr: u64,
++    host_addr: *mut u8,
++    len: usize,
++    discard: impl FnOnce(bool),
++) -> Result<(), Error> {
++    if len == 0 {
++        return Ok(());
++    }
++    let len_u64 = len as u64;
++    if guest_addr.checked_add(len_u64).is_none() || (host_addr as u64).checked_add(len_u64).is_none()
++    {
++        return Err(Error::MemoryUnmap);
++    }
++    let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
++    if !state.active {
++        drop(state);
++        discard(false);
++        return Ok(());
++    }
++    state.transact_ram_range(
++        guest_addr,
++        len_u64,
++        host_addr as u64,
++        |ga, sz| unsafe { hv_vm_unmap(ga, sz) },
++        || {
++            discard(true);
++            true
++        },
++        |ha, ga, sz, flags| unsafe { hv_vm_map(ha, ga, sz, flags) },
++    )?;
++    Ok(())
++}
++
+ pub struct HvfVm {}
+ 
+ static HVF: LazyLock<libloading::Library> = LazyLock::new(|| unsafe {
+@@ -311,6 +493,7 @@ impl HvfVm {
+         if ret != HV_SUCCESS {
+             Err(Error::VmCreate)
+         } else {
++            STAGE2.lock().unwrap_or_else(|e| e.into_inner()).activate();
+             Ok(Self {})
+         }
+     }
+@@ -321,29 +504,134 @@ impl HvfVm {
+         guest_start_addr: u64,
+         size: u64,
+     ) -> Result<(), Error> {
++        self.map_memory_with_flags(
++            host_start_addr,
++            guest_start_addr,
++            size,
++            DEFAULT_MEM_FLAGS,
++            false,
++        )
++    }
++
++    pub fn map_memory_with_flags(
++        &self,
++        host_start_addr: u64,
++        guest_start_addr: u64,
++        size: u64,
++        flags: u64,
++        is_writable_ram: bool,
++    ) -> Result<(), Error> {
++        let size_usize: usize = size.try_into().map_err(|_| Error::MemoryMap)?;
++        if guest_start_addr.checked_add(size).is_none()
++            || host_start_addr.checked_add(size).is_none()
++        {
++            return Err(Error::MemoryMap);
++        }
++        let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
+         let ret = unsafe {
+             hv_vm_map(
+                 host_start_addr as *mut core::ffi::c_void,
+                 guest_start_addr,
+-                size.try_into().unwrap(),
+-                (HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC).into(),
++                size_usize,
++                flags,
+             )
+         };
+         if ret != HV_SUCCESS {
+             Err(Error::MemoryMap)
+         } else {
++            state.record_map(guest_start_addr, size, host_start_addr, flags, is_writable_ram);
+             Ok(())
+         }
+     }
+ 
+     pub fn unmap_memory(&self, guest_start_addr: u64, size: u64) -> Result<(), Error> {
+-        let ret = unsafe { hv_vm_unmap(guest_start_addr, size.try_into().unwrap()) };
++        let size_usize: usize = size.try_into().map_err(|_| Error::MemoryUnmap)?;
++        if guest_start_addr.checked_add(size).is_none() {
++            return Err(Error::MemoryUnmap);
++        }
++        let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
++        let ret = unsafe { hv_vm_unmap(guest_start_addr, size_usize) };
+         if ret != HV_SUCCESS {
+             Err(Error::MemoryUnmap)
+         } else {
++            state.record_unmap(guest_start_addr, size);
+             Ok(())
+         }
+     }
++
++    pub fn replace_mapping(
++        &self,
++        host_start_addr: u64,
++        guest_start_addr: u64,
++        size: u64,
++    ) -> Result<(), Error> {
++        let size_usize: usize = size.try_into().map_err(|_| Error::MemoryMap)?;
++        if guest_start_addr.checked_add(size).is_none()
++            || host_start_addr.checked_add(size).is_none()
++        {
++            return Err(Error::MemoryMap);
++        }
++        let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
++        let unmap_ret = unsafe { hv_vm_unmap(guest_start_addr, size_usize) };
++        if unmap_ret == HV_SUCCESS {
++            state.record_unmap(guest_start_addr, size);
++        } else {
++            error!("Error removing memory map: {unmap_ret:?}");
++        }
++        let ret = unsafe {
++            hv_vm_map(
++                host_start_addr as *mut core::ffi::c_void,
++                guest_start_addr,
++                size_usize,
++                DEFAULT_MEM_FLAGS,
++            )
++        };
++        if ret != HV_SUCCESS {
++            Err(Error::MemoryMap)
++        } else {
++            state.record_map(
++                guest_start_addr,
++                size,
++                host_start_addr,
++                DEFAULT_MEM_FLAGS,
++                false,
++            );
++            Ok(())
++        }
++    }
++
++    /// Serializes a Stage-2 RAM reclaim transaction (`hv_vm_unmap` -> `replace`
++    /// -> `hv_vm_map`) under the Stage-2 lock, validating writable-RAM bounds
++    /// and preserving the mapping's original flags.
++    pub fn reclaim_ram_range(
++        &self,
++        guest_addr: u64,
++        len: u64,
++        host_addr: *mut u8,
++        replace: impl FnOnce() -> bool,
++    ) -> Result<bool, Error> {
++        if guest_addr.checked_add(len).is_none()
++            || (host_addr as u64).checked_add(len).is_none()
++        {
++            return Ok(false);
++        }
++        let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
++        match state.transact_ram_range(
++            guest_addr,
++            len,
++            host_addr as u64,
++            |ga, sz| unsafe { hv_vm_unmap(ga, sz) },
++            replace,
++            |ha, ga, sz, flags| unsafe { hv_vm_map(ha, ga, sz, flags) },
++        ) {
++            Ok(reclaimed) => Ok(reclaimed),
++            Err(Error::MemoryMap) => Err(Error::MemoryMap),
++            Err(e) => {
++                error!("Stage-2 reclaim skipped or unmap failed: {e}");
++                Ok(false)
++            }
++        }
++    }
+ }
+ 
+ #[derive(Debug)]
+@@ -868,3 +1156,218 @@ impl HvfVcpu<'_> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    #[test]
++    fn stage2_validates_bounds_writable_ram_and_preserves_flags() {
++        let mut st = Stage2State::default();
++        st.activate();
++        let custom_flags = RW_MEM_FLAGS; // no HV_MEMORY_EXEC
++        st.record_map(0x8000_0000, 0x100_0000, 0x1_0000_0000, custom_flags, true);
++        // Firmware/SHM region (non-RAM) and read-only RAM must be rejected.
++        st.record_map(0x0, 0x10_0000, 0x2_0000_0000, DEFAULT_MEM_FLAGS, false);
++        st.record_map(
++            0x9000_0000,
++            0x10_0000,
++            0x3_0000_0000,
++            HV_MEMORY_READ as u64,
++            true,
++        );
++
++        // Rejects non-RAM, read-only, out-of-bounds, overflow, and mismatched host_addr.
++        assert!(matches!(
++            st.validate_writable_ram(0x0, 0x1000, Some(0x2_0000_0000)),
++            Err(Error::MemoryUnmap)
++        ));
++        assert!(matches!(
++            st.validate_writable_ram(0x9000_0000, 0x1000, Some(0x3_0000_0000)),
++            Err(Error::MemoryUnmap)
++        ));
++        assert!(matches!(
++            st.validate_writable_ram(0x80ff_f000, 0x2000, Some(0x1_00ff_f000)),
++            Err(Error::MemoryUnmap)
++        ));
++        assert!(matches!(
++            st.validate_writable_ram(u64::MAX - 0x100, 0x200, Some(0)),
++            Err(Error::MemoryUnmap)
++        ));
++        assert!(matches!(
++            st.validate_writable_ram(0x8000_1000, 0x1000, Some(0x1_0000_0000)),
++            Err(Error::MemoryUnmap)
++        ));
++
++        // Valid subrange preserves custom_flags across unmap -> map.
++        let mut mapped_flags = None;
++        let ok = st
++            .transact_ram_range(
++                0x8000_2000,
++                0x4000,
++                0x1_0000_2000,
++                |_, _| HV_SUCCESS as hv_return_t,
++                || true,
++                |_, _, _, flags| {
++                    mapped_flags = Some(flags);
++                    HV_SUCCESS as hv_return_t
++                },
++            )
++            .unwrap();
++        assert!(ok);
++        assert_eq!(mapped_flags, Some(custom_flags));
++    }
++
++    #[test]
++    fn stage2_remap_failure_removes_mapping_and_returns_memory_map_error() {
++        let mut st = Stage2State::default();
++        st.activate();
++        st.record_map(0x8000_0000, 0x10_0000, 0x1_0000_0000, RW_MEM_FLAGS, true);
++        let err = st
++            .transact_ram_range(
++                0x8000_0000,
++                0x1_0000,
++                0x1_0000_0000,
++                |_, _| HV_SUCCESS as hv_return_t,
++                || true,
++                |_, _, _, _| -1,
++            )
++            .unwrap_err();
++        assert!(matches!(err, Error::MemoryMap));
++        // Unmapped hole was removed from tracked mappings; prefix/suffix remain.
++        assert!(matches!(
++            st.validate_writable_ram(0x8000_0000, 0x1_0000, Some(0x1_0000_0000)),
++            Err(Error::MemoryUnmap)
++        ));
++        assert!(st
++            .validate_writable_ram(0x8001_0000, 0x1_0000, Some(0x1_0001_0000))
++            .is_ok());
++    }
++
++    #[test]
++    fn stage2_concurrent_reclaim_and_discard_never_interleave() {
++        let state = Arc::new(Mutex::new(Stage2State::default()));
++        {
++            let mut st = state.lock().unwrap();
++            st.activate();
++            st.record_map(0x8000_0000, 0x40_0000, 0x1_0000_0000, RW_MEM_FLAGS, true);
++        }
++        let unmapped_active = Arc::new(AtomicUsize::new(0));
++        let overlap_detected = Arc::new(AtomicUsize::new(0));
++        let handles: Vec<_> = (0..4)
++            .map(|_| {
++                let state = state.clone();
++                let unmapped_active = unmapped_active.clone();
++                let overlap_detected = overlap_detected.clone();
++                std::thread::spawn(move || {
++                    for _ in 0..100 {
++                        let mut st = state.lock().unwrap();
++                        st.transact_ram_range(
++                            0x8000_0000,
++                            0x1_0000,
++                            0x1_0000_0000,
++                            |_, _| {
++                                if unmapped_active.fetch_add(1, Ordering::SeqCst) != 0 {
++                                    overlap_detected.fetch_add(1, Ordering::SeqCst);
++                                }
++                                HV_SUCCESS as hv_return_t
++                            },
++                            || {
++                                std::thread::yield_now();
++                                true
++                            },
++                            |_, _, _, _| {
++                                if unmapped_active.fetch_sub(1, Ordering::SeqCst) != 1 {
++                                    overlap_detected.fetch_add(1, Ordering::SeqCst);
++                                }
++                                HV_SUCCESS as hv_return_t
++                            },
++                        )
++                        .unwrap();
++                    }
++                })
++            })
++            .collect();
++        for h in handles {
++            h.join().unwrap();
++        }
++        assert_eq!(overlap_detected.load(Ordering::SeqCst), 0);
++        assert_eq!(unmapped_active.load(Ordering::SeqCst), 0);
++    }
++
++    #[test]
++    fn stage2_transact_ram_range_rejects_dax_and_preserves_mappings() {
++        let mut st = Stage2State::default();
++        st.activate();
++        // Record an SHM/DAX region above guest RAM (non-RAM: is_writable_ram = false).
++        st.record_map(
++            0x1_0000_0000,
++            0x100_0000,
++            0x2_0000_0000,
++            DEFAULT_MEM_FLAGS,
++            false,
++        );
++        // Simulate a replace_mapping subrange within the SHM/DAX region.
++        st.record_map(
++            0x1_0020_0000,
++            0x20_0000,
++            0x3_0000_0000,
++            DEFAULT_MEM_FLAGS,
++            false,
++        );
++        let expected_mappings = st.mappings.clone();
++        assert_eq!(expected_mappings.len(), 3);
++
++        let mut unmap_calls = 0usize;
++        let mut body_calls = 0usize;
++        let mut map_calls = 0usize;
++
++        let err = st
++            .transact_ram_range(
++                0x1_0020_0000,
++                0x1_0000,
++                0x3_0000_0000,
++                |_, _| {
++                    unmap_calls += 1;
++                    HV_SUCCESS as hv_return_t
++                },
++                || {
++                    body_calls += 1;
++                    true
++                },
++                |_, _, _, _| {
++                    map_calls += 1;
++                    HV_SUCCESS as hv_return_t
++                },
++            )
++            .unwrap_err();
++        assert!(matches!(err, Error::MemoryUnmap));
++
++        let prefix_err = st
++            .transact_ram_range(
++                0x1_0000_0000,
++                0x1_0000,
++                0x2_0000_0000,
++                |_, _| {
++                    unmap_calls += 1;
++                    HV_SUCCESS as hv_return_t
++                },
++                || {
++                    body_calls += 1;
++                    true
++                },
++                |_, _, _, _| {
++                    map_calls += 1;
++                    HV_SUCCESS as hv_return_t
++                },
++            )
++            .unwrap_err();
++        assert!(matches!(prefix_err, Error::MemoryUnmap));
++
++        assert_eq!(unmap_calls, 0);
++        assert_eq!(body_calls, 0);
++        assert_eq!(map_calls, 0);
++        assert_eq!(st.mappings, expected_mappings);
++    }
++}
+diff --git a/src/libkrun/src/vmm/macos/vstate.rs b/src/libkrun/src/vmm/macos/vstate.rs
+index 4cfda2b..ff7203b 100644
+--- a/src/libkrun/src/vmm/macos/vstate.rs
++++ b/src/libkrun/src/vmm/macos/vstate.rs
+@@ -126,11 +126,16 @@ const fn vm_make_tag(id: u8) -> libc::c_int {
+ 
+ /// The range must be within one region of guest memory, whose contents the caller gives up.
+ unsafe fn map_fresh_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io::Result<()> {
+-    let end = guest_addr + len;
++    let end = guest_addr
++        .checked_add(len)
++        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guest range overflow"))?;
+     let mut first_err = None;
+     let mut addr = guest_addr;
+     while addr < end {
+-        let block_end = (addr + 1).next_multiple_of(RECLAIM_BLOCK_SIZE).min(end);
++        let block_end = (addr + 1)
++            .checked_next_multiple_of(RECLAIM_BLOCK_SIZE)
++            .unwrap_or(end)
++            .min(end);
+         // SAFETY: the block is within the range, which the caller vouches for.
+         let ret = unsafe {
+             libc::mmap(
+@@ -178,11 +183,16 @@ unsafe fn map_initial_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> i
+     if ret == libc::MAP_FAILED {
+         return Err(io::Error::last_os_error());
+     }
+-    let end = guest_addr + len;
++    let end = guest_addr
++        .checked_add(len)
++        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guest range overflow"))?;
+     let mut first_err = None;
+     let mut addr = guest_addr;
+     while addr < end {
+-        let block_end = (addr + 1).next_multiple_of(RECLAIM_BLOCK_SIZE).min(end);
++        let block_end = (addr + 1)
++            .checked_next_multiple_of(RECLAIM_BLOCK_SIZE)
++            .unwrap_or(end)
++            .min(end);
+         if (addr / RECLAIM_BLOCK_SIZE) % 2 == 1 {
+             // SAFETY: the block is within the range, which the caller vouches for.
+             let ret = unsafe {
+@@ -229,14 +239,22 @@ pub fn map_guest_ram_in_blocks(guest_mem: &GuestMemoryMmap, ram: Range<u64>) ->
+ /// A wrapper around creating and using a VM.
+ pub struct Vm {
+     hvf_vm: HvfVm,
++    ram_range: Option<Range<u64>>,
+ }
+ 
+ impl Vm {
+     /// Constructs a new `Vm` using the given `Kvm` instance.
+     pub fn new(arch_mem_info: &mut ArchMemoryInfo, nested_enabled: bool) -> Result<Self> {
+         let hvf_vm = HvfVm::new(arch_mem_info, nested_enabled).map_err(Error::VmSetup)?;
++        let ram_range = (arch_mem_info.ram_last_addr > arch_mem_info.ram_start_addr)
++            .then_some(arch_mem_info.ram_start_addr..arch_mem_info.ram_last_addr);
+ 
+-        Ok(Vm { hvf_vm })
++        Ok(Vm { hvf_vm, ram_range })
++    }
++
++    #[cfg(test)]
++    pub(crate) fn set_ram_range(&mut self, ram: Range<u64>) {
++        self.ram_range = Some(ram);
+     }
+ 
+     /// Initializes the guest memory.
+@@ -244,17 +262,25 @@ impl Vm {
+         for region in guest_mem.iter() {
+             // It's safe to unwrap because the guest address is valid.
+             let host_addr = guest_mem.get_host_address(region.start_addr()).unwrap();
++            let region_start = region.start_addr().raw_value();
++            let region_len = region.len();
++            let region_end = region_start.checked_add(region_len).ok_or(
++                Error::GuestMemoryMmap(GuestMemoryError::InvalidGuestAddress(region.start_addr())),
++            )?;
++            let is_writable_ram = self
++                .ram_range
++                .as_ref()
++                .is_some_and(|ram| region_start >= ram.start && region_end <= ram.end);
+             debug!(
+-                "Guest memory host_addr={:x?} guest_addr={:x?} len={:x?}",
+-                host_addr,
+-                region.start_addr().raw_value(),
+-                region.len()
++                "Guest memory host_addr={host_addr:x?} guest_addr={region_start:x?} len={region_len:x?} ram={is_writable_ram}"
+             );
+             self.hvf_vm
+-                .map_memory(
++                .map_memory_with_flags(
+                     host_addr as u64,
+-                    region.start_addr().raw_value(),
+-                    region.len(),
++                    region_start,
++                    region_len,
++                    hvf::DEFAULT_MEM_FLAGS,
++                    is_writable_ram,
+                 )
+                 .map_err(Error::SetUserMemoryRegion)?;
+         }
+@@ -270,11 +296,7 @@ impl Vm {
+         len: u64,
+     ) {
+         debug!("add_mapping: host_addr={host_addr:x}, guest_addr={guest_addr:x}, len={len}");
+-        if let Err(e) = self.hvf_vm.unmap_memory(guest_addr, len) {
+-            error!("Error removing memory map: {e:?}");
+-        }
+-
+-        if let Err(e) = self.hvf_vm.map_memory(host_addr, guest_addr, len) {
++        if let Err(e) = self.hvf_vm.replace_mapping(host_addr, guest_addr, len) {
+             error!("Error adding memory map: {e:?}");
+             reply_sender.send(false).unwrap();
+         } else {
+@@ -317,34 +339,31 @@ impl Vm {
+             );
+             return Ok(false);
+         }
++        let Ok(len_usize) = usize::try_from(len) else {
++            return Ok(false);
++        };
+         // A range that isn't within a single region of guest memory would make mmap() replace
+         // whatever else the VMM has mapped after the region.
+-        let Ok(slice) = guest_mem.get_slice(GuestAddress(guest_addr), len as usize) else {
++        let Ok(slice) = guest_mem.get_slice(GuestAddress(guest_addr), len_usize) else {
+             warn!(
+                 "Not reclaiming memory outside of a single guest memory region: guest_addr={guest_addr:x}, len={len}"
+             );
+             return Ok(false);
+         };
+         let host_addr = slice.ptr_guard_mut().as_ptr();
+-        if let Err(e) = self.hvf_vm.unmap_memory(guest_addr, len) {
+-            error!("Error removing memory map: {e:?}");
+-            return Ok(false);
+-        }
+-
+-        // SAFETY: the range is within one region of guest memory, so only guest memory is
+-        // replaced, and it stays mapped for the VMM's accesses.
+-        let reclaimed = match unsafe { map_fresh_blocks(host_addr, guest_addr, len) } {
+-            Ok(()) => true,
+-            Err(e) => {
+-                error!("Error replacing guest memory: {e}");
+-                false
+-            }
+-        };
+-
+         self.hvf_vm
+-            .map_memory(host_addr as u64, guest_addr, len)
+-            .map_err(Error::SetUserMemoryRegion)?;
+-        Ok(reclaimed)
++            .reclaim_ram_range(guest_addr, len, host_addr, || {
++                // SAFETY: the range is within one region of guest memory, unmapped from Stage-2
++                // under the Stage-2 lock, and stays mapped for the VMM's accesses.
++                match unsafe { map_fresh_blocks(host_addr, guest_addr, len) } {
++                    Ok(()) => true,
++                    Err(e) => {
++                        error!("Error replacing guest memory: {e}");
++                        false
++                    }
++                }
++            })
++            .map_err(Error::SetUserMemoryRegion)
+     }
+ }
+ 
+@@ -1110,6 +1129,7 @@ mod tests {
+         // Where no other test maps memory into the same VM.
+         let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (1 << 30), 16 * MIB);
+         map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
++        vm.set_ram_range(ram.clone());
+         vm.memory_init(&gm).unwrap();
+         touch(&gm, ram.clone(), 1);
+         let run = ram.start + 2 * MIB..ram.start + 8 * MIB;
+@@ -1134,6 +1154,7 @@ mod tests {
+         let mut vm = test_vm();
+         let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (2 << 30), 16 * MIB);
+         map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
++        vm.set_ram_range(ram.clone());
+         vm.memory_init(&gm).unwrap();
+         touch(&gm, ram.clone(), 1);
+         let objects = || -> Vec<_> {
+diff --git a/src/libkrun/src/vmm/mod.rs b/src/libkrun/src/vmm/mod.rs
+index e2330a4..e40e02d 100644
+--- a/src/libkrun/src/vmm/mod.rs
++++ b/src/libkrun/src/vmm/mod.rs
+@@ -489,7 +489,14 @@ impl Vmm {
+         let info = &self.arch_memory_info;
+         // Replacing the pages of the firmware or SHM regions, which are guest memory too, would
+         // break them.
+-        if guest_addr < info.ram_start_addr || guest_addr + len > info.ram_last_addr {
++        let Some(end) = guest_addr.checked_add(len) else {
++            warn!(
++                "Not reclaiming guest memory with overflowing range: guest_addr={guest_addr:x}, len={len}"
++            );
++            reply_sender.send(false).unwrap();
++            return;
++        };
++        if guest_addr < info.ram_start_addr || end > info.ram_last_addr {
+             warn!(
+                 "Not reclaiming guest memory outside of RAM: guest_addr={guest_addr:x}, len={len}"
+             );

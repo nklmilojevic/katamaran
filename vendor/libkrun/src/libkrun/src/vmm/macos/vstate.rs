@@ -126,11 +126,16 @@ const fn vm_make_tag(id: u8) -> libc::c_int {
 
 /// The range must be within one region of guest memory, whose contents the caller gives up.
 unsafe fn map_fresh_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io::Result<()> {
-    let end = guest_addr + len;
+    let end = guest_addr
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guest range overflow"))?;
     let mut first_err = None;
     let mut addr = guest_addr;
     while addr < end {
-        let block_end = (addr + 1).next_multiple_of(RECLAIM_BLOCK_SIZE).min(end);
+        let block_end = (addr + 1)
+            .checked_next_multiple_of(RECLAIM_BLOCK_SIZE)
+            .unwrap_or(end)
+            .min(end);
         // SAFETY: the block is within the range, which the caller vouches for.
         let ret = unsafe {
             libc::mmap(
@@ -178,11 +183,16 @@ unsafe fn map_initial_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> i
     if ret == libc::MAP_FAILED {
         return Err(io::Error::last_os_error());
     }
-    let end = guest_addr + len;
+    let end = guest_addr
+        .checked_add(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guest range overflow"))?;
     let mut first_err = None;
     let mut addr = guest_addr;
     while addr < end {
-        let block_end = (addr + 1).next_multiple_of(RECLAIM_BLOCK_SIZE).min(end);
+        let block_end = (addr + 1)
+            .checked_next_multiple_of(RECLAIM_BLOCK_SIZE)
+            .unwrap_or(end)
+            .min(end);
         if (addr / RECLAIM_BLOCK_SIZE) % 2 == 1 {
             // SAFETY: the block is within the range, which the caller vouches for.
             let ret = unsafe {
@@ -229,14 +239,22 @@ pub fn map_guest_ram_in_blocks(guest_mem: &GuestMemoryMmap, ram: Range<u64>) -> 
 /// A wrapper around creating and using a VM.
 pub struct Vm {
     hvf_vm: HvfVm,
+    ram_range: Option<Range<u64>>,
 }
 
 impl Vm {
     /// Constructs a new `Vm` using the given `Kvm` instance.
     pub fn new(arch_mem_info: &mut ArchMemoryInfo, nested_enabled: bool) -> Result<Self> {
         let hvf_vm = HvfVm::new(arch_mem_info, nested_enabled).map_err(Error::VmSetup)?;
+        let ram_range = (arch_mem_info.ram_last_addr > arch_mem_info.ram_start_addr)
+            .then_some(arch_mem_info.ram_start_addr..arch_mem_info.ram_last_addr);
 
-        Ok(Vm { hvf_vm })
+        Ok(Vm { hvf_vm, ram_range })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ram_range(&mut self, ram: Range<u64>) {
+        self.ram_range = Some(ram);
     }
 
     /// Initializes the guest memory.
@@ -244,17 +262,25 @@ impl Vm {
         for region in guest_mem.iter() {
             // It's safe to unwrap because the guest address is valid.
             let host_addr = guest_mem.get_host_address(region.start_addr()).unwrap();
+            let region_start = region.start_addr().raw_value();
+            let region_len = region.len();
+            let region_end = region_start.checked_add(region_len).ok_or(
+                Error::GuestMemoryMmap(GuestMemoryError::InvalidGuestAddress(region.start_addr())),
+            )?;
+            let is_writable_ram = self
+                .ram_range
+                .as_ref()
+                .is_some_and(|ram| region_start >= ram.start && region_end <= ram.end);
             debug!(
-                "Guest memory host_addr={:x?} guest_addr={:x?} len={:x?}",
-                host_addr,
-                region.start_addr().raw_value(),
-                region.len()
+                "Guest memory host_addr={host_addr:x?} guest_addr={region_start:x?} len={region_len:x?} ram={is_writable_ram}"
             );
             self.hvf_vm
-                .map_memory(
+                .map_memory_with_flags(
                     host_addr as u64,
-                    region.start_addr().raw_value(),
-                    region.len(),
+                    region_start,
+                    region_len,
+                    hvf::DEFAULT_MEM_FLAGS,
+                    is_writable_ram,
                 )
                 .map_err(Error::SetUserMemoryRegion)?;
         }
@@ -270,11 +296,7 @@ impl Vm {
         len: u64,
     ) {
         debug!("add_mapping: host_addr={host_addr:x}, guest_addr={guest_addr:x}, len={len}");
-        if let Err(e) = self.hvf_vm.unmap_memory(guest_addr, len) {
-            error!("Error removing memory map: {e:?}");
-        }
-
-        if let Err(e) = self.hvf_vm.map_memory(host_addr, guest_addr, len) {
+        if let Err(e) = self.hvf_vm.replace_mapping(host_addr, guest_addr, len) {
             error!("Error adding memory map: {e:?}");
             reply_sender.send(false).unwrap();
         } else {
@@ -317,34 +339,31 @@ impl Vm {
             );
             return Ok(false);
         }
+        let Ok(len_usize) = usize::try_from(len) else {
+            return Ok(false);
+        };
         // A range that isn't within a single region of guest memory would make mmap() replace
         // whatever else the VMM has mapped after the region.
-        let Ok(slice) = guest_mem.get_slice(GuestAddress(guest_addr), len as usize) else {
+        let Ok(slice) = guest_mem.get_slice(GuestAddress(guest_addr), len_usize) else {
             warn!(
                 "Not reclaiming memory outside of a single guest memory region: guest_addr={guest_addr:x}, len={len}"
             );
             return Ok(false);
         };
         let host_addr = slice.ptr_guard_mut().as_ptr();
-        if let Err(e) = self.hvf_vm.unmap_memory(guest_addr, len) {
-            error!("Error removing memory map: {e:?}");
-            return Ok(false);
-        }
-
-        // SAFETY: the range is within one region of guest memory, so only guest memory is
-        // replaced, and it stays mapped for the VMM's accesses.
-        let reclaimed = match unsafe { map_fresh_blocks(host_addr, guest_addr, len) } {
-            Ok(()) => true,
-            Err(e) => {
-                error!("Error replacing guest memory: {e}");
-                false
-            }
-        };
-
         self.hvf_vm
-            .map_memory(host_addr as u64, guest_addr, len)
-            .map_err(Error::SetUserMemoryRegion)?;
-        Ok(reclaimed)
+            .reclaim_ram_range(guest_addr, len, host_addr, || {
+                // SAFETY: the range is within one region of guest memory, unmapped from Stage-2
+                // under the Stage-2 lock, and stays mapped for the VMM's accesses.
+                match unsafe { map_fresh_blocks(host_addr, guest_addr, len) } {
+                    Ok(()) => true,
+                    Err(e) => {
+                        error!("Error replacing guest memory: {e}");
+                        false
+                    }
+                }
+            })
+            .map_err(Error::SetUserMemoryRegion)
     }
 }
 
@@ -1110,6 +1129,7 @@ mod tests {
         // Where no other test maps memory into the same VM.
         let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (1 << 30), 16 * MIB);
         map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
+        vm.set_ram_range(ram.clone());
         vm.memory_init(&gm).unwrap();
         touch(&gm, ram.clone(), 1);
         let run = ram.start + 2 * MIB..ram.start + 8 * MIB;
@@ -1134,6 +1154,7 @@ mod tests {
         let mut vm = test_vm();
         let (gm, ram) = ram_memory(DRAM_MEM_START_EFI + (2 << 30), 16 * MIB);
         map_guest_ram_in_blocks(&gm, ram.clone()).unwrap();
+        vm.set_ram_range(ram.clone());
         vm.memory_init(&gm).unwrap();
         touch(&gm, ram.clone(), 1);
         let objects = || -> Vec<_> {

@@ -201,10 +201,16 @@ fn reserve_helper(h: &'static Helpers) -> bool {
         return false;
     }
     h.idle.fetch_add(1, Ordering::AcqRel);
-    thread::Builder::new()
+    if thread::Builder::new()
         .name("fs open".into())
         .spawn(move || helper_loop(h))
-        .is_ok()
+        .is_err()
+    {
+        h.idle.fetch_sub(1, Ordering::AcqRel);
+        h.total.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    true
 }
 
 /// Run `work` on a helper thread and wait for it until `deadline`. On
@@ -260,13 +266,22 @@ pub fn run_bounded<T: Send + 'static>(
             }
         }
         let now = Instant::now();
-        let left = end - now;
-        if now - started < SPIN || left <= SPIN {
+        let left = end.saturating_duration_since(now);
+        if left.is_zero() {
+            continue;
+        }
+        if now.saturating_duration_since(started) < SPIN || left <= SPIN {
             std::hint::spin_loop();
         } else {
             thread::park_timeout(left - SPIN);
         }
     }
+}
+
+enum InlineOpen {
+    Opened(c_int, libc::stat),
+    NeedsAsync,
+    FallbackHelper(Option<c_int>),
 }
 
 /// `open(2)`, bounded by [`DEADLINE`] inside a [`bounded_scope`].
@@ -277,8 +292,19 @@ pub unsafe fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
     if !BOUNDED.with(|b| b.get()) {
         return unsafe { libc::open(path, flags, mode) };
     }
-    if let Some(fd) = unsafe { open_inline(path, flags, mode) } {
-        return fd;
+    match unsafe { open_inline(path, flags, mode) } {
+        InlineOpen::Opened(fd, _) => return fd,
+        InlineOpen::NeedsAsync => {
+            TIMED_OUT.with(|t| t.set(true));
+            Errno::set_raw(libc::EAGAIN);
+            return -1;
+        }
+        InlineOpen::FallbackHelper(_) => {}
+    }
+    if flags & (libc::O_CREAT | libc::O_TRUNC) != 0 {
+        TIMED_OUT.with(|t| t.set(true));
+        Errno::set_raw(libc::EAGAIN);
+        return -1;
     }
     HELPER_OPENS.with(|n| n.set(n.get() + 1));
     let owned = unsafe { CStr::from_ptr(path) }.to_owned();
@@ -291,20 +317,49 @@ pub unsafe fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
     }
 }
 
+fn set_dataless_policy(policy: c_int) -> c_int {
+    unsafe {
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
+            IOPOL_SCOPE_THREAD,
+            policy,
+        )
+    }
+}
+
 /// Open on this thread if that cannot block: a dataless file fails instead of
-/// downloading, a FIFO opens without waiting for its peer and is closed again.
-/// `None` when the open failed or found something other than a regular file or
-/// a directory; the caller then opens it on a helper, as it would block.
+/// downloading, a FIFO is routed to the async pool without wedging helper threads.
 ///
 /// # Safety
 /// `path` must point to a NUL-terminated string.
-unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> Option<c_int> {
-    unsafe {
-        open_inline_with(flags & libc::O_DIRECTORY != 0, || {
-            libc::open(path, flags | libc::O_NONBLOCK, mode)
-        })
+unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> InlineOpen {
+    unsafe { open_inline_with_policy(path, flags, mode, set_dataless_policy) }
+}
+
+/// # Safety
+/// `path` must point to a NUL-terminated string.
+unsafe fn open_inline_with_policy(
+    path: *const c_char,
+    flags: c_int,
+    mode: c_int,
+    policy: impl FnMut(c_int) -> c_int,
+) -> InlineOpen {
+    let res = unsafe {
+        open_inline_with(
+            flags & libc::O_DIRECTORY != 0,
+            || libc::open(path, flags | libc::O_NONBLOCK, mode),
+            policy,
+        )
+    };
+    if matches!(res, InlineOpen::FallbackHelper(Some(libc::ENXIO))) {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::lstat(path, st.as_mut_ptr()) } == 0
+            && (unsafe { st.assume_init() }.st_mode & libc::S_IFMT) == libc::S_IFIFO
+        {
+            return InlineOpen::NeedsAsync;
+        }
     }
-    .map(|(fd, _)| fd)
+    res
 }
 
 /// [`open_inline`] of `name` in the directory `dirfd` (a pinned parent): resolving one name
@@ -318,38 +373,40 @@ pub unsafe fn open_inline_at(
     name: *const c_char,
     flags: c_int,
 ) -> Option<(c_int, libc::stat)> {
-    unsafe {
-        open_inline_with(flags & libc::O_DIRECTORY != 0, || {
-            libc::openat(
-                dirfd,
-                name,
-                flags | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        })
+    match unsafe {
+        open_inline_with(
+            flags & libc::O_DIRECTORY != 0,
+            || {
+                libc::openat(
+                    dirfd,
+                    name,
+                    flags | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            },
+            set_dataless_policy,
+        )
+    } {
+        InlineOpen::Opened(fd, st) => Some((fd, st)),
+        InlineOpen::NeedsAsync | InlineOpen::FallbackHelper(_) => None,
     }
 }
 
 unsafe fn open_inline_with(
     is_dir: bool,
     open: impl FnOnce() -> c_int,
-) -> Option<(c_int, libc::stat)> {
-    let policy = |p| unsafe {
-        setiopolicy_np(
-            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
-            IOPOL_SCOPE_THREAD,
-            p,
-        )
-    };
+    mut policy: impl FnMut(c_int) -> c_int,
+) -> InlineOpen {
     // Directories are never dataless files, and O_DIRECTORY rejects non-directories.
     if !is_dir && policy(IOPOL_MATERIALIZE_DATALESS_FILES_OFF) != 0 {
-        return None;
+        return InlineOpen::FallbackHelper(None);
     }
     let fd = open();
+    let err = (fd < 0).then(Errno::last_raw);
     if !is_dir {
         policy(IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT);
     }
-    if fd < 0 {
-        return None;
+    if let Some(errno) = err {
+        return InlineOpen::FallbackHelper(Some(errno));
     }
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     let plain = unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0
@@ -368,10 +425,10 @@ unsafe fn open_inline_with(
                 hardlinked: (st.st_mode & libc::S_IFMT) != libc::S_IFDIR && st.st_nlink > 1,
             }))
         });
-        Some((fd, st))
+        InlineOpen::Opened(fd, st)
     } else {
         unsafe { libc::close(fd) };
-        None
+        InlineOpen::NeedsAsync
     }
 }
 
@@ -483,20 +540,94 @@ mod tests {
     }
 
     #[test]
-    fn a_fifo_goes_to_a_helper_and_times_out() {
+    fn a_fifo_bypasses_helpers_and_requests_async() {
         let (_dir, path) = fifo();
         let _scope = bounded_scope();
         let before = helper_opens();
-        let started = Instant::now();
         let fd = unsafe { open(path.as_ptr(), libc::O_RDONLY, 0) };
         assert_eq!(fd, -1);
         assert_eq!(Errno::last_raw(), libc::EAGAIN);
         assert!(take_timed_out());
-        assert!(started.elapsed() >= DEADLINE);
-        assert_eq!(helper_opens(), before + 1);
-        let w = unsafe { libc::open(path.as_ptr(), libc::O_WRONLY) };
-        assert!(w >= 0);
-        unsafe { libc::close(w) };
+        assert_eq!(helper_opens(), before);
+
+        // Writer without reader also hits ENXIO + lstat(S_IFIFO) and bypasses helpers.
+        let fd = unsafe { open(path.as_ptr(), libc::O_WRONLY, 0) };
+        assert_eq!(fd, -1);
+        assert_eq!(Errno::last_raw(), libc::EAGAIN);
+        assert!(take_timed_out());
+        assert_eq!(helper_opens(), before);
+    }
+
+    #[test]
+    fn enxio_fifo_detected_even_when_policy_clobbers_errno() {
+        let (_dir, path) = fifo();
+        let mut seen_policies = Vec::new();
+        let res = unsafe {
+            open_inline_with_policy(path.as_ptr(), libc::O_WRONLY, 0, |p| {
+                seen_policies.push(p);
+                // Simulate setiopolicy_np overwriting errno on policy restore.
+                Errno::set_raw(libc::EPERM);
+                0
+            })
+        };
+        assert!(matches!(res, InlineOpen::NeedsAsync));
+        assert_eq!(
+            seen_policies,
+            vec![
+                IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
+                IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT,
+            ]
+        );
+    }
+
+    #[test]
+    fn seventy_fifos_do_not_exhaust_helper_pool() {
+        let (_dir, path) = fifo();
+        let _scope = bounded_scope();
+        let before = helper_opens();
+        for _ in 0..75 {
+            let fd = unsafe { open(path.as_ptr(), libc::O_RDONLY, 0) };
+            assert_eq!(fd, -1);
+            assert_eq!(Errno::last_raw(), libc::EAGAIN);
+            assert!(take_timed_out());
+        }
+        assert_eq!(helper_opens(), before);
+        // Helper pool must still be completely healthy.
+        assert_eq!(run_bounded(DEADLINE, || 42, |_| {}), Some(42));
+    }
+
+    #[test]
+    fn deadline_already_expired_does_not_panic() {
+        assert_eq!(
+            run_bounded(
+                Duration::ZERO,
+                || {
+                    thread::sleep(Duration::from_millis(5));
+                    1
+                },
+                |_| {}
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn mutating_open_with_o_creat_or_o_trunc_does_not_run_on_abandoned_helper() {
+        let dir = TempDir::new();
+        let missing = CString::new(dir.0.join("missing/file").to_str().unwrap()).unwrap();
+        let _scope = bounded_scope();
+        let before = helper_opens();
+        let fd = unsafe { open(missing.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600) };
+        assert_eq!(fd, -1);
+        assert_eq!(Errno::last_raw(), libc::EAGAIN);
+        assert!(take_timed_out());
+        assert_eq!(helper_opens(), before);
+
+        let fd = unsafe { open(missing.as_ptr(), libc::O_TRUNC | libc::O_WRONLY, 0) };
+        assert_eq!(fd, -1);
+        assert_eq!(Errno::last_raw(), libc::EAGAIN);
+        assert!(take_timed_out());
+        assert_eq!(helper_opens(), before);
     }
 
     #[test]

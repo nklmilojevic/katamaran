@@ -489,7 +489,14 @@ impl Vmm {
         let info = &self.arch_memory_info;
         // Replacing the pages of the firmware or SHM regions, which are guest memory too, would
         // break them.
-        if guest_addr < info.ram_start_addr || guest_addr + len > info.ram_last_addr {
+        let Some(end) = guest_addr.checked_add(len) else {
+            warn!(
+                "Not reclaiming guest memory with overflowing range: guest_addr={guest_addr:x}, len={len}"
+            );
+            reply_sender.send(false).unwrap();
+            return;
+        };
+        if guest_addr < info.ram_start_addr || end > info.ram_last_addr {
             warn!(
                 "Not reclaiming guest memory outside of RAM: guest_addr={guest_addr:x}, len={len}"
             );

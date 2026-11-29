@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
-use crate::virtio::net::VNET_HDR_LEN;
 use crate::virtio::net::backend::WriteError;
 use crate::virtio::net::inproc::InprocNet;
 use crate::virtio::net::unixgram::send_iov;
+use crate::virtio::net::{MAX_BUFFER_SIZE, VNET_HDR_LEN};
 use crate::virtio::queue::DescriptorChain;
 use crate::virtio::{DeviceQueue, InterruptTransport};
 
@@ -68,13 +68,24 @@ pub fn frame_iovecs(
 ) -> bool {
     out.clear();
     let mut skip = VNET_HDR_LEN;
+    let mut total = 0usize;
     for &(addr, len) in chain {
         if len <= skip {
             skip -= len;
             continue;
         }
         let len = len - skip;
-        let Ok(slice) = mem.get_slice(addr.unchecked_add(skip as u64), len) else {
+        let Some(next_total) = total.checked_add(len) else {
+            return false;
+        };
+        if next_total > MAX_BUFFER_SIZE - VNET_HDR_LEN || out.len() >= 1024 {
+            return false;
+        }
+        total = next_total;
+        let Some(start) = addr.checked_add(skip as u64) else {
+            return false;
+        };
+        let Ok(slice) = mem.get_slice(start, len) else {
             return false;
         };
         out.push(libc::iovec {
@@ -161,7 +172,18 @@ impl InlineTx {
             };
             let index = head.index;
             read_chain(head, &mut tx.chain);
-            let len: usize = tx.chain.iter().map(|&(_, l)| l).sum();
+            let Some(len) = tx
+                .chain
+                .iter()
+                .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l))
+            else {
+                log::error!("Dropping transmit frame with overflowing descriptor lengths");
+                if tx.q.queue.add_used(&self.mem, index, 0).is_err() {
+                    break Sent::HandOff;
+                }
+                used = true;
+                continue;
+            };
             if len > INLINE_TX_MAX + VNET_HDR_LEN
                 || !frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0)
             {

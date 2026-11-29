@@ -314,13 +314,15 @@ impl DirStream {
     }
 
     fn get_entry<'a>(&'a self, offset: u64) -> Option<(DirEntry<'a>, &'a CachedDirEntry)> {
-        self.entries.get(offset as usize).map(|e| {
+        let idx = usize::try_from(offset).ok()?;
+        let next_offset = offset.checked_add(1)?;
+        self.entries.get(idx).map(|e| {
             let start = e.name_start as usize;
             let end = start + e.name_len as usize;
             let entry = DirEntry {
                 ino: e.ino,
                 // offset points to the next entry, not the current one
-                offset: offset + 1,
+                offset: next_offset,
                 type_: u32::from(e.type_),
                 name: &self.names[start..end],
             };
@@ -2173,8 +2175,7 @@ fn forget_one(
             if data
                 .refcount
                 .compare_exchange(refcount, new_count, Ordering::Release, Ordering::Relaxed)
-                .unwrap()
-                == refcount
+                .is_ok()
             {
                 if new_count == 0 {
                     // Return the removed inode so the caller closes any unlinked_fd or pin
@@ -3353,7 +3354,9 @@ impl FileSystem for PassthroughFs {
         }
 
         if size == 0 {
-            Ok(GetxattrReply::Count(res as u32))
+            let count = u32::try_from(res)
+                .map_err(|_| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
+            Ok(GetxattrReply::Count(count))
         } else {
             buf.resize(res as usize, 0);
             Ok(GetxattrReply::Value(buf))
@@ -3392,14 +3395,16 @@ impl FileSystem for PassthroughFs {
 
             for attr in buf.split(|c| *c == 0) {
                 if attr.starts_with(&XATTR_KEY[..XATTR_KEY.len() - 1]) {
-                    clean_size -= XATTR_KEY.len();
+                    clean_size = clean_size.saturating_sub(XATTR_KEY.len());
                 } else if attr.starts_with(MACOS_XATTR_PREFIX) {
                     // attr does not include the null terminator; add 1 for it.
-                    clean_size -= attr.len() + 1;
+                    clean_size = clean_size.saturating_sub(attr.len() + 1);
                 }
             }
 
-            Ok(ListxattrReply::Count(clean_size as u32))
+            let count = u32::try_from(clean_size)
+                .map_err(|_| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
+            Ok(ListxattrReply::Count(count))
         } else {
             let mut clean_buf = Vec::new();
 
@@ -3497,6 +3502,11 @@ impl FileSystem for PassthroughFs {
 
         let keep_size = mode & bindings::LINUX_FALLOC_FL_KEEP_SIZE as u32 != 0;
         let mode = mode & !bindings::LINUX_FALLOC_FL_KEEP_SIZE as u32;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
+        let new_length = i64::try_from(end)
+            .map_err(|_| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
 
         match mode as i32 {
             bindings::LINUX_FALLOC_FL_ALLOCATE_RANGE => {
@@ -3508,11 +3518,10 @@ impl FileSystem for PassthroughFs {
                 // This doesn't adhere to the same semantics, but should work fine (albeit
                 // less performant) for most guest applications.
                 let st = fstat(&ctx, self.cfg.ownership(), fd, true)?;
-                let new_length = (offset + length) as i64;
 
                 if keep_size {
                     // Check the number of allocated blocks instead of the file size.
-                    let disk_size = st.st_blocks * 512_i64;
+                    let disk_size = st.st_blocks.max(0).saturating_mul(512_i64);
                     if disk_size >= new_length {
                         return Ok(());
                     }
@@ -3544,11 +3553,13 @@ impl FileSystem for PassthroughFs {
                     return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
                 }
 
+                let fp_offset = i64::try_from(offset).map_err(|_| einval())?;
+                let fp_length = i64::try_from(length).map_err(|_| einval())?;
                 let mut hole = libc::fpunchhole_t {
-                    fp_offset: offset as i64,
+                    fp_offset,
                     fp_flags: 0,
                     reserved: 0,
-                    fp_length: length as i64,
+                    fp_length,
                 };
 
                 let res = unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &mut hole as *mut _) };
@@ -3556,7 +3567,7 @@ impl FileSystem for PassthroughFs {
                     return Err(linux_error(io::Error::last_os_error()));
                 }
             }
-            _ => unreachable!(),
+            _ => return Err(linux_error(io::Error::from_raw_os_error(libc::EOPNOTSUPP))),
         }
 
         Ok(())
@@ -3571,6 +3582,10 @@ impl FileSystem for PassthroughFs {
         whence: u32,
     ) -> io::Result<u64> {
         let data = self.handle_data(inode, handle)?;
+
+        if matches!(whence, 0 | 3 | 4) && bindings::off64_t::try_from(offset).is_err() {
+            return Err(einval());
+        }
 
         // SEEK_DATA and SEEK_HOLE have slightly different semantics
         // in Linux vs. macOS, which means we can't support them.
@@ -3608,9 +3623,9 @@ impl FileSystem for PassthroughFs {
         shm_size: u64,
         map_sender: &Option<Sender<WorkerMessage>>,
     ) -> io::Result<()> {
-        if map_sender.is_none() {
+        let Some(sender) = map_sender.as_ref() else {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
-        }
+        };
 
         let open_flags = if (flags & fuse::SetupmappingFlags::WRITE.bits()) != 0 {
             libc::O_RDWR
@@ -3624,11 +3639,19 @@ impl FileSystem for PassthroughFs {
             libc::PROT_READ
         };
 
-        if (moffset + len) > shm_size {
-            return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
+        let end = moffset.checked_add(len).ok_or_else(einval)?;
+        if end > shm_size {
+            return Err(einval());
         }
 
-        let guest_addr = guest_shm_base + moffset;
+        let guest_addr = guest_shm_base.checked_add(moffset).ok_or_else(einval)?;
+        let _ = guest_addr.checked_add(len).ok_or_else(einval)?;
+        let map_len = usize::try_from(len).map_err(|_| einval())?;
+        let file_offset = libc::off_t::try_from(foffset).map_err(|_| einval())?;
+        let _ = foffset
+            .checked_add(len)
+            .and_then(|end| libc::off_t::try_from(end).ok())
+            .ok_or_else(einval)?;
 
         debug!("setupmapping: ino {inode:?} guest_addr={guest_addr:x} len={len}");
 
@@ -3639,11 +3662,11 @@ impl FileSystem for PassthroughFs {
         let host_addr = unsafe {
             libc::mmap(
                 null_mut(),
-                len as usize,
+                map_len,
                 prot_flags,
                 libc::MAP_SHARED,
                 fd,
-                foffset as libc::off_t,
+                file_offset,
             )
         };
         if host_addr == libc::MAP_FAILED {
@@ -3652,21 +3675,32 @@ impl FileSystem for PassthroughFs {
 
         drop(file);
 
-        // We've checked that map_sender is something above.
-        let sender = map_sender.as_ref().unwrap();
         let (reply_sender, reply_receiver) = unbounded();
-        sender
+        if sender
             .send(WorkerMessage::GpuAddMapping(
                 reply_sender,
                 host_addr as u64,
                 guest_addr,
                 len,
             ))
-            .unwrap();
-        if !reply_receiver.recv().unwrap() {
-            error!("Error requesting HVF the addition of a DAX window");
-            unsafe { libc::munmap(host_addr, len as usize) };
-            return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
+            .is_err()
+        {
+            error!("Channel closed requesting HVF the addition of a DAX window");
+            unsafe { libc::munmap(host_addr, map_len) };
+            return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
+        }
+        match reply_receiver.recv() {
+            Ok(true) => {}
+            Ok(false) => {
+                error!("Error requesting HVF the addition of a DAX window");
+                unsafe { libc::munmap(host_addr, map_len) };
+                return Err(einval());
+            }
+            Err(_) => {
+                error!("Channel closed waiting for HVF DAX window addition");
+                unsafe { libc::munmap(host_addr, map_len) };
+                return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
+            }
         }
 
         self.map_windows
@@ -3685,39 +3719,52 @@ impl FileSystem for PassthroughFs {
         shm_size: u64,
         map_sender: &Option<Sender<WorkerMessage>>,
     ) -> io::Result<()> {
-        if map_sender.is_none() {
+        let Some(sender) = map_sender.as_ref() else {
             return Err(linux_error(io::Error::from_raw_os_error(libc::ENOSYS)));
-        }
+        };
 
         for req in requests {
-            let guest_addr = guest_shm_base + req.moffset;
-            if (req.moffset + req.len) > shm_size {
-                return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
+            let end = req.moffset.checked_add(req.len).ok_or_else(einval)?;
+            if end > shm_size {
+                return Err(einval());
             }
+            let guest_addr = guest_shm_base.checked_add(req.moffset).ok_or_else(einval)?;
+            let _ = guest_addr.checked_add(req.len).ok_or_else(einval)?;
+            let unmap_len = usize::try_from(req.len).map_err(|_| einval())?;
             let host_addr = match self.map_windows.lock().unwrap().remove(&guest_addr) {
                 Some(a) => a,
-                None => return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL))),
+                None => return Err(einval()),
             };
             debug!(
                 "removemapping: guest_addr={:x} len={:?}",
                 guest_addr, req.len
             );
 
-            let sender = map_sender.as_ref().unwrap();
             let (reply_sender, reply_receiver) = unbounded();
-            sender
+            if sender
                 .send(WorkerMessage::GpuRemoveMapping(
                     reply_sender,
                     guest_addr,
                     req.len,
                 ))
-                .unwrap();
-            if !reply_receiver.recv().unwrap() {
-                error!("Error requesting HVF the removal of a DAX window");
-                return Err(linux_error(io::Error::from_raw_os_error(libc::EINVAL)));
+                .is_err()
+            {
+                error!("Channel closed requesting HVF the removal of a DAX window");
+                return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
+            }
+            match reply_receiver.recv() {
+                Ok(true) => {}
+                Ok(false) => {
+                    error!("Error requesting HVF the removal of a DAX window");
+                    return Err(einval());
+                }
+                Err(_) => {
+                    error!("Channel closed waiting for HVF DAX window removal");
+                    return Err(linux_error(io::Error::from_raw_os_error(libc::EIO)));
+                }
             }
 
-            let ret = unsafe { libc::munmap(host_addr as *mut libc::c_void, req.len as usize) };
+            let ret = unsafe { libc::munmap(host_addr as *mut libc::c_void, unmap_len) };
             if ret == -1 {
                 error!("Error unmapping DAX window");
                 return Err(linux_error(io::Error::last_os_error()));
@@ -5845,5 +5892,139 @@ mod tests {
 
         fs.release(CTX, src, 0, src_h, false, false, None).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fallocate_setupmapping_removemapping_and_lseek_reject_overflow_and_closed_channel() {
+        let share = Share::with_file("overflow-checks");
+        let inode = share.inode("overflow-checks");
+        let handle = share.open(inode, libc::O_RDWR);
+
+        let expected_eoverflow = linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW))
+            .raw_os_error()
+            .unwrap();
+        let expected_einval = einval().raw_os_error().unwrap();
+        let expected_eio = linux_error(io::Error::from_raw_os_error(libc::EIO))
+            .raw_os_error()
+            .unwrap();
+
+        // FALLOC_FL_ALLOCATE_RANGE overflow cases
+        for (offset, length) in [(u64::MAX, 1u64), (i64::MAX as u64, 1u64)] {
+            let err = share
+                .fs
+                .fallocate(CTX, inode, handle, 0, offset, length)
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(expected_eoverflow));
+        }
+
+        // FALLOC_FL_PUNCH_HOLE overflow / out-of-range i64 cases
+        let punch_mode =
+            (bindings::LINUX_FALLOC_FL_PUNCH_HOLE | bindings::LINUX_FALLOC_FL_KEEP_SIZE) as u32;
+        for (offset, length) in [
+            (u64::MAX, 1u64),
+            (i64::MAX as u64, 1u64),
+            (i64::MAX as u64 + 1, 1u64),
+            (0u64, u64::MAX),
+        ] {
+            let err = share
+                .fs
+                .fallocate(CTX, inode, handle, punch_mode, offset, length)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.raw_os_error(),
+                    Some(e) if e == expected_eoverflow || e == expected_einval
+                ),
+                "unexpected punch_hole error for ({offset}, {length}): {err:?}"
+            );
+        }
+
+        // lseek out-of-range u64::MAX on SEEK_SET / SEEK_DATA / SEEK_HOLE
+        for whence in [0u32, 3, 4] {
+            let err = share
+                .fs
+                .lseek(CTX, inode, handle, u64::MAX, whence)
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(expected_einval));
+        }
+
+        let (tx, rx) = unbounded::<WorkerMessage>();
+        let sender = Some(tx);
+
+        // SetupMapping moffset+len overflow, guest_shm_base+moffset overflow, foffset overflow
+        for (foffset, len, moffset, guest_base, shm_size) in [
+            (0u64, 0x2000u64, u64::MAX - 0x1000, 0x2_0000_0000u64, 0x10000u64),
+            (0, 0x1000, 0x2000, u64::MAX - 0x1000, 0x10000),
+            (u64::MAX, 0x1000, 0, 0x2_0000_0000, 0x10000),
+            (i64::MAX as u64, 0x1000, 0, 0x2_0000_0000, 0x10000),
+        ] {
+            let err = share
+                .fs
+                .setupmapping(
+                    CTX, inode, handle, foffset, len, 0, moffset, guest_base, shm_size, &sender,
+                )
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(expected_einval));
+        }
+
+        // RemoveMapping moffset+len overflow and guest_shm_base+moffset overflow
+        for (moffset, len, guest_base, shm_size) in [
+            (u64::MAX - 0x1000, 0x2000u64, 0x2_0000_0000u64, 0x10000u64),
+            (0x2000, 0x1000, u64::MAX - 0x1000, 0x10000),
+        ] {
+            let err = share
+                .fs
+                .removemapping(
+                    CTX,
+                    vec![fuse::RemovemappingOne { moffset, len }],
+                    guest_base,
+                    shm_size,
+                    &sender,
+                )
+                .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(expected_einval));
+        }
+
+        // Closed channel on setupmapping & removemapping must return EIO without panicking.
+        drop(rx);
+        let err = share
+            .fs
+            .setupmapping(
+                CTX,
+                inode,
+                handle,
+                0,
+                4096,
+                0,
+                0,
+                0x2_0000_0000,
+                0x10000,
+                &sender,
+            )
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(expected_eio));
+
+        share
+            .fs
+            .map_windows
+            .lock()
+            .unwrap()
+            .insert(0x2_0000_0000, 0);
+        let err = share
+            .fs
+            .removemapping(
+                CTX,
+                vec![fuse::RemovemappingOne {
+                    moffset: 0,
+                    len: 4096,
+                }],
+                0x2_0000_0000,
+                0x10000,
+                &sender,
+            )
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(expected_eio));
+
+        share.fs.do_release(inode, handle).unwrap();
     }
 }

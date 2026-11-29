@@ -33,7 +33,19 @@ use crate::virtio::VirtioShmRegion;
 
 const MAX_BUFFER_SIZE: u32 = 1 << 20;
 const BUFFER_HEADER_SIZE: u32 = 0x1000;
+pub(super) const MAX_NAME_BUF: usize = 4096;
+const MAX_PATH_BUF: usize = 4096;
+const MAX_EXT_BUF: usize = 4096;
 const DIRENT_PADDING: [u8; 8] = [0; 8];
+
+/// Request header/body fields already fetched from guest memory during routing
+/// so `Server` never re-reads them from guest RAM (preventing double-fetch TOCTOU).
+pub(super) enum PeekedArgs {
+    None,
+    Read(ReadIn),
+    Write(WriteIn),
+    LookupName(Vec<u8>),
+}
 
 struct ZCReader<'a>(Reader<'a>);
 
@@ -123,6 +135,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .note_entry(parent, name, entry.inode, dev, st.st_ino, dir);
     }
 
+    #[cfg(test)]
     #[allow(clippy::cognitive_complexity)]
     pub fn handle_message(
         &self,
@@ -134,7 +147,31 @@ impl<F: FileSystem + Sync> Server<F> {
         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
     ) -> Result<usize> {
         let in_header: InHeader = r.read_obj().map_err(Error::DecodeMessage)?;
+        self.handle_message_with_header(
+            in_header,
+            PeekedArgs::None,
+            r,
+            w,
+            allow_idmap,
+            shm_region,
+            exit_code,
+            #[cfg(target_os = "macos")]
+            map_sender,
+        )
+    }
 
+    #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
+    pub(super) fn handle_message_with_header(
+        &self,
+        in_header: InHeader,
+        args: PeekedArgs,
+        r: Reader,
+        w: Writer,
+        allow_idmap: bool,
+        shm_region: &Option<VirtioShmRegion>,
+        exit_code: &Arc<AtomicI32>,
+        #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
+    ) -> Result<usize> {
         if in_header.len > (MAX_BUFFER_SIZE + BUFFER_HEADER_SIZE) {
             return reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
@@ -142,9 +179,42 @@ impl<F: FileSystem + Sync> Server<F> {
                 w,
             );
         }
+        let body_len = (in_header.len as usize)
+            .checked_sub(size_of::<InHeader>())
+            .ok_or(Error::InvalidHeaderLength)?;
+        let consumed_args = match &args {
+            PeekedArgs::None => 0,
+            PeekedArgs::Read(_) => {
+                if in_header.opcode != Opcode::Read as u32 {
+                    return Err(Error::InvalidHeaderLength);
+                }
+                size_of::<ReadIn>()
+            }
+            PeekedArgs::Write(_) => {
+                if in_header.opcode != Opcode::Write as u32 {
+                    return Err(Error::InvalidHeaderLength);
+                }
+                size_of::<WriteIn>()
+            }
+            PeekedArgs::LookupName(name) => {
+                if in_header.opcode != Opcode::Lookup as u32 {
+                    return Err(Error::InvalidHeaderLength);
+                }
+                name.len()
+            }
+        };
+        let remaining_body = body_len
+            .checked_sub(consumed_args)
+            .ok_or(Error::InvalidHeaderLength)?;
+        if remaining_body > r.available_bytes() {
+            return Err(Error::DecodeMessage(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "FUSE request length exceeds available descriptor bytes",
+            )));
+        }
         debug!("opcode: {}", in_header.opcode);
         match in_header.opcode {
-            x if x == Opcode::Lookup as u32 => self.lookup(in_header, r, w),
+            x if x == Opcode::Lookup as u32 => self.lookup(in_header, args, r, w),
             x if x == Opcode::Forget as u32 => self.forget(in_header, r), // No reply.
             x if x == Opcode::Getattr as u32 => self.getattr(in_header, r, w),
             x if x == Opcode::Setattr as u32 => self.setattr(in_header, r, w),
@@ -157,8 +227,8 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Rename as u32 => self.rename(in_header, r, w),
             x if x == Opcode::Link as u32 => self.link(in_header, r, w),
             x if x == Opcode::Open as u32 => self.open(in_header, r, w),
-            x if x == Opcode::Read as u32 => self.read(in_header, r, w),
-            x if x == Opcode::Write as u32 => self.write(in_header, r, w),
+            x if x == Opcode::Read as u32 => self.read(in_header, args, r, w),
+            x if x == Opcode::Write as u32 => self.write(in_header, args, r, w),
             x if x == Opcode::Statfs as u32 => self.statfs(in_header, w),
             x if x == Opcode::Release as u32 => self.release(in_header, r, w),
             x if x == Opcode::Fsync as u32 => self.fsync(in_header, r, w),
@@ -189,37 +259,51 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Rename2 as u32 => self.rename2(in_header, r, w),
             x if x == Opcode::Lseek as u32 => self.lseek(in_header, r, w),
             x if x == Opcode::CopyFileRange as u32 => self.copyfilerange(in_header, r, w),
-            x if (x == Opcode::SetupMapping as u32) && shm_region.is_some() => {
-                let shm = shm_region.as_ref().unwrap();
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
-                let shm_base_addr = shm.host_addr;
-                #[cfg(target_os = "macos")]
-                let shm_base_addr = shm.guest_addr;
-                self.setupmapping(
-                    in_header,
-                    r,
-                    w,
-                    shm_base_addr,
-                    shm.size as u64,
+            x if x == Opcode::SetupMapping as u32 => {
+                if let Some(shm) = shm_region.as_ref() {
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    let shm_base_addr = shm.host_addr;
                     #[cfg(target_os = "macos")]
-                    map_sender,
-                )
+                    let shm_base_addr = shm.guest_addr;
+                    self.setupmapping(
+                        in_header,
+                        r,
+                        w,
+                        shm_base_addr,
+                        shm.size as u64,
+                        #[cfg(target_os = "macos")]
+                        map_sender,
+                    )
+                } else {
+                    reply_error(
+                        linux_error(io::Error::from_raw_os_error(libc::ENOSYS)),
+                        in_header.unique,
+                        w,
+                    )
+                }
             }
-            x if (x == Opcode::RemoveMapping as u32) && shm_region.is_some() => {
-                let shm = shm_region.as_ref().unwrap();
-                #[cfg(any(target_os = "linux", target_os = "windows"))]
-                let shm_base_addr = shm.host_addr;
-                #[cfg(target_os = "macos")]
-                let shm_base_addr = shm.guest_addr;
-                self.removemapping(
-                    in_header,
-                    r,
-                    w,
-                    shm_base_addr,
-                    shm.size as u64,
+            x if x == Opcode::RemoveMapping as u32 => {
+                if let Some(shm) = shm_region.as_ref() {
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    let shm_base_addr = shm.host_addr;
                     #[cfg(target_os = "macos")]
-                    map_sender,
-                )
+                    let shm_base_addr = shm.guest_addr;
+                    self.removemapping(
+                        in_header,
+                        r,
+                        w,
+                        shm_base_addr,
+                        shm.size as u64,
+                        #[cfg(target_os = "macos")]
+                        map_sender,
+                    )
+                } else {
+                    reply_error(
+                        linux_error(io::Error::from_raw_os_error(libc::ENOSYS)),
+                        in_header.unique,
+                        w,
+                    )
+                }
             }
             _ => reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::ENOSYS)),
@@ -229,14 +313,28 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn lookup(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
-        let namelen = (in_header.len as usize)
-            .checked_sub(size_of::<InHeader>())
-            .ok_or(Error::InvalidHeaderLength)?;
-
-        let mut buf = vec![0u8; namelen];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+    fn lookup(
+        &self,
+        in_header: InHeader,
+        args: PeekedArgs,
+        mut r: Reader,
+        w: Writer,
+    ) -> Result<usize> {
+        let buf = match args {
+            PeekedArgs::LookupName(buf) => {
+                if buf.len() > MAX_NAME_BUF {
+                    return Err(Error::InvalidHeaderLength);
+                }
+                buf
+            }
+            PeekedArgs::None => {
+                let namelen = (in_header.len as usize)
+                    .checked_sub(size_of::<InHeader>())
+                    .ok_or(Error::InvalidHeaderLength)?;
+                read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?
+            }
+            _ => return Err(Error::InvalidHeaderLength),
+        };
 
         let name = bytes_to_cstr(buf.as_ref())?;
         if let Err(e) = validate_entry_name(name) {
@@ -313,7 +411,9 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let valid = SetattrValid::from_bits_truncate(setattr_in.valid);
 
-        let st: bindings::stat64 = setattr_in.into();
+        let Ok(st) = bindings::stat64::try_from(setattr_in) else {
+            return reply_error(einval(), in_header.unique, w);
+        };
 
         match self.fs.setattr(
             Context::from(in_header),
@@ -354,9 +454,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let len = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; len];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = read_bounded_vec(&mut r, len, MAX_NAME_BUF + MAX_PATH_BUF + MAX_EXT_BUF)?;
 
         let mut components = buf.split_inclusive(|c| *c == b'\0');
 
@@ -399,9 +497,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<MknodIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; remaining_len];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = read_bounded_vec(&mut r, remaining_len, MAX_NAME_BUF + MAX_EXT_BUF)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
         let name_cstr = bytes_to_cstr(name)?;
@@ -439,9 +535,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<MkdirIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; remaining_len];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = read_bounded_vec(&mut r, remaining_len, MAX_NAME_BUF + MAX_EXT_BUF)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
         let name_cstr = bytes_to_cstr(name)?;
@@ -475,9 +569,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut name = vec![0; namelen];
-
-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
 
         let name_cstr = bytes_to_cstr(&name)?;
         if let Err(e) = validate_entry_name(name_cstr) {
@@ -497,9 +589,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let namelen = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut name = vec![0; namelen];
-
-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
 
         let name_cstr = bytes_to_cstr(&name)?;
         if let Err(e) = validate_entry_name(name_cstr) {
@@ -528,9 +618,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(msg_size))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; buflen];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = read_bounded_vec(&mut r, buflen, 2 * MAX_NAME_BUF)?;
 
         // We want to include the '\0' byte in the first slice.
         let split_pos = buf
@@ -584,9 +672,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<LinkIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut name = vec![0; namelen];
-
-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
+        let name = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
 
         let name_cstr = bytes_to_cstr(&name)?;
         if let Err(e) = validate_entry_name(name_cstr) {
@@ -635,7 +721,13 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn read(&self, in_header: InHeader, mut r: Reader, mut w: Writer) -> Result<usize> {
+    fn read(
+        &self,
+        in_header: InHeader,
+        args: PeekedArgs,
+        mut r: Reader,
+        mut w: Writer,
+    ) -> Result<usize> {
         let ReadIn {
             fh,
             offset,
@@ -644,7 +736,11 @@ impl<F: FileSystem + Sync> Server<F> {
             lock_owner,
             flags,
             ..
-        } = r.read_obj().map_err(Error::DecodeMessage)?;
+        } = match args {
+            PeekedArgs::Read(read_in) => read_in,
+            PeekedArgs::None => r.read_obj().map_err(Error::DecodeMessage)?,
+            _ => return Err(Error::InvalidHeaderLength),
+        };
 
         if size > MAX_BUFFER_SIZE {
             return reply_error(
@@ -661,7 +757,10 @@ impl<F: FileSystem + Sync> Server<F> {
         };
 
         // Split the writer into 2 pieces: one for the `OutHeader` and the rest for the data.
-        let data_writer = ZCWriter(w.split_at(size_of::<OutHeader>()).unwrap());
+        let data_writer = ZCWriter(
+            w.split_at(size_of::<OutHeader>())
+                .map_err(Error::QueueWriter)?,
+        );
 
         match self.fs.read(
             Context::from(in_header),
@@ -689,7 +788,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn write(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+    fn write(&self, in_header: InHeader, args: PeekedArgs, mut r: Reader, w: Writer) -> Result<usize> {
         let WriteIn {
             fh,
             offset,
@@ -698,7 +797,11 @@ impl<F: FileSystem + Sync> Server<F> {
             lock_owner,
             flags,
             ..
-        } = r.read_obj().map_err(Error::DecodeMessage)?;
+        } = match args {
+            PeekedArgs::Write(write_in) => write_in,
+            PeekedArgs::None => r.read_obj().map_err(Error::DecodeMessage)?,
+            _ => return Err(Error::InvalidHeaderLength),
+        };
 
         if size > MAX_BUFFER_SIZE {
             return reply_error(
@@ -803,14 +906,23 @@ impl<F: FileSystem + Sync> Server<F> {
     fn setxattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let SetxattrIn { size, flags } = r.read_obj().map_err(Error::DecodeMessage)?;
 
+        if size > MAX_BUFFER_SIZE {
+            return reply_error(
+                linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
+                in_header.unique,
+                w,
+            );
+        }
+
         // The name and value and encoded one after another and separated by a '\0' character.
         let len = (in_header.len as usize)
             .checked_sub(size_of::<InHeader>())
             .and_then(|l| l.checked_sub(size_of::<SetxattrIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
-        let mut buf = vec![0; len];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let cap = MAX_NAME_BUF
+            .checked_add(size as usize)
+            .ok_or(Error::InvalidHeaderLength)?;
+        let buf = read_bounded_vec(&mut r, len, cap)?;
 
         // We want to include the '\0' byte in the first slice.
         let split_pos = buf
@@ -840,14 +952,6 @@ impl<F: FileSystem + Sync> Server<F> {
     fn getxattr(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let GetxattrIn { size, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        let namelen = (in_header.len as usize)
-            .checked_sub(size_of::<InHeader>())
-            .and_then(|l| l.checked_sub(size_of::<GetxattrIn>()))
-            .ok_or(Error::InvalidHeaderLength)?;
-        let mut name = vec![0; namelen];
-
-        r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
-
         if size > MAX_BUFFER_SIZE {
             return reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
@@ -855,6 +959,12 @@ impl<F: FileSystem + Sync> Server<F> {
                 w,
             );
         }
+
+        let namelen = (in_header.len as usize)
+            .checked_sub(size_of::<InHeader>())
+            .and_then(|l| l.checked_sub(size_of::<GetxattrIn>()))
+            .ok_or(Error::InvalidHeaderLength)?;
+        let name = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
 
         match self.fs.getxattr(
             Context::from(in_header),
@@ -908,9 +1018,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .checked_sub(size_of::<InHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
 
-        let mut buf = vec![0; namelen];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF)?;
 
         let name = bytes_to_cstr(&buf)?;
 
@@ -1068,6 +1176,11 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         let available_bytes = w.available_bytes();
+        if available_bytes < size_of::<OutHeader>() {
+            return Err(Error::QueueWriter(
+                super::descriptor_utils::Error::SplitOutOfBounds(size_of::<OutHeader>()),
+            ));
+        }
         if available_bytes < size as usize {
             return reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::ENOMEM)),
@@ -1077,7 +1190,9 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         // Skip over enough bytes for the header.
-        let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
+        let mut cursor = w
+            .split_at(size_of::<OutHeader>())
+            .map_err(Error::QueueWriter)?;
 
         let res = if plus {
             self.fs.readdirplus(
@@ -1207,9 +1322,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .and_then(|l| l.checked_sub(size_of::<CreateIn>()))
             .ok_or(Error::InvalidHeaderLength)?;
 
-        let mut buf = vec![0; namelen];
-
-        r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+        let buf = read_bounded_vec(&mut r, namelen, MAX_NAME_BUF + MAX_EXT_BUF)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
         let name_cstr = bytes_to_cstr(name)?;
@@ -1346,6 +1459,12 @@ impl<F: FileSystem + Sync> Server<F> {
                     w,
                 );
             }
+            if size > r.available_bytes() {
+                return Err(Error::DecodeMessage(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "batch_forget count exceeds available descriptor bytes",
+                )));
+            }
         } else {
             return reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
@@ -1377,6 +1496,21 @@ impl<F: FileSystem + Sync> Server<F> {
             mode,
             ..
         } = r.read_obj().map_err(Error::DecodeMessage)?;
+
+        let Some(end) = offset.checked_add(length) else {
+            return reply_error(
+                linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
+                in_header.unique,
+                w,
+            );
+        };
+        if i64::try_from(end).is_err() {
+            return reply_error(
+                linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
+                in_header.unique,
+                w,
+            );
+        }
 
         match self.fs.fallocate(
             Context::from(in_header),
@@ -1471,6 +1605,13 @@ impl<F: FileSystem + Sync> Server<F> {
             moffset,
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
+        let Some(end) = moffset.checked_add(len) else {
+            return reply_error(einval(), in_header.unique, w);
+        };
+        if end > shm_size || host_shm_base.checked_add(end).is_none() {
+            return reply_error(einval(), in_header.unique, w);
+        }
+
         match self.fs.setupmapping(
             Context::from(in_header),
             in_header.nodeid.into(),
@@ -1508,6 +1649,12 @@ impl<F: FileSystem + Sync> Server<F> {
                     w,
                 );
             }
+            if size > r.available_bytes() {
+                return Err(Error::DecodeMessage(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "removemapping count exceeds available descriptor bytes",
+                )));
+            }
         } else {
             return reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
@@ -1518,10 +1665,16 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let mut requests = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            requests.push(
-                r.read_obj::<RemovemappingOne>()
-                    .map_err(Error::DecodeMessage)?,
-            );
+            let req = r
+                .read_obj::<RemovemappingOne>()
+                .map_err(Error::DecodeMessage)?;
+            let Some(end) = req.moffset.checked_add(req.len) else {
+                return reply_error(einval(), in_header.unique, w);
+            };
+            if end > shm_size || host_shm_base.checked_add(end).is_none() {
+                return reply_error(einval(), in_header.unique, w);
+            }
+            requests.push(req);
         }
 
         match self.fs.removemapping(
@@ -1587,6 +1740,21 @@ fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
 
     debug_assert_eq!(header.len as usize, w.bytes_written());
     Ok(w.bytes_written())
+}
+
+fn read_bounded_vec(r: &mut Reader, len: usize, cap: usize) -> Result<Vec<u8>> {
+    if len > cap {
+        return Err(Error::InvalidHeaderLength);
+    }
+    if len > r.available_bytes() {
+        return Err(Error::DecodeMessage(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "request payload exceeds available descriptor bytes",
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+    Ok(buf)
 }
 
 fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
@@ -1738,6 +1906,10 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
             .checked_sub(size_of::<ExtHeader>())
             .ok_or(Error::InvalidHeaderLength)?;
 
+        if extension_size > remaining_bytes.len() {
+            return Err(Error::InvalidHeaderLength);
+        }
+
         let (current_extension_bytes, next_extension_bytes) =
             remaining_bytes.split_at(extension_size);
 
@@ -1756,7 +1928,7 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
             ExtType::SupGroups => {
                 // We're not exposing this feature to the guest, so we shouldn't get
                 // any messages including this extension.
-                unimplemented!("Support for supplemental groups is not implemented");
+                return Err(Error::DecodeMessage(einval()));
             }
         }
 
@@ -1957,6 +2129,60 @@ mod tests {
         ) -> io::Result<usize> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.copy_return.load(Ordering::Relaxed) as usize)
+        }
+
+        fn setattr(
+            &self,
+            _ctx: Context,
+            _inode: u64,
+            _attr: bindings::stat64,
+            _handle: Option<u64>,
+            _valid: SetattrValid,
+        ) -> io::Result<(bindings::stat64, std::time::Duration)> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok((dummy_entry().attr, std::time::Duration::ZERO))
+        }
+
+        fn fallocate(
+            &self,
+            _ctx: Context,
+            _inode: u64,
+            _handle: u64,
+            _mode: u32,
+            _offset: u64,
+            _length: u64,
+        ) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn setupmapping(
+            &self,
+            _ctx: Context,
+            _inode: u64,
+            _handle: u64,
+            _foffset: u64,
+            _len: u64,
+            _flags: u64,
+            _moffset: u64,
+            _host_shm_base: u64,
+            _shm_size: u64,
+            #[cfg(target_os = "macos")] _map_sender: &Option<Sender<WorkerMessage>>,
+        ) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn removemapping(
+            &self,
+            _ctx: Context,
+            _requests: Vec<RemovemappingOne>,
+            _host_shm_base: u64,
+            _shm_size: u64,
+            #[cfg(target_os = "macos")] _map_sender: &Option<Sender<WorkerMessage>>,
+        ) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
     }
 
@@ -2209,5 +2435,318 @@ mod tests {
                 .raw_os_error()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn variable_length_opcodes_reject_oversized_or_truncated_lengths_without_oom() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let exit_code = Arc::new(AtomicI32::new(0));
+        let shm = Some(VirtioShmRegion {
+            host_addr: 0,
+            guest_addr: 0x1000_0000,
+            size: 0x10000,
+        });
+
+        let dispatch_raw =
+            |s: &Server<MockFs>, opcode: Opcode, claimed_len: u32, body: &[u8]| -> Result<usize> {
+                let actual_len = (size_of::<InHeader>() + body.len()) as u32;
+                let header = InHeader {
+                    len: claimed_len,
+                    opcode: opcode as u32,
+                    unique: 99,
+                    nodeid: 1,
+                    ..Default::default()
+                };
+                mem.write_obj(header, GuestAddress(0x1000)).unwrap();
+                mem.write_slice(body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
+                    .unwrap();
+                let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), actual_len)])
+                    .unwrap();
+                let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
+                s.handle_message(
+                    r,
+                    w,
+                    false,
+                    &shm,
+                    &exit_code,
+                    #[cfg(target_os = "macos")]
+                    &None,
+                )
+            };
+
+        // Claimed in_header.len larger than available descriptor bytes across all 12 buffer ops.
+        for (op, prefix) in [
+            (Opcode::Lookup, &[][..]),
+            (Opcode::Symlink, &[][..]),
+            (Opcode::Mknod, MknodIn::default().as_slice()),
+            (Opcode::Mkdir, MkdirIn::default().as_slice()),
+            (Opcode::Unlink, &[][..]),
+            (Opcode::Rmdir, &[][..]),
+            (Opcode::Rename, RenameIn { newdir: 1 }.as_slice()),
+            (
+                Opcode::Rename2,
+                Rename2In {
+                    newdir: 1,
+                    flags: 0,
+                    padding: 0,
+                }
+                .as_slice(),
+            ),
+            (Opcode::Link, LinkIn { oldnodeid: 2 }.as_slice()),
+            (Opcode::Setxattr, SetxattrIn { size: 4, flags: 0 }.as_slice()),
+            (Opcode::Getxattr, GetxattrIn { size: 64, padding: 0 }.as_slice()),
+            (Opcode::Removexattr, &[][..]),
+            (Opcode::Create, CreateIn::default().as_slice()),
+        ] {
+            let s = make_server();
+            let claimed = (size_of::<InHeader>() + prefix.len() + 65536) as u32;
+            let res = dispatch_raw(&s, op, claimed, prefix);
+            assert!(
+                matches!(res, Err(Error::DecodeMessage(_))),
+                "{op:?} unexpectedly returned {res:?}"
+            );
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+        }
+
+        // Over-cap length even when descriptor has enough bytes (e.g., > MAX_NAME_BUF).
+        let s = make_server();
+        let big_name = vec![b'a'; MAX_NAME_BUF + 1];
+        let res = dispatch_raw(
+            &s,
+            Opcode::Lookup,
+            (size_of::<InHeader>() + big_name.len()) as u32,
+            &big_name,
+        );
+        assert!(matches!(res, Err(Error::InvalidHeaderLength)));
+
+        // Setxattr with size > MAX_BUFFER_SIZE must fail before allocating name+value.
+        let s = make_server();
+        let sx = SetxattrIn {
+            size: MAX_BUFFER_SIZE + 1,
+            flags: 0,
+        };
+        let res = dispatch_raw(
+            &s,
+            Opcode::Setxattr,
+            (size_of::<InHeader>() + size_of::<SetxattrIn>()) as u32,
+            sx.as_slice(),
+        );
+        assert!(res.is_ok());
+
+        // BatchForget with huge count in a small descriptor must not allocate Vec::with_capacity(65536).
+        let s = make_server();
+        let bf = BatchForgetIn {
+            count: 65536,
+            dummy: 0,
+        };
+        let res = dispatch_raw(
+            &s,
+            Opcode::BatchForget,
+            (size_of::<InHeader>() + size_of::<BatchForgetIn>()) as u32,
+            bf.as_slice(),
+        );
+        assert!(matches!(res, Err(Error::DecodeMessage(_))));
+
+        // Removemapping with huge count in a small descriptor must not allocate.
+        let s = make_server();
+        let rm = RemovemappingIn { count: 65536 };
+        let res = dispatch_raw(
+            &s,
+            Opcode::RemoveMapping,
+            (size_of::<InHeader>() + size_of::<RemovemappingIn>()) as u32,
+            rm.as_slice(),
+        );
+        assert!(matches!(res, Err(Error::DecodeMessage(_))));
+    }
+
+    #[test]
+    fn read_and_readdir_reject_short_writer_without_panicking() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let exit_code = Arc::new(AtomicI32::new(0));
+        let s = make_server();
+
+        for wlen in [0u32, 8, 15] {
+            for (op, body) in [
+                (
+                    Opcode::Read,
+                    ReadIn {
+                        fh: 1,
+                        offset: 0,
+                        size: 64,
+                        ..Default::default()
+                    }
+                    .as_slice()
+                    .to_vec(),
+                ),
+                (
+                    Opcode::Readdir,
+                    ReadIn {
+                        fh: 1,
+                        offset: 0,
+                        size: wlen,
+                        ..Default::default()
+                    }
+                    .as_slice()
+                    .to_vec(),
+                ),
+                (
+                    Opcode::Readdirplus,
+                    ReadIn {
+                        fh: 1,
+                        offset: 0,
+                        size: wlen,
+                        ..Default::default()
+                    }
+                    .as_slice()
+                    .to_vec(),
+                ),
+            ] {
+                let req_len = (size_of::<InHeader>() + body.len()) as u32;
+                let header = InHeader {
+                    len: req_len,
+                    opcode: op as u32,
+                    unique: 7,
+                    nodeid: 1,
+                    ..Default::default()
+                };
+                mem.write_obj(header, GuestAddress(0x1000)).unwrap();
+                mem.write_slice(&body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
+                    .unwrap();
+                let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)])
+                    .unwrap();
+                let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), wlen)]).unwrap();
+                let res = s.handle_message(
+                    r,
+                    w,
+                    false,
+                    &None,
+                    &exit_code,
+                    #[cfg(target_os = "macos")]
+                    &None,
+                );
+                assert!(
+                    matches!(res, Err(Error::QueueWriter(_))),
+                    "{op:?} wlen={wlen} returned {res:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn get_extensions_rejects_oversized_extension_and_supgroups_without_panicking() {
+        let ext = ExtHeader {
+            size: 1024,
+            ext_type: 1,
+        };
+        let res = get_extensions(FsOptions::SECURITY_CTX, 0, ext.as_slice());
+        assert!(matches!(res, Err(Error::InvalidHeaderLength)));
+
+        let sup = ExtHeader {
+            size: size_of::<ExtHeader>() as u32,
+            ext_type: 2,
+        };
+        let res = get_extensions(FsOptions::CREATE_SUPP_GROUP, 0, sup.as_slice());
+        assert!(matches!(res, Err(Error::DecodeMessage(_))));
+    }
+
+    #[test]
+    fn fallocate_setupmapping_removemapping_and_setattr_reject_overflow_without_panicking() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let exit_code = Arc::new(AtomicI32::new(0));
+        let shm = Some(VirtioShmRegion {
+            host_addr: 0x1_0000_0000,
+            guest_addr: 0x2_0000_0000,
+            size: 0x10000,
+        });
+
+        let dispatch_with_shm = |s: &Server<MockFs>, opcode: Opcode, body: &[u8]| -> (Result<usize>, OutHeader) {
+            let req_len = (size_of::<InHeader>() + body.len()) as u32;
+            let header = InHeader {
+                len: req_len,
+                opcode: opcode as u32,
+                unique: 77,
+                nodeid: 1,
+                ..Default::default()
+            };
+            mem.write_obj(header, GuestAddress(0x1000)).unwrap();
+            mem.write_slice(body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
+                .unwrap();
+            let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)]).unwrap();
+            let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
+            let res = s.handle_message(
+                r,
+                w,
+                false,
+                &shm,
+                &exit_code,
+                #[cfg(target_os = "macos")]
+                &None,
+            );
+            let out: OutHeader = mem.read_obj(GuestAddress(0x4000)).unwrap();
+            (res, out)
+        };
+
+        let expected_eoverflow = -linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW))
+            .raw_os_error()
+            .unwrap();
+        let expected_einval = -einval().raw_os_error().unwrap();
+
+        // Fallocate u64 overflow and i64::MAX overflow
+        for (offset, length) in [(u64::MAX, 1u64), (i64::MAX as u64, 1u64)] {
+            let s = make_server();
+            let body = FallocateIn {
+                fh: 1,
+                offset,
+                length,
+                mode: 0,
+                padding: 0,
+            };
+            let (res, out) = dispatch_with_shm(&s, Opcode::Fallocate, body.as_slice());
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, expected_eoverflow);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+        }
+
+        // SetupMapping moffset+len u64 overflow and > shm_size
+        for (moffset, len) in [(u64::MAX - 0x1000, 0x2000u64), (0x10000, 0x1000)] {
+            let s = make_server();
+            let body = SetupmappingIn {
+                fh: 1,
+                foffset: 0,
+                len,
+                flags: 0,
+                moffset,
+            };
+            let (res, out) = dispatch_with_shm(&s, Opcode::SetupMapping, body.as_slice());
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, expected_einval);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+        }
+
+        // RemoveMapping moffset+len u64 overflow and > shm_size
+        for (moffset, len) in [(u64::MAX - 0x1000, 0x2000u64), (0x10000, 0x1000)] {
+            let s = make_server();
+            let mut body = RemovemappingIn { count: 1 }.as_slice().to_vec();
+            body.extend_from_slice(RemovemappingOne { moffset, len }.as_slice());
+            let (res, out) = dispatch_with_shm(&s, Opcode::RemoveMapping, &body);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, expected_einval);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+        }
+
+        // Setattr with out-of-range mode on macOS must fail cleanly without panicking.
+        #[cfg(target_os = "macos")]
+        {
+            let s = make_server();
+            let body = SetattrIn {
+                valid: SetattrValid::MODE.bits(),
+                mode: u32::from(u16::MAX) + 1,
+                ..Default::default()
+            };
+            let (res, out) = dispatch_with_shm(&s, Opcode::Setattr, body.as_slice());
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, expected_einval);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+        }
     }
 }

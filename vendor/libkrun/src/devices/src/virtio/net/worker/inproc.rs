@@ -119,12 +119,21 @@ impl InprocWorker {
             while let Some(head) = tx.q.queue.pop(&self.mem) {
                 let index = head.index;
                 read_chain(head, &mut tx.chain);
-                let result = if frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0)
-                    && !tx.host_iov.0.is_empty()
-                {
-                    self.net.send(&tx.host_iov.0)
-                } else {
-                    self.send_copy(&tx.chain)
+                let total = tx
+                    .chain
+                    .iter()
+                    .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l));
+                let result = match total {
+                    Some(len) if len > VNET_HDR_LEN && len <= MAX_BUFFER_SIZE => {
+                        if frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0)
+                            && !tx.host_iov.0.is_empty()
+                        {
+                            self.net.send(&tx.host_iov.0)
+                        } else {
+                            self.send_copy(&tx.chain)
+                        }
+                    }
+                    _ => Err(WriteError::Internal(nix::Error::EINVAL)),
                 };
                 if let Err(e) = result {
                     log::error!("Dropping a frame the network stack refused: {e:?}");
@@ -145,7 +154,12 @@ impl InprocWorker {
 
     /// Send a frame through a copy, for buffers [`frame_iovecs`] can't map.
     fn send_copy(&mut self, chain: &[(vm_memory::GuestAddress, usize)]) -> Result<(), WriteError> {
-        let len: usize = chain.iter().map(|&(_, l)| l).sum();
+        let Some(len) = chain
+            .iter()
+            .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l))
+        else {
+            return Err(WriteError::Internal(nix::Error::EINVAL));
+        };
         if len <= VNET_HDR_LEN || len > MAX_BUFFER_SIZE {
             return Err(WriteError::Internal(nix::Error::EINVAL));
         }

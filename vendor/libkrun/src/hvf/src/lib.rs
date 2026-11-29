@@ -27,7 +27,7 @@ use std::cell::Cell;
 
 use std::convert::TryInto;
 use std::fmt::{Display, Formatter};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use arch::ArchMemoryInfo;
@@ -249,6 +249,188 @@ pub fn check_nested_virt() -> Result<bool, Error> {
     Ok(el2_supported)
 }
 
+pub const DEFAULT_MEM_FLAGS: u64 = (HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC) as u64;
+const RW_MEM_FLAGS: u64 = (HV_MEMORY_READ | HV_MEMORY_WRITE) as u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stage2Mapping {
+    guest_start: u64,
+    len: u64,
+    host_start: u64,
+    flags: u64,
+    is_writable_ram: bool,
+}
+
+#[derive(Default)]
+struct Stage2State {
+    active: bool,
+    mappings: Vec<Stage2Mapping>,
+}
+
+impl Stage2State {
+    fn activate(&mut self) {
+        self.active = true;
+        self.mappings.clear();
+    }
+
+    fn validate_writable_ram(
+        &self,
+        guest_addr: u64,
+        len: u64,
+        expected_host_addr: Option<u64>,
+    ) -> Result<Stage2Mapping, Error> {
+        if len == 0 {
+            return Err(Error::MemoryUnmap);
+        }
+        let end = guest_addr.checked_add(len).ok_or(Error::MemoryUnmap)?;
+        for m in &self.mappings {
+            if !m.is_writable_ram || (m.flags & RW_MEM_FLAGS) != RW_MEM_FLAGS {
+                continue;
+            }
+            let Some(m_end) = m.guest_start.checked_add(m.len) else {
+                continue;
+            };
+            if guest_addr >= m.guest_start && end <= m_end {
+                if let Some(h) = expected_host_addr {
+                    let expected = m
+                        .host_start
+                        .checked_add(guest_addr - m.guest_start)
+                        .ok_or(Error::MemoryUnmap)?;
+                    if expected != h {
+                        return Err(Error::MemoryUnmap);
+                    }
+                }
+                return Ok(*m);
+            }
+        }
+        Err(Error::MemoryUnmap)
+    }
+
+    fn record_unmap(&mut self, guest_start: u64, len: u64) {
+        let Some(unmap_end) = guest_start.checked_add(len) else {
+            return;
+        };
+        let mut updated = Vec::with_capacity(self.mappings.len());
+        for m in self.mappings.drain(..) {
+            let Some(m_end) = m.guest_start.checked_add(m.len) else {
+                continue;
+            };
+            if unmap_end <= m.guest_start || guest_start >= m_end {
+                updated.push(m);
+                continue;
+            }
+            if m.guest_start < guest_start {
+                updated.push(Stage2Mapping {
+                    guest_start: m.guest_start,
+                    len: guest_start - m.guest_start,
+                    host_start: m.host_start,
+                    flags: m.flags,
+                    is_writable_ram: m.is_writable_ram,
+                });
+            }
+            if unmap_end < m_end {
+                updated.push(Stage2Mapping {
+                    guest_start: unmap_end,
+                    len: m_end - unmap_end,
+                    host_start: m.host_start + (unmap_end - m.guest_start),
+                    flags: m.flags,
+                    is_writable_ram: m.is_writable_ram,
+                });
+            }
+        }
+        self.mappings = updated;
+    }
+
+    fn record_map(
+        &mut self,
+        guest_start: u64,
+        len: u64,
+        host_start: u64,
+        flags: u64,
+        is_writable_ram: bool,
+    ) {
+        self.record_unmap(guest_start, len);
+        self.mappings.push(Stage2Mapping {
+            guest_start,
+            len,
+            host_start,
+            flags,
+            is_writable_ram,
+        });
+    }
+
+    fn transact_ram_range(
+        &mut self,
+        guest_addr: u64,
+        len: u64,
+        host_addr: u64,
+        unmap_fn: impl FnOnce(u64, usize) -> hv_return_t,
+        body_fn: impl FnOnce() -> bool,
+        map_fn: impl FnOnce(*mut core::ffi::c_void, u64, usize, u64) -> hv_return_t,
+    ) -> Result<bool, Error> {
+        let mapping = self.validate_writable_ram(guest_addr, len, Some(host_addr))?;
+        let len_usize: usize = len.try_into().map_err(|_| Error::MemoryUnmap)?;
+        if unmap_fn(guest_addr, len_usize) != HV_SUCCESS as hv_return_t {
+            return Err(Error::MemoryUnmap);
+        }
+        let ok = body_fn();
+        if map_fn(
+            host_addr as *mut core::ffi::c_void,
+            guest_addr,
+            len_usize,
+            mapping.flags,
+        ) != HV_SUCCESS as hv_return_t
+        {
+            self.record_unmap(guest_addr, len);
+            return Err(Error::MemoryMap);
+        }
+        Ok(ok)
+    }
+}
+
+static STAGE2: Mutex<Stage2State> = Mutex::new(Stage2State {
+    active: false,
+    mappings: Vec::new(),
+});
+
+/// Discards `len` guest RAM pages at `(guest_addr, host_addr)` while serialized
+/// with all Stage-2 memory operations. Calls `discard(true)` while Stage-2 is
+/// unmapped when an HVF VM is active, or `discard(false)` without Stage-2 ops
+/// when no HVF VM is active (e.g. unit tests).
+pub fn discard_guest_pages(
+    guest_addr: u64,
+    host_addr: *mut u8,
+    len: usize,
+    discard: impl FnOnce(bool),
+) -> Result<(), Error> {
+    if len == 0 {
+        return Ok(());
+    }
+    let len_u64 = len as u64;
+    if guest_addr.checked_add(len_u64).is_none() || (host_addr as u64).checked_add(len_u64).is_none()
+    {
+        return Err(Error::MemoryUnmap);
+    }
+    let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
+    if !state.active {
+        drop(state);
+        discard(false);
+        return Ok(());
+    }
+    state.transact_ram_range(
+        guest_addr,
+        len_u64,
+        host_addr as u64,
+        |ga, sz| unsafe { hv_vm_unmap(ga, sz) },
+        || {
+            discard(true);
+            true
+        },
+        |ha, ga, sz, flags| unsafe { hv_vm_map(ha, ga, sz, flags) },
+    )?;
+    Ok(())
+}
+
 pub struct HvfVm {}
 
 static HVF: LazyLock<libloading::Library> = LazyLock::new(|| unsafe {
@@ -311,6 +493,7 @@ impl HvfVm {
         if ret != HV_SUCCESS {
             Err(Error::VmCreate)
         } else {
+            STAGE2.lock().unwrap_or_else(|e| e.into_inner()).activate();
             Ok(Self {})
         }
     }
@@ -321,27 +504,132 @@ impl HvfVm {
         guest_start_addr: u64,
         size: u64,
     ) -> Result<(), Error> {
+        self.map_memory_with_flags(
+            host_start_addr,
+            guest_start_addr,
+            size,
+            DEFAULT_MEM_FLAGS,
+            false,
+        )
+    }
+
+    pub fn map_memory_with_flags(
+        &self,
+        host_start_addr: u64,
+        guest_start_addr: u64,
+        size: u64,
+        flags: u64,
+        is_writable_ram: bool,
+    ) -> Result<(), Error> {
+        let size_usize: usize = size.try_into().map_err(|_| Error::MemoryMap)?;
+        if guest_start_addr.checked_add(size).is_none()
+            || host_start_addr.checked_add(size).is_none()
+        {
+            return Err(Error::MemoryMap);
+        }
+        let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
         let ret = unsafe {
             hv_vm_map(
                 host_start_addr as *mut core::ffi::c_void,
                 guest_start_addr,
-                size.try_into().unwrap(),
-                (HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC).into(),
+                size_usize,
+                flags,
             )
         };
         if ret != HV_SUCCESS {
             Err(Error::MemoryMap)
         } else {
+            state.record_map(guest_start_addr, size, host_start_addr, flags, is_writable_ram);
             Ok(())
         }
     }
 
     pub fn unmap_memory(&self, guest_start_addr: u64, size: u64) -> Result<(), Error> {
-        let ret = unsafe { hv_vm_unmap(guest_start_addr, size.try_into().unwrap()) };
+        let size_usize: usize = size.try_into().map_err(|_| Error::MemoryUnmap)?;
+        if guest_start_addr.checked_add(size).is_none() {
+            return Err(Error::MemoryUnmap);
+        }
+        let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
+        let ret = unsafe { hv_vm_unmap(guest_start_addr, size_usize) };
         if ret != HV_SUCCESS {
             Err(Error::MemoryUnmap)
         } else {
+            state.record_unmap(guest_start_addr, size);
             Ok(())
+        }
+    }
+
+    pub fn replace_mapping(
+        &self,
+        host_start_addr: u64,
+        guest_start_addr: u64,
+        size: u64,
+    ) -> Result<(), Error> {
+        let size_usize: usize = size.try_into().map_err(|_| Error::MemoryMap)?;
+        if guest_start_addr.checked_add(size).is_none()
+            || host_start_addr.checked_add(size).is_none()
+        {
+            return Err(Error::MemoryMap);
+        }
+        let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
+        let unmap_ret = unsafe { hv_vm_unmap(guest_start_addr, size_usize) };
+        if unmap_ret == HV_SUCCESS {
+            state.record_unmap(guest_start_addr, size);
+        } else {
+            error!("Error removing memory map: {unmap_ret:?}");
+        }
+        let ret = unsafe {
+            hv_vm_map(
+                host_start_addr as *mut core::ffi::c_void,
+                guest_start_addr,
+                size_usize,
+                DEFAULT_MEM_FLAGS,
+            )
+        };
+        if ret != HV_SUCCESS {
+            Err(Error::MemoryMap)
+        } else {
+            state.record_map(
+                guest_start_addr,
+                size,
+                host_start_addr,
+                DEFAULT_MEM_FLAGS,
+                false,
+            );
+            Ok(())
+        }
+    }
+
+    /// Serializes a Stage-2 RAM reclaim transaction (`hv_vm_unmap` -> `replace`
+    /// -> `hv_vm_map`) under the Stage-2 lock, validating writable-RAM bounds
+    /// and preserving the mapping's original flags.
+    pub fn reclaim_ram_range(
+        &self,
+        guest_addr: u64,
+        len: u64,
+        host_addr: *mut u8,
+        replace: impl FnOnce() -> bool,
+    ) -> Result<bool, Error> {
+        if guest_addr.checked_add(len).is_none()
+            || (host_addr as u64).checked_add(len).is_none()
+        {
+            return Ok(false);
+        }
+        let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
+        match state.transact_ram_range(
+            guest_addr,
+            len,
+            host_addr as u64,
+            |ga, sz| unsafe { hv_vm_unmap(ga, sz) },
+            replace,
+            |ha, ga, sz, flags| unsafe { hv_vm_map(ha, ga, sz, flags) },
+        ) {
+            Ok(reclaimed) => Ok(reclaimed),
+            Err(Error::MemoryMap) => Err(Error::MemoryMap),
+            Err(e) => {
+                error!("Stage-2 reclaim skipped or unmap failed: {e}");
+                Ok(false)
+            }
         }
     }
 }
@@ -866,5 +1154,220 @@ impl HvfVcpu<'_> {
             }
             _ => panic!("unexpected exception: 0x{ec:x}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn stage2_validates_bounds_writable_ram_and_preserves_flags() {
+        let mut st = Stage2State::default();
+        st.activate();
+        let custom_flags = RW_MEM_FLAGS; // no HV_MEMORY_EXEC
+        st.record_map(0x8000_0000, 0x100_0000, 0x1_0000_0000, custom_flags, true);
+        // Firmware/SHM region (non-RAM) and read-only RAM must be rejected.
+        st.record_map(0x0, 0x10_0000, 0x2_0000_0000, DEFAULT_MEM_FLAGS, false);
+        st.record_map(
+            0x9000_0000,
+            0x10_0000,
+            0x3_0000_0000,
+            HV_MEMORY_READ as u64,
+            true,
+        );
+
+        // Rejects non-RAM, read-only, out-of-bounds, overflow, and mismatched host_addr.
+        assert!(matches!(
+            st.validate_writable_ram(0x0, 0x1000, Some(0x2_0000_0000)),
+            Err(Error::MemoryUnmap)
+        ));
+        assert!(matches!(
+            st.validate_writable_ram(0x9000_0000, 0x1000, Some(0x3_0000_0000)),
+            Err(Error::MemoryUnmap)
+        ));
+        assert!(matches!(
+            st.validate_writable_ram(0x80ff_f000, 0x2000, Some(0x1_00ff_f000)),
+            Err(Error::MemoryUnmap)
+        ));
+        assert!(matches!(
+            st.validate_writable_ram(u64::MAX - 0x100, 0x200, Some(0)),
+            Err(Error::MemoryUnmap)
+        ));
+        assert!(matches!(
+            st.validate_writable_ram(0x8000_1000, 0x1000, Some(0x1_0000_0000)),
+            Err(Error::MemoryUnmap)
+        ));
+
+        // Valid subrange preserves custom_flags across unmap -> map.
+        let mut mapped_flags = None;
+        let ok = st
+            .transact_ram_range(
+                0x8000_2000,
+                0x4000,
+                0x1_0000_2000,
+                |_, _| HV_SUCCESS as hv_return_t,
+                || true,
+                |_, _, _, flags| {
+                    mapped_flags = Some(flags);
+                    HV_SUCCESS as hv_return_t
+                },
+            )
+            .unwrap();
+        assert!(ok);
+        assert_eq!(mapped_flags, Some(custom_flags));
+    }
+
+    #[test]
+    fn stage2_remap_failure_removes_mapping_and_returns_memory_map_error() {
+        let mut st = Stage2State::default();
+        st.activate();
+        st.record_map(0x8000_0000, 0x10_0000, 0x1_0000_0000, RW_MEM_FLAGS, true);
+        let err = st
+            .transact_ram_range(
+                0x8000_0000,
+                0x1_0000,
+                0x1_0000_0000,
+                |_, _| HV_SUCCESS as hv_return_t,
+                || true,
+                |_, _, _, _| -1,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::MemoryMap));
+        // Unmapped hole was removed from tracked mappings; prefix/suffix remain.
+        assert!(matches!(
+            st.validate_writable_ram(0x8000_0000, 0x1_0000, Some(0x1_0000_0000)),
+            Err(Error::MemoryUnmap)
+        ));
+        assert!(st
+            .validate_writable_ram(0x8001_0000, 0x1_0000, Some(0x1_0001_0000))
+            .is_ok());
+    }
+
+    #[test]
+    fn stage2_concurrent_reclaim_and_discard_never_interleave() {
+        let state = Arc::new(Mutex::new(Stage2State::default()));
+        {
+            let mut st = state.lock().unwrap();
+            st.activate();
+            st.record_map(0x8000_0000, 0x40_0000, 0x1_0000_0000, RW_MEM_FLAGS, true);
+        }
+        let unmapped_active = Arc::new(AtomicUsize::new(0));
+        let overlap_detected = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let state = state.clone();
+                let unmapped_active = unmapped_active.clone();
+                let overlap_detected = overlap_detected.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..100 {
+                        let mut st = state.lock().unwrap();
+                        st.transact_ram_range(
+                            0x8000_0000,
+                            0x1_0000,
+                            0x1_0000_0000,
+                            |_, _| {
+                                if unmapped_active.fetch_add(1, Ordering::SeqCst) != 0 {
+                                    overlap_detected.fetch_add(1, Ordering::SeqCst);
+                                }
+                                HV_SUCCESS as hv_return_t
+                            },
+                            || {
+                                std::thread::yield_now();
+                                true
+                            },
+                            |_, _, _, _| {
+                                if unmapped_active.fetch_sub(1, Ordering::SeqCst) != 1 {
+                                    overlap_detected.fetch_add(1, Ordering::SeqCst);
+                                }
+                                HV_SUCCESS as hv_return_t
+                            },
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(overlap_detected.load(Ordering::SeqCst), 0);
+        assert_eq!(unmapped_active.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn stage2_transact_ram_range_rejects_dax_and_preserves_mappings() {
+        let mut st = Stage2State::default();
+        st.activate();
+        // Record an SHM/DAX region above guest RAM (non-RAM: is_writable_ram = false).
+        st.record_map(
+            0x1_0000_0000,
+            0x100_0000,
+            0x2_0000_0000,
+            DEFAULT_MEM_FLAGS,
+            false,
+        );
+        // Simulate a replace_mapping subrange within the SHM/DAX region.
+        st.record_map(
+            0x1_0020_0000,
+            0x20_0000,
+            0x3_0000_0000,
+            DEFAULT_MEM_FLAGS,
+            false,
+        );
+        let expected_mappings = st.mappings.clone();
+        assert_eq!(expected_mappings.len(), 3);
+
+        let mut unmap_calls = 0usize;
+        let mut body_calls = 0usize;
+        let mut map_calls = 0usize;
+
+        let err = st
+            .transact_ram_range(
+                0x1_0020_0000,
+                0x1_0000,
+                0x3_0000_0000,
+                |_, _| {
+                    unmap_calls += 1;
+                    HV_SUCCESS as hv_return_t
+                },
+                || {
+                    body_calls += 1;
+                    true
+                },
+                |_, _, _, _| {
+                    map_calls += 1;
+                    HV_SUCCESS as hv_return_t
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::MemoryUnmap));
+
+        let prefix_err = st
+            .transact_ram_range(
+                0x1_0000_0000,
+                0x1_0000,
+                0x2_0000_0000,
+                |_, _| {
+                    unmap_calls += 1;
+                    HV_SUCCESS as hv_return_t
+                },
+                || {
+                    body_calls += 1;
+                    true
+                },
+                |_, _, _, _| {
+                    map_calls += 1;
+                    HV_SUCCESS as hv_return_t
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(prefix_err, Error::MemoryUnmap));
+
+        assert_eq!(unmap_calls, 0);
+        assert_eq!(body_calls, 0);
+        assert_eq!(map_calls, 0);
+        assert_eq!(st.mappings, expected_mappings);
     }
 }

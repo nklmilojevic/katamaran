@@ -683,15 +683,20 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 let data = vnode.data().ok_or_else(linux_errno::eisdir)?;
                 #[cfg(target_os = "linux")]
                 {
-                    if (moffset + len) > shm_size {
+                    let end = moffset.checked_add(len).ok_or_else(linux_errno::einval)?;
+                    if end > shm_size {
                         return Err(linux_errno::einval());
                     }
 
-                    let addr = host_shm_base + moffset;
+                    let addr = host_shm_base
+                        .checked_add(moffset)
+                        .ok_or_else(linux_errno::einval)?;
+                    let _ = addr.checked_add(len).ok_or_else(linux_errno::einval)?;
+                    let map_len = usize::try_from(len).map_err(|_| linux_errno::einval())?;
                     let ret = unsafe {
                         libc::mmap(
                             addr as *mut libc::c_void,
-                            len as usize,
+                            map_len,
                             libc::PROT_READ | libc::PROT_WRITE,
                             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
                             -1,
@@ -702,10 +707,11 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                         return Err(io::Error::last_os_error());
                     }
 
-                    let foff = foffset as usize;
-                    if foff < data.len() {
+                    if let Ok(foff) = usize::try_from(foffset)
+                        && foff < data.len()
+                    {
                         let available = data.len() - foff;
-                        let to_copy = (len as usize).min(available);
+                        let to_copy = map_len.min(available);
                         unsafe {
                             libc::memcpy(
                                 addr as *mut libc::c_void,

@@ -8,7 +8,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 
 use nix::errno::Errno;
-use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
 use nix::sys::socket::{
     AddressFamily, Backlog, MsgFlags, Shutdown, SockFlag, SockType, UnixAddr, accept, bind,
     connect, listen, send, shutdown, socket,
@@ -35,6 +35,18 @@ fn set_nonblock(fd: &OwnedFd, id: u64) {
             None => error!("invalid fd flags id={id}"),
         },
         Err(e) => error!("couldn't obtain fd flags id={id}, err={e}"),
+    }
+}
+
+fn set_cloexec(fd: &OwnedFd, id: u64) {
+    match fcntl(fd, FcntlArg::F_GETFD) {
+        Ok(flags) => {
+            let flags = FdFlag::from_bits_truncate(flags);
+            if let Err(e) = fcntl(fd, FcntlArg::F_SETFD(flags | FdFlag::FD_CLOEXEC)) {
+                warn!("error setting FD_CLOEXEC: id={id}, err={e}");
+            }
+        }
+        Err(e) => error!("couldn't obtain fd close-on-exec flags id={id}, err={e}"),
     }
 }
 
@@ -65,9 +77,9 @@ pub(crate) fn create_socket(id: u64) -> Result<PlatformHandle, ProxyError> {
         None,
     )
     .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
-
-    // macOS forces us to do this here instead of just using SockFlag::SOCK_NONBLOCK above.
+    // macOS lacks SockFlag::SOCK_NONBLOCK and SockFlag::SOCK_CLOEXEC on socket(2).
     set_nonblock(&fd, id);
+    set_cloexec(&fd, id);
     set_nosigpipe(&fd);
 
     Ok(fd)
@@ -99,7 +111,18 @@ pub(crate) fn do_connect(
 ) -> ProxyUpdate {
     let mut update = ProxyUpdate::default();
 
-    let addr = UnixAddr::new(&proxy.path).unwrap();
+    let Ok(addr) = UnixAddr::new(&proxy.path) else {
+        debug!(
+            "do_connect: Unix socket path exceeds sun_path limit: {}",
+            proxy.path.display()
+        );
+        #[cfg(target_os = "macos")]
+        let errno = -linux_errno_raw(libc::ENAMETOOLONG);
+        #[cfg(target_os = "linux")]
+        let errno = -libc::ENAMETOOLONG;
+        push_connect_rsp(proxy, errno);
+        return update;
+    };
 
     let result = match connect(proxy.fd.as_raw_fd(), &addr) {
         Ok(()) => {
@@ -260,6 +283,38 @@ fn flush_tx(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
     }
 }
 
+fn push_tx_buf(proxy: &mut super::UnixProxy, data: &[u8], update: &mut ProxyUpdate) -> bool {
+    let can_fit = proxy
+        .tx_buf
+        .len()
+        .checked_add(data.len())
+        .is_some_and(|n| n <= super::defs::CONN_TX_BUF_SIZE);
+    if !can_fit {
+        warn!(
+            "vsock tx_buf overflow id={}: buffered={} incoming={} cap={}; resetting connection",
+            proxy.id,
+            proxy.tx_buf.len(),
+            data.len(),
+            super::defs::CONN_TX_BUF_SIZE
+        );
+        proxy.tx_buf.clear();
+        proxy.tx_buf.shrink_to_fit();
+        proxy.pending_peer_shutdown_send = false;
+        proxy.local_recv_shutdown = true;
+        proxy.local_shutdown = true;
+        if proxy.status != ProxyStatus::Closed {
+            proxy.push_reset();
+            proxy.status = ProxyStatus::Closed;
+        }
+        update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
+        update.signal_queue = true;
+        update.remove_proxy = ProxyRemoval::Deferred;
+        return false;
+    }
+    proxy.tx_buf.extend(data);
+    true
+}
+
 pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
     let mut update = ProxyUpdate::default();
     if proxy.local_recv_shutdown || proxy.status == ProxyStatus::Closed {
@@ -276,7 +331,7 @@ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyU
     let data = &buf[..pkt_len];
 
     if proxy.status == ProxyStatus::Connecting {
-        proxy.tx_buf.extend(data);
+        push_tx_buf(proxy, data, &mut update);
         return update;
     }
 
@@ -286,21 +341,23 @@ pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyU
         match send_nonblock(proxy.fd.as_raw_fd(), data) {
             Ok(sent) => {
                 proxy.tx_cnt += Wrapping(sent as u32);
-                if sent < data.len() {
-                    proxy.tx_buf.extend(&data[sent..]);
+                if sent < data.len() && !push_tx_buf(proxy, &data[sent..], &mut update) {
+                    return update;
                 }
                 maybe_send_credit_update(proxy, false, &mut update);
             }
             Err(Errno::EAGAIN) => {
-                proxy.tx_buf.extend(data);
+                if !push_tx_buf(proxy, data, &mut update) {
+                    return update;
+                }
             }
             Err(err) => {
                 debug!("sendmsg: host send error id={}, err={err}", proxy.id);
                 on_host_send_error(proxy, &mut update);
             }
         }
-    } else {
-        proxy.tx_buf.extend(data);
+    } else if !push_tx_buf(proxy, data, &mut update) {
+        return update;
     }
 
     let next_interest = proxy.poll_interest();
@@ -539,6 +596,8 @@ pub(crate) fn new_acceptor_proxy(
         None,
     )
     .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+    set_nonblock(&fd, id);
+    set_cloexec(&fd, id);
     let addr = UnixAddr::new(path)
         .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
     let bound = bind(fd.as_raw_fd(), &addr);
@@ -579,9 +638,12 @@ fn new_loopback_tcp_acceptor(
         .and_then(|()| fs::rename(&tmp, path))
         .map_err(ProxyError::CreatingSocket)?;
     let metadata = fs::symlink_metadata(path).map_err(ProxyError::CreatingSocket)?;
+    let fd = OwnedFd::from(listener);
+    set_nonblock(&fd, id);
+    set_cloexec(&fd, id);
     Ok(super::UnixAcceptorProxy {
         id,
-        fd: OwnedFd::from(listener),
+        fd,
         peer_port,
         path: path.to_path_buf(),
         identity: (metadata.dev(), metadata.ino()),
@@ -681,6 +743,7 @@ pub(crate) fn process_acceptor_event(
                 // Safe because we've just obtained the FD from the `accept` call above.
                 let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
                 set_nonblock(&new_fd, proxy.id);
+                set_cloexec(&new_fd, proxy.id);
                 set_nosigpipe(&new_fd);
                 set_stream_buffers(&new_fd);
                 if kernel_peer::is_loopback_tcp(&proxy.path) {
@@ -692,6 +755,9 @@ pub(crate) fn process_acceptor_event(
                     AddressFamily::Unix,
                     NewProxyType::Unix,
                 ));
+            }
+            Err(Errno::EAGAIN) => {
+                debug!("acceptor EAGAIN (spurious/reset before accept): id={}", proxy.id);
             }
             Err(e) => warn!("error accepting connection: id={}, err={}", proxy.id, e),
         };
@@ -736,8 +802,11 @@ pub(crate) fn as_raw_acceptor_fd(proxy: &super::UnixAcceptorProxy) -> RawFd {
 mod tests {
     use super::*;
     use std::os::unix::net::{UnixListener, UnixStream};
+    #[cfg(target_os = "linux")]
     use std::sync::mpsc;
+    #[cfg(target_os = "linux")]
     use std::thread;
+    #[cfg(target_os = "linux")]
     use std::time::Duration;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1249,5 +1318,118 @@ mod tests {
             }
         }
         assert_eq!(saw_update, Some(1234));
+    }
+
+    #[test]
+    fn sendmsg_resets_connection_when_tx_buf_exceeds_cap() {
+        use super::super::super::defs::{CONN_TX_BUF_SIZE, uapi};
+        use super::super::super::proxy::Proxy;
+
+        // 1) Connected proxy with nearly full tx_buf overflows on next sendmsg.
+        let (mut proxy, _peer, rxq, mem) = connected_pair();
+        proxy.tx_buf.resize(CONN_TX_BUF_SIZE - 8, b'a');
+        let pkt = make_tx_pkt(&mem, uapi::VSOCK_OP_RW, 0, 256 * 1024, 0, &[b'b'; 16]);
+        let upd = proxy.sendmsg(&pkt);
+        assert!(proxy.tx_buf.is_empty());
+        assert_eq!(proxy.status, ProxyStatus::Closed);
+        assert_eq!(upd.polling.map(|p| p.2), Some(EventSet::empty()));
+        assert!(matches!(upd.remove_proxy, ProxyRemoval::Deferred));
+        let mut saw_reset = false;
+        while let Some(item) = rxq.lock().unwrap().pop() {
+            if matches!(item, MuxerRx::Reset { .. }) {
+                saw_reset = true;
+            }
+        }
+        assert!(saw_reset, "expected MuxerRx::Reset on connected tx_buf overflow");
+
+        // Subsequent OP_RW is ignored.
+        let upd2 = proxy.sendmsg(&pkt);
+        assert!(proxy.tx_buf.is_empty());
+        assert!(upd2.polling.is_none());
+
+        // 2) Connecting proxy also enforces CONN_TX_BUF_SIZE cap.
+        let (mut proxy2, _peer2, rxq2, mem2) = connected_pair();
+        proxy2.status = ProxyStatus::Connecting;
+        proxy2.tx_buf.resize(CONN_TX_BUF_SIZE - 4, b'x');
+        let pkt2 = make_tx_pkt(&mem2, uapi::VSOCK_OP_RW, 0, 256 * 1024, 0, &[b'y'; 8]);
+        let upd3 = proxy2.sendmsg(&pkt2);
+        assert!(proxy2.tx_buf.is_empty());
+        assert_eq!(proxy2.status, ProxyStatus::Closed);
+        assert_eq!(upd3.polling.map(|p| p.2), Some(EventSet::empty()));
+        assert!(matches!(upd3.remove_proxy, ProxyRemoval::Deferred));
+        let mut saw_reset2 = false;
+        while let Some(item) = rxq2.lock().unwrap().pop() {
+            if matches!(item, MuxerRx::Reset { .. }) {
+                saw_reset2 = true;
+            }
+        }
+        assert!(saw_reset2, "expected MuxerRx::Reset on connecting tx_buf overflow");
+    }
+
+    #[test]
+    fn acceptors_set_nonblock_and_cloexec_and_ignore_eagain() {
+        use super::super::super::proxy::Proxy;
+
+        // Unix domain acceptor
+        let unix_path = socket_path("nonblock-unix");
+        let mut unix_acc = new_acceptor_proxy(10, &unix_path, 2222).unwrap();
+        let u_fl = fcntl(&unix_acc.fd, FcntlArg::F_GETFL).unwrap();
+        let u_fd = fcntl(&unix_acc.fd, FcntlArg::F_GETFD).unwrap();
+        assert_ne!(u_fl & libc::O_NONBLOCK, 0);
+        assert_ne!(u_fd & libc::FD_CLOEXEC, 0);
+        // Spurious EventSet::IN with no pending client must return immediately (EAGAIN).
+        let u_upd = unix_acc.process_event(EventSet::IN);
+        assert!(u_upd.new_proxy.is_none());
+
+        // Loopback TCP acceptor
+        let tcp_path = socket_path("nonblock-tcp.port");
+        let mut tcp_acc = new_loopback_tcp_acceptor(11, &tcp_path, 3333).unwrap();
+        let t_fl = fcntl(&tcp_acc.fd, FcntlArg::F_GETFL).unwrap();
+        let t_fd = fcntl(&tcp_acc.fd, FcntlArg::F_GETFD).unwrap();
+        assert_ne!(t_fl & libc::O_NONBLOCK, 0);
+        assert_ne!(t_fd & libc::FD_CLOEXEC, 0);
+        let t_upd = tcp_acc.process_event(EventSet::IN);
+        assert!(t_upd.new_proxy.is_none());
+    }
+
+    #[test]
+    fn do_connect_with_overlong_path_returns_enametoolong_without_panicking() {
+        use super::super::super::muxer_rxq::MuxerRxQ;
+        use super::super::super::packet::TsiConnectReq;
+        use super::super::super::proxy::Proxy;
+        use std::sync::{Arc, Mutex};
+        use vm_memory::GuestAddress;
+
+        let mem = test_mem();
+        let queue = Arc::new(Mutex::new(crate::virtio::Queue::new(16)));
+        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
+        let long_path = std::path::PathBuf::from(format!("/tmp/{}", "a".repeat(512)));
+        let fd = create_socket(99).unwrap();
+        let fl_flags = fcntl(&fd, FcntlArg::F_GETFL).unwrap();
+        assert_ne!(fl_flags & libc::O_NONBLOCK, 0);
+        let fd_flags = fcntl(&fd, FcntlArg::F_GETFD).unwrap();
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
+        let mut proxy =
+            super::super::UnixProxy::new_reverse(99, 3, 5000, 1025, fd, mem.clone(), queue, rxq.clone());
+        proxy.path = long_path;
+
+        let pkt = make_tx_pkt(&mem, 0, 0, 256 * 1024, 0, &[]);
+        let _ = GuestAddress(0);
+        let req = TsiConnectReq {
+            peer_port: 5000,
+            addr: unsafe { std::mem::zeroed() },
+        };
+        let upd = proxy.connect(&pkt, req);
+        assert!(upd.polling.is_none());
+        let mut result = None;
+        while let Some(item) = rxq.lock().unwrap().pop() {
+            if let MuxerRx::ConnResponse { result: r, .. } = item {
+                result = Some(r);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        assert_eq!(result, Some(-linux_errno_raw(libc::ENAMETOOLONG)));
+        #[cfg(target_os = "linux")]
+        assert_eq!(result, Some(-libc::ENAMETOOLONG));
     }
 }
