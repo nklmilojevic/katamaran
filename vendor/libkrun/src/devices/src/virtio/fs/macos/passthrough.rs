@@ -224,6 +224,7 @@ fn with_vol_child_path<R>(
     f: impl FnOnce(&CStr) -> R,
 ) -> io::Result<R> {
     use std::io::Write;
+    validate_entry_name(name)?;
     let name_bytes = name.to_bytes_with_nul();
     let mut buf = [0u8; 512];
     let mut cur = io::Cursor::new(&mut buf[..]);
@@ -384,7 +385,7 @@ impl DirStream {
                 let name_ptr = (*dentry).d_name.as_ptr().cast();
                 let name = std::slice::from_raw_parts(name_ptr, name_len);
 
-                if name == b"." || name == b".." {
+                if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
                     continue;
                 }
                 name
@@ -406,7 +407,7 @@ impl DirStream {
 
 struct HandleData {
     inode: Inode,
-    node: Arc<InodeData>,
+    node: RwLock<Arc<InodeData>>,
     tracker: Arc<OpenTracker>,
     file: Arc<RwLock<File>>,
     dirstream: Mutex<DirStream>,
@@ -417,17 +418,22 @@ impl HandleData {
         tracker.register(&node);
         HandleData {
             inode: node.inode,
-            node,
+            node: RwLock::new(node),
             tracker,
             file,
             dirstream: Mutex::new(DirStream::new()),
         }
     }
+
+    fn node(&self) -> Arc<InodeData> {
+        self.node.read().unwrap().clone()
+    }
 }
 
 impl Drop for HandleData {
     fn drop(&mut self) {
-        self.tracker.unregister(&self.node);
+        let node = self.node();
+        self.tracker.unregister(&node);
     }
 }
 
@@ -437,6 +443,18 @@ fn ebadf() -> io::Error {
 
 fn einval() -> io::Error {
     linux_error(io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn enotdir() -> io::Error {
+    linux_error(io::Error::from_raw_os_error(libc::ENOTDIR))
+}
+
+fn validate_entry_name(name: &CStr) -> io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(einval());
+    }
+    Ok(())
 }
 
 fn item_to_value(item: &[u8], radix: u32) -> Option<u32> {
@@ -503,14 +521,9 @@ fn get_xattr_fstat(
 
 fn get_xattr_lstat(
     path: &CString,
-    st: bindings::stat64,
+    _st: bindings::stat64,
 ) -> io::Result<(Option<u32>, Option<u32>, Option<u32>)> {
     let mut buf: Vec<u8> = vec![0; 32];
-    let options = if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-        libc::XATTR_NOFOLLOW
-    } else {
-        0
-    };
     let res = unsafe {
         libc::getxattr(
             path.as_ptr(),
@@ -518,7 +531,7 @@ fn get_xattr_lstat(
             buf.as_mut_ptr() as *mut libc::c_void,
             buf.len(),
             0,
-            options,
+            libc::XATTR_NOFOLLOW,
         )
     };
     if res < 0 {
@@ -606,7 +619,7 @@ fn set_xattr_stat(
                 buf.as_ptr() as *mut libc::c_void,
                 buf.len() as libc::size_t,
                 0,
-                options,
+                options | libc::XATTR_NOFOLLOW,
             )
         },
         InodeHandle::Fd(fd) => unsafe {
@@ -638,8 +651,15 @@ fn set_host_stat(
 
     if let Some(mode) = mode {
         let res = match file {
-            InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), mode as u16) },
-            InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, mode as u16) },
+            InodeHandle::Path(path) => unsafe {
+                libc::fchmodat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    mode as libc::mode_t,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            },
+            InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, mode as libc::mode_t) },
         };
 
         if res < 0 {
@@ -1039,12 +1059,18 @@ impl PassthroughFs {
     }
 
     fn dir_fd(&self, data: &InodeData) -> io::Result<DirFd> {
+        if data.kind != libc::S_IFDIR {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)));
+        }
         if let Some(pin) = self.parent_pin(data) {
             return Ok(DirFd::Pinned(pin));
         }
         let fd = match self.inode_to_handle(data.inode, true)? {
             InodeHandle::Path(c_path) => unsafe {
-                libc::open(c_path.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY,
+                )
             },
             InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
         };
@@ -1060,6 +1086,10 @@ impl PassthroughFs {
         parent_data: &InodeData,
         name: &CStr,
     ) -> io::Result<bindings::stat64> {
+        validate_entry_name(name)?;
+        if parent_data.kind != libc::S_IFDIR {
+            return Err(enotdir());
+        }
         let ownership = self.cfg.ownership();
         if !matches!(ownership, Ownership::Xattr)
             && let Some(pin) = self.parent_pin(parent_data)
@@ -1100,7 +1130,13 @@ impl PassthroughFs {
                     unsafe { syncopen::open_inline_at(pin.fd(), c".".as_ptr(), flags) }?
                 } else {
                     let (parent, name) = data.anchor.lock().unwrap().clone()?;
+                    if validate_entry_name(&name).is_err() {
+                        return None;
+                    }
                     let parent_data = self.inodes.read().unwrap().get(&parent).cloned()?;
+                    if parent_data.kind != libc::S_IFDIR {
+                        return None;
+                    }
                     let pin = parent_data
                         .pin
                         .as_ref()
@@ -1110,7 +1146,13 @@ impl PassthroughFs {
             }
             libc::S_IFREG => {
                 let (parent, name) = data.anchor.lock().unwrap().clone()?;
+                if validate_entry_name(&name).is_err() {
+                    return None;
+                }
                 let parent_data = self.inodes.read().unwrap().get(&parent).cloned()?;
+                if parent_data.kind != libc::S_IFDIR {
+                    return None;
+                }
                 let pin = parent_data
                     .pin
                     .as_ref()
@@ -1137,7 +1179,13 @@ impl PassthroughFs {
             return None;
         }
         let (parent, name) = data.anchor.lock().unwrap().clone()?;
+        if validate_entry_name(&name).is_err() {
+            return None;
+        }
         let parent_data = self.inodes.read().unwrap().get(&parent).cloned()?;
+        if parent_data.kind != libc::S_IFDIR {
+            return None;
+        }
         let pin = parent_data
             .pin
             .as_ref()
@@ -1182,6 +1230,7 @@ impl PassthroughFs {
     /// its last name goes, if the guest has it open. Inodes without open handles are not kept:
     /// the guest drops them with their name.
     fn keep_if_open(&self, dir: RawFd, name: &CStr) -> Option<RawFd> {
+        validate_entry_name(name).ok()?;
         let mut st = MaybeUninit::<bindings::stat64>::zeroed();
         let res = unsafe {
             libc::fstatat(
@@ -1245,6 +1294,7 @@ impl PassthroughFs {
     }
 
     fn name_to_path(&self, parent: Inode, name: &CStr) -> io::Result<CString> {
+        validate_entry_name(name)?;
         debug!(
             "name_to_path: parent={} name={}",
             parent,
@@ -1257,19 +1307,22 @@ impl PassthroughFs {
             .get(&parent)
             .cloned()
             .ok_or_else(ebadf)?;
+        if data.kind != libc::S_IFDIR {
+            return Err(enotdir());
+        }
 
-        let cstr = CString::new(format!(
-            "/.vol/{}/{}/{}",
-            data.dev,
-            data.ino,
-            name.to_string_lossy()
-        ))
-        .map_err(|_| einval())?;
+        let mut path = format!("/.vol/{}/{}/", data.dev, data.ino).into_bytes();
+        path.extend_from_slice(name.to_bytes());
+        let cstr = CString::new(path).map_err(|_| einval())?;
         debug!("name_to_path: path={}", cstr.to_string_lossy());
         Ok(cstr)
     }
 
     fn open_inode(&self, data: &InodeData, mut flags: i32) -> io::Result<File> {
+        if data.kind == libc::S_IFLNK {
+            return Err(linux_error(io::Error::from_raw_os_error(libc::ELOOP)));
+        }
+
         // When writeback caching is enabled, the kernel may send read requests even if the
         // userspace program opened the file write-only. So we need to ensure that we have opened
         // the file for reading as well as writing.
@@ -1289,7 +1342,7 @@ impl PassthroughFs {
             flags &= !libc::O_APPEND;
         }
 
-        let flags = (flags | libc::O_CLOEXEC) & (!libc::O_NOFOLLOW) & (!libc::O_EXLOCK);
+        let flags = (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) & (!libc::O_EXLOCK);
         let open = || -> io::Result<RawFd> {
             // Check if we have recently unlinked the inode and kept open a file descriptor to it.
             let unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
@@ -1368,7 +1421,7 @@ impl PassthroughFs {
             // Fill the cache on first call
             let file_guard = data.file.write().unwrap();
             let fd = file_guard.as_raw_fd();
-            let use_bulk = self.bulk_readdir && self.is_apfs(data.node.dev, fd);
+            let use_bulk = self.bulk_readdir && self.is_apfs(data.node().dev, fd);
             let xattr_flags = need_attr && matches!(self.cfg.ownership(), Ownership::Xattr);
             if let Err(e) = ds.fill(fd, use_bulk, need_attr, xattr_flags) {
                 if ds.entries.is_empty() {
@@ -1639,6 +1692,10 @@ impl PassthroughFs {
         flags: i32,
         mode: u32,
     ) -> io::Result<File> {
+        validate_entry_name(name)?;
+        if parent_data.kind != libc::S_IFDIR {
+            return Err(enotdir());
+        }
         let flags = flags | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
         let excl = flags | libc::O_EXCL;
         let mut fd = match self.parent_pin(parent_data) {
@@ -1698,6 +1755,7 @@ impl PassthroughFs {
     }
 
     fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
+        validate_entry_name(name)?;
         let fd = unsafe {
             libc::openat(
                 parent_fd,
@@ -1745,7 +1803,11 @@ impl PassthroughFs {
         name: &CStr,
         flags: libc::c_int,
     ) -> io::Result<()> {
+        validate_entry_name(name)?;
         let parent_data = self.node(parent)?;
+        if parent_data.kind != libc::S_IFDIR {
+            return Err(enotdir());
+        }
         let is_dir = (flags & libc::AT_REMOVEDIR) != 0;
 
         if !self.open_tracker.may_have_open_target(parent, is_dir) {
@@ -1846,6 +1908,7 @@ impl PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        validate_entry_name(name)?;
         let c_path = self.name_to_path(parent, name)?;
 
         let fd = unsafe {
@@ -1895,6 +1958,7 @@ impl PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        validate_entry_name(name)?;
         let c_path = self.name_to_path(parent, name)?;
 
         // macOS doesn't allow us to create UNIX sockets using macOS, so we
@@ -1960,7 +2024,7 @@ fn do_set_secctx(file: &InodeHandle, secctx: &SecContext, options: i32) -> io::R
                 secctx.secctx.as_ptr() as *const libc::c_void,
                 secctx.secctx.len(),
                 0,
-                options,
+                options | libc::XATTR_NOFOLLOW,
             )
         },
         InodeHandle::Fd(fd) => unsafe {
@@ -2009,7 +2073,14 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 
     let tmp_mode = st.st_mode | libc::S_IWUSR;
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), tmp_mode) },
+        InodeHandle::Path(path) => unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                tmp_mode as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        },
         InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, tmp_mode) },
     };
     if ret < 0 {
@@ -2021,7 +2092,14 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
     let secctx_ret = do_set_secctx(file, &secctx, options);
 
     let ret = match file {
-        InodeHandle::Path(path) => unsafe { libc::chmod(path.as_ptr(), st.st_mode) },
+        InodeHandle::Path(path) => unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                st.st_mode as libc::mode_t,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        },
         InodeHandle::Fd(fd) => unsafe { libc::fchmod(*fd, st.st_mode) },
     };
     if ret < 0 {
@@ -2041,7 +2119,11 @@ fn set_secctx(file: &InodeHandle, secctx: SecContext, symlink: bool) -> io::Resu
 fn remove_security_capability(file: &InodeHandle) {
     let ret = match file {
         InodeHandle::Path(path) => unsafe {
-            libc::removexattr(path.as_ptr(), SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
+            libc::removexattr(
+                path.as_ptr(),
+                SECURITY_CAPABILITY.as_ptr() as *const i8,
+                libc::XATTR_NOFOLLOW,
+            )
         },
         InodeHandle::Fd(fd) => unsafe {
             libc::fremovexattr(*fd, SECURITY_CAPABILITY.as_ptr() as *const i8, 0)
@@ -2198,8 +2280,44 @@ impl FileSystem for PassthroughFs {
 
     fn statfs(&self, _ctx: Context, inode: Inode) -> io::Result<bindings::statvfs64> {
         let mut out = MaybeUninit::<bindings::statvfs64>::zeroed();
+        let data = self.node(inode)?;
+        let handle = if data.kind == libc::S_IFLNK && data.unlinked_fd.load(Ordering::Acquire) < 0
+        {
+            match self.inode_to_handle(inode, true)? {
+                InodeHandle::Path(c_path) => {
+                    let fd = unsafe {
+                        libc::open(
+                            c_path.as_ptr(),
+                            libc::O_EVTONLY | libc::O_SYMLINK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd >= 0 {
+                        let file = unsafe { File::from_raw_fd(fd) };
+                        let res =
+                            unsafe { bindings::fstatvfs64(file.as_raw_fd(), out.as_mut_ptr()) };
+                        if res != 0 {
+                            let err = io::Error::last_os_error();
+                            drop(file);
+                            return Err(linux_error(err));
+                        }
+                        return Ok(unsafe { out.assume_init() });
+                    }
+                    let err = io::Error::last_os_error();
+                    if matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+                        && inode != fuse::ROOT_ID
+                    {
+                        self.inode_to_handle(fuse::ROOT_ID, true)?
+                    } else {
+                        return Err(linux_error(err));
+                    }
+                }
+                fd_handle => fd_handle,
+            }
+        } else {
+            self.inode_to_handle(inode, true)?
+        };
 
-        let res = match self.inode_to_handle(inode, true)? {
+        let res = match handle {
             InodeHandle::Path(c_path) => unsafe {
                 bindings::statvfs64(c_path.as_ptr(), out.as_mut_ptr())
             },
@@ -2214,6 +2332,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+        validate_entry_name(name)?;
         let parent_data = self
             .inodes
             .read()
@@ -2309,6 +2428,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        validate_entry_name(name)?;
         let c_path = self.name_to_path(parent, name)?;
 
         let (host_mode, complete) = match self.cfg.semantics {
@@ -2343,6 +2463,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn rmdir(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+        validate_entry_name(name)?;
         self.do_unlink(ctx, parent, name, libc::AT_REMOVEDIR)
     }
 
@@ -2461,6 +2582,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<(Entry, Option<Handle>, OpenOptions)> {
+        validate_entry_name(name)?;
         let parent_data = self.node(parent)?;
 
         let flags = self.parse_open_flags(flags as i32);
@@ -2527,6 +2649,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn unlink(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+        validate_entry_name(name)?;
         self.do_unlink(ctx, parent, name, 0)
     }
 
@@ -2782,6 +2905,8 @@ impl FileSystem for PassthroughFs {
         newname: &CStr,
         flags: u32,
     ) -> io::Result<()> {
+        validate_entry_name(oldname)?;
+        validate_entry_name(newname)?;
         let mut mflags: u32 = 0;
         if ((flags as i32) & bindings::LINUX_RENAME_NOREPLACE) != 0 {
             mflags |= libc::RENAME_EXCL;
@@ -2898,6 +3023,7 @@ impl FileSystem for PassthroughFs {
         umask: u32,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        validate_entry_name(name)?;
         match self.cfg.semantics {
             PermissionSemantics::LinuxComplete => {
                 self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
@@ -2916,6 +3042,7 @@ impl FileSystem for PassthroughFs {
         newparent: Inode,
         newname: &CStr,
     ) -> io::Result<Entry> {
+        validate_entry_name(newname)?;
         let orig_c_path = match self.inode_to_handle(inode, false)? {
             InodeHandle::Path(c_path) => c_path,
             InodeHandle::Fd(_) => return Err(ebadf()),
@@ -2942,6 +3069,7 @@ impl FileSystem for PassthroughFs {
         name: &CStr,
         extensions: Extensions,
     ) -> io::Result<Entry> {
+        validate_entry_name(name)?;
         let c_path = self.name_to_path(parent, name)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
@@ -3130,7 +3258,7 @@ impl FileSystem for PassthroughFs {
                     value.as_ptr() as *const libc::c_void,
                     value.len(),
                     0,
-                    mflags as libc::c_int,
+                    (mflags | libc::XATTR_NOFOLLOW) as libc::c_int,
                 )
             },
             InodeHandle::Fd(fd) => unsafe {
@@ -3185,7 +3313,7 @@ impl FileSystem for PassthroughFs {
                         std::ptr::null_mut(),
                         size as libc::size_t,
                         0,
-                        0,
+                        libc::XATTR_NOFOLLOW,
                     )
                 } else {
                     libc::getxattr(
@@ -3194,7 +3322,7 @@ impl FileSystem for PassthroughFs {
                         buf.as_mut_ptr() as *mut libc::c_void,
                         size as libc::size_t,
                         0,
-                        0,
+                        libc::XATTR_NOFOLLOW,
                     )
                 }
             },
@@ -3246,7 +3374,7 @@ impl FileSystem for PassthroughFs {
                     c_path.as_ptr(),
                     buf.as_mut_ptr() as *mut libc::c_char,
                     512,
-                    0,
+                    libc::XATTR_NOFOLLOW,
                 )
             },
             InodeHandle::Fd(fd) => unsafe {
@@ -3315,7 +3443,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = match self.inode_to_handle(inode, true)? {
             InodeHandle::Path(c_path) => unsafe {
-                libc::removexattr(c_path.as_ptr(), name.as_ptr(), 0)
+                libc::removexattr(c_path.as_ptr(), name.as_ptr(), libc::XATTR_NOFOLLOW)
             },
             InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
         };
@@ -3617,9 +3745,40 @@ impl PassthroughFs {
             self.handle_data(inode_in, handle_in)?,
             self.handle_data(inode_out, handle_out)?,
         );
+        let dst_node = dst.node();
+        let clone_target = if inode_in != inode_out
+            && dst_node.open_handles.load(Ordering::Acquire) <= 1
+            && dst_node.unlinked_fd.load(Ordering::Acquire) < 0
+        {
+            dst_node
+                .anchor
+                .lock()
+                .unwrap()
+                .clone()
+                .and_then(|(parent_ino, leaf_name)| {
+                    if validate_entry_name(&leaf_name).is_err() {
+                        return None;
+                    }
+                    let parent_data = self.node(parent_ino).ok()?;
+                    if parent_data.kind != libc::S_IFDIR
+                        || parent_data.unlinked_fd.load(Ordering::Acquire) >= 0
+                    {
+                        return None;
+                    }
+                    let parent_dir = self.dir_fd(&parent_data).ok()?;
+                    Some((parent_dir, leaf_name))
+                })
+        } else {
+            None
+        };
+        let target_ref = clone_target
+            .as_ref()
+            .map(|(dir, leaf)| (dir.fd(), leaf.as_c_str()));
         let src_fd = src.file.read().unwrap().as_raw_fd();
         let dst_fd = dst.file.read().unwrap().as_raw_fd();
-        match fileops::copy_file_range(src_fd, off_in, dst_fd, off_out, len).map_err(linux_error)? {
+        match fileops::copy_file_range(src_fd, off_in, dst_fd, off_out, len, target_ref)
+            .map_err(linux_error)?
+        {
             fileops::Copied::Bytes(n) => Ok(n as usize),
             fileops::Copied::Cloned(file, n) => {
                 self.retarget_inode(inode_out, file)?;
@@ -3635,27 +3794,31 @@ impl PassthroughFs {
             pid: 0,
         };
         let st = fstat(&ctx, self.cfg.ownership(), file.as_raw_fd(), true)?;
-        let old = {
+        let (old, new_node) = {
             let mut inodes = self.inodes.write().unwrap();
             let old = inodes.remove(&inode).ok_or_else(ebadf)?;
-            let data = InodeData::new(inode, &st, old.refcount.load(Ordering::Acquire));
-            data.open_handles
-                .store(old.open_handles.load(Ordering::Acquire), Ordering::Release);
-            data.anchor_parent
-                .store(old.anchor_parent.load(Ordering::Acquire), Ordering::Release);
+            let mut data = InodeData::new(inode, &st, old.refcount.load(Ordering::Acquire));
+            data.pin = old.pin.clone();
+            // Do not copy `old.open_mtime` or `old.read_only_file`: `new_node` represents a
+            // newly cloned host inode, so `open_mtime` must start at 0 (no stale KEEP_CACHE)
+            // and `read_only_file` must start as `Weak::new()` (no stale pre-clone fd).
+            if let Some((parent, name)) = old.anchor.lock().unwrap().clone() {
+                data.anchor_parent.store(parent, Ordering::Release);
+                *data.anchor.lock().unwrap() = Some((parent, name));
+            }
             if old.hardlinked.load(Ordering::Acquire) {
                 data.hardlinked.store(true, Ordering::Release);
             }
-            *data.anchor.lock().unwrap() = old.anchor.lock().unwrap().clone();
+            let new_node = Arc::new(data);
             inodes.insert(
                 inode,
                 InodeAltKey {
                     ino: st.st_ino,
                     dev: st.st_dev,
                 },
-                Arc::new(data),
+                new_node.clone(),
             );
-            old
+            (old, new_node)
         };
         let unlinked = old.unlinked_fd.swap(-1, Ordering::AcqRel);
         if unlinked >= 0 {
@@ -3663,7 +3826,24 @@ impl PassthroughFs {
         }
         for hd in self.handles.all() {
             if hd.inode == inode {
-                *hd.file.write().unwrap() = file.try_clone()?;
+                let mut guard = hd.file.write().unwrap();
+                let cur_fl = unsafe { libc::fcntl(guard.as_raw_fd(), libc::F_GETFL) };
+                let cur_accmode = if cur_fl >= 0 {
+                    cur_fl & libc::O_ACCMODE
+                } else {
+                    libc::O_RDONLY
+                };
+                if cur_accmode == libc::O_RDONLY {
+                    continue;
+                }
+                *guard = file.try_clone()?;
+                drop(guard);
+                let prev = {
+                    let mut node_guard = hd.node.write().unwrap();
+                    std::mem::replace(&mut *node_guard, new_node.clone())
+                };
+                self.open_tracker.register(&new_node);
+                self.open_tracker.unregister(&prev);
             }
         }
         self.cfg.guest_cache.note_activity();
@@ -4878,6 +5058,792 @@ mod tests {
         assert_eq!(names[1].0, b"subdir");
         assert_eq!(names[1].1, u32::from(libc::DT_DIR));
         assert_eq!(names[1].2, fs::metadata(dir.join("subdir")).unwrap().ino());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_entry_names_across_passthrough_and_read_only() {
+        use super::super::super::read_only::PassthroughFsRo;
+
+        let dir = fresh_dir("entry-validation");
+        fs::write(dir.join("existing"), b"ok").unwrap();
+        let bad_names = ["", ".", "..", "a/b", "/etc/passwd", "../escape"];
+
+        for pinned in [false, true] {
+            let fs = fixed_owner_at(&dir);
+            if pinned {
+                pin_root(&fs);
+            }
+            let existing = lookup_in(&fs, fuse::ROOT_ID, "existing").unwrap().inode;
+            let good = CString::new("existing").unwrap();
+
+            for bad in bad_names {
+                let c_bad = CString::new(bad).unwrap();
+                assert_eq!(
+                    fs.lookup(CTX, fuse::ROOT_ID, &c_bad)
+                        .map(|_| ())
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EINVAL),
+                    "lookup pinned={pinned} bad={bad:?}"
+                );
+                assert_eq!(
+                    fs.mkdir(CTX, fuse::ROOT_ID, &c_bad, 0o755, 0, Extensions::default())
+                        .map(|_| ())
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.rmdir(CTX, fuse::ROOT_ID, &c_bad).unwrap_err().raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.create(
+                        CTX,
+                        fuse::ROOT_ID,
+                        &c_bad,
+                        libc::S_IFREG as u32 | 0o644,
+                        false,
+                        libc::O_RDWR as u32,
+                        0,
+                        Extensions::default(),
+                    )
+                    .map(|_| ())
+                    .unwrap_err()
+                    .raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.unlink(CTX, fuse::ROOT_ID, &c_bad).unwrap_err().raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.rename(CTX, fuse::ROOT_ID, &c_bad, fuse::ROOT_ID, &good, 0)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.rename(CTX, fuse::ROOT_ID, &good, fuse::ROOT_ID, &c_bad, 0)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.mknod(
+                        CTX,
+                        fuse::ROOT_ID,
+                        &c_bad,
+                        libc::S_IFIFO as u32 | 0o644,
+                        0,
+                        0,
+                        Extensions::default(),
+                    )
+                    .map(|_| ())
+                    .unwrap_err()
+                    .raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.link(CTX, existing, fuse::ROOT_ID, &c_bad)
+                        .map(|_| ())
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.symlink(CTX, c"../target", fuse::ROOT_ID, &c_bad, Extensions::default())
+                        .map(|_| ())
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    with_vol_child_path(1, 1, &c_bad, |_| ()).unwrap_err().raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                assert_eq!(
+                    fs.name_to_path(fuse::ROOT_ID, &c_bad).unwrap_err().raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+                let root_data = fs.node(fuse::ROOT_ID).unwrap();
+                assert_eq!(
+                    fs.stat_child(&CTX, &root_data, &c_bad).unwrap_err().raw_os_error(),
+                    Some(libc::EINVAL)
+                );
+            }
+
+            // Valid symlink name with relative target succeeds.
+            let link_name = format!("good_link_{pinned}");
+            let link = fs
+                .symlink(
+                    CTX,
+                    c"../target",
+                    fuse::ROOT_ID,
+                    &CString::new(link_name).unwrap(),
+                    Extensions::default(),
+                )
+                .unwrap();
+            assert_eq!(fs.readlink(CTX, link.inode).unwrap(), b"../target");
+        }
+
+        // PassthroughFsRo (rosetta-style share) rejects traversal names too.
+        let ro = PassthroughFsRo::new(
+            Config {
+                root_dir: dir.to_str().unwrap().to_string(),
+                semantics: PermissionSemantics::LinuxSimplifiedFixedOwner,
+                fixed_owner: Some((0, 0)),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        ro.init(FsOptions::empty()).unwrap();
+        for bad in bad_names {
+            let c_bad = CString::new(bad).unwrap();
+            assert_eq!(
+                ro.lookup(CTX, fuse::ROOT_ID, &c_bad)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EINVAL),
+                "ro lookup bad={bad:?}"
+            );
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn symlink_inodes_never_follow_host_targets() {
+        let outside = fresh_dir("symlink-outside");
+        let outside_file = outside.join("secret");
+        fs::write(&outside_file, b"secret").unwrap();
+        fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o600)).unwrap();
+        set_xattr(&outside_file, "user.outside", b"keep");
+
+        let share = fresh_dir("symlink-share");
+        fs::write(share.join("reg"), b"reg").unwrap();
+        fs::set_permissions(share.join("reg"), fs::Permissions::from_mode(0o600)).unwrap();
+        let fs = fixed_owner_at(&share);
+
+        let target_c = CString::new(outside_file.to_str().unwrap()).unwrap();
+        let esc = fs
+            .symlink(CTX, &target_c, fuse::ROOT_ID, c"esc", Extensions::default())
+            .unwrap();
+        let reg = lookup_in(&fs, fuse::ROOT_ID, "reg").unwrap();
+
+        // Opening a symlink inode must fail with ELOOP instead of following to outside_file.
+        let eloop = linux_error(io::Error::from_raw_os_error(libc::ELOOP)).raw_os_error();
+        assert_eq!(
+            fs.open(CTX, esc.inode, false, libc::O_RDONLY as u32)
+                .unwrap_err()
+                .raw_os_error(),
+            eloop
+        );
+        assert_eq!(
+            fs.open(CTX, esc.inode, false, libc::O_RDWR as u32)
+                .unwrap_err()
+                .raw_os_error(),
+            eloop
+        );
+
+        // setattr(SIZE) on symlink inode fails with ELOOP and does not truncate outside_file.
+        let mut trunc_attr: bindings::stat64 = unsafe { std::mem::zeroed() };
+        trunc_attr.st_size = 0;
+        assert_eq!(
+            fs.setattr(CTX, esc.inode, trunc_attr, None, SetattrValid::SIZE)
+                .unwrap_err()
+                .raw_os_error(),
+            eloop
+        );
+        assert_eq!(fs::read(&outside_file).unwrap(), b"secret");
+
+        // setattr(MODE) uses fchmodat(AT_SYMLINK_NOFOLLOW): works on /.vol/ regular file,
+        // and never changes outside_file's mode through symlink.
+        let mut mode_attr: bindings::stat64 = unsafe { std::mem::zeroed() };
+        mode_attr.st_mode = 0o644;
+        fs.setattr(CTX, reg.inode, mode_attr, None, SetattrValid::MODE)
+            .unwrap();
+        assert_eq!(fs::metadata(share.join("reg")).unwrap().mode() & 0o777, 0o644);
+
+        mode_attr.st_mode = 0o777;
+        let _ = fs.setattr(CTX, esc.inode, mode_attr, None, SetattrValid::MODE);
+        assert_eq!(fs::metadata(&outside_file).unwrap().mode() & 0o777, 0o600);
+
+        // Xattr ops use XATTR_NOFOLLOW and never read/modify/remove outside_file's xattrs.
+        assert!(fs.getxattr(CTX, esc.inode, c"user.outside", 64).is_err());
+        let _ = fs.setxattr(CTX, esc.inode, c"user.pwn", b"1", 0);
+        let _ = fs.removexattr(CTX, esc.inode, c"user.outside");
+        let out_c = CString::new(outside_file.to_str().unwrap()).unwrap();
+        let mut xbuf = [0u8; 16];
+        let xn = unsafe {
+            libc::getxattr(
+                out_c.as_ptr(),
+                c"user.outside".as_ptr(),
+                xbuf.as_mut_ptr().cast(),
+                xbuf.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        assert_eq!(xn, 4);
+        assert_eq!(&xbuf[..4], b"keep");
+        assert_eq!(
+            unsafe {
+                libc::getxattr(
+                    out_c.as_ptr(),
+                    c"user.pwn".as_ptr(),
+                    xbuf.as_mut_ptr().cast(),
+                    xbuf.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            },
+            -1
+        );
+
+        fs::remove_dir_all(&share).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn copyfilerange_clones_0444_and_skips_clone_when_multi_handle() {
+        let dir = fresh_dir("copyfilerange-hardening");
+        let payload = vec![0x5au8; 256 << 10];
+        fs::write(dir.join("src"), &payload).unwrap();
+        fs::set_permissions(dir.join("src"), fs::Permissions::from_mode(0o444)).unwrap();
+
+        let fs = fixed_owner_at(&dir);
+        let src = lookup_in(&fs, fuse::ROOT_ID, "src").unwrap().inode;
+        let src_h = open_handle(&fs, src).unwrap();
+
+        // 0444 source cloned into O_WRONLY 0644 destination succeeds and updates anchor/open_handles.
+        let (dst_entry, dst_h, _) = fs
+            .create(
+                CTX,
+                fuse::ROOT_ID,
+                c"dst_clone",
+                libc::S_IFREG as u32 | 0o644,
+                false,
+                libc::O_WRONLY as u32,
+                0,
+                Extensions::default(),
+            )
+            .unwrap();
+        let dst_h = dst_h.unwrap();
+        let old_host_ino = fs::metadata(dir.join("dst_clone")).unwrap().ino();
+        let n = fs
+            .copyfilerange(
+                CTX,
+                src,
+                src_h,
+                0,
+                dst_entry.inode,
+                dst_h,
+                0,
+                payload.len() as u64,
+                0,
+            )
+            .unwrap();
+        assert_eq!(n, payload.len());
+        assert_ne!(fs::metadata(dir.join("dst_clone")).unwrap().ino(), old_host_ino);
+        assert_eq!(fs::read(dir.join("dst_clone")).unwrap(), payload);
+        fs.release(CTX, dst_entry.inode, 0, dst_h, false, false, None)
+            .unwrap();
+        assert_eq!(
+            fs.node(dst_entry.inode)
+                .unwrap()
+                .open_handles
+                .load(Ordering::Acquire),
+            0
+        );
+
+        // Multi-handle: O_RDONLY handle + O_RDWR handle on dst -> skips clone, keeps O_RDONLY working.
+        let (multi_entry, h_rw, _) = fs
+            .create(
+                CTX,
+                fuse::ROOT_ID,
+                c"dst_multi",
+                libc::S_IFREG as u32 | 0o644,
+                false,
+                libc::O_RDWR as u32,
+                0,
+                Extensions::default(),
+            )
+            .unwrap();
+        let h_rw = h_rw.unwrap();
+        let h_ro = open_handle(&fs, multi_entry.inode).unwrap();
+        let multi_ino = fs::metadata(dir.join("dst_multi")).unwrap().ino();
+        let n = fs
+            .copyfilerange(
+                CTX,
+                src,
+                src_h,
+                0,
+                multi_entry.inode,
+                h_rw,
+                0,
+                payload.len() as u64,
+                0,
+            )
+            .unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(fs::metadata(dir.join("dst_multi")).unwrap().ino(), multi_ino);
+        assert_eq!(read_handle(&fs, h_ro), &payload[..64]);
+
+        fs.release(CTX, multi_entry.inode, 0, h_ro, false, false, None)
+            .unwrap();
+        fs.release(CTX, multi_entry.inode, 0, h_rw, false, false, None)
+            .unwrap();
+        fs.release(CTX, src, 0, src_h, false, false, None).unwrap();
+        fs::set_permissions(dir.join("src"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_non_directory_parent_inodes_including_symlinks() {
+        use super::super::super::read_only::PassthroughFsRo;
+
+        let outside = fresh_dir("parent-sym-outside");
+        fs::write(outside.join("secret"), b"secret").unwrap();
+        fs::create_dir(outside.join("existing_dir")).unwrap();
+        fs::write(outside.join("existing_dir/inner"), b"inner").unwrap();
+
+        let share = fresh_dir("parent-sym-share");
+        fs::write(share.join("reg"), b"reg").unwrap();
+        fs::create_dir(share.join("sub")).unwrap();
+        fs::write(share.join("sub/moveme"), b"moveme").unwrap();
+        std::os::unix::fs::symlink(&outside, share.join("sym_outside")).unwrap();
+        std::os::unix::fs::symlink("/dev", share.join("sym_dev")).unwrap();
+
+        let enotdir = linux_error(io::Error::from_raw_os_error(libc::ENOTDIR)).raw_os_error();
+        let erofs = linux_error(io::Error::from_raw_os_error(libc::EROFS)).raw_os_error();
+
+        for (pinned, complete) in [(false, false), (true, false), (false, true)] {
+            let cfg = Config {
+                root_dir: share.to_str().unwrap().to_string(),
+                semantics: if complete {
+                    PermissionSemantics::LinuxComplete
+                } else {
+                    PermissionSemantics::LinuxSimplifiedFixedOwner
+                },
+                fixed_owner: (!complete).then_some((0, 0)),
+                ..Default::default()
+            };
+            let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+            fs.init(FsOptions::empty()).unwrap();
+            if pinned {
+                pin_root(&fs);
+            }
+
+            let sym = lookup_in(&fs, fuse::ROOT_ID, "sym_outside").unwrap().inode;
+            let dev_sym = lookup_in(&fs, fuse::ROOT_ID, "sym_dev").unwrap().inode;
+            let reg = lookup_in(&fs, fuse::ROOT_ID, "reg").unwrap().inode;
+            let sub = lookup_in(&fs, fuse::ROOT_ID, "sub").unwrap().inode;
+
+            // Keep an open file and dir handle in one pass so both fast path and slow path
+            // (`may_have_open_target == true`) in `do_unlink` are exercised.
+            let open_reg = open_handle(&fs, reg).unwrap();
+            let open_sub = fs
+                .opendir(CTX, sub, libc::O_RDONLY as u32)
+                .unwrap()
+                .0
+                .unwrap();
+
+            for non_dir_parent in [sym, reg] {
+                assert_eq!(
+                    fs.lookup(CTX, non_dir_parent, c"secret")
+                        .map(|_| ())
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.create(
+                        CTX,
+                        non_dir_parent,
+                        c"pwn_create",
+                        libc::S_IFREG as u32 | 0o644,
+                        false,
+                        libc::O_RDWR as u32,
+                        0,
+                        Extensions::default(),
+                    )
+                    .map(|_| ())
+                    .unwrap_err()
+                    .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.mkdir(
+                        CTX,
+                        non_dir_parent,
+                        c"pwn_mkdir",
+                        0o755,
+                        0,
+                        Extensions::default(),
+                    )
+                    .map(|_| ())
+                    .unwrap_err()
+                    .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.mknod(
+                        CTX,
+                        non_dir_parent,
+                        c"pwn_mknod",
+                        libc::S_IFIFO as u32 | 0o644,
+                        0,
+                        0,
+                        Extensions::default(),
+                    )
+                    .map(|_| ())
+                    .unwrap_err()
+                    .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.unlink(CTX, non_dir_parent, c"secret")
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.rmdir(CTX, non_dir_parent, c"existing_dir")
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.rename(CTX, non_dir_parent, c"secret", fuse::ROOT_ID, c"stolen", 0)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.rename(CTX, sub, c"moveme", non_dir_parent, c"dropped", 0)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.link(CTX, reg, non_dir_parent, c"pwn_link")
+                        .map(|_| ())
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.symlink(
+                        CTX,
+                        c"target",
+                        non_dir_parent,
+                        c"pwn_sym",
+                        Extensions::default(),
+                    )
+                    .map(|_| ())
+                    .unwrap_err()
+                    .raw_os_error(),
+                    enotdir
+                );
+
+                let parent_data = fs.node(non_dir_parent).unwrap();
+                assert_eq!(
+                    fs.stat_child(&CTX, &parent_data, c"secret")
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.name_to_path(non_dir_parent, c"secret")
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.create_file(&parent_data, c"pwn_cf", libc::O_RDWR, 0o644)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+                assert_eq!(
+                    fs.do_unlink(CTX, non_dir_parent, c"secret", 0)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    enotdir
+                );
+            }
+
+            // statfs on a symlink inode never follows the target mount (/dev).
+            let root_vfs = fs.statfs(CTX, fuse::ROOT_ID).unwrap();
+            let sym_vfs = fs.statfs(CTX, dev_sym).unwrap();
+            assert_eq!(sym_vfs.f_fsid, root_vfs.f_fsid);
+
+            fs.releasedir(CTX, sub, 0, open_sub).unwrap();
+            fs.release(CTX, reg, 0, open_reg, false, false, None)
+                .unwrap();
+        }
+
+        // PassthroughFsRo rejects lookup with ENOTDIR and all mutations with EROFS.
+        let ro = PassthroughFsRo::new(
+            Config {
+                root_dir: share.to_str().unwrap().to_string(),
+                semantics: PermissionSemantics::LinuxSimplifiedFixedOwner,
+                fixed_owner: Some((0, 0)),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        ro.init(FsOptions::empty()).unwrap();
+        let sym_ro = ro
+            .lookup(CTX, fuse::ROOT_ID, c"sym_outside")
+            .unwrap()
+            .inode;
+        let dev_sym_ro = ro.lookup(CTX, fuse::ROOT_ID, c"sym_dev").unwrap().inode;
+        let reg_ro = ro.lookup(CTX, fuse::ROOT_ID, c"reg").unwrap().inode;
+        let sub_ro = ro.lookup(CTX, fuse::ROOT_ID, c"sub").unwrap().inode;
+
+        assert_eq!(
+            ro.lookup(CTX, sym_ro, c"secret")
+                .map(|_| ())
+                .unwrap_err()
+                .raw_os_error(),
+            enotdir
+        );
+        assert_eq!(
+            ro.create(
+                CTX,
+                sym_ro,
+                c"pwn_create",
+                libc::S_IFREG as u32 | 0o644,
+                false,
+                libc::O_RDONLY as u32,
+                0,
+                Extensions::default(),
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.mkdir(CTX, sym_ro, c"pwn_mkdir", 0o755, 0, Extensions::default())
+                .map(|_| ())
+                .unwrap_err()
+                .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.mknod(
+                CTX,
+                sym_ro,
+                c"pwn_mknod",
+                libc::S_IFIFO as u32 | 0o644,
+                0,
+                0,
+                Extensions::default(),
+            )
+            .map(|_| ())
+            .unwrap_err()
+            .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.unlink(CTX, sym_ro, c"secret")
+                .unwrap_err()
+                .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.rmdir(CTX, sym_ro, c"existing_dir")
+                .unwrap_err()
+                .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.rename(CTX, sym_ro, c"secret", fuse::ROOT_ID, c"stolen", 0)
+                .unwrap_err()
+                .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.rename(CTX, sub_ro, c"moveme", sym_ro, c"dropped", 0)
+                .unwrap_err()
+                .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.link(CTX, reg_ro, sym_ro, c"pwn_link")
+                .map(|_| ())
+                .unwrap_err()
+                .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.symlink(CTX, c"target", sym_ro, c"pwn_sym", Extensions::default())
+                .map(|_| ())
+                .unwrap_err()
+                .raw_os_error(),
+            erofs
+        );
+        assert_eq!(
+            ro.statfs(CTX, dev_sym_ro).unwrap().f_fsid,
+            ro.statfs(CTX, fuse::ROOT_ID).unwrap().f_fsid
+        );
+
+        // Outside directory and share contents remain completely untouched.
+        assert_eq!(fs::read(outside.join("secret")).unwrap(), b"secret");
+        assert_eq!(
+            fs::read(outside.join("existing_dir/inner")).unwrap(),
+            b"inner"
+        );
+        let mut outside_names: Vec<_> = fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        outside_names.sort();
+        assert_eq!(outside_names, vec!["existing_dir", "secret"]);
+        assert!(!share.join("stolen").exists());
+        assert_eq!(fs::read(share.join("sub/moveme")).unwrap(), b"moveme");
+
+        fs::remove_dir_all(&share).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn retarget_inode_does_not_inherit_stale_read_only_file_or_open_mtime() {
+        let dir = fresh_dir("retarget-fresh-ro");
+        let payload = vec![0x5au8; 256 << 10];
+        fs::write(dir.join("src"), &payload).unwrap();
+        let handle_fd = |fs: &PassthroughFs, h: Handle| -> RawFd {
+            fs.handles.get(h).unwrap().file.read().unwrap().as_raw_fd()
+        };
+
+        let cfg = Config {
+            root_dir: dir.to_str().unwrap().to_string(),
+            semantics: PermissionSemantics::LinuxSimplifiedFixedOwner,
+            fixed_owner: Some((0, 0)),
+            cache_policy: CachePolicy::Auto,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+
+        let src = lookup_in(&fs, fuse::ROOT_ID, "src").unwrap().inode;
+        let src_h = open_handle(&fs, src).unwrap();
+
+        // Part A: deterministic check when old node has an active `read_only_file` and
+        // non-zero `open_mtime` prior to `retarget_inode`.
+        fs::write(dir.join("det_dst"), b"").unwrap();
+        let det_ino = lookup_in(&fs, fuse::ROOT_ID, "det_dst").unwrap().inode;
+        let (det_ro_old, det_opts_before) = fs
+            .open(CTX, det_ino, false, libc::O_RDONLY as u32)
+            .unwrap();
+        let det_ro_old = det_ro_old.unwrap();
+        assert_eq!(det_opts_before, OpenOptions::empty());
+        assert_ne!(fs.node(det_ino).unwrap().open_mtime.load(Ordering::Acquire), 0);
+        assert!(
+            fs.node(det_ino)
+                .unwrap()
+                .read_only_file
+                .lock()
+                .unwrap()
+                .upgrade()
+                .is_some()
+        );
+
+        let cloned_path = dir.join("det_cloned");
+        fs::write(&cloned_path, &payload).unwrap();
+        let cloned_file = fs::File::open(&cloned_path).unwrap();
+        fs.retarget_inode(det_ino, cloned_file).unwrap();
+
+        let det_new = fs.node(det_ino).unwrap();
+        assert_eq!(det_new.open_mtime.load(Ordering::Acquire), 0);
+        assert!(det_new.read_only_file.lock().unwrap().upgrade().is_none());
+
+        // Subsequent O_RDONLY open must see fresh CachePolicy::Auto state (not KEEP_CACHE) and
+        // read the cloned payload instead of 0 bytes from `det_ro_old`.
+        let (det_ro_new, det_opts_after) = fs
+            .open(CTX, det_ino, false, libc::O_RDONLY as u32)
+            .unwrap();
+        let det_ro_new = det_ro_new.unwrap();
+        assert_eq!(det_opts_after, OpenOptions::empty());
+        let mut got = vec![0u8; payload.len()];
+        let fd = handle_fd(&fs, det_ro_new);
+        let n = unsafe { libc::pread(fd, got.as_mut_ptr().cast(), got.len(), 0) };
+        assert_eq!(n as usize, payload.len());
+        assert_eq!(got, payload);
+        fs.release(CTX, det_ino, 0, det_ro_new, false, false, None)
+            .unwrap();
+        fs.release(CTX, det_ino, 0, det_ro_old, false, false, None)
+            .unwrap();
+
+        // Part B: concurrent O_RDONLY open racing with `copyfilerange` (`retarget_inode`).
+        for iter in 0..100 {
+            let name = format!("race_{iter}");
+            let c_name = CString::new(name.as_str()).unwrap();
+            let (dst_entry, dst_w, _) = fs
+                .create(
+                    CTX,
+                    fuse::ROOT_ID,
+                    &c_name,
+                    libc::S_IFREG as u32 | 0o644,
+                    false,
+                    libc::O_WRONLY as u32,
+                    0,
+                    Extensions::default(),
+                )
+                .unwrap();
+            let dst_w = dst_w.unwrap();
+            let dst_ino = dst_entry.inode;
+
+            let leaked_ro_handle = std::thread::scope(|s| {
+                let cfr = s.spawn(|| {
+                    fs.copyfilerange(
+                        CTX,
+                        src,
+                        src_h,
+                        0,
+                        dst_ino,
+                        dst_w,
+                        0,
+                        payload.len() as u64,
+                        0,
+                    )
+                    .unwrap()
+                });
+                let racer = s.spawn(|| open_handle(&fs, dst_ino).ok());
+                let copied = cfr.join().unwrap();
+                assert_eq!(copied, payload.len(), "iter={iter}");
+                racer.join().unwrap()
+            });
+
+            // A post-clone O_RDONLY open MUST read the full cloned payload, never 0 bytes.
+            let post_ro = open_handle(&fs, dst_ino).unwrap();
+            let post_fd = handle_fd(&fs, post_ro);
+            let mut post_buf = vec![0u8; payload.len()];
+            let n = unsafe { libc::pread(post_fd, post_buf.as_mut_ptr().cast(), post_buf.len(), 0) };
+            assert_eq!(
+                n as usize,
+                payload.len(),
+                "iter={iter}: post-clone O_RDONLY read stale 0-byte file"
+            );
+            assert_eq!(post_buf, payload, "iter={iter}");
+
+            fs.release(CTX, dst_ino, 0, post_ro, false, false, None)
+                .unwrap();
+            if let Some(h) = leaked_ro_handle {
+                fs.release(CTX, dst_ino, 0, h, false, false, None).unwrap();
+            }
+            fs.release(CTX, dst_ino, 0, dst_w, false, false, None)
+                .unwrap();
+        }
+
+        fs.release(CTX, src, 0, src_h, false, false, None).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

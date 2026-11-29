@@ -6,8 +6,6 @@ use std::fs::File;
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const CLONE_NOOWNERCOPY: u32 = 0x0002;
@@ -41,14 +39,22 @@ fn fstat(fd: RawFd) -> io::Result<libc::stat> {
     Ok(unsafe { st.assume_init() })
 }
 
-fn fd_path(fd: RawFd) -> io::Result<CString> {
-    let mut buf = vec![0u8; libc::PATH_MAX as usize];
-    if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+fn validate_leaf_name(name: &CStr) -> io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok(())
+}
+
+fn fstatat_nofollow(dir: RawFd, name: &CStr) -> io::Result<libc::stat> {
+    let mut st = MaybeUninit::<libc::stat>::zeroed();
+    if unsafe { libc::fstatat(dir, name.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) }
+        != 0
+    {
         return Err(io::Error::last_os_error());
     }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    buf.truncate(len);
-    CString::new(buf).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+    Ok(unsafe { st.assume_init() })
 }
 
 fn xattr_names(fd: RawFd) -> io::Result<Vec<CString>> {
@@ -117,15 +123,35 @@ pub fn clone_whole_file(
     dst: RawFd,
     off_out: u64,
     len: u64,
+    dst_parent: Option<(RawFd, &CStr)>,
 ) -> io::Result<Option<(File, u64)>> {
+    let Some((dst_dir, dst_name)) = dst_parent else {
+        return Ok(None);
+    };
+    validate_leaf_name(dst_name)?;
+
+    let fl = unsafe { libc::fcntl(dst, libc::F_GETFL) };
+    if fl < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let accmode = fl & (libc::O_ACCMODE | libc::O_APPEND);
+    if (accmode & libc::O_ACCMODE) == libc::O_RDONLY {
+        return Ok(None);
+    }
+
     let (s, d) = (fstat(src)?, fstat(dst)?);
     let regular = |st: &libc::stat| st.st_mode & libc::S_IFMT == libc::S_IFREG;
+    let Ok(src_size) = u32::try_from(s.st_size) else {
+        debug!("clone: source size out of range for single copy_file_range reply");
+        return Ok(None);
+    };
+    let src_size = u64::from(src_size);
     if off_in != 0
         || off_out != 0
         || !regular(&s)
         || !regular(&d)
-        || s.st_size <= 0
-        || (len as i64) < s.st_size
+        || src_size == 0
+        || len < src_size
         || d.st_size != 0
         || d.st_nlink != 1
         || s.st_dev != d.st_dev
@@ -134,53 +160,58 @@ pub fn clone_whole_file(
         return Ok(None);
     }
 
-    let dst_path = fd_path(dst)?;
-    let path = Path::new(std::ffi::OsStr::from_bytes(dst_path.as_bytes()));
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Ok(None);
-    };
     static N: AtomicU64 = AtomicU64::new(0);
-    let mut tmp_name = b".kat-clone-".to_vec();
-    tmp_name.extend_from_slice(name.as_bytes());
-    tmp_name.extend_from_slice(
-        format!(
-            ".{}.{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        )
-        .as_bytes(),
-    );
-    let tmp_path = CString::new(
-        dir.join(std::ffi::OsStr::from_bytes(&tmp_name))
-            .as_os_str()
-            .as_bytes(),
-    )
+    let tmp_name = CString::new(format!(
+        ".kat-clone.{}.{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ))
     .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
 
-    if unsafe { libc::fclonefileat(src, libc::AT_FDCWD, tmp_path.as_ptr(), CLONE_NOOWNERCOPY) } != 0
-    {
+    if unsafe { libc::fclonefileat(src, dst_dir, tmp_name.as_ptr(), CLONE_NOOWNERCOPY) } != 0 {
         let e = io::Error::last_os_error();
         debug!("fclonefileat failed, copying instead: {e}");
         return Ok(None);
     }
-    let unlink_tmp = || unsafe { libc::unlink(tmp_path.as_ptr()) };
+    let unlink_tmp = || unsafe { libc::unlinkat(dst_dir, tmp_name.as_ptr(), 0) };
 
-    let accmode = unsafe { libc::fcntl(dst, libc::F_GETFL) } & (libc::O_ACCMODE | libc::O_APPEND);
+    // A read-only source (e.g. 0444) produces a read-only clone; temporarily grant
+    // owner write permission before reopening with `dst`'s writable access mode.
+    let tmp_mode = ((d.st_mode & 0o7777) | libc::S_IWUSR) as libc::mode_t;
+    if unsafe {
+        libc::fchmodat(
+            dst_dir,
+            tmp_name.as_ptr(),
+            tmp_mode,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        unlink_tmp();
+        return Ok(None);
+    }
+
     let fd = unsafe {
-        libc::open(
-            tmp_path.as_ptr(),
+        libc::openat(
+            dst_dir,
+            tmp_name.as_ptr(),
             accmode | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         )
     };
     if fd < 0 {
         let e = io::Error::last_os_error();
         unlink_tmp();
-        return Err(e);
+        debug!("openat on clone failed, copying instead: {e}");
+        return Ok(None);
     }
     let file = unsafe { File::from_raw_fd(fd) };
     let finish = || -> io::Result<()> {
+        let cloned = fstat(file.as_raw_fd())?;
+        if !regular(&cloned) || cloned.st_nlink != 1 {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
         replace_xattrs(dst, file.as_raw_fd())?;
-        if unsafe { libc::fchmod(file.as_raw_fd(), d.st_mode & 0o7777) } != 0 {
+        if unsafe { libc::fchmod(file.as_raw_fd(), (d.st_mode & 0o7777) as libc::mode_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
         // A copy is a new write: give it a fresh mtime like a byte copy would.
@@ -188,29 +219,22 @@ pub fn clone_whole_file(
             return Err(io::Error::last_os_error());
         }
         // Only replace the path if it still names the file the guest created.
-        let cur = lstat(&dst_path)?;
+        let cur = fstatat_nofollow(dst_dir, dst_name)?;
         if cur.st_ino != d.st_ino || cur.st_dev != d.st_dev {
             return Err(io::Error::from_raw_os_error(libc::ESTALE));
         }
-        if unsafe { libc::rename(tmp_path.as_ptr(), dst_path.as_ptr()) } != 0 {
+        if unsafe { libc::renameat(dst_dir, tmp_name.as_ptr(), dst_dir, dst_name.as_ptr()) } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     };
     if let Err(e) = finish() {
         unlink_tmp();
-        debug!("clone of {:?} abandoned, copying instead: {e}", dst_path);
+        debug!("clone of {:?} abandoned, copying instead: {e}", dst_name);
         return Ok(None);
     }
-    Ok(Some((file, s.st_size as u64)))
-}
-
-fn lstat(path: &CStr) -> io::Result<libc::stat> {
-    let mut st = MaybeUninit::<libc::stat>::zeroed();
-    if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { st.assume_init() })
+    Ok(Some((file, src_size)))
 }
 
 /// Copy up to `len` bytes from `src` at `off_in` to `dst` at `off_out` with
@@ -221,14 +245,17 @@ pub fn copy_bytes(src: RawFd, off_in: u64, dst: RawFd, off_out: u64, len: u64) -
     let mut done = 0u64;
     while done < len {
         let want = ((len - done) as usize).min(buf.len());
-        let n = unsafe {
-            libc::pread(
-                src,
-                buf.as_mut_ptr().cast(),
-                want,
-                (off_in + done) as libc::off_t,
-            )
+        let Some(read_off) = off_in
+            .checked_add(done)
+            .and_then(|o| libc::off_t::try_from(o).ok())
+        else {
+            return if done > 0 {
+                Ok(done)
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EOVERFLOW))
+            };
         };
+        let n = unsafe { libc::pread(src, buf.as_mut_ptr().cast(), want, read_off) };
         if n < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
@@ -241,12 +268,24 @@ pub fn copy_bytes(src: RawFd, off_in: u64, dst: RawFd, off_out: u64, len: u64) -
         }
         let mut written = 0usize;
         while written < n as usize {
+            let Some(write_off) = off_out
+                .checked_add(done)
+                .and_then(|o| o.checked_add(written as u64))
+                .and_then(|o| libc::off_t::try_from(o).ok())
+            else {
+                let total = done + written as u64;
+                return if total > 0 {
+                    Ok(total)
+                } else {
+                    Err(io::Error::from_raw_os_error(libc::EOVERFLOW))
+                };
+            };
             let w = unsafe {
                 libc::pwrite(
                     dst,
                     buf[written..].as_ptr().cast(),
                     n as usize - written,
-                    (off_out + done + written as u64) as libc::off_t,
+                    write_off,
                 )
             };
             if w < 0 {
@@ -254,11 +293,8 @@ pub fn copy_bytes(src: RawFd, off_in: u64, dst: RawFd, off_out: u64, len: u64) -
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                return if done + written as u64 > 0 {
-                    Ok(done + written as u64)
-                } else {
-                    Err(e)
-                };
+                let total = done + written as u64;
+                return if total > 0 { Ok(total) } else { Err(e) };
             }
             written += w as usize;
         }
@@ -280,8 +316,9 @@ pub fn copy_file_range(
     dst: RawFd,
     off_out: u64,
     len: u64,
+    dst_parent: Option<(RawFd, &CStr)>,
 ) -> io::Result<Copied> {
-    if let Some((file, n)) = clone_whole_file(src, off_in, dst, off_out, len)? {
+    if let Some((file, n)) = clone_whole_file(src, off_in, dst, off_out, len, dst_parent)? {
         return Ok(Copied::Cloned(file, n));
     }
     copy_bytes(src, off_in, dst, off_out, len).map(Copied::Bytes)
@@ -293,7 +330,9 @@ mod tests {
     use crate::virtio::fs::macos::test_util::TempDir;
     use std::fs::OpenOptions;
     use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
     fn data(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i * 7 + i / 4096) as u8).collect()
@@ -374,7 +413,16 @@ mod tests {
         );
         let old_ino = dst.metadata().unwrap().ino();
 
-        let res = copy_file_range(src.as_raw_fd(), 0, dst.as_raw_fd(), 0, u64::MAX >> 1).unwrap();
+        let dir_fd = File::open(&dir.0).unwrap();
+        let res = copy_file_range(
+            src.as_raw_fd(),
+            0,
+            dst.as_raw_fd(),
+            0,
+            u64::MAX >> 1,
+            Some((dir_fd.as_raw_fd(), c"dst")),
+        )
+        .unwrap();
         let Copied::Cloned(mut new, n) = res else {
             panic!("expected a clone")
         };
@@ -421,13 +469,21 @@ mod tests {
         std::fs::write(&sp, &content).unwrap();
         let src = File::open(&sp).unwrap();
 
+        let dir_fd = File::open(&dir.0).unwrap();
+
         // Into a non-empty file at an offset.
         std::fs::write(&dp, b"0123456789").unwrap();
         let dst = OpenOptions::new().write(true).open(&dp).unwrap();
         let ino = dst.metadata().unwrap().ino();
-        let Copied::Bytes(n) =
-            copy_file_range(src.as_raw_fd(), 100, dst.as_raw_fd(), 5, 1000).unwrap()
-        else {
+        let Copied::Bytes(n) = copy_file_range(
+            src.as_raw_fd(),
+            100,
+            dst.as_raw_fd(),
+            5,
+            1000,
+            Some((dir_fd.as_raw_fd(), c"dst")),
+        )
+        .unwrap() else {
             panic!("expected a byte copy")
         };
         assert_eq!(n, 1000);
@@ -444,17 +500,30 @@ mod tests {
             .truncate(true)
             .open(&ep)
             .unwrap();
-        let Copied::Bytes(n) = copy_file_range(src.as_raw_fd(), 0, e.as_raw_fd(), 0, 4096).unwrap()
-        else {
+        let Copied::Bytes(n) = copy_file_range(
+            src.as_raw_fd(),
+            0,
+            e.as_raw_fd(),
+            0,
+            4096,
+            Some((dir_fd.as_raw_fd(), c"empty")),
+        )
+        .unwrap() else {
             panic!("expected a byte copy")
         };
         assert_eq!(n, 4096);
         assert_eq!(std::fs::read(&ep).unwrap(), &content[..4096]);
 
         // Reading past the end copies what is there.
-        let Copied::Bytes(n) =
-            copy_file_range(src.as_raw_fd(), 199_990, e.as_raw_fd(), 4096, 100).unwrap()
-        else {
+        let Copied::Bytes(n) = copy_file_range(
+            src.as_raw_fd(),
+            199_990,
+            e.as_raw_fd(),
+            4096,
+            100,
+            Some((dir_fd.as_raw_fd(), c"empty")),
+        )
+        .unwrap() else {
             panic!("expected a byte copy")
         };
         assert_eq!(n, 10);
@@ -469,5 +538,215 @@ mod tests {
         fsync(f.as_raw_fd(), true).unwrap();
         assert!(fsync(-1, false).is_err());
         assert!(fsync(-1, true).is_ok());
+    }
+
+    #[test]
+    fn read_only_0444_source_clones_and_falls_back_without_eacces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new();
+        let sp = dir.0.join("src");
+        let content = data(256 << 10);
+        std::fs::write(&sp, &content).unwrap();
+        std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let src = File::open(&sp).unwrap();
+        let dir_fd = File::open(&dir.0).unwrap();
+
+        // 0444 source -> 0644 O_WRONLY dst: should APFS clone and preserve 0644 mode.
+        let dp = dir.0.join("dst_rw");
+        let dst = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dp)
+            .unwrap();
+        std::fs::set_permissions(&dp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let res = copy_file_range(
+            src.as_raw_fd(),
+            0,
+            dst.as_raw_fd(),
+            0,
+            u64::MAX,
+            Some((dir_fd.as_raw_fd(), c"dst_rw")),
+        )
+        .unwrap();
+        assert!(matches!(res, Copied::Cloned(_, n) if n == content.len() as u64));
+        assert_eq!(std::fs::read(&dp).unwrap(), content);
+        assert_eq!(std::fs::metadata(&dp).unwrap().mode() & 0o7777, 0o644);
+
+        // 0444 source -> 0444 O_WRONLY dst: succeeds without EACCES and preserves 0444 mode.
+        let dp_ro = dir.0.join("dst_ro");
+        let dst_ro = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dp_ro)
+            .unwrap();
+        std::fs::set_permissions(&dp_ro, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let res = copy_file_range(
+            src.as_raw_fd(),
+            0,
+            dst_ro.as_raw_fd(),
+            0,
+            u64::MAX,
+            Some((dir_fd.as_raw_fd(), c"dst_ro")),
+        )
+        .unwrap();
+        let copied = match res {
+            Copied::Cloned(_, n) | Copied::Bytes(n) => n,
+        };
+        assert_eq!(copied, content.len() as u64);
+        assert_eq!(std::fs::read(&dp_ro).unwrap(), content);
+        assert_eq!(std::fs::metadata(&dp_ro).unwrap().mode() & 0o7777, 0o444);
+
+        // 0444 source -> 0000 O_RDWR dst: falls back to copy_bytes instead of EACCES.
+        let dp_zero = dir.0.join("dst_zero");
+        let dst_zero = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dp_zero)
+            .unwrap();
+        std::fs::set_permissions(&dp_zero, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let res = copy_file_range(
+            src.as_raw_fd(),
+            0,
+            dst_zero.as_raw_fd(),
+            0,
+            u64::MAX,
+            Some((dir_fd.as_raw_fd(), c"dst_zero")),
+        )
+        .unwrap();
+        assert!(matches!(res, Copied::Bytes(n) if n == content.len() as u64));
+        std::fs::set_permissions(&dp_zero, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(std::fs::read(&dp_zero).unwrap(), content);
+        std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&dp_ro, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn clone_pins_to_parent_dir_and_blocks_intermediate_symlink_toctou() {
+        let dir = TempDir::new();
+        let sub = dir.0.join("sub");
+        let outside = dir.0.join("outside");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        let sp = dir.0.join("src");
+        let content = data(64 << 10);
+        std::fs::write(&sp, &content).unwrap();
+        let src = File::open(&sp).unwrap();
+
+        let dp = sub.join("dst");
+        let dst = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dp)
+            .unwrap();
+        let sub_fd = File::open(&sub).unwrap();
+
+        // Put a decoy file in `outside`, then swap `sub` for a symlink -> `outside`.
+        std::fs::write(outside.join("dst"), b"untouched").unwrap();
+        let sub_old = dir.0.join("sub_old");
+        std::fs::rename(&sub, &sub_old).unwrap();
+        std::os::unix::fs::symlink(&outside, &sub).unwrap();
+
+        let res = copy_file_range(
+            src.as_raw_fd(),
+            0,
+            dst.as_raw_fd(),
+            0,
+            content.len() as u64,
+            Some((sub_fd.as_raw_fd(), c"dst")),
+        )
+        .unwrap();
+        assert!(matches!(res, Copied::Cloned(_, n) if n == content.len() as u64));
+        assert_eq!(std::fs::read(outside.join("dst")).unwrap(), b"untouched");
+        let outside_entries: Vec<_> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(outside_entries.len(), 1);
+        assert_eq!(std::fs::read(sub_old.join("dst")).unwrap(), content);
+    }
+
+    #[test]
+    fn clone_validates_leaf_names_caps_u32_max_and_checks_off_t_overflow() {
+        let dir = TempDir::new();
+        let sp = dir.0.join("src");
+        let dp = dir.0.join("dst");
+        std::fs::write(&sp, b"hello").unwrap();
+        let src = File::open(&sp).unwrap();
+        let dst = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dp)
+            .unwrap();
+        let dir_fd = File::open(&dir.0).unwrap();
+
+        for bad in [c"", c".", c"..", c"a/b", c"/tmp/evil", c"../escape"] {
+            let err = clone_whole_file(
+                src.as_raw_fd(),
+                0,
+                dst.as_raw_fd(),
+                0,
+                100,
+                Some((dir_fd.as_raw_fd(), bad)),
+            )
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+        }
+
+        // None parent falls back cleanly to byte copy.
+        let Copied::Bytes(n) =
+            copy_file_range(src.as_raw_fd(), 0, dst.as_raw_fd(), 0, 5, None).unwrap()
+        else {
+            panic!("expected byte copy when parent is None");
+        };
+        assert_eq!(n, 5);
+
+        // Sparse source > u32::MAX must not clone (would truncate WriteOut.size).
+        let big = dir.0.join("big");
+        let big_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&big)
+            .unwrap();
+        big_f.set_len(u64::from(u32::MAX) + 4096).unwrap();
+        let dp2 = dir.0.join("dst2");
+        let dst2 = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dp2)
+            .unwrap();
+        let cloned = clone_whole_file(
+            big_f.as_raw_fd(),
+            0,
+            dst2.as_raw_fd(),
+            0,
+            u64::MAX,
+            Some((dir_fd.as_raw_fd(), c"dst2")),
+        )
+        .unwrap();
+        assert!(cloned.is_none());
+
+        // copy_bytes rejects off_t overflow cleanly.
+        let err = copy_bytes(src.as_raw_fd(), u64::MAX - 2, dst2.as_raw_fd(), 0, 4).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EOVERFLOW));
+        let err = copy_bytes(
+            src.as_raw_fd(),
+            0,
+            dst2.as_raw_fd(),
+            (i64::MAX as u64) + 1,
+            4,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EOVERFLOW));
     }
 }

@@ -283,7 +283,7 @@ fn parse_basic(dirfd: RawFd, record: &[u8]) -> Option<(&[u8], u64, u8)> {
     let name_start = name_at.checked_add_signed(name_offset as isize)?;
     let name = record.get(name_start..name_start + name_len)?;
     let name = name.split(|c| *c == 0).next()?;
-    if name.is_empty() || name == b"." || name == b".." {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         return None;
     }
     let objtype = if commonattr & ATTR_CMN_OBJTYPE != 0 {
@@ -337,7 +337,7 @@ fn parse_full(dirfd: RawFd, record: &[u8]) -> Option<(&[u8], u64, u8, Option<bin
     let name_start = name_at.checked_add_signed(name_offset as isize)?;
     let name = record.get(name_start..name_start + name_len)?;
     let name = name.split(|c| *c == 0).next()?;
-    if name.is_empty() || name == b"." || name == b".." {
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         return None;
     }
 

@@ -239,6 +239,9 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
 
         let name = bytes_to_cstr(buf.as_ref())?;
+        if let Err(e) = validate_entry_name(name) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         match self
             .fs
@@ -360,15 +363,21 @@ impl<F: FileSystem + Sync> Server<F> {
         let name = components.next().ok_or(Error::MissingParameter)?;
         let linkname = components.next().ok_or(Error::MissingParameter)?;
 
+        let name_cstr = bytes_to_cstr(name)?;
+        if let Err(e) = validate_entry_name(name_cstr) {
+            return reply_error(e, in_header.unique, w);
+        }
+        let linkname_cstr = bytes_to_cstr(linkname)?;
+
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
         let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
         match self.fs.symlink(
             Context::from(in_header),
-            bytes_to_cstr(linkname)?,
+            linkname_cstr,
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name_cstr,
             extensions,
         ) {
             Ok(entry) => {
@@ -395,6 +404,10 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
+        let name_cstr = bytes_to_cstr(name)?;
+        if let Err(e) = validate_entry_name(name_cstr) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
@@ -403,7 +416,7 @@ impl<F: FileSystem + Sync> Server<F> {
         match self.fs.mknod(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name_cstr,
             mode,
             rdev,
             umask,
@@ -431,6 +444,10 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
+        let name_cstr = bytes_to_cstr(name)?;
+        if let Err(e) = validate_entry_name(name_cstr) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
@@ -439,7 +456,7 @@ impl<F: FileSystem + Sync> Server<F> {
         match self.fs.mkdir(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name_cstr,
             mode,
             umask,
             extensions,
@@ -462,11 +479,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.unlink(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
+        let name_cstr = bytes_to_cstr(&name)?;
+        if let Err(e) = validate_entry_name(name_cstr) {
+            return reply_error(e, in_header.unique, w);
+        }
+
+        match self
+            .fs
+            .unlink(Context::from(in_header), in_header.nodeid.into(), name_cstr)
+        {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -480,11 +501,15 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
-        match self.fs.rmdir(
-            Context::from(in_header),
-            in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
-        ) {
+        let name_cstr = bytes_to_cstr(&name)?;
+        if let Err(e) = validate_entry_name(name_cstr) {
+            return reply_error(e, in_header.unique, w);
+        }
+
+        match self
+            .fs
+            .rmdir(Context::from(in_header), in_header.nodeid.into(), name_cstr)
+        {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
             Err(e) => reply_error(e, in_header.unique, w),
         }
@@ -515,13 +540,21 @@ impl<F: FileSystem + Sync> Server<F> {
             .ok_or(Error::MissingParameter)?;
 
         let (oldname, newname) = buf.split_at(split_pos);
+        let oldname = bytes_to_cstr(oldname)?;
+        if let Err(e) = validate_entry_name(oldname) {
+            return reply_error(e, in_header.unique, w);
+        }
+        let newname = bytes_to_cstr(newname)?;
+        if let Err(e) = validate_entry_name(newname) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         match self.fs.rename(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(oldname)?,
+            oldname,
             newdir.into(),
-            bytes_to_cstr(newname)?,
+            newname,
             flags,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
@@ -555,11 +588,16 @@ impl<F: FileSystem + Sync> Server<F> {
 
         r.read_exact(&mut name).map_err(Error::DecodeMessage)?;
 
+        let name_cstr = bytes_to_cstr(&name)?;
+        if let Err(e) = validate_entry_name(name_cstr) {
+            return reply_error(e, in_header.unique, w);
+        }
+
         match self.fs.link(
             Context::from(in_header),
             oldnodeid.into(),
             in_header.nodeid.into(),
-            bytes_to_cstr(&name)?,
+            name_cstr,
         ) {
             Ok(entry) => {
                 self.note(in_header.nodeid, &name, &entry);
@@ -1174,6 +1212,10 @@ impl<F: FileSystem + Sync> Server<F> {
         r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
         let mut components = buf.split_inclusive(|c| *c == b'\0');
         let name = components.next().ok_or(Error::MissingParameter)?;
+        let name_cstr = bytes_to_cstr(name)?;
+        if let Err(e) = validate_entry_name(name_cstr) {
+            return reply_error(e, in_header.unique, w);
+        }
 
         let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
 
@@ -1184,7 +1226,7 @@ impl<F: FileSystem + Sync> Server<F> {
         match self.fs.create(
             Context::from(in_header),
             in_header.nodeid.into(),
-            bytes_to_cstr(name)?,
+            name_cstr,
             mode,
             kill_priv,
             flags,
@@ -1394,8 +1436,15 @@ impl<F: FileSystem + Sync> Server<F> {
             flags,
         ) {
             Ok(count) => {
+                let Ok(size) = u32::try_from(count) else {
+                    return reply_error(
+                        linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)),
+                        in_header.unique,
+                        w,
+                    );
+                };
                 let out = WriteOut {
-                    size: count as u32,
+                    size,
                     ..Default::default()
                 };
 
@@ -1544,6 +1593,14 @@ fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
     // Convert to a `CStr` first so that we can drop the '\0' byte at the end
     // and make sure there are no interior '\0' bytes.
     CStr::from_bytes_with_nul(buf).map_err(Error::InvalidCString)
+}
+
+fn validate_entry_name(name: &CStr) -> io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(einval());
+    }
+    Ok(())
 }
 
 fn add_dirent(
@@ -1714,4 +1771,443 @@ fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Resu
     }
 
     Ok(extensions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio::fs::sync_policy::NoBoundaries;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    struct MockFs {
+        calls: AtomicUsize,
+        symlinks: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+        xattrs: Mutex<Vec<Vec<u8>>>,
+        copy_return: AtomicU64,
+    }
+
+    impl MockFs {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                symlinks: Mutex::new(Vec::new()),
+                xattrs: Mutex::new(Vec::new()),
+                copy_return: AtomicU64::new(0),
+            }
+        }
+    }
+
+    fn dummy_entry() -> Entry {
+        let mut entry = Entry::without_attributes();
+        entry.inode = 2;
+        entry.attr.st_ino = 2;
+        entry.attr.st_mode = libc::S_IFREG | 0o644;
+        entry
+    }
+
+    impl FileSystem for MockFs {
+        type Inode = u64;
+        type Handle = u64;
+
+        fn lookup(&self, _ctx: Context, _parent: u64, _name: &CStr) -> io::Result<Entry> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(dummy_entry())
+        }
+
+        fn symlink(
+            &self,
+            _ctx: Context,
+            linkname: &CStr,
+            _parent: u64,
+            name: &CStr,
+            _extensions: Extensions,
+        ) -> io::Result<Entry> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.symlinks
+                .lock()
+                .unwrap()
+                .push((linkname.to_bytes().to_vec(), name.to_bytes().to_vec()));
+            Ok(dummy_entry())
+        }
+
+        fn mknod(
+            &self,
+            _ctx: Context,
+            _inode: u64,
+            _name: &CStr,
+            _mode: u32,
+            _rdev: u32,
+            _umask: u32,
+            _extensions: Extensions,
+        ) -> io::Result<Entry> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(dummy_entry())
+        }
+
+        fn mkdir(
+            &self,
+            _ctx: Context,
+            _parent: u64,
+            _name: &CStr,
+            _mode: u32,
+            _umask: u32,
+            _extensions: Extensions,
+        ) -> io::Result<Entry> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(dummy_entry())
+        }
+
+        fn unlink(&self, _ctx: Context, _parent: u64, _name: &CStr) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn rmdir(&self, _ctx: Context, _parent: u64, _name: &CStr) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn rename(
+            &self,
+            _ctx: Context,
+            _olddir: u64,
+            _oldname: &CStr,
+            _newdir: u64,
+            _newname: &CStr,
+            _flags: u32,
+        ) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn link(
+            &self,
+            _ctx: Context,
+            _inode: u64,
+            _newparent: u64,
+            _newname: &CStr,
+        ) -> io::Result<Entry> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(dummy_entry())
+        }
+
+        fn create(
+            &self,
+            _ctx: Context,
+            _parent: u64,
+            _name: &CStr,
+            _mode: u32,
+            _kill_priv: bool,
+            _flags: u32,
+            _umask: u32,
+            _extensions: Extensions,
+        ) -> io::Result<(Entry, Option<u64>, super::super::filesystem::OpenOptions)> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok((
+                dummy_entry(),
+                Some(1),
+                super::super::filesystem::OpenOptions::empty(),
+            ))
+        }
+
+        fn setxattr(
+            &self,
+            _ctx: Context,
+            _inode: u64,
+            name: &CStr,
+            _value: &[u8],
+            _flags: u32,
+        ) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.xattrs.lock().unwrap().push(name.to_bytes().to_vec());
+            Ok(())
+        }
+
+        fn getxattr(
+            &self,
+            _ctx: Context,
+            _inode: u64,
+            name: &CStr,
+            _size: u32,
+        ) -> io::Result<GetxattrReply> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.xattrs.lock().unwrap().push(name.to_bytes().to_vec());
+            Ok(GetxattrReply::Count(0))
+        }
+
+        fn removexattr(&self, _ctx: Context, _inode: u64, name: &CStr) -> io::Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.xattrs.lock().unwrap().push(name.to_bytes().to_vec());
+            Ok(())
+        }
+
+        fn copyfilerange(
+            &self,
+            _ctx: Context,
+            _inode_in: u64,
+            _handle_in: u64,
+            _offset_in: u64,
+            _inode_out: u64,
+            _handle_out: u64,
+            _offset_out: u64,
+            _len: u64,
+            _flags: u64,
+        ) -> io::Result<usize> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.copy_return.load(Ordering::Relaxed) as usize)
+        }
+    }
+
+    fn make_server() -> Server<MockFs> {
+        Server::with_policy(MockFs::new(), Arc::new(SyncPolicy::new(Arc::new(NoBoundaries))))
+    }
+
+    fn dispatch(server: &Server<MockFs>, opcode: Opcode, body: &[u8]) -> (Result<usize>, OutHeader) {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let req_len = (size_of::<InHeader>() + body.len()) as u32;
+        let header = InHeader {
+            len: req_len,
+            opcode: opcode as u32,
+            unique: 42,
+            nodeid: 1,
+            ..Default::default()
+        };
+        mem.write_obj(header, GuestAddress(0x1000)).unwrap();
+        mem.write_slice(body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
+            .unwrap();
+        let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)]).unwrap();
+        let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
+        let exit_code = Arc::new(AtomicI32::new(0));
+        let res = server.handle_message(
+            r,
+            w,
+            false,
+            &None,
+            &exit_code,
+            #[cfg(target_os = "macos")]
+            &None,
+        );
+        let out: OutHeader = mem.read_obj(GuestAddress(0x4000)).unwrap();
+        (res, out)
+    }
+
+    fn c_payload(s: &[u8]) -> Vec<u8> {
+        let mut v = s.to_vec();
+        v.push(0);
+        v
+    }
+
+    #[test]
+    fn entry_name_opcodes_reject_invalid_component_names() {
+        let bad_names: &[&[u8]] = &[
+            b"",
+            b".",
+            b"..",
+            b"a/b",
+            b"/etc/passwd",
+            b"../escape",
+        ];
+
+        for &bad in bad_names {
+            let bad_c = c_payload(bad);
+
+            // Lookup
+            let s = make_server();
+            let (res, out) = dispatch(&s, Opcode::Lookup, &bad_c);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, -libc::EINVAL);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+            // Symlink (bad name, valid target)
+            let s = make_server();
+            let mut body = bad_c.clone();
+            body.extend_from_slice(b"../target\0");
+            let (res, out) = dispatch(&s, Opcode::Symlink, &body);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, -libc::EINVAL);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+            // Mknod
+            let s = make_server();
+            let mut body = MknodIn::default().as_slice().to_vec();
+            body.extend_from_slice(&bad_c);
+            let (res, out) = dispatch(&s, Opcode::Mknod, &body);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, -libc::EINVAL);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+            // Mkdir
+            let s = make_server();
+            let mut body = MkdirIn::default().as_slice().to_vec();
+            body.extend_from_slice(&bad_c);
+            let (res, out) = dispatch(&s, Opcode::Mkdir, &body);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, -libc::EINVAL);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+            // Unlink
+            let s = make_server();
+            let (res, out) = dispatch(&s, Opcode::Unlink, &bad_c);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, -libc::EINVAL);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+            // Rmdir
+            let s = make_server();
+            let (res, out) = dispatch(&s, Opcode::Rmdir, &bad_c);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, -libc::EINVAL);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+            // Rename (bad oldname and bad newname)
+            for (old, new) in [
+                (bad_c.as_slice(), b"good\0".as_slice()),
+                (b"good\0".as_slice(), bad_c.as_slice()),
+            ] {
+                let s = make_server();
+                let mut body = RenameIn { newdir: 1 }.as_slice().to_vec();
+                body.extend_from_slice(old);
+                body.extend_from_slice(new);
+                let (res, out) = dispatch(&s, Opcode::Rename, &body);
+                assert_eq!(res.unwrap(), size_of::<OutHeader>());
+                assert_eq!(out.error, -libc::EINVAL);
+                assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+                let s = make_server();
+                let mut body = Rename2In {
+                    newdir: 1,
+                    flags: 0,
+                    padding: 0,
+                }
+                .as_slice()
+                .to_vec();
+                body.extend_from_slice(old);
+                body.extend_from_slice(new);
+                let (res, out) = dispatch(&s, Opcode::Rename2, &body);
+                assert_eq!(res.unwrap(), size_of::<OutHeader>());
+                assert_eq!(out.error, -libc::EINVAL);
+                assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+            }
+
+            // Link
+            let s = make_server();
+            let mut body = LinkIn { oldnodeid: 2 }.as_slice().to_vec();
+            body.extend_from_slice(&bad_c);
+            let (res, out) = dispatch(&s, Opcode::Link, &body);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, -libc::EINVAL);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+            // Create
+            let s = make_server();
+            let mut body = CreateIn::default().as_slice().to_vec();
+            body.extend_from_slice(&bad_c);
+            let (res, out) = dispatch(&s, Opcode::Create, &body);
+            assert_eq!(res.unwrap(), size_of::<OutHeader>());
+            assert_eq!(out.error, -libc::EINVAL);
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn entry_name_opcodes_reject_interior_and_missing_nul() {
+        let interior = b"a\0b\0";
+        for opcode in [Opcode::Lookup, Opcode::Unlink, Opcode::Rmdir] {
+            let s = make_server();
+            let (res, _) = dispatch(&s, opcode, interior);
+            assert!(matches!(res, Err(Error::InvalidCString(_))));
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+        }
+
+        let s = make_server();
+        let mut body = LinkIn { oldnodeid: 2 }.as_slice().to_vec();
+        body.extend_from_slice(interior);
+        let (res, _) = dispatch(&s, Opcode::Link, &body);
+        assert!(matches!(res, Err(Error::InvalidCString(_))));
+        assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+        let s = make_server();
+        let mut body = RenameIn { newdir: 1 }.as_slice().to_vec();
+        body.extend_from_slice(b"good\0");
+        body.extend_from_slice(interior);
+        let (res, _) = dispatch(&s, Opcode::Rename, &body);
+        assert!(matches!(res, Err(Error::InvalidCString(_))));
+        assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+
+        // Missing NUL on remaining opcodes
+        for (opcode, prefix) in [
+            (Opcode::Symlink, b"bad_no_nul\0target".as_slice()),
+            (Opcode::Mknod, MknodIn::default().as_slice()),
+            (Opcode::Mkdir, MkdirIn::default().as_slice()),
+            (Opcode::Create, CreateIn::default().as_slice()),
+        ] {
+            let s = make_server();
+            let mut body = prefix.to_vec();
+            if !matches!(opcode, Opcode::Symlink) {
+                body.extend_from_slice(b"no_nul");
+            }
+            let (res, _) = dispatch(&s, opcode, &body);
+            assert!(matches!(res, Err(Error::InvalidCString(_))));
+            assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn symlink_allows_relative_and_absolute_targets_and_xattr_allows_dots() {
+        let s = make_server();
+        let (res, out) = dispatch(&s, Opcode::Symlink, b"good_link\0../target\0");
+        assert!(res.is_ok());
+        assert_eq!(out.error, 0);
+        assert_eq!(
+            s.fs.symlinks.lock().unwrap().as_slice(),
+            &[(b"../target".to_vec(), b"good_link".to_vec())]
+        );
+
+        let (res, out) = dispatch(&s, Opcode::Symlink, b"abs_link\0/etc/passwd\0");
+        assert!(res.is_ok());
+        assert_eq!(out.error, 0);
+
+        let mut set_body = SetxattrIn { size: 3, flags: 0 }.as_slice().to_vec();
+        set_body.extend_from_slice(b"user.foo.bar\0val");
+        let (res, out) = dispatch(&s, Opcode::Setxattr, &set_body);
+        assert!(res.is_ok());
+        assert_eq!(out.error, 0);
+
+        let mut get_body = GetxattrIn::default().as_slice().to_vec();
+        get_body.extend_from_slice(b"user.foo.bar\0");
+        let (res, out) = dispatch(&s, Opcode::Getxattr, &get_body);
+        assert!(res.is_ok());
+        assert_eq!(out.error, 0);
+
+        let (res, out) = dispatch(&s, Opcode::Removexattr, b"user.foo.bar\0");
+        assert!(res.is_ok());
+        assert_eq!(out.error, 0);
+        assert_eq!(s.fs.xattrs.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn copyfilerange_rejects_u32_overflow_instead_of_truncating() {
+        let s = make_server();
+        s.fs.copy_return
+            .store(u64::from(u32::MAX) + 1, Ordering::Relaxed);
+        let body = CopyfilerangeIn {
+            fh_in: 1,
+            off_in: 0,
+            nodeid_out: 2,
+            fh_out: 2,
+            off_out: 0,
+            len: u64::from(u32::MAX) + 1,
+            flags: 0,
+        };
+        let (res, out) = dispatch(&s, Opcode::CopyFileRange, body.as_slice());
+        assert_eq!(res.unwrap(), size_of::<OutHeader>());
+        assert_eq!(
+            out.error,
+            -linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW))
+                .raw_os_error()
+                .unwrap()
+        );
+    }
 }
