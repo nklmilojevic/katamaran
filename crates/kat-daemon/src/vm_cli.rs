@@ -1091,9 +1091,10 @@ const SPLIT_STREAM_QUEUE_CAP: usize = 2 << 20;
 #[cfg(not(test))]
 const SPLIT_DRAIN_SURVIVOR_IDLE: Duration = Duration::from_secs(2);
 /// Shortened so tests can prove that a slow reader outlasting the idle period
-/// in total, but progressing within it, still receives every byte.
+/// in total, but progressing within it, still receives every byte, while
+/// leaving wide scheduling headroom on loaded CI runners.
 #[cfg(test)]
-const SPLIT_DRAIN_SURVIVOR_IDLE: Duration = Duration::from_millis(400);
+const SPLIT_DRAIN_SURVIVOR_IDLE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct PendingBytes {
@@ -1472,6 +1473,45 @@ impl OutputRelays {
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
+                        // Give any already-ready progress or clean completion one
+                        // nonblocking check before aborting so OS scheduler
+                        // preemption cannot kill a live or finished helper.
+                        let mut made_progress = false;
+                        for i in 0..2 {
+                            if done[i] {
+                                continue;
+                            }
+                            let mut chan_progress = false;
+                            if let Some(p) = chans[i].progress_fd()
+                                && fd_ready(p.as_raw_fd())
+                            {
+                                drain_wake(p);
+                                chan_progress = true;
+                            }
+                            if let Some(sfd) = chans[i].status_fd()
+                                && fd_ready(sfd)
+                            {
+                                match chans[i].collect_finished() {
+                                    RelayFinish::Drained => done[i] = true,
+                                    f => fail(
+                                        chans[i],
+                                        &mut done[i],
+                                        &mut failure,
+                                        &mut survivor_deadline,
+                                        f,
+                                    ),
+                                }
+                            } else if chan_progress {
+                                made_progress = true;
+                            }
+                        }
+                        if done[0] && done[1] {
+                            return failure.unwrap_or(RelayFinish::Drained);
+                        }
+                        if made_progress {
+                            survivor_deadline = Some(Instant::now() + SPLIT_DRAIN_SURVIVOR_IDLE);
+                            continue;
+                        }
                         for (i, chan) in chans.iter_mut().enumerate() {
                             if !done[i] {
                                 chan.abort();
@@ -5750,27 +5790,32 @@ mod tests {
 
     #[test]
     fn split_drain_tracks_relay_helper_progress_for_slow_stderr_reader() {
-        // Everything fits in the relay command pipe + stderr pipe, so the host
-        // queue empties at once; the reader then takes several multiples of
-        // `SPLIT_DRAIN_SURVIVOR_IDLE` in total while progressing well within
-        // it, which only the helper's progress pipe can observe.
-        let pause = Duration::from_millis(60);
+        // Everything fits in the relay command pipe + stderr pipe (112 KiB < 128 KiB),
+        // so the host queue empties at once while 48 KiB (12 slices) still sits behind
+        // the 64 KiB stderr pipe buffer; draining those slices takes longer than
+        // `SPLIT_DRAIN_SURVIVOR_IDLE` in total while each 4 KiB slice completes well
+        // within it, which only the helper's progress pipe can observe.
+        let pause = Duration::from_millis(110);
         let chunk = 16usize << 10;
-        let chunks = 6usize;
-        let read = 2usize << 10;
+        let chunks = 7usize;
+        let read = RELAY_WRITE_SLICE;
+        assert!(pause * 4 < SPLIT_DRAIN_SURVIVOR_IDLE);
         assert!(pause * (chunk * chunks / read) as u32 > SPLIT_DRAIN_SURVIVOR_IDLE * 3);
         split_drain_after_stdout_epipe(chunks, read, pause);
     }
 
     #[test]
     fn split_drain_survivor_tolerates_reader_consuming_less_than_a_slice_per_read() {
-        // Each read takes a quarter of a relay write slice; one slice is
-        // consumed well within the idle period, the whole drain is not.
-        let pause = Duration::from_millis(60);
+        // Each read takes a quarter of a relay write slice (4 reads per progress note);
+        // 112 KiB exceeds the 64 KiB kernel pipe buffer so the helper blocks mid-drain,
+        // and one slice is consumed well within the idle period while the full drain is not.
+        let pause = Duration::from_millis(25);
+        let chunk = 16usize << 10;
+        let chunks = 7usize;
         let read = RELAY_WRITE_SLICE / 4;
         assert!(pause * 6 < SPLIT_DRAIN_SURVIVOR_IDLE);
-        assert!(pause * ((16 << 10) / read) as u32 > SPLIT_DRAIN_SURVIVOR_IDLE * 2);
-        split_drain_after_stdout_epipe(1, read, pause);
+        assert!(pause * ((chunk * chunks) / read) as u32 > SPLIT_DRAIN_SURVIVOR_IDLE * 2);
+        split_drain_after_stdout_epipe(chunks, read, pause);
     }
 
     fn split_drain_after_stdout_epipe(chunks: usize, read_size: usize, pause: Duration) {
@@ -5781,6 +5826,7 @@ mod tests {
 
         let (host, mut guest) = UnixStream::pair().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let session_done = Arc::new(AtomicBool::new(false));
         let stdin_fd = stdin_r.as_raw_fd();
         let out_fd = out_w.as_raw_fd();
         let err_fd = err_w.as_raw_fd();
@@ -5804,11 +5850,11 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Buffer far more stderr than the pipe + relay can hold, send Exit,
-        // wait until drain has begun, then close stdout (EPIPE during drain)
-        // and only THEN start a slow stderr reader: every stderr byte already
-        // received from the guest must still be delivered.
+        // Buffer stderr, send Exit, wait until drain has begun, then close stdout
+        // (EPIPE during drain) and only THEN start a slow stderr reader: every
+        // stderr byte already received from the guest must still be delivered.
         let chunk = 16usize << 10;
+        let session_done_bg = session_done.clone();
         let guest_bg = thread::spawn(move || {
             vm_exec::write(&mut guest, &VmExecMsg::Stdout(vec![b'O'; 96 << 10])).unwrap();
             for i in 0..chunks {
@@ -5828,7 +5874,9 @@ mod tests {
             let mut got = Vec::new();
             let mut buf = vec![0u8; read_size];
             loop {
-                thread::sleep(pause);
+                if !session_done_bg.load(Ordering::Acquire) {
+                    thread::sleep(pause);
+                }
                 match io::Read::read(&mut f, &mut buf) {
                     Ok(0) => return got,
                     Ok(n) => got.extend_from_slice(&buf[..n]),
@@ -5839,6 +5887,7 @@ mod tests {
         });
 
         let exit = session.join().unwrap().unwrap();
+        session_done.store(true, Ordering::Release);
         // Nonzero guest status wins over the drain-time stdout EPIPE.
         assert_eq!(exit, SessionExit::Code(3));
         drop(out_w);

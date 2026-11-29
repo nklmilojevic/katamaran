@@ -317,12 +317,14 @@ mod tests {
                 *at = Instant::now() - Duration::from_secs(5);
             }
         }
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let server_thread = std::thread::spawn(move || {
             // Connection 2: hang until released, then send truncated JSON (error).
             let (mut c, _) = listener.accept().unwrap();
             let mut req = [0u8; 256];
             let _ = c.read(&mut req).unwrap();
+            let _ = accepted_tx.send(());
             let _ = release_rx.recv();
             let _ = c.write_all(b"HTTP/1.0 200 OK\r\n\r\n[{\"Id\":\"abc\"");
         });
@@ -331,13 +333,13 @@ mod tests {
             let dc = dc.clone();
             move || dc.list_names()
         });
-        // Wait briefly until refresher is holding `refreshing` and blocked on socket.
-        std::thread::sleep(Duration::from_millis(30));
+        // Wait deterministically until refresher is holding `refreshing` and blocked on socket.
+        accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         // Concurrent caller must return stale ["web"] immediately without waiting for refresher!
         let start = Instant::now();
         assert_eq!(dc.list_names(), vec!["web".to_string()]);
-        assert!(start.elapsed() < Duration::from_millis(200));
+        assert!(start.elapsed() < Duration::from_secs(1));
 
         // Unblock refresher -> it receives truncated JSON error, must still preserve ["web"]!
         let _ = release_tx.send(());

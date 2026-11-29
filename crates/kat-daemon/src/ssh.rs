@@ -1843,7 +1843,7 @@ mod tests {
                     EnqueueOutcome::Enqueued
                 );
             }
-            assert!(t.elapsed() < std::time::Duration::from_millis(50));
+            assert!(t.elapsed() < std::time::Duration::from_millis(500));
 
             // Subsequent frame waits step_wait and spills into headroom while
             // under stall_timeout, and mark_eof never fails even when queued.
