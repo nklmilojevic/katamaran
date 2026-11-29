@@ -1,6 +1,7 @@
 mod app;
 mod cpio;
 mod gvproxy;
+mod patches;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,6 +30,8 @@ enum Task {
     Disk,
     /// Build gvproxy (the userspace network stack) from its pinned release into target/release.
     Gvproxy,
+    /// Verify vendor/patches apply cleanly against vendor/libkrun with zero drift.
+    CheckPatches,
     /// Build the host binaries and sign katamaran-vm with the hypervisor entitlement.
     Host,
     /// Initramfs + host binaries.
@@ -74,6 +77,7 @@ fn main() -> anyhow::Result<()> {
                 .args(args))
         }
         Task::Gvproxy => gvproxy::build(&root),
+        Task::CheckPatches => patches::check(&root),
         Task::App => {
             require_current_kernel(&root)?;
             initramfs(&root)?;
@@ -336,7 +340,7 @@ fn sha256_file(path: &Path) -> anyhow::Result<String> {
     Ok(hasher.finish_hex())
 }
 
-struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -357,7 +361,7 @@ impl Sha256 {
         0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -408,7 +412,7 @@ impl Sha256 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = data.len().min(64 - self.buf_len);
@@ -431,7 +435,7 @@ impl Sha256 {
         }
     }
 
-    fn finish_hex(mut self) -> String {
+    pub(crate) fn finish_hex(mut self) -> String {
         let bit_len = self.total_len.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;

@@ -1770,8 +1770,8 @@ mod tests {
             }
         };
 
-        // Shared budget of 6 listener fds (2 single-address ports total).
-        let budget = crate::autofwd::RelayBudget::with_limits(6, 4);
+        // Shared budget of 2 listener fds (2 single-address ports total).
+        let budget = crate::autofwd::RelayBudget::with_limits(2, 4);
         let mut tracker =
             AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
                 crate::autofwd::Upstream::AutoForward(guest_sock),
@@ -1816,7 +1816,7 @@ mod tests {
             events.pop(),
             Some(Event::PortAdd(PortOrigin::Automatic, PortProto::Tcp, p, ref a)) if p == p2 && a == &[Ipv4Addr::LOCALHOST]
         ));
-        assert_eq!(budget.listener_fds(), 6);
+        assert_eq!(budget.listener_fds(), 2);
 
         // Next two ports are capacity-blocked and retained as pending.
         tracker.add(PortProto::Tcp, p3, &mut |e| events.push(e));
@@ -1904,7 +1904,7 @@ mod tests {
         );
         let pub_port = free_port();
         assert!(published.add(pub_port).unwrap());
-        assert_eq!(budget.listener_fds(), 6);
+        assert_eq!(budget.listener_fds(), 2);
 
         let p5 = free_port();
         tracker.add(PortProto::Tcp, p5, &mut |e| events.push(e));
@@ -1952,9 +1952,9 @@ mod tests {
             }
         };
 
-        // Budget of 3 listener fds (1 single-address port total) so we can verify
+        // Budget of 1 listener fd (1 single-address port total) so we can verify
         // capacity-blocked ports do not schedule a polling timer.
-        let budget = crate::autofwd::RelayBudget::with_limits(3, 4);
+        let budget = crate::autofwd::RelayBudget::with_limits(1, 4);
         let mut tracker =
             AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
                 crate::autofwd::Upstream::AutoForward(dir.join("autofwd.sock")),

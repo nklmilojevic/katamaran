@@ -8,6 +8,7 @@
 
 pub mod docker;
 pub mod fsops;
+pub mod fuzz;
 pub mod layout;
 pub mod nodes;
 pub mod rpc;

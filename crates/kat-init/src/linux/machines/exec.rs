@@ -4,7 +4,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddrV4, SocketAddrV6, TcpStream};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -473,10 +473,26 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
     send_exit_and_close(&w, code)
 }
 
-/// Dial `127.0.0.1:port` inside the machine's pinned network namespace fd, so
-/// services bound to the machine's loopback are reachable without ever racing
-/// PID reuse. The socket keeps the namespace it was made in; the short-lived
-/// thread that switched namespaces then exits.
+/// Dial `127.0.0.1:port`, falling back to `[::1]:port`, in the current
+/// network namespace.
+fn dial_loopback(port: u16) -> io::Result<TcpStream> {
+    let timeout = Duration::from_secs(5);
+    TcpStream::connect_timeout(
+        &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into(),
+        timeout,
+    )
+    .or_else(|_| {
+        TcpStream::connect_timeout(
+            &SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0).into(),
+            timeout,
+        )
+    })
+}
+
+/// Dial `127.0.0.1:port` (or `[::1]:port`) inside the machine's pinned network
+/// namespace fd, so services bound to the machine's loopback are reachable
+/// without ever racing PID reuse. The socket keeps the namespace it was made
+/// in; the short-lived thread that switched namespaces then exits.
 fn dial_in_netns(netns: &Arc<OwnedFd>, port: u16) -> io::Result<TcpStream> {
     let ns = netns.clone();
     thread::Builder::new()
@@ -485,10 +501,7 @@ fn dial_in_netns(netns: &Arc<OwnedFd>, port: u16) -> io::Result<TcpStream> {
             if unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNET) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            TcpStream::connect_timeout(
-                &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into(),
-                Duration::from_secs(5),
-            )
+            dial_loopback(port)
         })?
         .join()
         .unwrap_or_else(|_| Err(io::Error::other("dial thread panicked")))
@@ -762,5 +775,82 @@ mod tests {
             pty_str.contains("pty-ok"),
             "unexpected pty output: {pty_str:?}"
         );
+    }
+
+    #[test]
+    fn dial_loopback_connects_ipv4_and_falls_back_to_ipv6() {
+        use std::net::TcpListener;
+        use std::os::fd::FromRawFd;
+
+        // 1. IPv4 loopback listener connects directly.
+        let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let v4_port = v4.local_addr().unwrap().port();
+        let mut s4 = dial_loopback(v4_port).unwrap();
+        let (mut a4, _) = v4.accept().unwrap();
+        s4.write_all(b"v4").unwrap();
+        let mut buf = [0u8; 2];
+        a4.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"v4");
+
+        // 2. IPv6-only `[::1]:port` listener (IPV6_V6ONLY=1) succeeds via fallback.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            if fd < 0 {
+                eprintln!(
+                    "skipping IPv6 dial_loopback check (socket AF_INET6 failed: {})",
+                    io::Error::last_os_error()
+                );
+                return;
+            }
+            let owned = OwnedFd::from_raw_fd(fd);
+            let one: libc::c_int = 1;
+            assert_eq!(
+                libc::setsockopt(
+                    owned.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&raw const one).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ),
+                0,
+                "setsockopt(IPV6_V6ONLY=1) failed: {}",
+                io::Error::last_os_error()
+            );
+            let mut sa: libc::sockaddr_in6 = std::mem::zeroed();
+            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            sa.sin6_addr.s6_addr[15] = 1; // ::1
+            if libc::bind(
+                owned.as_raw_fd(),
+                (&raw const sa).cast(),
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            ) != 0
+            {
+                eprintln!(
+                    "skipping IPv6 dial_loopback check (bind ::1 failed: {})",
+                    io::Error::last_os_error()
+                );
+                return;
+            }
+            if libc::listen(owned.as_raw_fd(), 4) != 0 {
+                eprintln!(
+                    "skipping IPv6 dial_loopback check (listen ::1 failed: {})",
+                    io::Error::last_os_error()
+                );
+                return;
+            }
+            let mut out: libc::sockaddr_in6 = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+            assert_eq!(
+                libc::getsockname(owned.as_raw_fd(), (&raw mut out).cast(), &mut len),
+                0
+            );
+            let v6_port = u16::from_be(out.sin6_port);
+            let v6_listener = TcpListener::from(owned);
+            let mut s6 = dial_loopback(v6_port).unwrap();
+            let (mut a6, _) = v6_listener.accept().unwrap();
+            s6.write_all(b"v6").unwrap();
+            a6.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"v6");
+        }
     }
 }

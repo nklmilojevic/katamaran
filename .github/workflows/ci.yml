@@ -33,11 +33,13 @@ jobs:
           go-version: '1.27.x'
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Verify vendor/patches parity
+        run: cargo --locked xtask check-patches
       # The forwarding tests deliver payloads through both the standalone
       # gvproxy binary and the default in-process libgvproxy.dylib with an
       # lo0 alias on regular and privileged ports; require both so that
-      # coverage cannot silently skip. setup-go and `cargo xtask gvproxy` match
-      # the macos-26 release job, which builds the same gvproxy.
+      # coverage cannot silently skip. setup-go and `cargo --locked xtask gvproxy`
+      # match the macos-26 release job, which builds the same gvproxy.
       - name: Build gvproxy
         run: |
           go version
@@ -46,7 +48,7 @@ jobs:
           # tricks `go mod download` into skipping extraction. Clear target/go
           # and target/gvproxy-src before and after building gvproxy.
           rm -rf target/go target/gvproxy-src
-          cargo xtask gvproxy
+          cargo --locked xtask gvproxy
           rm -rf target/go target/gvproxy-src
           test -x target/release/gvproxy
           test -f target/release/libgvproxy.dylib
@@ -60,6 +62,12 @@ jobs:
           KATAMARAN_REQUIRE_LO0_ALIAS: '1'
           KATAMARAN_REQUIRE_GVPROXY: '1'
         run: cargo test --locked
+      - name: Vendor libkrun & fuzz smoke tests
+        run: |
+          cargo check --manifest-path vendor/libkrun/Cargo.toml -p krun-devices --features fuzz --locked
+          cargo test --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked
+          cargo test --locked -p kat-proto -p kat-nfs --test fuzz_smoke
+          cargo check --manifest-path fuzz/Cargo.toml --bins --locked
       - name: Swift app tests
         run: |
           cargo build --locked -p kat-term

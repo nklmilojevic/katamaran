@@ -340,8 +340,9 @@ async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<Option<Mac
     Ok(Some(MachineMsg::decode(k, &body[2..])?))
 }
 
-/// Validate a `direct-tcpip` (`ssh -L`) target: only localhost or the machine's
-/// own non-empty name, and a non-zero TCP port.
+/// Validate a `direct-tcpip` (`ssh -L`) target: only localhost (`localhost`,
+/// `127.0.0.1`, or `::1`, matching `kat-init`'s `dial_in_netns` loopback dialer)
+/// or the machine's own non-empty name, and a non-zero TCP port.
 fn valid_direct_tcpip_target(host: &str, port: u32, machine: &str) -> Option<u16> {
     let port = u16::try_from(port).ok().filter(|&p| p != 0)?;
     let allowed = matches!(host, "localhost" | "127.0.0.1" | "::1")

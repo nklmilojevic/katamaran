@@ -23,7 +23,7 @@ use kat_proto::{Msg, PortProto};
 
 use super::autofwd::{self, AutoForward};
 use super::service::Notifier;
-use crate::autofwd::Listener;
+use crate::autofwd::{Listener, normalize_ip};
 
 const INTERVAL: Duration = Duration::from_millis(200);
 const TCP_LISTEN: &str = "0A";
@@ -99,9 +99,15 @@ pub struct RootListeners {
 impl RootListeners {
     fn from_listeners(list: impl IntoIterator<Item = Listener>) -> RootListeners {
         let mut out = RootListeners::default();
-        for l in list {
+        for mut l in list {
+            l.addr = normalize_ip(l.addr);
             if l.addr.is_unspecified() {
-                out.wildcard.insert(l.port);
+                // An IPv6 wildcard (`::`) with `IPV6_V6ONLY=1` cannot accept
+                // gvproxy's IPv4 `192.168.127.2:<port>` forwards; suppress the
+                // dead IPv4 `PortUp` unless an IPv4/dual-stack wildcard binds it.
+                if !(l.addr.is_ipv6() && l.v6only) {
+                    out.wildcard.insert(l.port);
+                }
             } else if l.addr.is_loopback() {
                 out.loopback.push(l);
             }
@@ -176,7 +182,7 @@ fn listening_proc() -> RootListeners {
 /// listeners are not reachable through the gateway, so they are skipped.
 pub fn wildcard_listeners(table: &str) -> BTreeSet<u16> {
     proc_listeners(table)
-        .filter(|l| l.addr.is_unspecified())
+        .filter(|l| normalize_ip(l.addr).is_unspecified())
         .map(|l| l.port)
         .collect()
 }
@@ -192,9 +198,10 @@ fn proc_listeners(table: &str) -> impl Iterator<Item = Listener> + '_ {
         let port = u16::from_str_radix(port, 16).ok().filter(|p| *p != 0)?;
         let inode = fields.get(9)?.parse().ok()?;
         Some(Listener {
-            addr: proc_addr(addr)?,
+            addr: normalize_ip(proc_addr(addr)?),
             port,
             inode,
+            v6only: false,
         })
     })
 }
@@ -270,7 +277,37 @@ mod tests {
             addr: addr.parse().unwrap(),
             port,
             inode,
+            v6only: false,
         }
+    }
+
+    #[test]
+    fn root_listeners_suppress_v6only_wildcards_unless_ipv4_also_binds() {
+        let v6_only = Listener {
+            v6only: true,
+            ..listener("::", 8080, 1)
+        };
+        let dual_v6 = Listener {
+            v6only: false,
+            ..listener("::", 8081, 2)
+        };
+        let v6_only_plus_v4 = [
+            Listener {
+                v6only: true,
+                ..listener("::", 8082, 3)
+            },
+            listener("0.0.0.0", 8082, 4),
+        ];
+        let mapped_wildcard = listener("::ffff:0.0.0.0", 8083, 5);
+        let mapped_loopback = listener("::ffff:127.0.0.1", 8084, 6);
+
+        let root = RootListeners::from_listeners(
+            [v6_only, dual_v6, mapped_wildcard, mapped_loopback]
+                .into_iter()
+                .chain(v6_only_plus_v4),
+        );
+        assert_eq!(root.wildcard, BTreeSet::from([8081, 8082, 8083]));
+        assert_eq!(root.loopback, [listener("127.0.0.1", 8084, 6)]);
     }
 
     #[test]
@@ -350,6 +387,7 @@ mod tests {
             addr: "127.0.0.1".parse().unwrap(),
             port: port_v4,
             inode: inode_v4,
+            v6only: false,
         };
 
         // Real /proc/net/tcp parsing matches the live kernel socket inode.
@@ -385,12 +423,72 @@ mod tests {
                 addr: "::1".parse().unwrap(),
                 port: port_v6,
                 inode: inode_v6,
+                v6only: false,
             };
             assert!(listening_proc().loopback.contains(&expected_v6));
             let diag_root6 = RootListeners::from_listeners(
                 autofwd::listeners(&diag_fd, &mut seq, &mut buf).expect("sock_diag dump v6"),
             );
-            assert!(diag_root6.loopback.contains(&expected_v6));
+            assert!(
+                diag_root6
+                    .loopback
+                    .iter()
+                    .any(|l| l.key() == expected_v6.key())
+            );
+        }
+
+        // Verify live kernel INET_DIAG_SKV6ONLY reporting on `[::]:0`.
+        unsafe {
+            use std::os::fd::FromRawFd;
+            let bind_v6_wildcard = |v6only: libc::c_int| -> Option<(OwnedFd, u16)> {
+                let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    return None;
+                }
+                let owned = OwnedFd::from_raw_fd(fd);
+                if libc::setsockopt(
+                    owned.as_raw_fd(),
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&raw const v6only).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) < 0
+                {
+                    return None;
+                }
+                let mut sa: libc::sockaddr_in6 = std::mem::zeroed();
+                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                if libc::bind(
+                    owned.as_raw_fd(),
+                    (&raw const sa).cast(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                ) < 0
+                    || libc::listen(owned.as_raw_fd(), 1) < 0
+                {
+                    return None;
+                }
+                let mut out: libc::sockaddr_in6 = std::mem::zeroed();
+                let mut len = std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                if libc::getsockname(owned.as_raw_fd(), (&raw mut out).cast(), &mut len) < 0 {
+                    return None;
+                }
+                Some((owned, u16::from_be(out.sin6_port)))
+            };
+            if let (Some((_s_only, p_only)), Some((_s_dual, p_dual))) =
+                (bind_v6_wildcard(1), bind_v6_wildcard(0))
+            {
+                let dumped =
+                    autofwd::listeners(&diag_fd, &mut seq, &mut buf).expect("sock_diag v6only");
+                let root = RootListeners::from_listeners(dumped.iter().copied());
+                assert!(
+                    !root.wildcard.contains(&p_only),
+                    "IPV6_V6ONLY=1 wildcard port {p_only} must be suppressed from root.wildcard"
+                );
+                assert!(
+                    root.wildcard.contains(&p_dual),
+                    "dual-stack wildcard port {p_dual} must remain in root.wildcard"
+                );
+            }
         }
     }
 }

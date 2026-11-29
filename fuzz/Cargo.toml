@@ -1,0 +1,40 @@
+[package]
+name = "katamaran-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kat-nfs = { path = "../crates/kat-nfs" }
+kat-proto = { path = "../crates/kat-proto" }
+krun-devices = { path = "../vendor/libkrun/src/devices", features = ["fuzz"] }
+
+[[bin]]
+name = "fuzz_virtio_fs_server"
+path = "fuzz_targets/fuzz_virtio_fs_server.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kat_fs_direct"
+path = "fuzz_targets/fuzz_kat_fs_direct.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kat_nfs_rpc_xdr"
+path = "fuzz_targets/fuzz_kat_nfs_rpc_xdr.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kat_proto_framing"
+path = "fuzz_targets/fuzz_kat_proto_framing.rs"
+doc = false
+bench = false

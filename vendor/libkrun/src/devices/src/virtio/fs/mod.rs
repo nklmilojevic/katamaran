@@ -4,6 +4,8 @@ mod direct;
 #[allow(dead_code)]
 mod filesystem;
 pub mod fuse;
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz;
 mod inode_alloc;
 #[allow(dead_code)]
 mod multikey;

@@ -70,6 +70,7 @@ Containers routinely execute untrusted third-party code. The host VMM (`katamara
 - **Guest vsock authentication:** Linux `AF_VSOCK` is **not** isolated by network namespaces. Every host-facing vsock listener in `kat-init` MUST accept via a single shared `sys::vsock_accept_host()` that verifies `svm_family == AF_VSOCK && svm_cid == VMADDR_CID_HOST`, enforces a `MAX_CONNS` cap, and sets a handshake read timeout. Host-listening guest-initiated ports (`FSCACHE_PORT`, etc.) must be inverted or authenticated—never blindly let a new guest connection hijack an existing session.
 - **Host Unix sockets:** Create `~/.katamaran` and `~/.katamaran/run` atomically with `DirBuilder::new().mode(0o700)` and verify `libc::getpeereid() == geteuid()` (plus `LOCAL_PEERPID` where applicable) on every accepted connection to `daemon.sock`, `k8s-proxy.sock`, and `control.sock`.
 - **Privileged loopback ports (`< 1024`):** Never auto-forward `< 1024`; require explicit `-p`. Never rely on `SO_REUSEADDR` on a `0.0.0.0` fallback where it can silently shadow or co-bind an existing `127.0.0.1:<port>` listener. Filter UDP packets by destination IP (`IP_RECVDSTADDR`/`IPV6_PKTINFO`).
+- **IPv4 vs IPv6 port boundaries:** Host `forward_addresses` and `LoopbackTcpListener` are strictly IPv4 (`127.0.0.1` + `lo0` IPv4 aliases, rejecting `::1` and `::ffff:*`); guest `kat-init` normalizes IPv4-mapped IPv6 (`::ffff:*`), suppresses `IPV6_V6ONLY=1` root wildcards unless an IPv4/dual-stack listener shares the port, and falls back to `[::1]` in `machines/exec` (`ssh -L` `::1`).
 - **Downloads & verification:** Always pass `--proto =https --proto-redir =https --tlsv1.2 --globoff --` to `curl`, compute SHA-256 in-process (`sha2`, not `/usr/bin/shasum`), and verify SHA-256 on cache hits as well as fresh downloads.
 - **Subprocess & config safety:** Always pass `--` before positional arguments (`ssh`, `buildx`, `mount_nfs`, `shasum`, `curl`). Invoke `/usr/bin/sudo` by absolute path without shell redirection. In OpenSSH `ProxyCommand` / `UserKnownHostsFile`, escape `%` as `%%` and reject `\n`, `\r`, `"`, and NUL.
 - **macOS App (`app/`):** Never call `NSWorkspace.shared.open` on `file://` URLs to show files/folders in Finder—use `NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath:)` or `activateFileViewerSelecting`. Reject `\r`/`\n`/control bytes in HTTP request lines and percent-encode every path segment (ASCII RFC 3986, rejecting `.`/`..`), including IDs returned in JSON.
@@ -91,7 +92,7 @@ Never leave an unsafe sibling API next to a hardened one—future edits will acc
 - One `send_bounded` helper for all streaming daemon RPCs.
 
 ### Locking, shutdown & non-blocking I/O
-- **No blocking I/O or `thread::join()` while holding a `Mutex`.** `.take()` handles under the lock and drop/join after unlocking.
+- **No blocking I/O or `thread::join()` while holding a `Mutex`, and no `std::sync::Mutex` across `.await`.** `.take()` handles under the lock and drop/join after unlocking; offload blocking filesystem, process, or VM RPC work from shared `tokio` worker threads via `tokio::task::spawn_blocking`.
 - **No self-deadlock on drop:** Never let an `Arc` whose `Drop` acquires a non-reentrant `Mutex` drop while that same `Mutex` is locked (bind the `Arc` before the `MutexGuard` so Rust drops the guard first).
 - **Shutdown must always converge:** Never share a blocking `UnixStream` without write deadlines on the control channel; resume a paused VM before stopping threads that write to the guest; always ensure teardown falls through to `child.kill()`.
 - **Non-blocking event loops:** Set `O_NONBLOCK` + `FD_CLOEXEC` on every listening socket registered with `kqueue`/`epoll`/`poll`. Cap queues, channels, and reply buffers (`Effects::pty`, `UnixProxy::tx_buf`, DNS in-flight queries, log buffers).
@@ -120,8 +121,9 @@ If a mechanism requires **more than 3 consecutive bugfix commits** to plug edge 
 - **Use the runtime and crates we already ship:** Do not build thread-per-port + wakeup-pipe reactors in `kat-daemon` when `tokio` is already linked; do not hand-roll JSON/YAML/TOML/HTTP/protobuf parsers or shell out to `kubectl`/`shasum` unless strictly justified. When a custom parser is unavoidable, bound every allocation/table/fragment and add fuzz/regression tests.
 - **Typed protocols only:** Every host↔guest vsock service gets an explicit version/capability handshake and typed enum variants—never drive host state machines off magic English substrings in `Progress(String)` or `Error(String)`, and never put `#[serde(deny_unknown_fields)]` on RPC response structs.
 
-### Vendor patches & CI/release hygiene
-- **Zero patch drift:** Any change under `vendor/libkrun/` must update the corresponding patch in `vendor/patches/` in the same commit/PR. Keep the out-of-tree patch surface minimal and prefer public macOS/POSIX APIs over private XNU internals.
+### Vendor patches, fuzzing & CI/release hygiene
+- **Zero patch drift:** Any change under `vendor/libkrun/` must update the corresponding patch in `vendor/patches/` in the same commit/PR (`cargo --locked xtask check-patches`). Keep the out-of-tree patch surface minimal and prefer public macOS/POSIX APIs over private XNU internals.
+- **Decoder fuzz coverage:** Keep host-boundary decoder targets in `fuzz/` (`cargo-fuzz`) paired with deterministic stable-Rust `fuzz_smoke` tests (`kat-proto`, `kat-nfs`, and `krun-devices --features fuzz`) exercised in CI.
 - **GitHub Actions:** Never interpolate `${{ ... }}` directly inside `run:` shell scripts (always pass via step `env:`). Pin third-party actions to full 40-char commit SHAs. Set `persist-credentials: false` on every `actions/checkout`. Isolate signing secrets in tag-protected GitHub Environments and keep build jobs at `contents: read`.
 - **Shell scripts (`set -euo pipefail`):** Never pipe into `head -n1` (causes `SIGPIPE` exit 141—use `grep -m1`, `sed -n '...{p;q;}'`, or `find ... -quit`). Never pass secrets on process `argv`.
 
@@ -129,10 +131,14 @@ If a mechanism requires **more than 3 consecutive bugfix commits** to plug edge 
 
 ## 5. Build, Format & Verification Quick Reference
 
-- Format Rust workspace (never touches `vendor/libkrun`): `cargo xtask fmt`
-- Run Rust unit tests: `cargo test --workspace`
-- Run Swift app tests: `swift test --package-path app`
-- Build host + guest binaries: `cargo xtask build`
-- Build guest images: `cargo xtask kernel`, `cargo xtask rootfs`, `cargo xtask disk`
-- Build macOS app & DMG: `cargo xtask app`, `cargo xtask dmg`
+- Format Rust workspace (never touches `vendor/libkrun`): `cargo --locked xtask fmt`
+- Run Rust unit tests: `cargo test --workspace --locked`
+- Run Rust lint checks: `cargo clippy --locked --all-targets -- -D warnings`
+- Verify vendor patches & build `gvproxy`: `cargo --locked xtask check-patches`, `cargo --locked xtask gvproxy`
+- Run `vendor/libkrun` & fuzz smoke tests: `cargo test --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked`, `cargo test --manifest-path vendor/libkrun/Cargo.toml -p krun-devices --features fuzz --locked fuzz_smoke`, `cargo test --locked -p kat-proto -p kat-nfs --test fuzz_smoke`
+- Check guest `kat-init` Linux cross-build: `cargo check --locked -p kat-init --target aarch64-unknown-linux-musl`
+- Run Swift app tests: `cargo build --locked -p kat-term && KAT_TERM_LIB_DIR="$PWD/target/debug" swift test --package-path app`
+- Build host + guest binaries: `cargo --locked xtask build`
+- Build guest images: `cargo --locked xtask kernel`, `cargo --locked xtask rootfs`, `cargo --locked xtask disk`
+- Build macOS app & DMG: `cargo --locked xtask app`, `cargo --locked xtask dmg`
 - Check tests and clippy on touched crates before moving a `veans` task to `in-review`.

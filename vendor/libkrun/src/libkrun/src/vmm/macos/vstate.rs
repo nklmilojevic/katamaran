@@ -126,6 +126,15 @@ const fn vm_make_tag(id: u8) -> libc::c_int {
 
 /// The range must be within one region of guest memory, whose contents the caller gives up.
 unsafe fn map_fresh_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io::Result<()> {
+    unsafe { map_fresh_blocks_with(host_addr, guest_addr, len, RECLAIM_BLOCK_SIZE) }
+}
+
+unsafe fn map_fresh_blocks_with(
+    host_addr: *mut u8,
+    guest_addr: u64,
+    len: u64,
+    block_size: u64,
+) -> io::Result<()> {
     let end = guest_addr
         .checked_add(len)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "guest range overflow"))?;
@@ -133,7 +142,7 @@ unsafe fn map_fresh_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io:
     let mut addr = guest_addr;
     while addr < end {
         let block_end = (addr + 1)
-            .checked_next_multiple_of(RECLAIM_BLOCK_SIZE)
+            .checked_next_multiple_of(block_size)
             .unwrap_or(end)
             .min(end);
         // SAFETY: the block is within the range, which the caller vouches for.
@@ -145,7 +154,7 @@ unsafe fn map_fresh_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io:
                 libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
                 // Alternate VM tags so XNU keeps adjacent blocks in separate map entries.
                 vm_make_tag(
-                    VM_MEMORY_APPLICATION_SPECIFIC_1 + ((addr / RECLAIM_BLOCK_SIZE) % 2) as u8,
+                    VM_MEMORY_APPLICATION_SPECIFIC_1 + ((addr / block_size) % 2) as u8,
                 ),
                 0,
             )
@@ -168,6 +177,15 @@ unsafe fn map_fresh_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io:
 ///
 /// The range must be within one untouched region of guest memory whose contents the caller gives up.
 unsafe fn map_initial_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> io::Result<()> {
+    unsafe { map_initial_blocks_with(host_addr, guest_addr, len, RECLAIM_BLOCK_SIZE) }
+}
+
+unsafe fn map_initial_blocks_with(
+    host_addr: *mut u8,
+    guest_addr: u64,
+    len: u64,
+    block_size: u64,
+) -> io::Result<()> {
     let tag1 = vm_make_tag(VM_MEMORY_APPLICATION_SPECIFIC_1);
     let tag2 = vm_make_tag(VM_MEMORY_APPLICATION_SPECIFIC_1 + 1);
     let ret = unsafe {
@@ -190,10 +208,10 @@ unsafe fn map_initial_blocks(host_addr: *mut u8, guest_addr: u64, len: u64) -> i
     let mut addr = guest_addr;
     while addr < end {
         let block_end = (addr + 1)
-            .checked_next_multiple_of(RECLAIM_BLOCK_SIZE)
+            .checked_next_multiple_of(block_size)
             .unwrap_or(end)
             .min(end);
-        if (addr / RECLAIM_BLOCK_SIZE) % 2 == 1 {
+        if (addr / block_size) % 2 == 1 {
             // SAFETY: the block is within the range, which the caller vouches for.
             let ret = unsafe {
                 libc::mmap(
@@ -1226,6 +1244,141 @@ mod tests {
             orphans >= 2 * MIB,
             "only {orphans} bytes of the replaced range are still in the object"
         );
+    }
+
+    fn process_footprint() -> u64 {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                (&mut info as *mut libc::rusage_info_v4).cast(),
+            )
+        };
+        assert_eq!(rc, 0, "proc_pid_rusage failed");
+        info.ri_phys_footprint
+    }
+
+    fn count_vm_map_entries(base: u64, len: u64) -> usize {
+        let end = base + len;
+        let mut cur = base;
+        let mut count = 0;
+        while cur < end {
+            let e = vm_map::entry(cur);
+            count += 1;
+            let next = e.start.saturating_add(e.size);
+            if next <= cur {
+                break;
+            }
+            cur = next;
+        }
+        count
+    }
+
+    #[test]
+    #[ignore = "microbenchmark comparing 64 KiB, 512 KiB, and 2 MiB balloon reclaim blocks"]
+    fn bench_reclaim_block_sizes() {
+        use std::time::Instant;
+
+        let boot_ram = 2048 * MIB;
+        let bench_ram = 128 * MIB;
+        let block_sizes = [64 << 10, 512 << 10, 2 << 20];
+
+        eprintln!("=== Balloon Block-Size Boot & vm_map_entry Benchmark (2 GiB RAM) ===");
+        for &bs in &block_sizes {
+            let mut times = Vec::new();
+            let mut entry_count = 0usize;
+            for _ in 0..3 {
+                let (gm, ram) = ram_memory(DRAM_MEM_START_EFI, boot_ram);
+                let base = host_addr(&gm, ram.start);
+                let t0 = Instant::now();
+                unsafe { map_initial_blocks_with(base as *mut u8, ram.start, boot_ram, bs) }
+                    .unwrap();
+                let dt = t0.elapsed();
+                times.push(dt);
+                entry_count = count_vm_map_entries(base, boot_ram);
+            }
+            times.sort();
+            eprintln!(
+                "block={} KiB | map_initial_blocks_2GiB_median={:?} (all={:?}) | vm_map_entries={}",
+                bs >> 10,
+                times[1],
+                times,
+                entry_count
+            );
+        }
+
+        eprintln!("=== reclaim_memory (Stage-2 + map_fresh_blocks) vs release_pages (Stage-2 discard + MADV_FREE) on 128 MiB ===");
+        let mut vm = test_vm();
+        for (idx, &bs) in block_sizes.iter().enumerate() {
+            let gpa_base = DRAM_MEM_START_EFI + ((4 + idx as u64) << 30);
+
+            // 1. Replace (reclaim_memory equivalent) in `bs`-sized chunks
+            let (gm, ram) = ram_memory(gpa_base, bench_ram);
+            let h_base = host_addr(&gm, ram.start);
+            unsafe { map_initial_blocks_with(h_base as *mut u8, ram.start, bench_ram, bs) }
+                .unwrap();
+            vm.set_ram_range(ram.clone());
+            vm.memory_init(&gm).unwrap();
+            touch(&gm, ram.clone(), 0x5a);
+            let fp_before_replace = process_footprint();
+            let t0 = Instant::now();
+            for off in (0..bench_ram).step_by(bs as usize) {
+                let g = ram.start + off;
+                let h = (h_base + off) as *mut u8;
+                let ok = vm
+                    .hvf_vm
+                    .reclaim_ram_range(g, bs, h, || {
+                        unsafe { map_fresh_blocks_with(h, g, bs, bs) }.is_ok()
+                    })
+                    .unwrap();
+                assert!(ok);
+            }
+            let replace_dt = t0.elapsed();
+            let fp_after_replace = process_footprint();
+            let _ = vm.hvf_vm.unmap_memory(ram.start, bench_ram);
+            drop(gm);
+
+            // 2. Discard (`release_pages` equivalent: HVF discard_guest_pages + MADV_FREE) in `bs`-sized chunks
+            let gpa_base_rel = DRAM_MEM_START_EFI + ((8 + idx as u64) << 30);
+            let (gm2, ram2) = ram_memory(gpa_base_rel, bench_ram);
+            let h_base2 = host_addr(&gm2, ram2.start);
+            vm.set_ram_range(ram2.clone());
+            vm.memory_init(&gm2).unwrap();
+            touch(&gm2, ram2.clone(), 0xa5);
+            let fp_before_release = process_footprint();
+            let t1 = Instant::now();
+            for off in (0..bench_ram).step_by(bs as usize) {
+                let g = ram2.start + off;
+                let h = (h_base2 + off) as *mut u8;
+                hvf::discard_guest_pages(g, h, bs as usize, |unmapped| {
+                    let advice = if unmapped {
+                        libc::MADV_FREE
+                    } else {
+                        libc::MADV_FREE_REUSABLE
+                    };
+                    unsafe { libc::madvise(h.cast(), bs as usize, advice) };
+                })
+                .unwrap();
+            }
+            let release_dt = t1.elapsed();
+            let fp_after_release = process_footprint();
+            let _ = vm.hvf_vm.unmap_memory(ram2.start, bench_ram);
+            drop(gm2);
+
+            let replace_mib_s = (bench_ram as f64 / MIB as f64) / replace_dt.as_secs_f64();
+            let release_mib_s = (bench_ram as f64 / MIB as f64) / release_dt.as_secs_f64();
+            eprintln!(
+                "block={} KiB | reclaim_memory={:?} ({:.1} MiB/s, fp_delta=-{} MiB) | release_pages={:?} ({:.1} MiB/s, fp_delta=-{} MiB)",
+                bs >> 10,
+                replace_dt,
+                replace_mib_s,
+                fp_before_replace.saturating_sub(fp_after_replace) / MIB,
+                release_dt,
+                release_mib_s,
+                fp_before_release.saturating_sub(fp_after_release) / MIB,
+            );
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -1,21 +1,22 @@
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use super::proxy::{poll_readable_or_wake, set_nonblock_cloexec, wake_and_close, wakeup_pipe};
+use tokio::net::UdpSocket as TokioUdpSocket;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
 use super::{DEFAULT_DNS_PORT, DNS_DOMAIN, ISOLATED_DNS_ENV, RESOLVER_PATH};
+
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Minimal UDP DNS responder for `k8s.kat.local` and `*.k8s.kat.local` -> `127.0.0.1`.
 pub struct DnsServer {
     pub port: u16,
     pub isolated: bool,
-    stop: Arc<AtomicBool>,
-    wake_w: Option<OwnedFd>,
-    thread: Option<JoinHandle<()>>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl DnsServer {
@@ -72,55 +73,50 @@ impl DnsServer {
 
     fn serve(sock: UdpSocket, isolated: bool) -> io::Result<DnsServer> {
         let port = sock.local_addr()?.port();
-        set_nonblock_cloexec(sock.as_raw_fd())?;
-        let (wake_r, wake_w) = wakeup_pipe()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = thread::Builder::new()
-            .name(format!("k8s-dns-{port}"))
-            .spawn(move || {
-                let mut buf = [0u8; 512];
-                loop {
-                    if flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                    match poll_readable_or_wake(sock.as_raw_fd(), wake_r.as_raw_fd()) {
-                        Ok(true) => {}
-                        Ok(false) | Err(_) => return,
-                    }
-                    loop {
-                        if flag.load(Ordering::Acquire) {
-                            return;
+        sock.set_nonblocking(true)?;
+        let rt = crate::runtime::handle();
+        let tokio_sock = {
+            let _g = rt.enter();
+            TokioUdpSocket::from_std(sock)?
+        };
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let task = rt.spawn(async move {
+            let mut buf = [0u8; 512];
+            loop {
+                let recv = tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
                         }
-                        match sock.recv_from(&mut buf) {
-                            Ok((n, peer)) => {
-                                if let Some(resp) =
-                                    build_dns_response(&buf[..n], Ipv4Addr::LOCALHOST)
-                                {
-                                    let _ = sock.send_to(&resp, peer);
-                                }
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(_) => return,
+                        continue;
+                    }
+                    res = tokio_sock.recv_from(&mut buf) => res,
+                };
+                match recv {
+                    Ok((n, peer)) => {
+                        if let Some(resp) = build_dns_response(&buf[..n], Ipv4Addr::LOCALHOST) {
+                            let _ = tokio_sock.send_to(&resp, peer).await;
                         }
                     }
+                    Err(_) => break,
                 }
-            })?;
+            }
+        });
         Ok(DnsServer {
             port,
             isolated,
-            stop,
-            wake_w: Some(wake_w),
-            thread: Some(thread),
+            shutdown_tx,
+            task: Some(task),
         })
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        wake_and_close(&mut self.wake_w);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let _ = self.shutdown_tx.send(true);
+        if let Some(t) = self.task.take() {
+            crate::runtime::block_on(async move {
+                let _ = tokio::time::timeout(DRAIN_TIMEOUT, t).await;
+            });
         }
     }
 }

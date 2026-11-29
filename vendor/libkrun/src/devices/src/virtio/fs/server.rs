@@ -138,7 +138,7 @@ impl<F: FileSystem + Sync> Server<F> {
             .note_entry(parent, name, nodeid, dev, st.st_ino, dir);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzz"))]
     #[allow(clippy::cognitive_complexity)]
     pub fn handle_message(
         &self,

@@ -43,4 +43,4 @@ pub use gvproxy::Gvproxy;
 pub(crate) use loopback::BindError;
 #[cfg(test)]
 pub(crate) use loopback::try_test_low_port;
-pub use loopback::{AcceptOne, LoopbackTcpListener, is_loopback_interface_addr};
+pub use loopback::{LoopbackTcpListener, is_loopback_interface_addr};

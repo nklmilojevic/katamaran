@@ -1,5 +1,6 @@
 # Rust / Cargo
 /target
+/fuzz/target
 /vendor/libkrun/target
 /vendor/libkrun/examples/snp-example-data-disk.img
 

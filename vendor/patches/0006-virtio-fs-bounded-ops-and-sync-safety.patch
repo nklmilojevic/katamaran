@@ -87,10 +87,10 @@ index 5832f82b..49e40ed0 100644
  }
 diff --git a/src/devices/src/virtio/fs/macos/boundaries.rs b/src/devices/src/virtio/fs/macos/boundaries.rs
 new file mode 100644
-index 00000000..5d1ef203
+index 0000000..ac32416
 --- /dev/null
 +++ b/src/devices/src/virtio/fs/macos/boundaries.rs
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,329 @@
 +//! Mount boundaries: which volumes are safe to touch on a vCPU thread.
 +//!
 +//! Only local APFS and HFS volumes are safe. Network filesystems, FUSE
@@ -106,6 +106,7 @@ index 00000000..5d1ef203
 +use std::mem::MaybeUninit;
 +use std::os::unix::ffi::OsStrExt;
 +use std::path::Path;
++use std::sync::atomic::{AtomicU64, Ordering};
 +use std::sync::{Arc, Mutex, OnceLock, RwLock};
 +use std::thread;
 +use std::time::{Duration, Instant};
@@ -232,6 +233,8 @@ index 00000000..5d1ef203
 +pub struct MountBoundaries {
 +    table: RwLock<Arc<MountTable>>,
 +    last_rebuild: Mutex<Instant>,
++    /// Fast path for the most recently seen safe device; cleared on rebuild.
++    safe_dev_fast: AtomicU64,
 +}
 +
 +/// Unknown devices trigger at most one rebuild per this interval.
@@ -246,6 +249,7 @@ index 00000000..5d1ef203
 +            let b = Arc::new(MountBoundaries {
 +                table: RwLock::new(Arc::new(MountTable::default())),
 +                last_rebuild: Mutex::new(Instant::now()),
++                safe_dev_fast: AtomicU64::new(0),
 +            });
 +            b.rebuild();
 +            let w = b.clone();
@@ -267,14 +271,11 @@ index 00000000..5d1ef203
 +                    t.parents.len()
 +                );
 +                *self.table.write().unwrap() = Arc::new(t);
++                self.safe_dev_fast.store(0, Ordering::Release);
 +            }
 +            Err(e) => warn!("failed to enumerate mounts: {e}"),
 +        }
 +        *self.last_rebuild.lock().unwrap() = Instant::now();
-+    }
-+
-+    fn table(&self) -> Arc<MountTable> {
-+        self.table.read().unwrap().clone()
 +    }
 +
 +    fn watch(&self) {
@@ -304,21 +305,34 @@ index 00000000..5d1ef203
 +
 +impl Boundaries for MountBoundaries {
 +    fn is_safe_dev(&self, dev: u64) -> bool {
-+        if let Some(safe) = self.table().dev_safe(dev) {
++        if dev != 0 && self.safe_dev_fast.load(Ordering::Acquire) == dev {
++            return true;
++        }
++        if let Some(safe) = self.table.read().unwrap().dev_safe(dev) {
++            if safe && dev != 0 {
++                self.safe_dev_fast.store(dev, Ordering::Relaxed);
++            }
 +            return safe;
 +        }
 +        if self.last_rebuild.lock().unwrap().elapsed() >= REBUILD_INTERVAL {
 +            self.rebuild();
 +        }
-+        self.table().dev_safe(dev).unwrap_or(false)
++        let safe = self.table.read().unwrap().dev_safe(dev).unwrap_or(false);
++        if safe && dev != 0 {
++            self.safe_dev_fast.store(dev, Ordering::Relaxed);
++        }
++        safe
 +    }
 +
 +    fn is_boundary_parent(&self, dev: u64, ino: u64) -> bool {
-+        self.table().is_boundary_parent(dev, ino)
++        self.table.read().unwrap().is_boundary_parent(dev, ino)
 +    }
 +
 +    fn is_unsafe_mountpoint(&self, dev: u64, ino: u64, name: &[u8]) -> bool {
-+        self.table().is_unsafe_mountpoint(dev, ino, name)
++        self.table
++            .read()
++            .unwrap()
++            .is_unsafe_mountpoint(dev, ino, name)
 +    }
 +}
 +

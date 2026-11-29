@@ -355,13 +355,13 @@ mod tests {
 
     #[test]
     fn test_reclaimable() {
-        let base = GuestAddress(0x8001_0000);
-        assert!(reclaimable(base, 64 << 10));
-        assert!(reclaimable(base, 2 << 20));
-        assert!(!reclaimable(base, 0));
-        assert!(!reclaimable(base, 32 << 10));
-        assert!(!reclaimable(base, 96 << 10));
-        assert!(!reclaimable(GuestAddress(0x8000_8000), 64 << 10));
+        assert!(reclaimable(GuestAddress(0x8000_0000), 2 << 20));
+        assert!(reclaimable(GuestAddress(0x8020_0000), 4 << 20));
+        assert!(!reclaimable(GuestAddress(0x8000_0000), 0));
+        assert!(!reclaimable(GuestAddress(0x8000_0000), 64 << 10));
+        assert!(!reclaimable(GuestAddress(0x8000_0000), 1 << 20));
+        assert!(!reclaimable(GuestAddress(0x8000_0000), 3 << 20));
+        assert!(!reclaimable(GuestAddress(0x8010_0000), 2 << 20));
     }
 
     #[test]
@@ -479,7 +479,7 @@ mod tests {
     fn test_small_reports_released_right_away() {
         let mem = guest_memory();
         let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
-        dev.report(&[(0x40_0000, 32 << 10), (0x80_1000, 2 << 20)]);
+        dev.report(&[(0x40_0000, 1 << 20), (0x80_1000, 2 << 20)]);
         assert!(dev.balloon.process_frq());
         assert_eq!(dev.used(), 1);
         assert!(dev.worker.try_recv().is_err());

@@ -1,10 +1,11 @@
 //! Give memory the guest does not need back to the Mac.
 //!
 //! The host attaches a virtio balloon with free page reporting: the kernel
-//! reports free blocks of 16 KiB and up (`page_reporting_order` 2, the Mac's
-//! page size) a couple of seconds after they appear. libkrun replaces whole
-//! 64 KiB blocks with fresh memory and gives smaller ones back with
-//! `MADV_FREE` while they are unmapped from the guest; both release them on
+//! reports free blocks of 64 KiB and up (`page_reporting_order` 4 on 4 KiB
+//! pages) a couple of seconds after they appear. libkrun replaces whole 2 MiB
+//! blocks (`RECLAIM_BLOCK_SIZE`) with fresh memory (keeping XNU `vm_map_entry`
+//! counts small at boot) and gives smaller blocks back with `MADV_FREE` while
+//! they are unmapped from Stage-2 (`release_pages`); both release them on
 //! macOS. Reporting only 2 MiB
 //! blocks left every free page next to a used one on the Mac: after a
 //! `docker load`, over a gigabyte of free guest memory in smaller blocks,
@@ -35,9 +36,9 @@ use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
 const TICK: Duration = Duration::from_secs(2);
-/// 64 KiB on 4 KiB pages: matches libkrun's `RECLAIM_BLOCK_SIZE` so every
-/// reported block is replaced outright and smaller fragmented blocks trigger
-/// compaction instead of lingering in macOS's physical footprint.
+/// 64 KiB on 4 KiB pages: smaller fragmented blocks are released by libkrun
+/// via Stage-2 unmap + `madvise(MADV_FREE)`, while coalesced 2 MiB+ blocks
+/// match `RECLAIM_BLOCK_SIZE` and are replaced outright.
 const REPORTING_ORDER: usize = 4;
 const PAGE: u64 = 4096;
 

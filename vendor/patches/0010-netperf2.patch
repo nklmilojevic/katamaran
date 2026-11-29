@@ -858,10 +858,10 @@ index 0000000..ddafb49
 +}
 diff --git a/src/devices/src/virtio/net/worker/inproc.rs b/src/devices/src/virtio/net/worker/inproc.rs
 new file mode 100644
-index 0000000..5bd8e40
+index 0000000..8baf779
 --- /dev/null
 +++ b/src/devices/src/virtio/net/worker/inproc.rs
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,166 @@
 +//! The net worker for an in-process network stack ([`InprocNet`]): it sends
 +//! the frames vCPUs leave to it (large ones) and refills the receive queue
 +//! from the backlog when the guest adds buffers. Frames for the guest do not
@@ -930,6 +930,14 @@ index 0000000..5bd8e40
 +    }
 +
 +    fn work(mut self) {
++        #[cfg(target_os = "macos")]
++        {
++            unsafe extern "C" {
++                fn pthread_set_qos_class_self_np(qos: u32, relpri: i32) -> i32;
++            }
++            const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
++            unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
++        }
 +        let tx_fd = self.tx_event.as_raw_fd();
 +        let rx_fd = self.rx_event.as_raw_fd();
 +        let mut epoll = Epoll::new().unwrap();

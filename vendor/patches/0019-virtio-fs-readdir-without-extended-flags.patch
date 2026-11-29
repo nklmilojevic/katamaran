@@ -1,47 +1,277 @@
 diff --git a/src/devices/src/virtio/fs/macos/attrlist.rs b/src/devices/src/virtio/fs/macos/attrlist.rs
-index 4f890d6..dcade4b 100644
+index 4f890d6..a28b3b1 100644
 --- a/src/devices/src/virtio/fs/macos/attrlist.rs
 +++ b/src/devices/src/virtio/fs/macos/attrlist.rs
-@@ -111,8 +111,13 @@ pub(super) fn supported(fd: RawFd) -> bool {
+@@ -1,6 +1,7 @@
+ // Directory listing with getattrlistbulk(2): one call returns the names and attributes of a batch
+ // of entries, so READDIRPLUS does not need an lstat per entry.
+ 
++use std::cell::RefCell;
+ use std::ffi::{CStr, CString};
+ use std::io;
+ use std::mem::{self, MaybeUninit};
+@@ -32,7 +33,15 @@ const VLNK: u32 = 5;
+ const VSOCK: u32 = 6;
+ const VFIFO: u32 = 7;
+ 
+-const BUF_SIZE: usize = 16384;
++const BUF_SIZE: usize = 65536;
++
++thread_local! {
++    // Reused across directory reads on the same thread; u64 keeps 8-byte alignment.
++    static BULK_BUF: RefCell<Vec<u64>> =
++        RefCell::new(vec![0u64; BUF_SIZE / mem::size_of::<u64>()]);
++}
++
++const BASIC_COMMON: attrgroup_t = ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
+ 
+ // Each group is packed in ascending bit order; the sizes follow getattrlist(2).
+ const COMMON: &[(attrgroup_t, usize)] = &[
+@@ -86,6 +95,7 @@ fn mask(fields: &[(attrgroup_t, usize)]) -> attrgroup_t {
+     fields.iter().fold(0, |m, (bit, _)| m | bit)
  }
  
- /// Appends every entry of the directory open at `fd` (read from its current offset) to `entries`.
++#[cfg(test)]
+ pub(super) struct BulkEntry {
+     pub name: Box<[u8]>,
+     pub ino: u64,
+@@ -110,56 +120,103 @@ pub(super) fn supported(fd: RawFd) -> bool {
+     name.to_bytes() == b"apfs"
+ }
+ 
+-/// Appends every entry of the directory open at `fd` (read from its current offset) to `entries`.
 -/// On error, the entries read so far stay in `entries`.
 -pub(super) fn read_dir(fd: RawFd, entries: &mut Vec<BulkEntry>) -> io::Result<()> {
-+/// On error, the entries read so far stay in `entries`. `xattr_flags` also asks which entries have
-+/// no extended attributes ([`BulkEntry::no_xattrs`]); it makes the listing about 40% slower.
+-    let mut attrs = attrlist {
+-        bitmapcount: ATTR_BIT_MAP_COUNT,
+-        reserved: 0,
+-        commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | mask(COMMON),
+-        volattr: 0,
+-        dirattr: mask(DIR),
+-        fileattr: mask(FILE),
+-        forkattr: mask(EXT),
+-    };
+-    // u64 storage keeps each entry 8-byte aligned, as the kernel packs them.
+-    let mut buf = vec![0u64; BUF_SIZE / mem::size_of::<u64>()];
+-
+-    loop {
+-        let count = unsafe {
+-            libc::getattrlistbulk(
+-                fd,
+-                (&mut attrs as *mut attrlist).cast(),
+-                buf.as_mut_ptr().cast(),
+-                BUF_SIZE,
+-                u64::from(FSOPT_ATTR_CMN_EXTENDED),
+-            )
+-        };
+-        if count < 0 {
+-            let err = io::Error::last_os_error();
+-            if err.kind() == io::ErrorKind::Interrupted {
+-                continue;
+-            }
+-            return Err(linux_error(err));
++/// Streams every entry of the directory open at `fd` (from its current offset) into `on_entry`.
++/// When `need_attr` is false (plain `READDIR`), only requests name, object type and file id so
++/// APFS does not have to fetch each child inode. `xattr_flags` (only with `need_attr`) also asks
++/// which entries have no extended attributes.
++pub(super) fn read_dir_with(
++    fd: RawFd,
++    need_attr: bool,
++    xattr_flags: bool,
++    mut on_entry: impl FnMut(&[u8], u64, u8, Option<bindings::stat64>, bool),
++) -> io::Result<()> {
++    let mut attrs = if need_attr {
++        attrlist {
++            bitmapcount: ATTR_BIT_MAP_COUNT,
++            reserved: 0,
++            commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | mask(COMMON),
++            volattr: 0,
++            dirattr: mask(DIR),
++            fileattr: mask(FILE),
++            forkattr: if xattr_flags { mask(EXT) } else { 0 },
+         }
+-        if count == 0 {
+-            return Ok(());
++    } else {
++        attrlist {
++            bitmapcount: ATTR_BIT_MAP_COUNT,
++            reserved: 0,
++            commonattr: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | BASIC_COMMON,
++            volattr: 0,
++            dirattr: 0,
++            fileattr: 0,
++            forkattr: 0,
+         }
++    };
++    let options = if need_attr && xattr_flags {
++        FSOPT_ATTR_CMN_EXTENDED
++    } else {
++        0
++    };
+ 
+-        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), BUF_SIZE) };
+-        let mut offset = 0;
+-        for _ in 0..count {
+-            let len = read_u32(bytes, offset).ok_or_else(eio)? as usize;
+-            if len == 0 {
+-                return Err(eio());
++    BULK_BUF.with(|cell| {
++        let mut buf = cell.borrow_mut();
++        loop {
++            let count = unsafe {
++                libc::getattrlistbulk(
++                    fd,
++                    (&mut attrs as *mut attrlist).cast(),
++                    buf.as_mut_ptr().cast(),
++                    BUF_SIZE,
++                    u64::from(options),
++                )
++            };
++            if count < 0 {
++                let err = io::Error::last_os_error();
++                if err.kind() == io::ErrorKind::Interrupted {
++                    continue;
++                }
++                return Err(linux_error(err));
++            }
++            if count == 0 {
++                return Ok(());
+             }
+-            let record = bytes.get(offset..offset + len).ok_or_else(eio)?;
+-            if let Some(entry) = parse(fd, record) {
+-                entries.push(entry);
++
++            let bytes: &[u8] =
++                unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), BUF_SIZE) };
++            let mut offset = 0;
++            for _ in 0..count {
++                let len = read_u32(bytes, offset).ok_or_else(eio)? as usize;
++                if len == 0 {
++                    return Err(eio());
++                }
++                let record = bytes.get(offset..offset + len).ok_or_else(eio)?;
++                if need_attr {
++                    if let Some((name, ino, type_, attr, no_xattrs)) = parse_full(fd, record) {
++                        on_entry(name, ino, type_, attr, no_xattrs);
++                    }
++                } else if let Some((name, ino, type_)) = parse_basic(fd, record) {
++                    on_entry(name, ino, type_, None, false);
++                }
++                offset += len;
+             }
+-            offset += len;
+         }
+-    }
++    })
++}
++
++#[cfg(test)]
 +pub(super) fn read_dir(
 +    fd: RawFd,
 +    xattr_flags: bool,
 +    entries: &mut Vec<BulkEntry>,
 +) -> io::Result<()> {
-     let mut attrs = attrlist {
-         bitmapcount: ATTR_BIT_MAP_COUNT,
-         reserved: 0,
-@@ -120,7 +125,12 @@ pub(super) fn read_dir(fd: RawFd, entries: &mut Vec<BulkEntry>) -> io::Result<()
-         volattr: 0,
-         dirattr: mask(DIR),
-         fileattr: mask(FILE),
--        forkattr: mask(EXT),
-+        forkattr: if xattr_flags { mask(EXT) } else { 0 },
-+    };
-+    let options = if xattr_flags {
-+        FSOPT_ATTR_CMN_EXTENDED
++    read_dir_with(fd, true, xattr_flags, |name, ino, type_, attr, no_xattrs| {
++        entries.push(BulkEntry {
++            name: name.into(),
++            ino,
++            type_,
++            attr,
++            no_xattrs,
++        });
++    })
+ }
+ 
+ fn eio() -> io::Error {
+@@ -197,7 +254,54 @@ impl Group {
+     }
+ }
+ 
+-fn parse(dirfd: RawFd, record: &[u8]) -> Option<BulkEntry> {
++fn objtype_to_dt(objtype: Option<u32>) -> u8 {
++    match objtype {
++        Some(VREG) => libc::DT_REG,
++        Some(VDIR) => libc::DT_DIR,
++        Some(VBLK) => libc::DT_BLK,
++        Some(VCHR) => libc::DT_CHR,
++        Some(VLNK) => libc::DT_LNK,
++        Some(VSOCK) => libc::DT_SOCK,
++        Some(VFIFO) => libc::DT_FIFO,
++        _ => libc::DT_UNKNOWN,
++    }
++}
++
++fn parse_basic(dirfd: RawFd, record: &[u8]) -> Option<(&[u8], u64, u8)> {
++    let commonattr = read_u32(record, 4)?;
++    let mut pos = 4 + mem::size_of::<libc::attribute_set_t>();
++    if commonattr & ATTR_CMN_ERROR != 0 {
++        pos += 4;
++    }
++    if commonattr & ATTR_CMN_NAME == 0 {
++        return None;
++    }
++    let name_at = pos;
++    let name_offset = read_u32(record, name_at)? as i32;
++    let name_len = read_u32(record, name_at + 4)? as usize;
++    pos += 8;
++    let name_start = name_at.checked_add_signed(name_offset as isize)?;
++    let name = record.get(name_start..name_start + name_len)?;
++    let name = name.split(|c| *c == 0).next()?;
++    if name.is_empty() || name == b"." || name == b".." {
++        return None;
++    }
++    let objtype = if commonattr & ATTR_CMN_OBJTYPE != 0 {
++        let v = read_u32(record, pos)?;
++        pos += 4;
++        Some(v)
 +    } else {
-+        0
-     };
-     // u64 storage keeps each entry 8-byte aligned, as the kernel packs them.
-     let mut buf = vec![0u64; BUF_SIZE / mem::size_of::<u64>()];
-@@ -132,7 +142,7 @@ pub(super) fn read_dir(fd: RawFd, entries: &mut Vec<BulkEntry>) -> io::Result<()
-                 (&mut attrs as *mut attrlist).cast(),
-                 buf.as_mut_ptr().cast(),
-                 BUF_SIZE,
--                u64::from(FSOPT_ATTR_CMN_EXTENDED),
-+                u64::from(options),
-             )
-         };
-         if count < 0 {
-@@ -376,7 +386,7 @@ mod tests {
++        None
++    };
++    let ino = if commonattr & ATTR_CMN_FILEID != 0 {
++        read_u64(record, pos)?
++    } else {
++        fstatat_ino(dirfd, name).unwrap_or(0)
++    };
++    Some((name, ino, objtype_to_dt(objtype)))
++}
++
++fn parse_full(dirfd: RawFd, record: &[u8]) -> Option<(&[u8], u64, u8, Option<bindings::stat64>, bool)> {
+     let returned = libc::attribute_set_t {
+         commonattr: read_u32(record, 4)?,
+         volattr: read_u32(record, 8)?,
+@@ -238,16 +342,7 @@ fn parse(dirfd: RawFd, record: &[u8]) -> Option<BulkEntry> {
+     }
+ 
+     let objtype = c32(ATTR_CMN_OBJTYPE);
+-    let type_ = match objtype {
+-        Some(VREG) => libc::DT_REG,
+-        Some(VDIR) => libc::DT_DIR,
+-        Some(VBLK) => libc::DT_BLK,
+-        Some(VCHR) => libc::DT_CHR,
+-        Some(VLNK) => libc::DT_LNK,
+-        Some(VSOCK) => libc::DT_SOCK,
+-        Some(VFIFO) => libc::DT_FIFO,
+-        _ => libc::DT_UNKNOWN,
+-    };
++    let type_ = objtype_to_dt(objtype);
+     let ino = match c64(ATTR_CMN_FILEID) {
+         Some(ino) => ino,
+         None => fstatat_ino(dirfd, name).unwrap_or(0),
+@@ -320,7 +415,12 @@ fn parse(dirfd: RawFd, record: &[u8]) -> Option<BulkEntry> {
+         Some(st)
+     })();
+ 
+-    Some(BulkEntry {
++    Some((name, ino, type_, attr, no_xattrs))
++}
++
++#[cfg(test)]
++fn parse(dirfd: RawFd, record: &[u8]) -> Option<BulkEntry> {
++    parse_full(dirfd, record).map(|(name, ino, type_, attr, no_xattrs)| BulkEntry {
+         name: name.into(),
+         ino,
+         type_,
+@@ -376,7 +476,7 @@ mod tests {
      fn compare_tree(dir: &Path, checked: &mut usize, fallbacks: &mut usize) {
          let fd = File::open(dir).unwrap();
          let mut entries = Vec::new();

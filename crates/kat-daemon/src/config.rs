@@ -48,6 +48,9 @@ pub struct Config {
     pub auto_forward: bool,
     /// The Mac addresses forwarded ports listen on: `127.0.0.1`, and any
     /// alias added to `lo0` (e.g. `sudo ifconfig lo0 alias 172.16.1.200`).
+    /// Host listeners are strictly IPv4 (matching gvproxy `AddressesApi`), so
+    /// IPv6 addresses such as `::1` are rejected; guest-side `::1` services
+    /// remain reachable via `autofwd` and `ssh -L` `direct-tcpip`.
     #[serde(skip_serializing_if = "is_default_forward_addresses")]
     pub forward_addresses: Vec<Ipv4Addr>,
     /// How x86-64 (amd64) programs run in the guest.
@@ -1248,6 +1251,9 @@ mod tests {
             "224.0.0.1",
             "255.255.255.255",
             "::1",
+            "[::1]",
+            "::",
+            "::ffff:127.0.0.1",
         ] {
             assert!(cfg.set("forward_addresses", bad, &HOST).is_err(), "{bad}");
         }

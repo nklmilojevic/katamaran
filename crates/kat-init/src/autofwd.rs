@@ -27,6 +27,28 @@ pub struct Listener {
     pub addr: IpAddr,
     pub port: u16,
     pub inode: u32,
+    pub v6only: bool,
+}
+
+impl Listener {
+    /// Identity tuple `(addr, port, inode)` used to match a kernel socket with
+    /// `/proc/<pid>/fd` entries (which do not report `IPV6_V6ONLY`).
+    pub fn key(&self) -> (IpAddr, u16, u32) {
+        (self.addr, self.port, self.inode)
+    }
+}
+
+/// Convert IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into plain IPv4 so
+/// dual-stack sockets, `::ffff:0.0.0.0` wildcards, and `::ffff:127.0.0.0/8`
+/// loopback binds follow the same rules as native IPv4 sockets.
+pub fn normalize_ip(addr: IpAddr) -> IpAddr {
+    match addr {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
 }
 
 /// The [`Route::ns`] of the VM's root network namespace, where the relay
@@ -54,14 +76,18 @@ pub struct Route {
 /// loopback listens on it. Dialing loopback reaches wildcard listeners
 /// without depending on the container's interfaces.
 pub fn target(listeners: &[Listener], port: u16) -> Option<SocketAddr> {
-    let on_port = || listeners.iter().filter(move |l| l.port == port);
-    let pick = if on_port().any(|l| l.addr == IpAddr::V4(Ipv4Addr::UNSPECIFIED)) {
+    let on_port = || {
+        listeners
+            .iter()
+            .filter(move |l| l.port == port)
+            .map(|l| normalize_ip(l.addr))
+    };
+    let pick = if on_port().any(|a| a == IpAddr::V4(Ipv4Addr::UNSPECIFIED)) {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
-    } else if on_port().any(|l| l.addr == IpAddr::V6(Ipv6Addr::UNSPECIFIED)) {
+    } else if on_port().any(|a| a == IpAddr::V6(Ipv6Addr::UNSPECIFIED)) {
         IpAddr::V6(Ipv6Addr::LOCALHOST)
     } else {
         on_port()
-            .map(|l| l.addr)
             .filter(|a| !a.is_loopback() && !is_v4_mapped_loopback(a))
             .min_by_key(|a| a.is_ipv6())?
     };
@@ -113,13 +139,19 @@ pub(crate) fn is_local_or_unspecified(a: &IpAddr) -> bool {
 pub fn published_loopback(
     root: &BTreeSet<u16>,
     listeners: &[Listener],
-    held: &BTreeMap<Listener, SocketAddr>,
+    held: &BTreeMap<(IpAddr, u16, u32), SocketAddr>,
 ) -> BTreeMap<u16, Route> {
     let mut sorted: Vec<(&Listener, SocketAddr)> = listeners
         .iter()
-        .filter(|l| l.inode != 0 && l.port != 0 && l.addr.is_loopback() && !root.contains(&l.port))
+        .filter(|l| {
+            l.inode != 0
+                && l.port != 0
+                && normalize_ip(l.addr).is_loopback()
+                && !root.contains(&l.port)
+        })
         .filter_map(|l| {
-            let target = *held.get(l)?;
+            let key = (normalize_ip(l.addr), l.port, l.inode);
+            let target = *held.get(&key)?;
             if target.port() == 0 || is_local_or_unspecified(&target.ip()) {
                 return None;
             }
@@ -303,6 +335,28 @@ pub enum DiagEnd {
     Error(i32),
 }
 
+const INET_DIAG_SKV6ONLY: u16 = 11;
+const NLA_TYPE_MASK: u16 = 0x3fff;
+
+fn parse_v6only_attr(mut attrs: &[u8]) -> bool {
+    while attrs.len() >= 4 {
+        let nla_len = usize::from(u16::from_ne_bytes([attrs[0], attrs[1]]));
+        let nla_type = u16::from_ne_bytes([attrs[2], attrs[3]]) & NLA_TYPE_MASK;
+        if nla_len < 4 || nla_len > attrs.len() {
+            break;
+        }
+        if nla_type == INET_DIAG_SKV6ONLY && nla_len >= 5 {
+            return attrs[4] != 0;
+        }
+        let step = (nla_len + 3) & !3;
+        attrs = match attrs.get(step..) {
+            Some(rest) => rest,
+            None => break,
+        };
+    }
+    false
+}
+
 /// Append the sockets in one netlink datagram of a dump to `out`, ignoring
 /// messages whose sequence number does not match `expected_seq`. Sets
 /// `*interrupted = true` if any matching message carries [`NLM_F_DUMP_INTR`].
@@ -358,10 +412,18 @@ pub fn parse_diag_checked(
                     }
                     _ => None,
                 };
-                if let Some(addr) = addr
+                if let Some(addr) = addr.map(normalize_ip)
                     && port != 0
                 {
-                    out.push(Listener { addr, port, inode });
+                    let v6only = body[0] == AF_INET6
+                        && addr.is_ipv6()
+                        && parse_v6only_attr(&body[MSG_LEN..]);
+                    out.push(Listener {
+                        addr,
+                        port,
+                        inode,
+                        v6only,
+                    });
                 }
             }
             _ => {}
@@ -388,6 +450,7 @@ mod tests {
             addr: addr.parse().unwrap(),
             port,
             inode: 0,
+            v6only: false,
         }
     }
 
@@ -588,8 +651,8 @@ mod tests {
     }
 
     /// docker-proxy sockets with the container target each forwards to.
-    fn proxies(list: &[(Listener, &str)]) -> BTreeMap<Listener, SocketAddr> {
-        list.iter().map(|(l, t)| (*l, sa(t))).collect()
+    fn proxies(list: &[(Listener, &str)]) -> BTreeMap<(IpAddr, u16, u32), SocketAddr> {
+        list.iter().map(|(l, t)| (l.key(), sa(t))).collect()
     }
 
     fn root_route(target: &str) -> Route {
@@ -1019,6 +1082,93 @@ mod tests {
         assert_eq!(
             parse_diag_checked(&pos_err, 1, &mut out, &mut interrupted),
             DiagEnd::Error(EPROTO)
+        );
+    }
+
+    fn nlattr(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut a = Vec::with_capacity(((4 + payload.len()) + 3) & !3);
+        a.extend_from_slice(&((4 + payload.len()) as u16).to_ne_bytes());
+        a.extend_from_slice(&kind.to_ne_bytes());
+        a.extend_from_slice(payload);
+        while a.len() % 4 != 0 {
+            a.push(0);
+        }
+        a
+    }
+
+    #[test]
+    fn normalizes_v4_mapped_ipv6_addresses() {
+        assert_eq!(
+            normalize_ip("::ffff:0.0.0.0".parse().unwrap()),
+            "0.0.0.0".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            normalize_ip("::ffff:127.0.0.1".parse().unwrap()),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            normalize_ip("::ffff:172.17.0.2".parse().unwrap()),
+            "172.17.0.2".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            normalize_ip("::1".parse().unwrap()),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn parse_diag_extracts_inet_diag_skv6only_and_normalizes_v4_mapped() {
+        let mut v6_only_body = diag_msg(AF_INET6, &[0u8; 16], 8080);
+        v6_only_body.extend(nlattr(1, &[0; 16])); // unrelated padding attr
+        v6_only_body.extend(nlattr(INET_DIAG_SKV6ONLY, &[1]));
+
+        let mut dual_body = diag_msg(AF_INET6, &[0u8; 16], 8081);
+        dual_body.extend(nlattr(INET_DIAG_SKV6ONLY, &[0]));
+
+        let mapped_bytes: [u8; 16] = "::ffff:127.0.0.1".parse::<Ipv6Addr>().unwrap().octets();
+        let mut mapped_body = diag_msg(AF_INET6, &mapped_bytes, 8082);
+        mapped_body.extend(nlattr(INET_DIAG_SKV6ONLY, &[0]));
+
+        // Truncated/corrupt nlattr must never panic and must default to false.
+        let mut bad_attr_body = diag_msg(AF_INET6, &[0u8; 16], 8083);
+        bad_attr_body.extend_from_slice(&[2, 0, 11, 0, 1, 0, 0, 0]); // len < 4
+
+        let mut buf = nlmsg(SOCK_DIAG_BY_FAMILY, 11, &v6_only_body);
+        buf.extend(nlmsg(SOCK_DIAG_BY_FAMILY, 11, &dual_body));
+        buf.extend(nlmsg(SOCK_DIAG_BY_FAMILY, 11, &mapped_body));
+        buf.extend(nlmsg(SOCK_DIAG_BY_FAMILY, 11, &bad_attr_body));
+        buf.extend(nlmsg(NLMSG_DONE, 11, &[0; 4]));
+
+        let mut out = Vec::new();
+        assert_eq!(parse_diag(&buf, 11, &mut out), DiagEnd::Done);
+        assert_eq!(
+            out,
+            [
+                Listener {
+                    addr: "::".parse().unwrap(),
+                    port: 8080,
+                    inode: 8080,
+                    v6only: true,
+                },
+                Listener {
+                    addr: "::".parse().unwrap(),
+                    port: 8081,
+                    inode: 8081,
+                    v6only: false,
+                },
+                Listener {
+                    addr: "127.0.0.1".parse().unwrap(),
+                    port: 8082,
+                    inode: 8082,
+                    v6only: false,
+                },
+                Listener {
+                    addr: "::".parse().unwrap(),
+                    port: 8083,
+                    inode: 8083,
+                    v6only: false,
+                },
+            ]
         );
     }
 }

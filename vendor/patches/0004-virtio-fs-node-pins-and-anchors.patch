@@ -1055,7 +1055,7 @@ index b98c4756..0e1eb25f 100644
  }
 diff --git a/src/devices/src/virtio/fs/macos/pins.rs b/src/devices/src/virtio/fs/macos/pins.rs
 new file mode 100644
-index 00000000..e7b2b0c5
+index 0000000..ec0f426
 --- /dev/null
 +++ b/src/devices/src/virtio/fs/macos/pins.rs
 @@ -0,0 +1,253 @@
@@ -1076,7 +1076,7 @@ index 00000000..e7b2b0c5
 +
 +/// Child lookups in a directory before it is worth an open of its own.
 +const PIN_AFTER: u32 = 4;
-+const TRIM_INTERVAL: Duration = Duration::from_secs(1);
++const TRIM_INTERVAL: Duration = Duration::from_secs(5);
 +
 +pub(super) struct Pin {
 +    fd: OwnedFd,

@@ -1,7 +1,7 @@
 /// The granularity of [`WorkerMessage::ReclaimMemory`] in guest physical addresses: the VMM
 /// replaces whole blocks only, and the balloon only asks for ranges of whole blocks.
 #[cfg(target_os = "macos")]
-pub const RECLAIM_BLOCK_SIZE: u64 = 64 << 10;
+pub const RECLAIM_BLOCK_SIZE: u64 = 2 << 20;
 
 #[derive(Debug)]
 pub struct MemoryProperties {

@@ -30,9 +30,9 @@ Guest metadata, file pages, and unchanged directory listings stay cached for up 
 
 DNS queries resolve through the macOS system resolver (`dns_sd`) with answer caching and request coalescing, so VPN split-DNS and macOS `/etc/hosts` entries work inside containers. Both published ports (`-p`) and unpublished container ports forward to `127.0.0.1` on macOS. Inside the Linux guest, Layer 2 Docker bridge traffic skips IP netfilter hooks, and the arm64 vDSO ships both GNU and SysV hash tables so musl and glibc containers resolve `clock_gettime` in userspace.
 
-### Active 64 KiB memory reclaim and adaptive idle polling
+### Active 2 MiB / 64 KiB memory reclaim and adaptive idle polling
 
-Guest RAM maps in separate 64 KiB XNU VM entries so freed 64 KiB blocks reported by virtio-balloon are replaced with fresh anonymous mappings and removed from macOS's physical footprint immediately. Inside Linux, `kat-init` enables an LZ4-compressed `zram` swap device sized to guest RAM to absorb memory spikes without disk I/O or OOM thrashing, trims idle file and reclaimable slab caches through cgroup v2 `memory.reclaim`, and compacts fragmented memory after workloads finish.
+Guest RAM maps in separate 2 MiB XNU VM entries (`RECLAIM_BLOCK_SIZE`) so freed 2 MiB blocks reported by virtio-balloon are replaced with fresh anonymous mappings and removed from macOS's physical footprint immediately, while smaller (`64 KiB..2 MiB`) or unaligned reports are released via Stage-2 unmap and `madvise(MADV_FREE)`. Inside Linux, `kat-init` enables an LZ4-compressed `zram` swap device sized to guest RAM to absorb memory spikes without disk I/O or OOM thrashing, trims idle file and reclaimable slab caches through cgroup v2 `memory.reclaim`, and compacts fragmented memory after workloads finish.
 
 Waking a halted vCPU from WFI on Hypervisor.framework costs tens of microseconds. The guest kernel defines `TIF_POLLING_NRFLAG` on arm64 and polls adaptively before halting, keeping request-response traffic between containers fast while dropping back to zero polling when idle.
 

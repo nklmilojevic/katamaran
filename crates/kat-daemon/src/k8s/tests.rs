@@ -1550,3 +1550,272 @@ fn api_proxy_and_dns_server_stop_via_wakeup_pipe_without_self_connect() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn forward_guest_tcp_filters_disallowed_endpoints_and_relays_allowed() {
+    use std::net::Shutdown;
+
+    let dir = temp_k8s_home("fwd-filter");
+    fs::create_dir_all(dir.join("run")).unwrap();
+    let ulistener = UnixListener::bind(socket_path(&dir)).unwrap();
+    let guest_accepts = Arc::new(AtomicUsize::new(0));
+    let guest_accepts_t = Arc::clone(&guest_accepts);
+
+    let guest = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut conn, _) = ulistener.accept().unwrap();
+            guest_accepts_t.fetch_add(1, Ordering::SeqCst);
+            accept_hello(&mut conn);
+            let req = k8s::read(&mut conn).unwrap().unwrap();
+            assert!(matches!(
+                req,
+                K8sMsg::Connect {
+                    ref addr,
+                    port: 8080
+                } if addr == "10.42.0.5"
+            ));
+            k8s::write(&mut conn, &K8sMsg::Done).unwrap();
+            let Some(K8sMsg::Data(d)) = k8s::read(&mut conn).unwrap() else {
+                panic!("expected Data frame");
+            };
+            assert!(matches!(
+                k8s::read(&mut conn).unwrap(),
+                Some(K8sMsg::DataEnd)
+            ));
+            k8s::write(&mut conn, &K8sMsg::Data(d)).unwrap();
+            k8s::write(&mut conn, &K8sMsg::DataEnd).unwrap();
+        }
+    });
+
+    // Part 1: socket 0 has filter_endpoints=true with allowed=[172.16.1.200] (rejects 127.0.0.1);
+    // socket 1 has filter_endpoints=false (accepts unfiltered).
+    let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p0 = l0.local_addr().unwrap().port();
+    let p1 = l1.local_addr().unwrap().port();
+    let filtered = crate::net::LoopbackTcpListener::from_listeners_filtered_for_test(
+        vec![l0, l1],
+        vec![Ipv4Addr::new(172, 16, 1, 200)],
+        vec![true, false],
+    );
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let rt = crate::runtime::handle();
+    let task = rt.spawn(super::proxy::serve_guest_tcp_listener(
+        dir.clone(),
+        filtered,
+        "10.42.0.5".into(),
+        8080,
+        shutdown_rx,
+    ));
+
+    // Disallowed endpoint is dropped immediately without contacting the guest socket.
+    let mut rejected = TcpStream::connect(("127.0.0.1", p0)).unwrap();
+    rejected
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut one = [0u8; 1];
+    match rejected.read(&mut one) {
+        Ok(0) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+            ) => {}
+        other => panic!("expected endpoint filter rejection (EOF/reset), got {other:?}"),
+    }
+    assert_eq!(guest_accepts.load(Ordering::SeqCst), 0);
+
+    // Unfiltered socket relays normally.
+    let mut allowed_unfiltered = TcpStream::connect(("127.0.0.1", p1)).unwrap();
+    allowed_unfiltered
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    allowed_unfiltered.write_all(b"ping").unwrap();
+    allowed_unfiltered.shutdown(Shutdown::Write).unwrap();
+    let mut reply = Vec::new();
+    allowed_unfiltered.read_to_end(&mut reply).unwrap();
+    assert_eq!(reply, b"ping");
+    assert_eq!(guest_accepts.load(Ordering::SeqCst), 1);
+
+    let _ = shutdown_tx.send(true);
+    crate::runtime::block_on(async move {
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    });
+
+    // Part 2: filter_endpoints=true with allowed=[127.0.0.1] accepts and relays 127.0.0.1.
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let p2 = l2.local_addr().unwrap().port();
+    let allowed_filtered = crate::net::LoopbackTcpListener::from_listeners_filtered_for_test(
+        vec![l2],
+        vec![Ipv4Addr::LOCALHOST],
+        vec![true],
+    );
+    let (shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+    let task2 = rt.spawn(super::proxy::serve_guest_tcp_listener(
+        dir.clone(),
+        allowed_filtered,
+        "10.42.0.5".into(),
+        8080,
+        shutdown_rx2,
+    ));
+
+    let mut allowed_client = TcpStream::connect(("127.0.0.1", p2)).unwrap();
+    allowed_client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    allowed_client.write_all(b"pong").unwrap();
+    allowed_client.shutdown(Shutdown::Write).unwrap();
+    let mut reply2 = Vec::new();
+    allowed_client.read_to_end(&mut reply2).unwrap();
+    assert_eq!(reply2, b"pong");
+    assert_eq!(guest_accepts.load(Ordering::SeqCst), 2);
+
+    let _ = shutdown_tx2.send(true);
+    crate::runtime::block_on(async move {
+        tokio::time::timeout(Duration::from_secs(3), task2)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    });
+
+    guest.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connect_handshake_times_out_when_guest_stalls() {
+    use std::sync::mpsc;
+
+    let dir = temp_k8s_home("hs-timeout");
+    fs::create_dir_all(dir.join("run")).unwrap();
+    let ulistener = UnixListener::bind(socket_path(&dir)).unwrap();
+    let (release_tx, release_rx) = mpsc::channel();
+    let guest = thread::spawn(move || {
+        let (_conn, _) = ulistener.accept().unwrap();
+        let _ = release_rx.recv();
+    });
+
+    let started = Instant::now();
+    let err = crate::runtime::block_on(super::proxy::connect_handshake_with_timeout(
+        &dir,
+        Duration::from_millis(80),
+    ))
+    .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected handshake timeout error, got: {err:#}"
+    );
+
+    let _ = release_tx.send(());
+    guest.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connect_handshake_eof_gives_outdated_guest_hint() {
+    let dir = temp_k8s_home("hs-eof");
+    fs::create_dir_all(dir.join("run")).unwrap();
+    let ulistener = UnixListener::bind(socket_path(&dir)).unwrap();
+    let guest = thread::spawn(move || {
+        // 1. Immediate drop upon accept (write-side disconnect or early EOF).
+        let (conn1, _) = ulistener.accept().unwrap();
+        drop(conn1);
+
+        // 2. Read Hello first, then close (read-side EOF).
+        let (mut conn2, _) = ulistener.accept().unwrap();
+        assert!(matches!(
+            k8s::read(&mut conn2).unwrap(),
+            Some(K8sMsg::Hello { .. })
+        ));
+        drop(conn2);
+    });
+
+    let err1 = crate::runtime::block_on(super::proxy::connect_handshake_with_timeout(
+        &dir,
+        Duration::from_secs(2),
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err1:#}").contains("outdated"),
+        "expected outdated-guest hint on immediate drop, got: {err1:#}"
+    );
+
+    let err2 = crate::runtime::block_on(super::proxy::connect_handshake_with_timeout(
+        &dir,
+        Duration::from_secs(2),
+    ))
+    .unwrap_err();
+    assert!(
+        format!("{err2:#}").contains("outdated"),
+        "expected outdated-guest hint on post-Hello EOF, got: {err2:#}"
+    );
+
+    guest.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscribe_if_running_rejects_post_shutdown_and_notifies_active_subscriber() {
+    let (tx, _rx) = tokio::sync::watch::channel(false);
+    let mut sub = super::proxy::subscribe_if_running(&tx).expect("should subscribe while running");
+    assert!(!*sub.borrow());
+
+    let _ = tx.send(true);
+    assert!(
+        super::proxy::subscribe_if_running(&tx).is_none(),
+        "must return None once shutdown has been signalled"
+    );
+    crate::runtime::block_on(async move {
+        sub.changed().await.unwrap();
+        assert!(*sub.borrow());
+    });
+}
+
+#[test]
+fn api_proxy_stop_cancels_active_relay_promptly() {
+    let dir = temp_k8s_home("proxy-cancel");
+    fs::create_dir_all(dir.join("run")).unwrap();
+
+    let ulistener = UnixListener::bind(api_socket_path(&dir)).unwrap();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let upstream = thread::spawn(move || {
+        let (_conn, _) = ulistener.accept().unwrap();
+        let _ = accepted_tx.send(());
+        let _ = release_rx.recv();
+    });
+
+    let mut proxy = ApiProxy::start(&dir).unwrap();
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", proxy.port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    accepted_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("relay did not connect to upstream api socket");
+
+    let t = Instant::now();
+    proxy.stop();
+    assert!(
+        t.elapsed() < Duration::from_secs(1),
+        "ApiProxy::stop stalled with active relay: {:?}",
+        t.elapsed()
+    );
+
+    let mut buf = [0u8; 16];
+    let n = client.read(&mut buf).unwrap();
+    assert_eq!(n, 0, "expected client TCP EOF after proxy stop");
+
+    let _ = release_tx.send(());
+    upstream.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

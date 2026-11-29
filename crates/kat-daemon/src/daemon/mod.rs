@@ -139,6 +139,7 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
 
     {
         let d = d.clone();
+        let sock_path = sock_path.clone();
         thread::spawn(move || {
             for sig in signals {
                 if let Some(event) = run::simulated_power(sig) {
@@ -170,36 +171,50 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
         dlog!("start: {e}");
     }
 
+    listener
+        .set_nonblocking(true)
+        .with_context(|| format!("set_nonblocking {}", sock_path.display()))?;
     let active_clients = Arc::new(AtomicUsize::new(0));
-    for conn in listener.incoming() {
-        match conn {
-            Ok(conn) => {
-                if !crate::peer_is_current_user(&conn) {
-                    dlog!("rejecting client: peer UID mismatch");
-                    continue;
+    crate::runtime::block_on(async move {
+        let tokio_listener = tokio::net::UnixListener::from_std(listener)
+            .with_context(|| format!("tokio UnixListener {}", sock_path.display()))?;
+        loop {
+            match tokio_listener.accept().await {
+                Ok((conn, _)) => {
+                    let std_conn = match conn.into_std() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            dlog!("accept into_std: {e}");
+                            continue;
+                        }
+                    };
+                    if let Err(e) = std_conn.set_nonblocking(false) {
+                        dlog!("accept set_nonblocking(false): {e}");
+                        continue;
+                    }
+                    if !crate::peer_is_current_user(&std_conn) {
+                        dlog!("rejecting client: peer UID mismatch");
+                        continue;
+                    }
+                    let Some(guard) = ClientGuard::try_acquire(&active_clients, MAX_CLIENTS) else {
+                        dlog!("rejecting client: connection limit ({MAX_CLIENTS}) reached");
+                        continue;
+                    };
+                    let d = d.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        d.serve(std_conn);
+                    });
                 }
-                let Some(guard) = ClientGuard::try_acquire(&active_clients, MAX_CLIENTS) else {
-                    dlog!("rejecting client: connection limit ({MAX_CLIENTS}) reached");
-                    continue;
-                };
-                let d = d.clone();
-                if let Err(e) =
-                    thread::Builder::new()
-                        .name("daemon-client".into())
-                        .spawn(move || {
-                            let _guard = guard;
-                            d.serve(conn);
-                        })
-                {
-                    dlog!("spawn client thread: {e}");
+                Err(e) => {
+                    dlog!("accept: {e}");
+                    tokio::time::sleep(ACCEPT_ERR_BACKOFF).await;
                 }
-            }
-            Err(e) => {
-                dlog!("accept: {e}");
-                thread::sleep(ACCEPT_ERR_BACKOFF);
             }
         }
-    }
+        #[allow(unreachable_code)]
+        Ok::<(), anyhow::Error>(())
+    })?;
     drop(lock);
     Ok(())
 }

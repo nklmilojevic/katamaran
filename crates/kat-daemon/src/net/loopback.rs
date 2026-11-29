@@ -1,7 +1,11 @@
 use std::collections::BTreeSet;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(test)]
+use std::net::TcpStream;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+#[cfg(test)]
+use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(test)]
 use std::sync::Mutex;
 
@@ -59,7 +63,12 @@ pub struct LoopbackTcpListener {
     pub(super) filter_endpoints: Vec<bool>,
 }
 
+/// Parts returned by [`LoopbackTcpListener::into_parts`]: `(listener, filter_endpoints)`
+/// pairs and the allowed IPv4 loopback/alias addresses.
+pub type ListenerParts = (Vec<(TcpListener, bool)>, Vec<Ipv4Addr>);
+
 /// Result of a single underlying `accept()` call on [`LoopbackTcpListener`].
+#[cfg(test)]
 pub enum AcceptOne {
     /// Accepted a connection whose local and peer addresses passed filtering.
     Accepted(TcpStream, SocketAddr),
@@ -150,11 +159,10 @@ impl LoopbackTcpListener {
                     return Err(BindError::CapacityExhausted);
                 }
                 // Probe remaining addresses one at a time without closing the
-                // already-bound listeners: `AutoForwards::add` reserves the two
-                // wakeup-pipe descriptors before calling `bind_on_reserved` and
-                // opens the pipe only after it returns, so one temporary probe
-                // socket stays strictly within the already-held descriptor
-                // budget (`k + 1 < k + WAKEUP_PIPE_FDS`).
+                // already-bound listeners: Tokio accept tasks use `watch`
+                // channels for shutdown (zero wakeup-pipe FDs), so one temporary
+                // probe socket checks whether any remaining address is still
+                // eligible before rejecting with `CapacityExhausted`.
                 for &rem in &addrs[idx..] {
                     let rem_scope = rem != Ipv4Addr::LOCALHOST || force_lo0_scope;
                     match bind_fn(rem, bind_port, rem_scope) {
@@ -258,23 +266,6 @@ impl LoopbackTcpListener {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_listeners_for_test(inner: Vec<TcpListener>) -> Self {
-        let addrs = inner
-            .iter()
-            .filter_map(|l| match l.local_addr().ok()? {
-                SocketAddr::V4(v4) => Some(*v4.ip()),
-                SocketAddr::V6(_) => None,
-            })
-            .collect();
-        let filter_endpoints = vec![false; inner.len()];
-        Self {
-            inner,
-            addrs,
-            filter_endpoints,
-        }
-    }
-
-    #[cfg(test)]
     pub(crate) fn from_listeners_filtered_for_test(
         inner: Vec<TcpListener>,
         addrs: Vec<Ipv4Addr>,
@@ -304,10 +295,12 @@ impl LoopbackTcpListener {
 
     /// The listening sockets, to poll; accept with [`Self::accept_one_on`] or
     /// [`Self::accept_on`].
+    #[cfg(test)]
     pub fn raw_fds(&self) -> Vec<RawFd> {
         self.inner.iter().map(AsRawFd::as_raw_fd).collect()
     }
 
+    #[cfg(test)]
     pub fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         self.accept_on(0)
     }
@@ -317,6 +310,7 @@ impl LoopbackTcpListener {
     /// [`AcceptOne::Rejected`] rather than looping internally, so callers can
     /// bound accept batches and observe shutdown flags even under a flood of
     /// rejected peers.
+    #[cfg(test)]
     pub fn accept_one_on(&self, i: usize) -> io::Result<AcceptOne> {
         let (stream, peer) = self.inner[i].accept()?;
         if !self.filter_endpoints[i] {
@@ -331,7 +325,26 @@ impl LoopbackTcpListener {
         Ok(AcceptOne::Rejected)
     }
 
+    /// Consume this wrapper and yield its `(listener, filter_endpoints)` pairs
+    /// along with the allowed IPv4 addresses, after setting `nonblocking(true)`.
+    pub fn into_parts(self) -> io::Result<ListenerParts> {
+        self.set_nonblocking(true)?;
+        Ok((
+            self.inner.into_iter().zip(self.filter_endpoints).collect(),
+            self.addrs,
+        ))
+    }
+
+    pub fn is_allowed_v4_endpoint(
+        allowed: &[Ipv4Addr],
+        local: SocketAddr,
+        peer: SocketAddr,
+    ) -> bool {
+        is_allowed_v4_pair(allowed, local, peer)
+    }
+
     /// Accept on the `i`th socket of [`Self::raw_fds`], skipping rejected peers.
+    #[cfg(test)]
     pub fn accept_on(&self, i: usize) -> io::Result<(TcpStream, SocketAddr)> {
         loop {
             if let AcceptOne::Accepted(stream, peer) = self.accept_one_on(i)? {
@@ -354,9 +367,10 @@ pub(super) fn bind_specific(
     TcpListener::bind((addr, port))
 }
 
-/// A connection filtered listeners keep: to one of `allowed`, from loopback or
-/// from a `lo0` address (a client of an `lo0` alias has that alias or another
-/// `lo0` address as its source).
+/// A connection filtered listeners keep: strictly `AF_INET` IPv4 (rejecting
+/// `::1` and IPv4-mapped IPv6 `::ffff:*`) to one of `allowed`, from loopback
+/// or from a `lo0` address (a client of an `lo0` alias has that alias or
+/// another `lo0` address as its source).
 pub(super) fn is_allowed_v4_pair(
     allowed: &[Ipv4Addr],
     local: SocketAddr,

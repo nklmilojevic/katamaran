@@ -241,10 +241,431 @@ index cc5472c..c7a857d 100644
      }
  
 diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
-index 3407e09..5f90868 100644
+index b903474..855f5eb 100644
 --- a/src/devices/src/virtio/fs/macos/passthrough.rs
 +++ b/src/devices/src/virtio/fs/macos/passthrough.rs
-@@ -885,6 +885,31 @@ impl PassthroughFs {
+@@ -12,7 +12,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+ use std::os::unix::net::UnixListener;
+ use std::path::Path;
+ use std::ptr::null_mut;
+-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, RwLock, Weak};
+ use std::time::Duration;
+ 
+@@ -61,22 +61,27 @@ pub(super) struct InodeData {
+     dev: i32,
+     refcount: AtomicU64,
+     unlinked_fd: AtomicI64,
+-    // Each guest process that maps a file keeps its own handle open, so the read-only handles of
+-    // an inode share one host file instead of holding one descriptor each.
++    // For regular files: shared read-only host file across open handles.
++    // For directories: weak handle to an active opendir fd, borrowed for *at() calls.
+     read_only_file: Mutex<Weak<RwLock<File>>>,
+     pub(super) kind: u16,
+-    pin: Arc<PinSlot>,
++    pin: Option<Arc<PinSlot>>,
+     // The parent and name this inode was last found by. Opens try it before the /.vol path and
+     // check the identity of what they get, since the name may have moved to another file since.
+     pub(super) anchor: Mutex<Option<(Inode, CString)>>,
++    // Lock-free copy of `anchor`'s parent inode (0 when unset), used to skip keep_if_open.
++    anchor_parent: AtomicU64,
++    // Set when the non-directory inode was observed with st_nlink > 1 or hardlinked via FUSE.
++    hardlinked: AtomicBool,
+     open_handles: AtomicU32,
+-    // One more than the host mtime (ns) at the last open, zero before the first: an open of an
+-    // unchanged file keeps the guest's pages.
++    // One more than the host mtime (ns) at the last open (or dir stamp for directories),
++    // zero before the first: an open of an unchanged file/directory keeps the guest's cache.
+     open_mtime: AtomicU64,
+ }
+ 
+ impl InodeData {
+     fn new(inode: Inode, st: &bindings::stat64, refcount: u64) -> Self {
++        let kind = st.st_mode & libc::S_IFMT;
+         InodeData {
+             inode,
+             ino: st.st_ino,
+@@ -84,9 +89,11 @@ impl InodeData {
+             refcount: AtomicU64::new(refcount),
+             unlinked_fd: AtomicI64::new(-1),
+             read_only_file: Mutex::new(Weak::new()),
+-            kind: st.st_mode & libc::S_IFMT,
+-            pin: Arc::default(),
++            kind,
++            pin: (kind == libc::S_IFDIR).then(Arc::default),
+             anchor: Mutex::new(None),
++            anchor_parent: AtomicU64::new(0),
++            hardlinked: AtomicBool::new(kind != libc::S_IFDIR && st.st_nlink > 1),
+             open_handles: AtomicU32::new(0),
+             open_mtime: AtomicU64::new(0),
+         }
+@@ -99,8 +106,156 @@ impl InodeData {
+             .is_none_or(|(p, n)| *p != parent || n.as_c_str() != name)
+         {
+             *anchor = Some((parent, name.to_owned()));
++            self.anchor_parent.store(parent, Ordering::Release);
+         }
+     }
++
++    fn active_dir_file(&self) -> Option<Arc<RwLock<File>>> {
++        if self.kind != libc::S_IFDIR || self.unlinked_fd.load(Ordering::Acquire) >= 0 {
++            return None;
++        }
++        self.read_only_file.lock().unwrap().upgrade()
++    }
++}
++
++/// Tracks open handles by directory vs non-directory so `unlink`, `rmdir`, and `rename` can
++/// skip `keep_if_open` (which costs an extra `fstatat` syscall) when no open handle can refer
++/// to the target.
++struct OpenTracker {
++    non_dirs: AtomicUsize,
++    dirs: AtomicUsize,
++    open_non_dir_inodes: RwLock<Vec<Arc<InodeData>>>,
++    open_dir_inodes: RwLock<Vec<Arc<InodeData>>>,
++}
++
++impl OpenTracker {
++    fn new() -> Arc<Self> {
++        Arc::new(OpenTracker {
++            non_dirs: AtomicUsize::new(0),
++            dirs: AtomicUsize::new(0),
++            open_non_dir_inodes: RwLock::new(Vec::new()),
++            open_dir_inodes: RwLock::new(Vec::new()),
++        })
++    }
++
++    fn register(&self, node: &Arc<InodeData>) {
++        let is_dir = node.kind == libc::S_IFDIR;
++        let (counter, list) = if is_dir {
++            (&self.dirs, &self.open_dir_inodes)
++        } else {
++            (&self.non_dirs, &self.open_non_dir_inodes)
++        };
++        if node.open_handles.fetch_add(1, Ordering::AcqRel) == 0 {
++            let mut guard = list.write().unwrap();
++            if node.open_handles.load(Ordering::Acquire) > 0
++                && !guard.iter().any(|n| Arc::ptr_eq(n, node))
++            {
++                guard.push(node.clone());
++            }
++        }
++        counter.fetch_add(1, Ordering::Release);
++    }
++
++    fn unregister(&self, node: &Arc<InodeData>) {
++        let is_dir = node.kind == libc::S_IFDIR;
++        let (counter, list) = if is_dir {
++            (&self.dirs, &self.open_dir_inodes)
++        } else {
++            (&self.non_dirs, &self.open_non_dir_inodes)
++        };
++        counter.fetch_sub(1, Ordering::AcqRel);
++        if node.open_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
++            let mut guard = list.write().unwrap();
++            if node.open_handles.load(Ordering::Acquire) == 0
++                && let Some(pos) = guard.iter().position(|n| Arc::ptr_eq(n, node))
++            {
++                guard.swap_remove(pos);
++            }
++        }
++    }
++
++    /// True if any currently-open handle might refer to a child of `parent` (directory if
++    /// `is_dir`, non-directory otherwise). False guarantees `keep_if_open` would return `None`.
++    fn may_have_open_target(&self, parent: Inode, is_dir: bool) -> bool {
++        if is_dir {
++            if self.dirs.load(Ordering::Acquire) == 0 {
++                return false;
++            }
++            let guard = self.open_dir_inodes.read().unwrap();
++            guard.iter().any(|n| {
++                let p = n.anchor_parent.load(Ordering::Acquire);
++                p == 0 || p == parent
++            })
++        } else {
++            if self.non_dirs.load(Ordering::Acquire) == 0 {
++                return false;
++            }
++            let guard = self.open_non_dir_inodes.read().unwrap();
++            guard.iter().any(|n| {
++                if n.hardlinked.load(Ordering::Acquire) {
++                    return true;
++                }
++                let p = n.anchor_parent.load(Ordering::Acquire);
++                p == 0 || p == parent
++            })
++        }
++    }
++}
++
++/// Calls `f` with a NUL-terminated `"/.vol/{dev}/{ino}"` C string on the stack.
++fn with_vol_path<R>(dev: i32, ino: u64, f: impl FnOnce(&CStr) -> R) -> R {
++    use std::io::Write;
++    let mut buf = [0u8; 64];
++    let mut cur = io::Cursor::new(&mut buf[..]);
++    let _ = write!(cur, "/.vol/{dev}/{ino}\0");
++    let len = cur.position() as usize;
++    let cstr = CStr::from_bytes_with_nul(&buf[..len]).unwrap();
++    f(cstr)
++}
++
++/// Calls `f` with a NUL-terminated `"/.vol/{dev}/{ino}/{name}"` C string, using a stack buffer
++/// for names that fit.
++fn with_vol_child_path<R>(
++    dev: i32,
++    ino: u64,
++    name: &CStr,
++    f: impl FnOnce(&CStr) -> R,
++) -> io::Result<R> {
++    use std::io::Write;
++    let name_bytes = name.to_bytes_with_nul();
++    let mut buf = [0u8; 512];
++    let mut cur = io::Cursor::new(&mut buf[..]);
++    let _ = write!(cur, "/.vol/{dev}/{ino}/");
++    let prefix_len = cur.position() as usize;
++    if prefix_len + name_bytes.len() <= buf.len() {
++        buf[prefix_len..prefix_len + name_bytes.len()].copy_from_slice(name_bytes);
++        let cstr = CStr::from_bytes_with_nul(&buf[..prefix_len + name_bytes.len()])
++            .map_err(|_| einval())?;
++        Ok(f(cstr))
++    } else {
++        let mut heap = Vec::with_capacity(prefix_len + name_bytes.len());
++        heap.extend_from_slice(&buf[..prefix_len]);
++        heap.extend_from_slice(name_bytes);
++        let cstr = CStr::from_bytes_with_nul(&heap).map_err(|_| einval())?;
++        Ok(f(cstr))
++    }
++}
++
++/// Calls `f` with a NUL-terminated `CStr` copy of `name` on the stack for typical filenames.
++fn with_c_name<R>(name: &[u8], f: impl FnOnce(&CStr) -> io::Result<R>) -> io::Result<R> {
++    if name.contains(&0) {
++        return Err(einval());
++    }
++    let mut buf = [0u8; 260];
++    if name.len() < buf.len() {
++        buf[..name.len()].copy_from_slice(name);
++        buf[name.len()] = 0;
++        let cstr = CStr::from_bytes_with_nul(&buf[..name.len() + 1]).map_err(|_| einval())?;
++        f(cstr)
++    } else {
++        let cstr = CString::new(name).map_err(|_| einval())?;
++        f(&cstr)
++    }
+ }
+ 
+ enum InodeHandle {
+@@ -110,7 +265,8 @@ enum InodeHandle {
+ 
+ struct CachedDirEntry {
+     ino: bindings::ino64_t,
+-    name: Box<[u8]>,
++    name_start: u32,
++    name_len: u32,
+     type_: u8,
+     // Host attributes from getattrlistbulk, before the ownership policy applies.
+     attr: Option<bindings::stat64>,
+@@ -119,25 +275,51 @@ struct CachedDirEntry {
+ 
+ struct DirStream {
+     entries: Vec<CachedDirEntry>,
++    names: Vec<u8>,
+     ready: bool,
++    rewound: bool,
+ }
+ 
+ impl DirStream {
+     fn new() -> Self {
+         Self {
+             entries: Vec::new(),
++            names: Vec::new(),
+             ready: false,
++            rewound: true,
+         }
+     }
+ 
++    fn push_entry(
++        &mut self,
++        name: &[u8],
++        ino: bindings::ino64_t,
++        type_: u8,
++        attr: Option<bindings::stat64>,
++        no_xattrs: bool,
++    ) {
++        let name_start = self.names.len() as u32;
++        self.names.extend_from_slice(name);
++        self.entries.push(CachedDirEntry {
++            ino,
++            name_start,
++            name_len: name.len() as u32,
++            type_,
++            attr,
++            no_xattrs,
++        });
++    }
++
+     fn get_entry<'a>(&'a self, offset: u64) -> Option<(DirEntry<'a>, &'a CachedDirEntry)> {
+         self.entries.get(offset as usize).map(|e| {
++            let start = e.name_start as usize;
++            let end = start + e.name_len as usize;
+             let entry = DirEntry {
+                 ino: e.ino,
+                 // offset points to the next entry, not the current one
+                 offset: offset + 1,
+                 type_: u32::from(e.type_),
+-                name: &e.name,
++                name: &self.names[start..end],
+             };
+             (entry, e)
+         })
+@@ -145,22 +327,23 @@ impl DirStream {
+ 
+     // Reads the whole directory from its start. getattrlistbulk cannot seek, so the stream keeps
+     // every entry and serves offsets as indexes into them.
+-    fn fill(&mut self, fd: RawFd, bulk: bool, xattr_flags: bool) -> io::Result<()> {
+-        unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+-        if !(bulk && attrlist::supported(fd)) {
++    fn fill(
++        &mut self,
++        fd: RawFd,
++        use_bulk: bool,
++        need_attr: bool,
++        xattr_flags: bool,
++    ) -> io::Result<()> {
++        if !self.rewound {
++            unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
++        }
++        self.rewound = false;
++        if !use_bulk {
+             return self.fill_from_fd(fd);
+         }
+-        let mut entries = Vec::new();
+-        let res = attrlist::read_dir(fd, xattr_flags, &mut entries);
+-        self.entries
+-            .extend(entries.into_iter().map(|e| CachedDirEntry {
+-                ino: e.ino,
+-                name: e.name,
+-                type_: e.type_,
+-                attr: e.attr,
+-                no_xattrs: e.no_xattrs,
+-            }));
+-        res
++        attrlist::read_dir_with(fd, need_attr, xattr_flags, |name, ino, type_, attr, no_xattrs| {
++            self.push_entry(name, ino, type_, attr, no_xattrs);
++        })
+     }
+ 
+     fn fill_from_fd(&mut self, fd: RawFd) -> io::Result<()> {
+@@ -202,7 +385,7 @@ impl DirStream {
+                 if name == b"." || name == b".." {
+                     continue;
+                 }
+-                Box::<[u8]>::from(name)
++                name
+             };
+ 
+             // SAFETY: dentry is not null.
+@@ -211,13 +394,7 @@ impl DirStream {
+             // exact constants (`libc::DT_*`) on macOS, Linux, and FUSE.
+             let type_ = unsafe { (*dentry).d_type };
+ 
+-            self.entries.push(CachedDirEntry {
+-                ino,
+-                name,
+-                type_,
+-                attr: None,
+-                no_xattrs: false,
+-            });
++            self.push_entry(name, ino, type_, None, false);
+         }
+ 
+         unsafe { libc::closedir(dir) };
+@@ -228,16 +405,18 @@ impl DirStream {
+ struct HandleData {
+     inode: Inode,
+     node: Arc<InodeData>,
++    tracker: Arc<OpenTracker>,
+     file: Arc<RwLock<File>>,
+     dirstream: Mutex<DirStream>,
+ }
+ 
+ impl HandleData {
+-    fn new(node: Arc<InodeData>, file: Arc<RwLock<File>>) -> Self {
+-        node.open_handles.fetch_add(1, Ordering::AcqRel);
++    fn new(node: Arc<InodeData>, tracker: Arc<OpenTracker>, file: Arc<RwLock<File>>) -> Self {
++        tracker.register(&node);
+         HandleData {
+             inode: node.inode,
+             node,
++            tracker,
+             file,
+             dirstream: Mutex::new(DirStream::new()),
+         }
+@@ -246,7 +425,7 @@ impl HandleData {
+ 
+ impl Drop for HandleData {
+     fn drop(&mut self) {
+-        self.node.open_handles.fetch_sub(1, Ordering::AcqRel);
++        self.tracker.unregister(&self.node);
+     }
+ }
+ 
+@@ -775,6 +954,9 @@ pub struct PassthroughFs {
+     announce_submounts: AtomicBool,
+     // KATAMARAN_FS_BULK=0 lists directories with readdir and one lstat per entry instead.
+     bulk_readdir: bool,
++    apfs_dev: AtomicI32,
++    dev_apfs: RwLock<HashMap<i32, bool>>,
++    open_tracker: Arc<OpenTracker>,
+     pins: Arc<PinPool>,
+     cfg: Config,
+ }
+@@ -810,11 +992,31 @@ impl PassthroughFs {
+             writeback: AtomicBool::new(false),
+             announce_submounts: AtomicBool::new(false),
+             bulk_readdir: env::var("KATAMARAN_FS_BULK").as_deref() != Ok("0"),
++            apfs_dev: AtomicI32::new(0),
++            dev_apfs: RwLock::new(HashMap::new()),
++            open_tracker: OpenTracker::new(),
+             pins: PinPool::new(),
+             cfg,
+         })
+     }
+ 
++    fn is_apfs(&self, dev: i32, fd: RawFd) -> bool {
++        if dev != 0 && self.apfs_dev.load(Ordering::Relaxed) == dev {
++            return true;
++        }
++        if let Some(&supported) = self.dev_apfs.read().unwrap().get(&dev) {
++            return supported;
++        }
++        let supported = attrlist::supported(fd);
++        if supported && dev != 0 {
++            let _ = self
++                .apfs_dev
++                .compare_exchange(0, dev, Ordering::Relaxed, Ordering::Relaxed);
++        }
++        self.dev_apfs.write().unwrap().insert(dev, supported);
++        supported
++    }
++
+     fn node(&self, inode: Inode) -> io::Result<Arc<InodeData>> {
+         self.inodes
+             .read()
+@@ -829,8 +1031,9 @@ impl PassthroughFs {
+         if data.kind != libc::S_IFDIR || data.unlinked_fd.load(Ordering::Acquire) >= 0 {
+             return None;
+         }
++        let slot = data.pin.as_ref()?;
+         self.pins
+-            .parent_pin(&data.pin, data.inode, data.dev, data.ino)
++            .parent_pin(slot, data.inode, data.dev, data.ino)
+     }
+ 
+     fn dir_fd(&self, data: &InodeData) -> io::Result<DirFd> {
+@@ -882,9 +1085,49 @@ impl PassthroughFs {
      /// Opens the inode relative to a pinned directory instead of by its /.vol path: a directory
      /// through its own pin, a regular file through its anchor. `None` when that is not possible
      /// or the anchor now names another file.
@@ -255,16 +676,31 @@ index 3407e09..5f90868 100644
 +        if flags & (libc::O_TRUNC | libc::O_CREAT) != 0 {
 +            return None;
 +        }
-+        let (pin, name) = match data.kind {
-+            libc::S_IFDIR => (self.pins.current(&data.pin)?, c".".to_owned()),
++        let (fd, st) = match data.kind {
++            libc::S_IFDIR => {
++                if let Some(pin) = data.pin.as_ref().and_then(|s| self.pins.current(s)) {
++                    unsafe { syncopen::open_inline_at(pin.fd(), c".".as_ptr(), flags) }?
++                } else {
++                    let (parent, name) = data.anchor.lock().unwrap().clone()?;
++                    let parent_data = self.inodes.read().unwrap().get(&parent).cloned()?;
++                    let pin = parent_data
++                        .pin
++                        .as_ref()
++                        .and_then(|s| self.pins.current(s))?;
++                    unsafe { syncopen::open_inline_at(pin.fd(), name.as_ptr(), flags) }?
++                }
++            }
 +            libc::S_IFREG => {
 +                let (parent, name) = data.anchor.lock().unwrap().clone()?;
 +                let parent_data = self.inodes.read().unwrap().get(&parent).cloned()?;
-+                (self.pins.current(&parent_data.pin)?, name)
++                let pin = parent_data
++                    .pin
++                    .as_ref()
++                    .and_then(|s| self.pins.current(s))?;
++                unsafe { syncopen::open_inline_at(pin.fd(), name.as_ptr(), flags) }?
 +            }
 +            _ => return None,
 +        };
-+        let (fd, st) = unsafe { syncopen::open_inline_at(pin.fd(), name.as_ptr(), flags) }?;
 +        if (st.st_dev as i64, st.st_ino) != (data.dev as i64, data.ino) {
 +            syncopen::clear_mtime();
 +            unsafe { libc::close(fd) };
@@ -275,29 +711,674 @@ index 3407e09..5f90868 100644
 +
      fn open_pinned(&self, data: &InodeData, flags: i32) -> Option<RawFd> {
          if data.kind == libc::S_IFDIR {
-             let pin = self.pins.current(&data.pin)?;
-@@ -1052,9 +1077,9 @@ impl PassthroughFs {
-                 InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
-                 // On the synchronous path every open must be bounded, and an openat through a
-                 // pin can block like any other open (a dataless iCloud file), so skip the pins.
+-            let pin = self.pins.current(&data.pin)?;
++            let pin = data.pin.as_ref().and_then(|s| self.pins.current(s))?;
+             let fd = unsafe { libc::openat(pin.fd(), c".".as_ptr(), flags) };
+             return (fd >= 0).then_some(fd);
+         }
+@@ -893,7 +1136,10 @@ impl PassthroughFs {
+         }
+         let (parent, name) = data.anchor.lock().unwrap().clone()?;
+         let parent_data = self.inodes.read().unwrap().get(&parent).cloned()?;
+-        let pin = self.pins.current(&parent_data.pin)?;
++        let pin = parent_data
++            .pin
++            .as_ref()
++            .and_then(|s| self.pins.current(s))?;
+         // Non-blocking, in case the name has become a FIFO since.
+         let fd = unsafe {
+             libc::openat(
+@@ -1021,7 +1267,7 @@ impl PassthroughFs {
+         Ok(cstr)
+     }
+ 
+-    fn open_inode(&self, inode: Inode, mut flags: i32) -> io::Result<File> {
++    fn open_inode(&self, data: &InodeData, mut flags: i32) -> io::Result<File> {
+         // When writeback caching is enabled, the kernel may send read requests even if the
+         // userspace program opened the file write-only. So we need to ensure that we have opened
+         // the file for reading as well as writing.
+@@ -1042,20 +1288,26 @@ impl PassthroughFs {
+         }
+ 
+         let flags = (flags | libc::O_CLOEXEC) & (!libc::O_NOFOLLOW) & (!libc::O_EXLOCK);
+-        let data = self.node(inode)?;
+         let open = || -> io::Result<RawFd> {
+-            Ok(match self.inode_to_handle(inode, true)? {
+-                // Check if we have recently unlinked the inode and kept open a file descriptor to it.
+-                InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
+-                // On the synchronous path every open must be bounded, and an openat through a
+-                // pin can block like any other open (a dataless iCloud file), so skip the pins.
 -                InodeHandle::Path(c_path) if syncopen::in_bounded_scope() => unsafe {
--                    syncopen::open(c_path.as_ptr(), flags, 0)
++            // Check if we have recently unlinked the inode and kept open a file descriptor to it.
++            let unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
++            if unlinked_fd >= 0 {
++                return Ok(unsafe { libc::dup(unlinked_fd as RawFd) });
++            }
++            if syncopen::in_bounded_scope() {
++                if let Some(fd) = self.open_pinned_inline(data, flags) {
++                    return Ok(fd);
++                }
++                return Ok(with_vol_path(data.dev, data.ino, |c_path| unsafe {
+                     syncopen::open(c_path.as_ptr(), flags, 0)
 -                },
-+                InodeHandle::Path(c_path) if syncopen::in_bounded_scope() => self
-+                    .open_pinned_inline(&data, flags)
-+                    .unwrap_or_else(|| unsafe { syncopen::open(c_path.as_ptr(), flags, 0) }),
-                 InodeHandle::Path(c_path) => self
-                     .open_pinned(&data, flags)
-                     .unwrap_or_else(|| unsafe { libc::open(c_path.as_ptr(), flags) }),
+-                InodeHandle::Path(c_path) => self
+-                    .open_pinned(&data, flags)
+-                    .unwrap_or_else(|| unsafe { libc::open(c_path.as_ptr(), flags) }),
+-            })
++                }));
++            }
++            if let Some(fd) = self.open_pinned(data, flags) {
++                return Ok(fd);
++            }
++            Ok(with_vol_path(data.dev, data.ino, |c_path| unsafe {
++                libc::open(c_path.as_ptr(), flags)
++            }))
+         };
+         let open = || -> io::Result<RawFd> {
+             let mut fd = open()?;
+@@ -1087,6 +1339,7 @@ impl PassthroughFs {
+         handle: Handle,
+         size: u32,
+         mut offset: u64,
++        need_attr: bool,
+         mut add_entry: F,
+     ) -> io::Result<()>
+     where
+@@ -1105,14 +1358,17 @@ impl PassthroughFs {
+         // the cache will be refreshed.
+         if offset == 0 && ds.ready {
+             ds.entries.clear();
++            ds.names.clear();
+             ds.ready = false;
+         }
+ 
+         if !ds.ready {
+             // Fill the cache on first call
+-            let fd = data.file.write().unwrap().as_raw_fd();
+-            let xattr_flags = matches!(self.cfg.ownership(), Ownership::Xattr);
+-            if let Err(e) = ds.fill(fd, self.bulk_readdir, xattr_flags) {
++            let file_guard = data.file.write().unwrap();
++            let fd = file_guard.as_raw_fd();
++            let use_bulk = self.bulk_readdir && self.is_apfs(data.node.dev, fd);
++            let xattr_flags = need_attr && matches!(self.cfg.ownership(), Ownership::Xattr);
++            if let Err(e) = ds.fill(fd, use_bulk, need_attr, xattr_flags) {
+                 if ds.entries.is_empty() {
+                     return Err(e);
+                 }
+@@ -1182,6 +1438,9 @@ impl PassthroughFs {
+             inodes.insert(data.inode, altkey, data.clone());
+             data
+         });
++        if data.kind != libc::S_IFDIR && st.st_nlink > 1 {
++            data.hardlinked.store(true, Ordering::Release);
++        }
+         data.set_anchor(parent_data.inode, name);
+ 
+         Entry {
+@@ -1224,10 +1483,21 @@ impl PassthroughFs {
+         flags: u32,
+         directory: bool,
+     ) -> io::Result<(Option<Handle>, OpenOptions)> {
+-        let flags = self.parse_open_flags(flags as i32);
++        let mut flags = self.parse_open_flags(flags as i32);
++        if directory {
++            flags |= libc::O_DIRECTORY;
++        }
+ 
++        let data = self.node(inode)?;
+         syncopen::clear_mtime();
+-        let file = self.open_file(inode, flags, directory)?;
++        let file = self.open_file(&data, flags, directory)?;
++
++        if !directory {
++            let fd = file.read().unwrap().as_raw_fd();
++            if syncopen::peek_hardlinked(fd) == Some(true) {
++                data.hardlinked.store(true, Ordering::Release);
++            }
++        }
+ 
+         // If O_TRUNC and kill_priv (OPEN_KILL_SUIDGID), clear security.capability and suid/sgid
+         if (flags & libc::O_TRUNC) != 0 && kill_priv {
+@@ -1257,20 +1527,21 @@ impl PassthroughFs {
+             CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
+             CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
+             CachePolicy::Always => OpenOptions::KEEP_CACHE,
+-            CachePolicy::Auto if !directory => self.keep_cache_if_unchanged(inode, &file),
++            CachePolicy::Auto if directory => self.keep_dir_cache_if_unchanged(&data, &file),
++            CachePolicy::Auto => self.keep_cache_if_unchanged(&data, &file),
+             _ => OpenOptions::empty(),
+         };
+ 
+         let handle = self
+             .handles
+-            .insert(Arc::new(HandleData::new(self.node(inode)?, file)));
++            .insert(Arc::new(HandleData::new(data, self.open_tracker.clone(), file)));
+ 
+         Ok((Some(handle), opts))
+     }
+ 
+     /// KEEP_CACHE when the file's mtime is the one its previous open saw: nothing has written it
+     /// since, so the pages the guest read then are still current.
+-    fn keep_cache_if_unchanged(&self, inode: Inode, file: &RwLock<File>) -> OpenOptions {
++    fn keep_cache_if_unchanged(&self, data: &InodeData, file: &RwLock<File>) -> OpenOptions {
+         let fd = file.read().unwrap().as_raw_fd();
+         let mtime = match syncopen::take_mtime(fd) {
+             Some(mtime) => mtime,
+@@ -1279,13 +1550,14 @@ impl PassthroughFs {
+                 if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+                     return OpenOptions::empty();
+                 }
+-                syncopen::mtime_ns(unsafe { st.assume_init_ref() })
++                let st = unsafe { st.assume_init_ref() };
++                if st.st_nlink > 1 {
++                    data.hardlinked.store(true, Ordering::Release);
++                }
++                syncopen::mtime_ns(st)
+             }
+         }
+         .wrapping_add(1);
+-        let Ok(data) = self.node(inode) else {
+-            return OpenOptions::empty();
+-        };
+         if data.open_mtime.swap(mtime, Ordering::Relaxed) == mtime {
+             OpenOptions::KEEP_CACHE
+         } else {
+@@ -1293,25 +1565,50 @@ impl PassthroughFs {
+         }
+     }
+ 
++    /// CACHE_DIR, plus KEEP_CACHE when the directory's stamp (mtime, ctime, entry count) matches
++    /// its previous open: unchanged directories can be served straight from the guest's page cache.
++    fn keep_dir_cache_if_unchanged(&self, data: &InodeData, file: &RwLock<File>) -> OpenOptions {
++        let fd = file.read().unwrap().as_raw_fd();
++        let stamp = match syncopen::take_dir_stamp(fd) {
++            Some(stamp) => stamp,
++            None => {
++                let mut st = MaybeUninit::<libc::stat>::uninit();
++                if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
++                    return OpenOptions::empty();
++                }
++                syncopen::dir_stamp(unsafe { st.assume_init_ref() })
++            }
++        };
++        if data.open_mtime.swap(stamp, Ordering::Relaxed) == stamp {
++            OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE
++        } else {
++            OpenOptions::CACHE_DIR
++        }
++    }
++
+     fn open_file(
+         &self,
+-        inode: Inode,
++        data: &InodeData,
+         flags: i32,
+         directory: bool,
+     ) -> io::Result<Arc<RwLock<File>>> {
+-        let shareable = !directory
+-            && flags & libc::O_ACCMODE == libc::O_RDONLY
+-            && flags & libc::O_TRUNC == 0;
++        if directory {
++            let file = Arc::new(RwLock::new(self.open_inode(data, flags)?));
++            if data.unlinked_fd.load(Ordering::Acquire) < 0 {
++                *data.read_only_file.lock().unwrap() = Arc::downgrade(&file);
++            }
++            return Ok(file);
++        }
++        let shareable = flags & libc::O_ACCMODE == libc::O_RDONLY && flags & libc::O_TRUNC == 0;
+         if !shareable {
+-            return Ok(Arc::new(RwLock::new(self.open_inode(inode, flags)?)));
++            return Ok(Arc::new(RwLock::new(self.open_inode(data, flags)?)));
+         }
+ 
+-        let data = self.node(inode)?;
+         let mut shared = data.read_only_file.lock().unwrap();
+         if let Some(file) = shared.upgrade() {
+             return Ok(file);
+         }
+-        let file = Arc::new(RwLock::new(self.open_inode(inode, flags)?));
++        let file = Arc::new(RwLock::new(self.open_inode(data, flags)?));
+         *shared = Arc::downgrade(&file);
+         Ok(file)
+     }
+@@ -1370,7 +1667,7 @@ impl PassthroughFs {
+         let data = self.node(inode)?;
+         if !matches!(self.cfg.ownership(), Ownership::Xattr)
+             && data.unlinked_fd.load(Ordering::Acquire) < 0
+-            && let Some(pin) = self.pins.current(&data.pin)
++            && let Some(pin) = data.pin.as_ref().and_then(|s| self.pins.current(s))
+         {
+             let st = fstat(ctx, self.cfg.ownership(), pin.fd(), false)?;
+             return Ok((st, self.cfg.attr_timeout));
+@@ -1432,7 +1729,60 @@ impl PassthroughFs {
+         name: &CStr,
+         flags: libc::c_int,
+     ) -> io::Result<()> {
+-        let dir = self.dir_fd(&*self.node(parent)?)?;
++        let parent_data = self.node(parent)?;
++        let is_dir = (flags & libc::AT_REMOVEDIR) != 0;
++
++        if !self.open_tracker.may_have_open_target(parent, is_dir) {
++            // Fast path: no open handle can refer to this target, so skip keep_if_open (fstatat).
++            if let Some(pin) = parent_data.pin.as_ref().and_then(|s| self.pins.current(s)) {
++                let res = unsafe { libc::unlinkat(pin.fd(), name.as_ptr(), flags) };
++                return if res == 0 {
++                    Ok(())
++                } else {
++                    Err(linux_error(io::Error::last_os_error()))
++                };
++            }
++            if let Some(dir_file) = parent_data.active_dir_file() {
++                let guard = dir_file.read().unwrap();
++                let res = unsafe { libc::unlinkat(guard.as_raw_fd(), name.as_ptr(), flags) };
++                return if res == 0 {
++                    Ok(())
++                } else {
++                    Err(linux_error(io::Error::last_os_error()))
++                };
++            }
++            let unlinked_parent = parent_data.unlinked_fd.load(Ordering::Acquire);
++            if unlinked_parent >= 0 {
++                let res = unsafe { libc::unlinkat(unlinked_parent as RawFd, name.as_ptr(), flags) };
++                return if res == 0 {
++                    Ok(())
++                } else {
++                    Err(linux_error(io::Error::last_os_error()))
++                };
++            }
++            if let Some(pin) = self.parent_pin(&parent_data) {
++                let res = unsafe { libc::unlinkat(pin.fd(), name.as_ptr(), flags) };
++                return if res == 0 {
++                    Ok(())
++                } else {
++                    Err(linux_error(io::Error::last_os_error()))
++                };
++            }
++            let res = with_vol_child_path(parent_data.dev, parent_data.ino, name, |c_path| unsafe {
++                if is_dir {
++                    libc::rmdir(c_path.as_ptr())
++                } else {
++                    libc::unlink(c_path.as_ptr())
++                }
++            })?;
++            return if res == 0 {
++                Ok(())
++            } else {
++                Err(linux_error(io::Error::last_os_error()))
++            };
++        }
++
++        let dir = self.dir_fd(&parent_data)?;
+         let fd = dir.fd();
+ 
+         // After unlinking this inode, we can't keep relying on getting a "/.vol/..." path
+@@ -1708,7 +2058,7 @@ fn forget_one(
+     inodes: &mut MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>,
+     inode: Inode,
+     count: u64,
+-) {
++) -> Option<Arc<InodeData>> {
+     if let Some(data) = inodes.get(&inode) {
+         // Acquiring the write lock on the inode map prevents new lookups from incrementing the
+         // refcount but there is the possibility that a previous lookup already acquired a
+@@ -1729,18 +2079,23 @@ fn forget_one(
+                 == refcount
+             {
+                 if new_count == 0 {
+-                    // We just removed the last refcount for this inode.
+-                    // If it was an unlinked file, close the fd we grabbed.
+-                    let fd = data.unlinked_fd.swap(-1, Ordering::AcqRel);
+-                    if fd >= 0 {
+-                        unsafe { libc::close(fd as RawFd) };
+-                    }
+-                    inodes.remove(&inode);
++                    // Return the removed inode so the caller closes any unlinked_fd or pin
++                    // after releasing the inode table write lock.
++                    return inodes.remove(&inode);
+                 }
+                 break;
+             }
+         }
+     }
++    None
++}
++
++fn finish_forget(data: Arc<InodeData>) {
++    let fd = data.unlinked_fd.swap(-1, Ordering::AcqRel);
++    if fd >= 0 {
++        unsafe { libc::close(fd as RawFd) };
++    }
++    drop(data);
+ }
+ 
+ impl FileSystem for PassthroughFs {
+@@ -1775,6 +2130,7 @@ impl FileSystem for PassthroughFs {
+             pid: 0,
+         };
+         let st = fstat(&ctx, self.cfg.ownership(), f.as_raw_fd(), true)?;
++        let _ = self.is_apfs(st.st_dev, f.as_raw_fd());
+ 
+         // Safe because this doesn't modify any memory and there is no need to check the return
+         // value because this system call always succeeds. We need to clear the umask here because
+@@ -1862,16 +2218,27 @@ impl FileSystem for PassthroughFs {
+     }
+ 
+     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
+-        let mut inodes = self.inodes.write().unwrap();
+-
+-        forget_one(&mut inodes, inode, count)
++        let evicted = {
++            let mut inodes = self.inodes.write().unwrap();
++            forget_one(&mut inodes, inode, count)
++        };
++        if let Some(data) = evicted {
++            finish_forget(data);
++        }
+     }
+ 
+     fn batch_forget(&self, _ctx: Context, requests: Vec<(Inode, u64)>) {
+-        let mut inodes = self.inodes.write().unwrap();
+-
+-        for (inode, count) in requests {
+-            forget_one(&mut inodes, inode, count)
++        let mut evicted = Vec::new();
++        {
++            let mut inodes = self.inodes.write().unwrap();
++            for (inode, count) in requests {
++                if let Some(data) = forget_one(&mut inodes, inode, count) {
++                    evicted.push(data);
++                }
++            }
++        }
++        for data in evicted {
++            finish_forget(data);
+         }
+     }
+ 
+@@ -1952,7 +2319,7 @@ impl FileSystem for PassthroughFs {
+     where
+         F: FnMut(DirEntry) -> io::Result<usize>,
+     {
+-        self.do_readdir(inode, handle, size, offset, |dir_entry, _| {
++        self.do_readdir(inode, handle, size, offset, false, |dir_entry, _| {
+             add_entry(dir_entry)
+         })
+     }
+@@ -1976,13 +2343,12 @@ impl FileSystem for PassthroughFs {
+             .get(&inode)
+             .cloned()
+             .ok_or_else(ebadf)?;
+-        self.do_readdir(inode, handle, size, offset, |dir_entry, cached| {
++        self.do_readdir(inode, handle, size, offset, true, |dir_entry, cached| {
+             // The directory stream keeps each name without a NUL, and without "." and "..".
+-            let name = CString::new(dir_entry.name).map_err(|_| einval())?;
+-            let looked_up = match cached.attr {
+-                Some(st) => self.bulk_entry(&ctx, &parent_data, &name, st, cached.no_xattrs),
+-                None => self.lookup(ctx, inode, &name),
+-            };
++            let looked_up = with_c_name(dir_entry.name, |name| match cached.attr {
++                Some(st) => self.bulk_entry(&ctx, &parent_data, name, st, cached.no_xattrs),
++                None => self.lookup(ctx, inode, name),
++            });
+             let entry = match looked_up {
+                 Ok(entry) => entry,
+                 // A name removed since the directory was read still lists, without attributes,
+@@ -2097,9 +2463,11 @@ impl FileSystem for PassthroughFs {
+         let entry = self.register_entry(&parent_data, name, st);
+         let file = Arc::new(RwLock::new(file));
+ 
+-        let handle = self
+-            .handles
+-            .insert(Arc::new(HandleData::new(self.node(entry.inode)?, file)));
++        let handle = self.handles.insert(Arc::new(HandleData::new(
++            self.node(entry.inode)?,
++            self.open_tracker.clone(),
++            file,
++        )));
+ 
+         let mut opts = OpenOptions::empty();
+         match self.cfg.cache_policy {
+@@ -2400,6 +2768,8 @@ impl FileSystem for PassthroughFs {
+         let doomed_fd = if (flags as i32)
+             & (bindings::LINUX_RENAME_EXCHANGE | bindings::LINUX_RENAME_NOREPLACE)
+             == 0
++            && (self.open_tracker.may_have_open_target(newdir, false)
++                || self.open_tracker.may_have_open_target(newdir, true))
+         {
+             self.node(newdir)
+                 .and_then(|data| self.dir_fd(&data))
+@@ -2508,6 +2878,9 @@ impl FileSystem for PassthroughFs {
+         // Safe because this doesn't modify any memory and we check the return value.
+         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
+         if res == 0 {
++            if let Ok(node) = self.node(inode) {
++                node.hardlinked.store(true, Ordering::Release);
++            }
+             self.lookup(ctx, newparent, newname)
+         } else {
+             Err(linux_error(io::Error::last_os_error()))
+@@ -3221,6 +3594,11 @@ impl PassthroughFs {
+             let data = InodeData::new(inode, &st, old.refcount.load(Ordering::Acquire));
+             data.open_handles
+                 .store(old.open_handles.load(Ordering::Acquire), Ordering::Release);
++            data.anchor_parent
++                .store(old.anchor_parent.load(Ordering::Acquire), Ordering::Release);
++            if old.hardlinked.load(Ordering::Acquire) {
++                data.hardlinked.store(true, Ordering::Release);
++            }
+             *data.anchor.lock().unwrap() = old.anchor.lock().unwrap().clone();
+             inodes.insert(
+                 inode,
+@@ -4021,7 +4399,13 @@ mod tests {
+ 
+         let pinned = *subdirs
+             .iter()
+-            .find(|i| fs.node(**i).unwrap().pin.is_pinned())
++            .find(|i| {
++                fs.node(**i)
++                    .unwrap()
++                    .pin
++                    .as_ref()
++                    .is_some_and(|p| p.is_pinned())
++            })
+             .unwrap();
+         let (st, _) = fs.do_getattr(&CTX, pinned).unwrap();
+         let host = fs::symlink_metadata(dir.join(format!(
+@@ -4348,4 +4732,104 @@ mod tests {
+             files.len()
+         );
+     }
++
++    #[test]
++    fn auto_policy_caches_unchanged_directories() {
++        let share = Share::with_file_and_policy("a", CachePolicy::Auto);
++        let opendir = || {
++            let (h, opts) = share
++                .fs
++                .opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32)
++                .unwrap();
++            share
++                .fs
++                .releasedir(CTX, fuse::ROOT_ID, 0, h.unwrap())
++                .unwrap();
++            opts
++        };
++        assert_eq!(opendir(), OpenOptions::CACHE_DIR, "first opendir");
++        assert_eq!(
++            opendir(),
++            OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
++            "unchanged directory"
++        );
++        fs::write(share.dir.join("b"), b"new").unwrap();
++        assert_eq!(opendir(), OpenOptions::CACHE_DIR, "after entry added");
++        assert_eq!(
++            opendir(),
++            OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
++            "unchanged again"
++        );
++    }
++
++    #[test]
++    fn unlink_and_rmdir_fast_path_and_open_hardlink() {
++        let dir = fresh_dir("unlink-fast");
++        fs::create_dir(dir.join("sub")).unwrap();
++        fs::write(dir.join("sub/f1"), b"one").unwrap();
++        fs::write(dir.join("sub/f2"), b"two").unwrap();
++        fs::write(dir.join("hl1"), b"shared").unwrap();
++        fs::hard_link(dir.join("hl1"), dir.join("hl2")).unwrap();
++
++        let fs = fixed_owner_at(&dir);
++        // Fast path: unlink inside an open directory and rmdir it afterwards.
++        let sub = lookup_in(&fs, fuse::ROOT_ID, "sub").unwrap().inode;
++        let dh = fs
++            .opendir(CTX, sub, libc::O_RDONLY as u32)
++            .unwrap()
++            .0
++            .unwrap();
++        assert!(!fs.open_tracker.may_have_open_target(sub, false));
++        fs.unlink(CTX, sub, &CString::new("f1").unwrap()).unwrap();
++        fs.unlink(CTX, sub, &CString::new("f2").unwrap()).unwrap();
++        fs.releasedir(CTX, sub, 0, dh).unwrap();
++        assert!(!fs.open_tracker.may_have_open_target(fuse::ROOT_ID, true));
++        fs.rmdir(CTX, fuse::ROOT_ID, &CString::new("sub").unwrap())
++            .unwrap();
++        assert!(!dir.join("sub").exists());
++
++        // Hardlinked open file: unlinking both names keeps it usable via unlinked_fd.
++        let hl1 = lookup_in(&fs, fuse::ROOT_ID, "hl1").unwrap().inode;
++        let handle = open_handle(&fs, hl1).unwrap();
++        assert!(fs.open_tracker.may_have_open_target(fuse::ROOT_ID, false));
++        fs.unlink(CTX, fuse::ROOT_ID, &CString::new("hl1").unwrap())
++            .unwrap();
++        fs.unlink(CTX, fuse::ROOT_ID, &CString::new("hl2").unwrap())
++            .unwrap();
++        let (st, _) = fs.do_getattr(&CTX, hl1).unwrap();
++        assert_eq!(st.st_nlink, 0);
++        assert_eq!(read_handle(&fs, handle), b"shared");
++        fs.release(CTX, hl1, 0, handle, false, false, None).unwrap();
++        fs.forget(CTX, hl1, 1);
++        fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn plain_readdir_uses_lightweight_bulk() {
++        let dir = fresh_dir("plain-readdir");
++        fs::write(dir.join("file.txt"), b"hi").unwrap();
++        fs::create_dir(dir.join("subdir")).unwrap();
++        let fs = fixed_owner_at(&dir);
++        let dh = fs
++            .opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32)
++            .unwrap()
++            .0
++            .unwrap();
++        let mut names = Vec::new();
++        fs.readdir(CTX, fuse::ROOT_ID, dh, 4096, 0, |e| {
++            names.push((e.name.to_vec(), e.type_, e.ino));
++            Ok(1)
++        })
++        .unwrap();
++        fs.releasedir(CTX, fuse::ROOT_ID, 0, dh).unwrap();
++        names.sort_by(|a, b| a.0.cmp(&b.0));
++        assert_eq!(names.len(), 2);
++        assert_eq!(names[0].0, b"file.txt");
++        assert_eq!(names[0].1, u32::from(libc::DT_REG));
++        assert_eq!(names[0].2, fs::metadata(dir.join("file.txt")).unwrap().ino());
++        assert_eq!(names[1].0, b"subdir");
++        assert_eq!(names[1].1, u32::from(libc::DT_DIR));
++        assert_eq!(names[1].2, fs::metadata(dir.join("subdir")).unwrap().ino());
++        fs::remove_dir_all(&dir).unwrap();
++    }
+ }
 diff --git a/src/devices/src/virtio/fs/macos/syncopen.rs b/src/devices/src/virtio/fs/macos/syncopen.rs
-index 9121d28..74c4d7d 100644
+index 9121d28..7e3d206 100644
 --- a/src/devices/src/virtio/fs/macos/syncopen.rs
 +++ b/src/devices/src/virtio/fs/macos/syncopen.rs
-@@ -262,6 +262,32 @@ pub unsafe fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
+@@ -33,25 +33,47 @@ const HELPER_SPIN: Duration = Duration::from_micros(250);
+ /// Helpers stuck in abandoned opens are not reused; stop adding more past this.
+ const MAX_HELPERS: usize = 64;
+ 
++#[derive(Clone, Copy)]
++struct LastStat {
++    fd: c_int,
++    mtime: u64,
++    dir_stamp: u64,
++    hardlinked: bool,
++}
++
+ thread_local! {
+     static BOUNDED: Cell<bool> = const { Cell::new(false) };
+     static TIMED_OUT: Cell<bool> = const { Cell::new(false) };
+     /// Opens this thread handed to a helper, for tests.
+     static HELPER_OPENS: Cell<u64> = const { Cell::new(0) };
+-    /// The descriptor and mtime (ns) of this thread's last inline open, which already stats it.
+-    static LAST_MTIME: Cell<Option<(c_int, u64)>> = const { Cell::new(None) };
++    /// Metadata from this thread's last inline open, which already stats the fd.
++    static LAST_STAT: Cell<Option<LastStat>> = const { Cell::new(None) };
+ }
+ 
+ /// The mtime in nanoseconds of `fd` if this thread's last inline open returned it; clears it.
+ pub fn take_mtime(fd: c_int) -> Option<u64> {
+-    LAST_MTIME
++    LAST_STAT
++        .with(|m| m.take())
++        .and_then(|s| (s.fd == fd).then_some(s.mtime))
++}
++
++/// The directory stamp (mtime + ctime + nlink) of `fd` if this thread's last inline open returned it; clears it.
++pub fn take_dir_stamp(fd: c_int) -> Option<u64> {
++    LAST_STAT
+         .with(|m| m.take())
+-        .and_then(|(f, mtime)| (f == fd).then_some(mtime))
++        .and_then(|s| (s.fd == fd).then_some(s.dir_stamp))
+ }
+ 
+-/// Forgets the last inline open's mtime, before an open that may not go inline.
++/// Whether `fd` had `st_nlink > 1` when this thread's last inline open statted it.
++pub fn peek_hardlinked(fd: c_int) -> Option<bool> {
++    LAST_STAT
++        .with(|m| m.get())
++        .and_then(|s| (s.fd == fd).then_some(s.hardlinked))
++}
++
++/// Forgets the last inline open's stat, before an open that may not go inline.
+ pub fn clear_mtime() {
+-    LAST_MTIME.with(|m| m.set(None));
++    LAST_STAT.with(|m| m.set(None));
+ }
+ 
+ pub fn mtime_ns(st: &libc::stat) -> u64 {
+@@ -60,6 +82,21 @@ pub fn mtime_ns(st: &libc::stat) -> u64 {
+         .wrapping_add(st.st_mtime_nsec as u64)
+ }
+ 
++/// Fingerprint of a directory's contents from its stat: mtime, ctime and entry count (st_nlink).
++pub fn dir_stamp(st: &libc::stat) -> u64 {
++    let mtime = mtime_ns(st);
++    let ctime = (st.st_ctime as u64)
++        .wrapping_mul(1_000_000_000)
++        .wrapping_add(st.st_ctime_nsec as u64);
++    let mut h = mtime
++        ^ ctime.rotate_left(21)
++        ^ (u64::from(st.st_nlink)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
++    h ^= h >> 30;
++    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
++    h ^= h >> 27;
++    if h == 0 { 1 } else { h }
++}
++
+ // <sys/resource.h>
+ const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: c_int = 3;
+ const IOPOL_SCOPE_THREAD: c_int = 1;
+@@ -262,6 +299,40 @@ pub unsafe fn open(path: *const c_char, flags: c_int, mode: c_int) -> c_int {
  /// # Safety
  /// `path` must point to a NUL-terminated string.
  unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> Option<c_int> {
-+    unsafe { open_inline_with(|| libc::open(path, flags | libc::O_NONBLOCK, mode)) }.map(|(fd, _)| fd)
++    unsafe {
++        open_inline_with(flags & libc::O_DIRECTORY != 0, || {
++            libc::open(path, flags | libc::O_NONBLOCK, mode)
++        })
++    }
++    .map(|(fd, _)| fd)
 +}
 +
 +/// [`open_inline`] of `name` in the directory `dirfd` (a pinned parent): resolving one name
@@ -312,7 +1393,7 @@ index 9121d28..74c4d7d 100644
 +    flags: c_int,
 +) -> Option<(c_int, libc::stat)> {
 +    unsafe {
-+        open_inline_with(|| {
++        open_inline_with(flags & libc::O_DIRECTORY != 0, || {
 +            libc::openat(
 +                dirfd,
 +                name,
@@ -322,20 +1403,32 @@ index 9121d28..74c4d7d 100644
 +    }
 +}
 +
-+unsafe fn open_inline_with(open: impl FnOnce() -> c_int) -> Option<(c_int, libc::stat)> {
++unsafe fn open_inline_with(
++    is_dir: bool,
++    open: impl FnOnce() -> c_int,
++) -> Option<(c_int, libc::stat)> {
      let policy = |p| unsafe {
          setiopolicy_np(
              IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
-@@ -272,7 +298,7 @@ unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> Option<
-     if policy(IOPOL_MATERIALIZE_DATALESS_FILES_OFF) != 0 {
+@@ -269,11 +340,14 @@ unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> Option<
+             p,
+         )
+     };
+-    if policy(IOPOL_MATERIALIZE_DATALESS_FILES_OFF) != 0 {
++    // Directories are never dataless files, and O_DIRECTORY rejects non-directories.
++    if !is_dir && policy(IOPOL_MATERIALIZE_DATALESS_FILES_OFF) != 0 {
          return None;
      }
 -    let fd = unsafe { libc::open(path, flags | libc::O_NONBLOCK, mode) };
+-    policy(IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT);
 +    let fd = open();
-     policy(IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT);
++    if !is_dir {
++        policy(IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT);
++    }
      if fd < 0 {
          return None;
-@@ -285,9 +311,9 @@ unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> Option<
+     }
+@@ -285,9 +359,16 @@ unsafe fn open_inline(path: *const c_char, flags: c_int, mode: c_int) -> Option<
          );
      // O_NONBLOCK does nothing on a regular file or a directory, so it can stay set.
      if plain {
@@ -343,7 +1436,14 @@ index 9121d28..74c4d7d 100644
 -        LAST_MTIME.with(|m| m.set(Some((fd, mtime))));
 -        Some(fd)
 +        let st = unsafe { st.assume_init() };
-+        LAST_MTIME.with(|m| m.set(Some((fd, mtime_ns(&st)))));
++        LAST_STAT.with(|m| {
++            m.set(Some(LastStat {
++                fd,
++                mtime: mtime_ns(&st),
++                dir_stamp: dir_stamp(&st),
++                hardlinked: (st.st_mode & libc::S_IFMT) != libc::S_IFDIR && st.st_nlink > 1,
++            }))
++        });
 +        Some((fd, st))
      } else {
          unsafe { libc::close(fd) };

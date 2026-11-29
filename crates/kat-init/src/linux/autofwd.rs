@@ -87,10 +87,9 @@ type Routes = Arc<Mutex<HashMap<u16, Dial>>>;
 struct Proxies {
     /// `-container-ip`/`-container-port`.
     targets: BTreeSet<(IpAddr, u16)>,
-    /// Every socket a proxy with a loopback `-host-ip` holds, as a
-    /// listener on its `-host-ip`/`-host-port` (the one that is really
-    /// listening there is the proxy's), with its container target.
-    loopback: BTreeMap<Listener, SocketAddr>,
+    /// Every socket a proxy with a loopback `-host-ip` holds, keyed by
+    /// `(addr, port, inode)` (`Listener::key()`), with its container target.
+    loopback: BTreeMap<(IpAddr, u16, u32), SocketAddr>,
 }
 
 pub struct AutoForward {
@@ -237,10 +236,11 @@ impl AutoForward {
         // table: drop matched/vanished listeners and re-track any still-present
         // listener that lost its proxy (e.g. a transient /proc miss) without
         // resetting the first-seen timestamp of already-settled VM services.
-        self.unmatched
-            .retain(|l, _| self.loopback.contains(l) && !self.proxies.loopback.contains_key(l));
+        self.unmatched.retain(|l, _| {
+            self.loopback.contains(l) && !self.proxies.loopback.contains_key(&l.key())
+        });
         for &l in &self.loopback {
-            if !self.proxies.loopback.contains_key(&l) {
+            if !self.proxies.loopback.contains_key(&l.key()) {
                 self.unmatched.entry(l).or_insert(t);
             }
         }
@@ -620,28 +620,30 @@ fn docker_proxies_in(proc_root: &Path, expected_exe: &Path, expected_uid: u32) -
         let Ok(cmdline) = fs::read(dir.join("cmdline")) else {
             continue;
         };
-        let Some((proto, ip, target_port)) = autofwd::docker_proxy_target(&cmdline) else {
+        let Some((proto, raw_ip, target_port)) = autofwd::docker_proxy_target(&cmdline) else {
             continue;
         };
+        let ip = autofwd::normalize_ip(raw_ip);
         if proto != "tcp" || autofwd::is_local_or_unspecified(&ip) {
             continue;
         }
         let mut loopback_entries = Vec::new();
-        if let Some((_, addr, port)) = autofwd::docker_proxy_host(&cmdline)
-            && addr.is_loopback()
-        {
-            let target = SocketAddr::new(ip, target_port);
-            // The sockets it holds: the listener it was handed
-            // (`-use-listen-fd`) is one of them.
-            let Ok(fds) = fs::read_dir(dir.join("fd")) else {
-                continue;
-            };
-            for fd in fds.flatten() {
-                if let Some(inode) = fs::read_link(fd.path())
-                    .ok()
-                    .and_then(|l| autofwd::socket_inode(l.as_os_str().as_encoded_bytes()))
-                {
-                    loopback_entries.push((Listener { addr, port, inode }, target));
+        if let Some((_, raw_addr, port)) = autofwd::docker_proxy_host(&cmdline) {
+            let addr = autofwd::normalize_ip(raw_addr);
+            if addr.is_loopback() {
+                let target = SocketAddr::new(ip, target_port);
+                // The sockets it holds: the listener it was handed
+                // (`-use-listen-fd`) is one of them.
+                let Ok(fds) = fs::read_dir(dir.join("fd")) else {
+                    continue;
+                };
+                for fd in fds.flatten() {
+                    if let Some(inode) = fs::read_link(fd.path())
+                        .ok()
+                        .and_then(|l| autofwd::socket_inode(l.as_os_str().as_encoded_bytes()))
+                    {
+                        loopback_entries.push(((addr, port, inode), target));
+                    }
                 }
             }
         }
@@ -799,7 +801,7 @@ mod tests {
     use std::net::TcpListener;
 
     thread_local! {
-        static PROXY_SOCKETS: RefCell<BTreeMap<Listener, SocketAddr>> = RefCell::default();
+        static PROXY_SOCKETS: RefCell<BTreeMap<(IpAddr, u16, u32), SocketAddr>> = RefCell::default();
         static SCANS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -815,7 +817,7 @@ mod tests {
     fn set_proxies(sockets: &[(Listener, &str)]) {
         let map = sockets
             .iter()
-            .map(|(l, t)| (*l, t.parse().unwrap()))
+            .map(|(l, t)| (l.key(), t.parse().unwrap()))
             .collect();
         PROXY_SOCKETS.with(|p| *p.borrow_mut() = map);
     }
@@ -829,6 +831,7 @@ mod tests {
             addr: addr.parse().unwrap(),
             port,
             inode,
+            v6only: false,
         }
     }
 
@@ -1185,7 +1188,7 @@ mod tests {
         assert_eq!(
             found.loopback,
             BTreeMap::from([(
-                lo("127.0.0.1", 18098, 1001),
+                lo("127.0.0.1", 18098, 1001).key(),
                 "172.17.0.2:80".parse().unwrap()
             )])
         );
@@ -1444,6 +1447,7 @@ mod tests {
                 addr: "127.0.0.1".parse().unwrap(),
                 port: 2222,
                 inode: 2222,
+                v6only: false,
             }]
         );
 

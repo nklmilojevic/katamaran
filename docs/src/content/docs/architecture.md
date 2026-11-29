@@ -1,6 +1,6 @@
 ---
 title: Architecture
-description: How katamaran combines libkrun, direct FUSE hypercalls, FSEvents invalidation, in-process gvproxy, and 64 KiB memory reclaim.
+description: How katamaran combines libkrun, direct FUSE hypercalls, FSEvents invalidation, in-process gvproxy, and 2 MiB / 64 KiB memory reclaim.
 ---
 
 katamaran is designed around one constraint: every extra process boundary, socket hop, and thread handoff between a Linux container and macOS shows up directly in developer workloads with tens of thousands of small files or short network round trips.
@@ -39,10 +39,10 @@ katamaran changes both the transport and the macOS server:
 
 Waking a halted vCPU from WFI on Hypervisor.framework costs tens of microseconds of host thread wakeup latency. The guest kernel defines `TIF_POLLING_NRFLAG` on arm64 and polls adaptively before halting (growing up to 200 µs during busy request-response traffic and shrinking to 0 µs when idle), keeping cross-vCPU container traffic fast without burning idle CPU. Active vCPU, network, and filesystem worker threads run at `QOS_CLASS_USER_INTERACTIVE` so macOS keeps them on performance cores under background host load.
 
-## 64 KiB memory reclaim
+## 2 MiB / 64 KiB memory reclaim
 
 On macOS, `madvise(MADV_FREE)` does not immediately remove dirty hypervisor-backed pages from a process's physical footprint. To give memory back to macOS reliably:
 
-1. At boot, `libkrun` maps guest RAM into separate 64 KiB XNU VM map entries by mapping the untouched region once with Tag 1 and overwriting only the odd 64 KiB blocks with Tag 2. Each block gets its own VM object on first fault.
-2. In the guest, `kat-init` sets `page_reporting_order = 4` (64 KiB) on the virtio-balloon driver, configures an LZ4-compressed `/dev/zram0` swap device sized to guest RAM (with page discard enabled so freed swap slots release memory immediately), trims idle file and reclaimable slab caches toward a 128 MiB budget through cgroup v2 `memory.reclaim` (`swappiness=0`), and runs `compact_memory` after fragmentation exceeds 64 MiB.
-3. When the balloon reports free 64 KiB blocks, `libkrun` unmaps them from Hypervisor.framework, replaces them with fresh anonymous `mmap(MAP_FIXED)` blocks (immediately freeing the old VM objects and lowering macOS physical footprint), and maps them back into the guest.
+1. At boot, `libkrun` maps guest RAM into separate 2 MiB XNU VM map entries (`RECLAIM_BLOCK_SIZE`, reducing `vm_map_entry` count by 32x compared to 64 KiB) by mapping the untouched region once with Tag 1 and overwriting only the odd 2 MiB blocks with Tag 2. Each block gets its own VM object on first fault.
+2. In the guest, `kat-init` sets `page_reporting_order = 4` (64 KiB on 4 KiB pages) on the virtio-balloon driver, configures an LZ4-compressed `/dev/zram0` swap device sized to guest RAM (with page discard enabled so freed swap slots release memory immediately), trims idle file and reclaimable slab caches toward a 128 MiB budget through cgroup v2 `memory.reclaim` (`swappiness=0`), and runs `compact_memory` after fragmentation exceeds 64 MiB.
+3. When the balloon reports free whole 2 MiB blocks, `libkrun` unmaps them from Hypervisor.framework, replaces them with fresh anonymous `mmap(MAP_FIXED)` blocks (immediately freeing the old VM objects and lowering macOS physical footprint), and maps them back into the guest. Smaller (`64 KiB..2 MiB`) or unaligned reports are unmapped from Stage-2 under the Stage-2 lock, released with `madvise(MADV_FREE)`, and remapped.

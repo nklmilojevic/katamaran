@@ -1,0 +1,587 @@
+forwarder: route UNIX-to-TCP forwards through dialEndpointTCP and proxyEndpoint
+
+Generalizes proxyEndpoint via halfCloserConn so both *net.TCPConn and
+*net.UnixConn share persistent waiter registrations and adaptive 64 KiB ->
+1 MiB copy buffers instead of tcpproxy DialProxy io.Copy. Adds
+dialEndpointTCP and endpointTarget (preserving tcpproxy.Conn.Peeked bytes).
+
+diff --git a/pkg/services/forwarder/copy.go b/pkg/services/forwarder/copy.go
+index 4508ecf..794cf18 100644
+--- a/pkg/services/forwarder/copy.go
++++ b/pkg/services/forwarder/copy.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net"
+ 	"sync"
+@@ -11,6 +12,9 @@ import (
+ 	"time"
+ 
+ 	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+ 	"gvisor.dev/gvisor/pkg/waiter"
+ )
+ 
+@@ -40,13 +44,23 @@ const hostKeepAlive = time.Minute
+ const hostSocketBuffer = 8 << 20
+ 
+ // halfCloser is a connection whose directions can be shut down separately,
+-// as both *net.TCPConn and gVisor's *gonet.TCPConn are.
++// as *net.TCPConn, *net.UnixConn, and gVisor's *gonet.TCPConn are.
+ type halfCloser interface {
+ 	net.Conn
+ 	CloseRead() error
+ 	CloseWrite() error
+ }
+ 
++// halfCloserConn extends halfCloser with deadlines and socket buffer sizing so
++// proxyEndpoint works uniformly for both *net.TCPConn and *net.UnixConn.
++type halfCloserConn interface {
++	halfCloser
++	SetReadDeadline(time.Time) error
++	SetWriteDeadline(time.Time) error
++	SetReadBuffer(int) error
++	SetWriteBuffer(int) error
++}
++
+ // proxyConns copies both ways between a guest connection and a host one until
+ // both directions are done, passing each EOF on as a half-close, like
+ // tcpproxy.DialProxy.HandleConn which it replaces.
+@@ -118,12 +132,14 @@ func (m *hostResetMonitor) stop() {
+ }
+ 
+ // proxyEndpoint copies both ways between a gVisor TCP endpoint and a host
+-// TCP connection using persistent waiter entries so small request/response
+-// traffic avoids allocating a waiter channel and registering/unregistering on
+-// every read.
+-func proxyEndpoint(ep tcpip.Endpoint, wq *waiter.Queue, host *net.TCPConn) {
+-	_ = host.SetKeepAlive(true)
+-	_ = host.SetKeepAlivePeriod(hostKeepAlive)
++// stream connection (*net.TCPConn or *net.UnixConn) using persistent waiter
++// entries so small request/response traffic avoids allocating a waiter channel
++// and registering/unregistering on every read.
++func proxyEndpoint(ep tcpip.Endpoint, wq *waiter.Queue, host halfCloserConn) {
++	if tcpConn, ok := host.(*net.TCPConn); ok {
++		_ = tcpConn.SetKeepAlive(true)
++		_ = tcpConn.SetKeepAlivePeriod(hostKeepAlive)
++	}
+ 	_ = host.SetWriteBuffer(hostSocketBuffer)
+ 	_ = host.SetReadBuffer(hostSocketBuffer)
+ 
+@@ -281,6 +297,94 @@ func copyToEndpoint(ctx context.Context, ep tcpip.Endpoint, wq *waiter.Queue, sr
+ 	}
+ }
+ 
++// writeAllToEndpoint drains initial peeked bytes into ep before proxyEndpoint
++// starts its bidirectional loops.
++func writeAllToEndpoint(ctx context.Context, ep tcpip.Endpoint, wq *waiter.Queue, data []byte) error {
++	if len(data) == 0 {
++		return nil
++	}
++	var (
++		r     bytes.Reader
++		entry waiter.Entry
++		ch    <-chan struct{}
++	)
++	defer func() {
++		if ch != nil {
++			wq.EventUnregister(&entry)
++		}
++	}()
++	off := 0
++	for off < len(data) {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		r.Reset(data[off:])
++		nw, terr := ep.Write(&r, tcpip.WriteOptions{})
++		off += int(nw)
++		switch terr.(type) {
++		case nil:
++		case *tcpip.ErrWouldBlock:
++			if ch == nil {
++				entry, ch = waiter.NewChannelEntry(waiter.WritableEvents)
++				wq.EventRegister(&entry)
++				continue
++			}
++			select {
++			case <-ch:
++			case <-ctx.Done():
++				return ctx.Err()
++			}
++		default:
++			return errors.New(terr.String())
++		}
++	}
++	return nil
++}
++
++// dialEndpointTCP creates and connects a gVisor TCP endpoint directly so callers
++// can hand the raw tcpip.Endpoint and waiter.Queue to proxyEndpoint.
++func dialEndpointTCP(ctx context.Context, s *stack.Stack, bindAddr, remote tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, error) {
++	wq := new(waiter.Queue)
++	ep, terr := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, wq)
++	if terr != nil {
++		return nil, nil, errors.New(terr.String())
++	}
++
++	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.WritableEvents)
++	wq.EventRegister(&waitEntry)
++	defer wq.EventUnregister(&waitEntry)
++
++	select {
++	case <-ctx.Done():
++		ep.Close()
++		return nil, nil, ctx.Err()
++	default:
++	}
++
++	if bindAddr != (tcpip.FullAddress{}) {
++		if bindErr := ep.Bind(bindAddr); bindErr != nil {
++			ep.Close()
++			return nil, nil, fmt.Errorf("ep.Bind(%+v) = %s", bindAddr, bindErr)
++		}
++	}
++
++	terr = ep.Connect(remote)
++	if _, ok := terr.(*tcpip.ErrConnectStarted); ok {
++		select {
++		case <-ctx.Done():
++			ep.Close()
++			return nil, nil, ctx.Err()
++		case <-notifyCh:
++		}
++		terr = ep.LastError()
++	}
++	if terr != nil {
++		ep.Close()
++		return nil, nil, errors.New(terr.String())
++	}
++	return ep, wq, nil
++}
++
+ // copyGrowing copies src to dst until EOF like io.Copy, but reads into a
+ // buffer that doubles, up to copyBufferSize, each time a read fills it.
+ func copyGrowing(dst io.Writer, src io.Reader) (int64, error) {
+diff --git a/pkg/services/forwarder/copy_test.go b/pkg/services/forwarder/copy_test.go
+index 25ab997..a6d82c2 100644
+--- a/pkg/services/forwarder/copy_test.go
++++ b/pkg/services/forwarder/copy_test.go
+@@ -6,6 +6,8 @@ import (
+ 	"crypto/rand"
+ 	"io"
+ 	"net"
++	"os"
++	"path/filepath"
+ 	"runtime"
+ 	"slices"
+ 	"sync"
+@@ -13,11 +15,14 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/containers/gvisor-tap-vsock/pkg/types"
++	"github.com/inetaf/tcpproxy"
+ 	"gvisor.dev/gvisor/pkg/buffer"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+ 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+ 	"gvisor.dev/gvisor/pkg/tcpip/header"
+ 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
++	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+ 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+ 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+ 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+@@ -866,3 +871,253 @@ func TestHostResetMonitorNonSyscallConnNoop(t *testing.T) {
+ 		t.Fatal("onReset unexpectedly called for non-syscall.Conn")
+ 	}
+ }
++
++func shortUnixSock(t *testing.T) string {
++	t.Helper()
++	dir, err := os.MkdirTemp("", "gv-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = os.RemoveAll(dir) })
++	return filepath.Join(dir, "s.sock")
++}
++
++func unixPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
++	t.Helper()
++	sock := shortUnixSock(t)
++	ln, err := net.Listen("unix", sock)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	accepted := make(chan net.Conn, 1)
++	go func() {
++		c, _ := ln.Accept()
++		accepted <- c
++	}()
++	a, err := net.Dial("unix", sock)
++	if err != nil {
++		t.Fatal(err)
++	}
++	b := <-accepted
++	if b == nil {
++		t.Fatal("unix accept failed")
++	}
++	return a.(*net.UnixConn), b.(*net.UnixConn)
++}
++
++func TestProxyEndpointUnixConnCopiesBothWaysWithHalfClose(t *testing.T) {
++	hostProxy, hostApp := unixPair(t)
++	defer hostApp.Close()
++
++	var wq waiter.Queue
++	ep := newStubEndpoint()
++	var guestEOF atomic.Bool
++	ep.readFn = func(io.Writer) (tcpip.ReadResult, tcpip.Error) {
++		if guestEOF.Load() {
++			return tcpip.ReadResult{}, &tcpip.ErrClosedForReceive{}
++		}
++		return tcpip.ReadResult{}, &tcpip.ErrWouldBlock{}
++	}
++
++	done := make(chan struct{})
++	go func() {
++		proxyEndpoint(ep, &wq, hostProxy)
++		close(done)
++	}()
++
++	payload := randomBytes(t, 2*copyBufferSize+13)
++	if _, err := hostApp.Write(payload); err != nil {
++		t.Fatal(err)
++	}
++	if err := hostApp.CloseWrite(); err != nil {
++		t.Fatal(err)
++	}
++
++	deadline := time.Now().Add(5 * time.Second)
++	for {
++		ep.mu.Lock()
++		n := ep.written.Len()
++		ep.mu.Unlock()
++		if n >= len(payload) {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatalf("endpoint received %d/%d bytes before timeout", n, len(payload))
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++
++	guestEOF.Store(true)
++	wq.Notify(waiter.ReadableEvents)
++
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("proxyEndpoint did not exit after UnixConn half-close and guest EOF")
++	}
++	ep.mu.Lock()
++	got := slices.Clone(ep.written.Bytes())
++	closed := ep.closed
++	ep.mu.Unlock()
++	if !bytes.Equal(got, payload) {
++		t.Fatalf("payload mismatch: got %d bytes, want %d", len(got), len(payload))
++	}
++	if !closed {
++		t.Fatal("ep.Close was not called")
++	}
++}
++
++func TestProxyEndpointUnixConnHostCloseAfterShutdownDoesNotHang(t *testing.T) {
++	hostProxy, hostApp := unixPair(t)
++	defer hostApp.Close()
++
++	var wq waiter.Queue
++	ep := newStubEndpoint()
++	readBlocked := make(chan struct{})
++	var readOnce sync.Once
++	var sendOnce sync.Once
++	var sendAfterClose atomic.Bool
++	ep.readFn = func(w io.Writer) (tcpip.ReadResult, tcpip.Error) {
++		if sendAfterClose.Load() {
++			sent := false
++			sendOnce.Do(func() {
++				_, _ = w.Write([]byte("trigger-epipe"))
++				sent = true
++			})
++			if sent {
++				return tcpip.ReadResult{Count: len("trigger-epipe"), Total: len("trigger-epipe")}, nil
++			}
++		}
++		readOnce.Do(func() { close(readBlocked) })
++		return tcpip.ReadResult{}, &tcpip.ErrWouldBlock{}
++	}
++
++	baseline := runtime.NumGoroutine()
++	done := make(chan struct{})
++	go func() {
++		proxyEndpoint(ep, &wq, hostProxy)
++		close(done)
++	}()
++
++	select {
++	case <-readBlocked:
++	case <-time.After(2 * time.Second):
++		t.Fatal("copyFromEndpoint did not block on ReadableEvents")
++	}
++
++	// Host closes Unix socket; next guest write hits EPIPE, cancels proxyEndpoint,
++	// and exits cleanly with zero leaked goroutines.
++	_ = hostApp.Close()
++	sendAfterClose.Store(true)
++	wq.Notify(waiter.ReadableEvents)
++
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("proxyEndpoint hung on UnixConn close")
++	}
++	waitGoroutinesAtMost(t, baseline, 2*time.Second)
++}
++
++func newLoopbackStack(t *testing.T) *stack.Stack {
++	t.Helper()
++	s := stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
++	})
++	if err := s.CreateNIC(1, loopback.New()); err != nil {
++		t.Fatal(err)
++	}
++	for _, addr := range []tcpip.Address{gatewayIP, childIP} {
++		if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
++			Protocol:          ipv4.ProtocolNumber,
++			AddressWithPrefix: addr.WithPrefix(),
++		}, stack.AddressProperties{}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	s.SetSpoofing(1, true)
++	s.SetPromiscuousMode(1, true)
++	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
++	return s
++}
++
++func TestUnixForwarderUsesEndpointTargetAndPreservesPeeked(t *testing.T) {
++	s := newLoopbackStack(t)
++	guestPort := uint16(18080)
++	guestAddr := tcpip.FullAddress{NIC: 1, Addr: childIP, Port: guestPort}
++	ln, err := gonet.ListenTCP(s, guestAddr, ipv4.ProtocolNumber)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func(conn net.Conn) {
++				defer conn.Close()
++				_, _ = io.Copy(conn, conn)
++			}(c)
++		}
++	}()
++
++	// 1. Expose types.UNIX -> tcp://10.0.2.100:18080 through PortsForwarder.
++	pf := NewPortsForwarder(s)
++	defer pf.Close()
++	sockPath := shortUnixSock(t)
++	if err := pf.Expose(types.UNIX, sockPath, "tcp://10.0.2.100:18080"); err != nil {
++		t.Fatal(err)
++	}
++
++	c, err := net.Dial("unix", sockPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	uc := c.(*net.UnixConn)
++	msg := []byte("hello-unix-endpoint-forwarder")
++	if _, err := uc.Write(msg); err != nil {
++		t.Fatal(err)
++	}
++	_ = uc.CloseWrite()
++	got, err := io.ReadAll(uc)
++	_ = uc.Close()
++	if err != nil || !bytes.Equal(got, msg) {
++		t.Fatalf("unix forwarder echoed %q, %v; want %q", got, err, msg)
++	}
++	if err := pf.Unexpose(types.UNIX, sockPath); err != nil {
++		t.Fatal(err)
++	}
++
++	// 2. Verify endpointTarget preserves tcpproxy.Conn.Peeked bytes.
++	hostProxy, hostApp := unixPair(t)
++	defer hostApp.Close()
++	target := endpointTarget{
++		addr: "10.0.2.100:18080",
++		dial: func(ctx context.Context, _ net.Addr) (tcpip.Endpoint, *waiter.Queue, error) {
++			return dialEndpointTCP(ctx, s, tcpip.FullAddress{}, guestAddr)
++		},
++	}
++	peekedConn := &tcpproxy.Conn{
++		Conn:   hostProxy,
++		Peeked: []byte("PEEKED-"),
++	}
++	done := make(chan struct{})
++	go func() {
++		target.HandleConn(peekedConn)
++		close(done)
++	}()
++	if _, err := hostApp.Write([]byte("BODY")); err != nil {
++		t.Fatal(err)
++	}
++	_ = hostApp.CloseWrite()
++	reply, err := io.ReadAll(hostApp)
++	if err != nil || string(reply) != "PEEKED-BODY" {
++		t.Fatalf("peeked reply = %q, %v; want %q", reply, err, "PEEKED-BODY")
++	}
++	<-done
++}
+diff --git a/pkg/services/forwarder/expose.go b/pkg/services/forwarder/expose.go
+index 89739d0..baaf498 100644
+--- a/pkg/services/forwarder/expose.go
++++ b/pkg/services/forwarder/expose.go
+@@ -7,6 +7,8 @@ import (
+ 
+ 	"github.com/inetaf/tcpproxy"
+ 	log "github.com/sirupsen/logrus"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/waiter"
+ )
+ 
+ // exposeDialTimeout is tcpproxy.DialProxy's default.
+@@ -44,3 +46,37 @@ func (t guestTarget) HandleConn(c net.Conn) {
+ 	}
+ 	proxyConns(guest, host)
+ }
++
++// endpointTarget is a tcpproxy.Target that dials a raw gVisor TCP endpoint
++// directly and copies through proxyEndpoint (preserving Peeked bytes).
++type endpointTarget struct {
++	addr string
++	dial func(ctx context.Context, src net.Addr) (tcpip.Endpoint, *waiter.Queue, error)
++}
++
++func (t endpointTarget) HandleConn(c net.Conn) {
++	host, ok := tcpproxy.UnderlyingConn(c).(halfCloserConn)
++	if !ok {
++		log.Errorf("forwarder: %T from %v cannot use proxyEndpoint", c, c.RemoteAddr())
++		_ = c.Close()
++		return
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), exposeDialTimeout)
++	ep, wq, err := t.dial(ctx, c.RemoteAddr())
++	if err != nil {
++		cancel()
++		log.Warnf("forwarder: for incoming conn %v, error dialing %q: %v", c.RemoteAddr(), t.addr, err)
++		_ = c.Close()
++		return
++	}
++	if wc, ok := c.(*tcpproxy.Conn); ok && len(wc.Peeked) > 0 {
++		if err := writeAllToEndpoint(ctx, ep, wq, wc.Peeked); err != nil {
++			cancel()
++			ep.Close()
++			_ = c.Close()
++			return
++		}
++	}
++	cancel()
++	proxyEndpoint(ep, wq, host)
++}
+diff --git a/pkg/services/forwarder/ports.go b/pkg/services/forwarder/ports.go
+index 6e651a1..e1948bd 100644
+--- a/pkg/services/forwarder/ports.go
++++ b/pkg/services/forwarder/ports.go
+@@ -23,6 +23,7 @@ import (
+ 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+ 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+ 	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/waiter"
+ )
+ 
+ type ProxyKey string
+@@ -86,12 +87,12 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote
+ 		// build the address from remoteURI
+ 		remoteAddr := net.JoinHostPort(remoteURI.Hostname(), remoteURI.Port())
+ 
+-		// dialFn opens remote connection for the proxy
+-		var dialFn func(ctx context.Context, network, addr string) (conn net.Conn, e error)
++		// target handles incoming connections for the proxy
++		var target tcpproxy.Target
+ 
+ 		var cleanup func()
+ 
+-		// dialFn is set based on the protocol provided by remoteURI.Scheme
++		// target is set based on the protocol provided by remoteURI.Scheme
+ 		switch remoteURI.Scheme {
+ 		case "ssh-tunnel": // unix-to-unix proxy (over SSH)
+ 			// query string to map for the remoteURI contains ssh config info
+@@ -120,7 +121,7 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote
+ 			var sshForward *sshclient.SSHForward
+ 			var connLock sync.Mutex
+ 
+-			dialFn = func(ctx context.Context, _, _ string) (net.Conn, error) {
++			dialFn := func(ctx context.Context, _, _ string) (net.Conn, error) {
+ 				connLock.Lock()
+ 				defer connLock.Unlock()
+ 
+@@ -141,6 +142,11 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote
+ 				}
+ 			}
+ 
++			target = &tcpproxy.DialProxy{
++				Addr:        remoteAddr,
++				DialContext: dialFn,
++			}
++
+ 		case "tcp": // unix-to-tcp proxy
+ 			// build address
+ 			address, err := tcpipAddress(1, remoteAddr)
+@@ -148,8 +154,20 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote
+ 				return err
+ 			}
+ 
+-			dialFn = func(ctx context.Context, _, _ string) (conn net.Conn, e error) {
+-				return gonet.DialContextTCP(ctx, f.stack, address, ipv4.ProtocolNumber)
++			if protocol == types.UNIX {
++				target = endpointTarget{
++					addr: remoteAddr,
++					dial: func(ctx context.Context, _ net.Addr) (tcpip.Endpoint, *waiter.Queue, error) {
++						return dialEndpointTCP(ctx, f.stack, tcpip.FullAddress{}, address)
++					},
++				}
++			} else {
++				target = &tcpproxy.DialProxy{
++					Addr: remoteAddr,
++					DialContext: func(ctx context.Context, _, _ string) (conn net.Conn, e error) {
++						return gonet.DialContextTCP(ctx, f.stack, address, ipv4.ProtocolNumber)
++					},
++				}
+ 			}
+ 
+ 		default:
+@@ -172,10 +190,7 @@ func (f *PortsForwarder) Expose(protocol types.TransportProtocol, local, remote
+ 				return sshclient.ListenNpipe(npipeURI)
+ 			}
+ 		}
+-		p.AddRoute(local, &tcpproxy.DialProxy{
+-			Addr:        remoteAddr,
+-			DialContext: dialFn,
+-		})
++		p.AddRoute(local, target)
+ 		if err := p.Start(); err != nil {
+ 			return err
+ 		}

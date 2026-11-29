@@ -356,12 +356,41 @@ impl K8sMsg {
     }
 }
 
-pub fn write<W: Write>(mut w: W, msg: &K8sMsg) -> io::Result<()> {
-    let frame = msg.encode();
-    let len = frame.len() - 4;
+/// Reject frame lengths above [`MAX_FRAME`].
+pub fn check_frame_len(len: usize) -> Result<usize, ProtoError> {
     if len > MAX_FRAME {
-        return Err(ProtoError::FrameTooLarge(len).into());
+        return Err(ProtoError::FrameTooLarge(len));
     }
+    Ok(len)
+}
+
+/// Encode `msg` into a length-prefixed frame, validating its body length against
+/// [`MAX_FRAME`].
+pub fn encode_frame(msg: &K8sMsg) -> io::Result<Vec<u8>> {
+    let frame = msg.encode();
+    check_frame_len(frame.len() - 4)?;
+    Ok(frame)
+}
+
+/// Validate a decoded frame body length against the minimum header and [`MAX_FRAME`].
+pub fn validate_frame_len(len: usize) -> Result<usize, ProtoError> {
+    if len < 2 {
+        return Err(ProtoError::Truncated);
+    }
+    check_frame_len(len)
+}
+
+/// Decode a validated frame body (2-byte little-endian kind + payload).
+pub fn decode_frame_body(body: &[u8]) -> Result<K8sMsg, ProtoError> {
+    if body.len() < 2 {
+        return Err(ProtoError::Truncated);
+    }
+    let kind = u16::from_le_bytes([body[0], body[1]]);
+    K8sMsg::decode(kind, &body[2..])
+}
+
+pub fn write<W: Write>(mut w: W, msg: &K8sMsg) -> io::Result<()> {
+    let frame = encode_frame(msg)?;
     w.write_all(&frame)?;
     w.flush()
 }
@@ -370,16 +399,10 @@ pub fn read<R: Read>(mut r: R) -> io::Result<Option<K8sMsg>> {
     let Some(len) = read_len(&mut r)? else {
         return Ok(None);
     };
-    if len < 2 {
-        return Err(ProtoError::Truncated.into());
-    }
-    if len > MAX_FRAME {
-        return Err(ProtoError::FrameTooLarge(len).into());
-    }
+    let len = validate_frame_len(len)?;
     let mut body = vec![0u8; len];
     r.read_exact(&mut body)?;
-    let kind = u16::from_le_bytes([body[0], body[1]]);
-    Ok(Some(K8sMsg::decode(kind, &body[2..])?))
+    Ok(Some(decode_frame_body(&body)?))
 }
 
 /// Parse one Go `flag` / `urfave/cli` style token (`-flag`, `--flag`,

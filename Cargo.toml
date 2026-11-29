@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/kat-proto", "crates/kat-vmm", "crates/kat-init", "crates/kat-daemon", "crates/kat-nfs", "crates/kat-term", "xtask"]
 default-members = ["crates/kat-proto", "crates/kat-vmm", "crates/kat-daemon", "crates/kat-nfs", "crates/kat-term", "xtask"]
-exclude = ["vendor"]
+exclude = ["vendor", "fuzz"]
 
 [workspace.package]
 edition = "2024"

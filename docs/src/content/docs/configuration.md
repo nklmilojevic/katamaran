@@ -50,7 +50,7 @@ kat restart
 | `k8s_args` | string array | `[]` | Extra CLI arguments appended to `k3s server` (in `kat config set`, space-separated with shell-style quoting; empty string clears). Applies on `k3s` start. Omitted from `config.toml` when empty; before rolling back to an older katamaran release without this key, clear it with `kat config set k8s_args=""` (or remove the `k8s_args` line from `config.toml`), because older releases reject unknown keys and cannot start the VM until it is removed. |
 | `nofile` | integer | `1048576` | `1024` to `1073741824`. Open-files limit (`RLIMIT_NOFILE`, soft and hard) set at guest boot, like `LimitNOFILE` in Docker Desktop. containerd, dockerd, and containers and pods inherit it unless they set their own (for example `docker run --ulimit nofile=...`). |
 
-`memory_mib` is an upper ceiling, not a fixed allocation. macOS allocates pages on demand as the guest touches them, and katamaran returns freed 64 KiB blocks back to macOS.
+`memory_mib` is an upper ceiling, not a fixed allocation. macOS allocates pages on demand as the guest touches them, and katamaran returns freed 2 MiB / 64 KiB blocks back to macOS.
 
 `disk_gib` is also a sparse ceiling on APFS, not a pre-allocated file. Raising it extends `~/.katamaran/data/data.img` before the next VM start and expands the guest btrfs filesystem automatically at boot. Existing data is preserved, and unused space continues to be returned to macOS via `discard=async` and periodic `FITRIM`. Shrinking an existing `data.img` is not supported: `kat config set` and the app reject targets below the current image size, while a lower in-range value written manually to `config.toml` leaves the larger image unchanged at startup.
 

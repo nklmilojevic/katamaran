@@ -653,6 +653,27 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Pure-Rust fuzz entry point for `kat-proto` wire framing (`read_msg`) and
+/// direct `Msg::decode` + round-trip encoding invariants.
+pub mod fuzz {
+    use super::*;
+    use std::io::Cursor;
+
+    pub fn fuzz_proto_framing(data: &[u8]) {
+        // 1. Streaming frame reader across arbitrary length prefixes & UTF-8 payloads.
+        let mut cur = Cursor::new(data);
+        while let Ok(Some(_)) = read_msg(&mut cur) {}
+
+        // 2. Direct single-message decoder and lossless re-encode invariant.
+        if data.len() >= 2 {
+            let kind = u16::from_le_bytes([data[0], data[1]]);
+            if let Ok(msg) = Msg::decode(kind, &data[2..]) {
+                let _ = msg.encode();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

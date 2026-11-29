@@ -1947,8 +1947,8 @@ fn addresses_api_enforces_listener_descriptor_cap_without_leaking_gvproxy_socket
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let fake = FakeGvproxy::start(&dir);
-    // 6 listener fds fits 2 single-address ports (3 fds each).
-    let budget = crate::autofwd::RelayBudget::with_limits(6, 4);
+    // 2 listener fds fits 2 single-address ports (1 fd each on Tokio).
+    let budget = crate::autofwd::RelayBudget::with_limits(2, 4);
     let mut api = AddressesApi::with_budget(
         GvproxyApi::new(fake.api_sock.clone(), GUEST),
         &dir,
@@ -1961,7 +1961,7 @@ fn addresses_api_enforces_listener_descriptor_cap_without_leaking_gvproxy_socket
     let p3 = free_high_port();
     api.expose(TCP, p1).unwrap();
     api.expose(TCP, p2).unwrap();
-    assert_eq!(budget.listener_fds(), 6);
+    assert_eq!(budget.listener_fds(), 2);
 
     let err = api.expose(TCP, p3).unwrap_err();
     assert!(
@@ -1974,11 +1974,11 @@ fn addresses_api_enforces_listener_descriptor_cap_without_leaking_gvproxy_socket
     );
     assert!(!api.has_pending_cleanup(TCP, p3));
 
-    // Unexposing p1 returns its descriptors so p3 can bind and relay.
+    // Unexposing p1 returns its descriptor so p3 can bind and relay.
     api.unexpose(TCP, p1).unwrap();
-    assert_eq!(budget.listener_fds(), 3);
+    assert_eq!(budget.listener_fds(), 1);
     api.expose(TCP, p3).unwrap();
-    assert_eq!(budget.listener_fds(), 6);
+    assert_eq!(budget.listener_fds(), 2);
     assert_eq!(
         tcp_echo(Ipv4Addr::LOCALHOST, p3, "after-free"),
         "gv:after-free"
@@ -2003,9 +2003,9 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
     fs::create_dir_all(&dir).unwrap();
     let fake = FakeGvproxy::start(&dir);
 
-    // Exactly 3 listener descriptors: fits one socket + wakeup pipe, even
+    // Exactly 1 listener descriptor: fits one socket, even
     // though `forward_addresses` lists two entries (localhost + missing).
-    let budget = crate::autofwd::RelayBudget::with_limits(3, 4);
+    let budget = crate::autofwd::RelayBudget::with_limits(1, 4);
     let configured = [Ipv4Addr::LOCALHOST, missing];
     let mut api = AddressesApi::with_budget(
         GvproxyApi::new(fake.api_sock.clone(), GUEST),
@@ -2015,7 +2015,7 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
     );
 
     let check_small = |api: &mut AddressesApi, port: u16| {
-        assert_eq!(budget.listener_fds(), 3);
+        assert_eq!(budget.listener_fds(), 1);
         assert_eq!(api.port_addrs(TCP, port), vec![Ipv4Addr::LOCALHOST]);
         assert_eq!(
             tcp_echo(Ipv4Addr::LOCALHOST, port, &format!("s{port}")),
@@ -2034,7 +2034,7 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
 
     // If a real lo0 alias is configured, verify privileged-port (<1024)
     // accounting for both unprivileged (single lo0-scoped wildcard socket ->
-    // 3 fds) and root (two specific sockets -> 4 fds; 3 fds refuses with
+    // 1 fd) and root (two specific sockets -> 2 fds; 1 fd refuses with
     // CapacityExhausted without leaking a gvproxy Unix socket).
     if let Some(alias) = TestLo0Alias::acquire() {
         let both = [Ipv4Addr::LOCALHOST, alias.addr];
@@ -2046,7 +2046,7 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
                 budget.clone(),
             );
             let (low, ()) = try_test_low_port(|p| api2.expose(TCP, p));
-            assert_eq!(budget.listener_fds(), 3);
+            assert_eq!(budget.listener_fds(), 1);
             assert_eq!(api2.port_addrs(TCP, low), both.to_vec());
             assert_eq!(tcp_echo(Ipv4Addr::LOCALHOST, low, "lo"), "gv:lo");
             assert_eq!(tcp_echo(alias.addr, low, "al"), "gv:al");
@@ -2055,20 +2055,20 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
             assert_port_rebindable(low);
             drop(api2);
         } else {
-            let budget4 = crate::autofwd::RelayBudget::with_limits(4, 4);
+            let budget2 = crate::autofwd::RelayBudget::with_limits(2, 4);
             let mut api2 = AddressesApi::with_budget(
                 GvproxyApi::new(fake.api_sock.clone(), GUEST),
                 &dir,
                 &both,
-                budget4.clone(),
+                budget2.clone(),
             );
             let (low, ()) = try_test_low_port(|p| api2.expose(TCP, p));
-            assert_eq!(budget4.listener_fds(), 4);
+            assert_eq!(budget2.listener_fds(), 2);
             assert_eq!(api2.port_addrs(TCP, low), both.to_vec());
             assert_eq!(tcp_echo(Ipv4Addr::LOCALHOST, low, "lo"), "gv:lo");
             assert_eq!(tcp_echo(alias.addr, low, "al"), "gv:al");
             api2.unexpose(TCP, low).unwrap();
-            assert_eq!(budget4.listener_fds(), 0);
+            assert_eq!(budget2.listener_fds(), 0);
             assert_port_rebindable(low);
             drop(api2);
 
@@ -2087,8 +2087,8 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
             drop(api_tight);
         }
 
-        // High port with 3 fds and real alias busy: partial bind on
-        // localhost succeeds within 3 fds.
+        // High port with 1 fd and real alias busy: partial bind on
+        // localhost succeeds within 1 fd.
         let busy_alias = TcpListener::bind((alias.addr, 0)).unwrap();
         let partial_port = busy_alias.local_addr().unwrap().port();
         let mut api_partial = AddressesApi::with_budget(
@@ -2098,14 +2098,14 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
             budget.clone(),
         );
         api_partial.expose(TCP, partial_port).unwrap();
-        assert_eq!(budget.listener_fds(), 3);
+        assert_eq!(budget.listener_fds(), 1);
         assert_eq!(
             api_partial.port_addrs(TCP, partial_port),
             vec![Ipv4Addr::LOCALHOST]
         );
         assert_eq!(
-            tcp_echo(Ipv4Addr::LOCALHOST, partial_port, "p3fd"),
-            "gv:p3fd"
+            tcp_echo(Ipv4Addr::LOCALHOST, partial_port, "p1fd"),
+            "gv:p1fd"
         );
         api_partial.unexpose(TCP, partial_port).unwrap();
         assert_eq!(budget.listener_fds(), 0);
@@ -2150,7 +2150,7 @@ fn bind_reserved_preserves_partial_bind_when_second_addr_is_busy_at_single_slot(
     let alias = Ipv4Addr::new(172, 16, 1, 200);
     let two_addrs = vec![Ipv4Addr::LOCALHOST, alias];
 
-    // Case 1: Only 1 socket slot remains (3 fds with wakeup pipe), addr 1
+    // Case 1: Only 1 socket slot remains, addr 1
     // is bindable, and addr 2 is busy (AddrInUse). Partial bind on addr 1
     // must succeed without ever exceeding 1 held slot.
     let (active, peak) = make_tracker();
@@ -2218,8 +2218,8 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
     fs::create_dir_all(&dir).unwrap();
     let fake = FakeGvproxy::start(&dir);
 
-    // 6 listener fds = 2 single-address ports.
-    let budget = crate::autofwd::RelayBudget::with_limits(6, 4);
+    // 2 listener fds = 2 single-address ports.
+    let budget = crate::autofwd::RelayBudget::with_limits(2, 4);
     let api = AddressesApi::with_budget(
         GvproxyApi::new(fake.api_sock.clone(), GUEST),
         &dir,
@@ -2247,7 +2247,7 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::Forwarded(TCP, p2, vec![Ipv4Addr::LOCALHOST])
     );
-    assert_eq!(budget.listener_fds(), 6);
+    assert_eq!(budget.listener_fds(), 2);
 
     // Pool is full: send ONE Add for p3 and ONE Add for p4 -> both enter
     // CapacityWait rather than Refused and leave no gvproxy sockets.
@@ -2312,7 +2312,7 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
     );
     let a1 = free_high_port();
     assert!(auto.add(a1).unwrap());
-    assert_eq!(budget.listener_fds(), 6);
+    assert_eq!(budget.listener_fds(), 2);
 
     let p5 = free_high_port();
     worker.send(PortChange::Add(TCP, p5)).unwrap();
@@ -2906,4 +2906,19 @@ fn matches_gvproxy_cmd_validates_binary_and_services_socket() {
         Path::new("/tmp/other.sock"),
         None
     ));
+}
+
+#[test]
+fn is_allowed_v4_pair_rejects_ipv6_and_v4_mapped_endpoints() {
+    let allowed = [Ipv4Addr::LOCALHOST];
+    let v4 = "127.0.0.1:8080".parse().unwrap();
+    let v6_lo = "[::1]:8080".parse().unwrap();
+    let v4_mapped = "[::ffff:127.0.0.1]:8080".parse().unwrap();
+
+    assert!(is_allowed_v4_pair(&allowed, v4, v4));
+    assert!(!is_allowed_v4_pair(&allowed, v6_lo, v4));
+    assert!(!is_allowed_v4_pair(&allowed, v4, v6_lo));
+    assert!(!is_allowed_v4_pair(&allowed, v6_lo, v6_lo));
+    assert!(!is_allowed_v4_pair(&allowed, v4_mapped, v4));
+    assert!(!is_allowed_v4_pair(&allowed, v4, v4_mapped));
 }
