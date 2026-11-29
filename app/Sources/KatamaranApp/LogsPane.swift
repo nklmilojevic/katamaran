@@ -102,7 +102,10 @@ final class LogsViewController: NSViewController, NSSearchFieldDelegate {
         reload()
     }
 
-    @objc private func followChanged() { if follow.state == .on { text.scrollToEnd() } }
+    @objc private func followChanged() {
+        text.followsTail = follow.state == .on
+        if follow.state == .on { text.scrollToEnd() }
+    }
 
     func controlTextDidChange(_ obj: Notification) { text.filter = filter.stringValue }
 

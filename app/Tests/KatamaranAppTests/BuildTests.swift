@@ -426,4 +426,96 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(res.status == 0)
         #expect(Date().timeIntervalSince(t1) < 2.5)
     }
+
+    @Test func processRunnerOverflowPoliciesAndTruncationFlags() throws {
+        // 1. .keepHead sets stdoutTruncated and retains leading bytes.
+        let pHead = Process()
+        pHead.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pHead.arguments = ["-c", "printf 'HEAD-'; head -c 4096 /dev/zero | tr '\\0' 'x'; printf -- '-TAIL'"]
+        pHead.standardInput = FileHandle.nullDevice
+        let headOut = try ProcessRunner.run(pHead, timeout: 5, maxStdoutBytes: 16, stdoutOverflow: .keepHead)
+        #expect(headOut.status == 0)
+        #expect(headOut.stdoutTruncated)
+        #expect(!headOut.stderrTruncated)
+        #expect(headOut.truncated)
+        #expect(headOut.stdout.count == 16)
+        #expect(String(decoding: headOut.stdout, as: UTF8.self) == "HEAD-xxxxxxxxxxx")
+
+        // 2. .keepTail across multiple chunks keeps trailing bytes and sets stdoutTruncated.
+        let pTail = Process()
+        pTail.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pTail.arguments = ["-c", "i=0; while [ $i -lt 200 ]; do printf 'chunk-%03d\\n' $i; i=$((i+1)); done"]
+        pTail.standardInput = FileHandle.nullDevice
+        let tailOut = try ProcessRunner.run(pTail, timeout: 5, maxStdoutBytes: 64, stdoutOverflow: .keepTail)
+        #expect(tailOut.status == 0)
+        #expect(tailOut.stdoutTruncated)
+        #expect(tailOut.truncated)
+        #expect(tailOut.stdout.count == 64)
+        #expect(String(decoding: tailOut.stdout, as: UTF8.self).hasSuffix("chunk-199\n"))
+
+        // 3. Exact fit does not mark truncated.
+        let pExact = Process()
+        pExact.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pExact.arguments = ["-c", "printf 'exact'"]
+        pExact.standardInput = FileHandle.nullDevice
+        let exactOut = try ProcessRunner.run(pExact, timeout: 5, maxStdoutBytes: 5, stdoutOverflow: .keepTail)
+        #expect(!exactOut.stdoutTruncated)
+        #expect(!exactOut.stderrTruncated)
+        #expect(!exactOut.truncated)
+        #expect(String(decoding: exactOut.stdout, as: UTF8.self) == "exact")
+
+        // 4. Zero byte cap safely discards output and marks truncated.
+        let pZero = Process()
+        pZero.executableURL = URL(fileURLWithPath: "/bin/sh")
+        pZero.arguments = ["-c", "printf 'abc'"]
+        pZero.standardInput = FileHandle.nullDevice
+        let zeroOut = try ProcessRunner.run(pZero, timeout: 5, maxStdoutBytes: 0, stdoutOverflow: .keepTail)
+        #expect(zeroOut.stdoutTruncated)
+        #expect(zeroOut.stdout.isEmpty)
+    }
+
+    @Test func buildxCLIRunRejectsTruncatedOutputAndRunLogsPreservesTail() throws {
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kat-fake-docker-\(UUID().uuidString).sh")
+        let script = """
+        #!/bin/sh
+        case "$3" in
+          ls)
+            head -c 400 /dev/zero | tr '\\0' 'a'
+            ;;
+          fail)
+            head -c 400 /dev/zero | tr '\\0' 'x' >&2
+            printf '\\nERROR: tail failure\\n' >&2
+            exit 1
+            ;;
+          logs)
+            head -c 200 /dev/zero | tr '\\0' 'p'
+            printf '\\nline-1\\nline-2\\n'
+            ;;
+        esac
+        """
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+
+        let cli = BuildxCLI(docker: scriptURL.path, socket: "/s")
+
+        do {
+            _ = try cli.run(["history", "ls", "--format", "json"], timeout: 5, maxBytes: 128)
+            Issue.record("expected truncated non-progress output error")
+        } catch SocketError.protocolError(let msg) {
+            #expect(msg.contains("exceeded"))
+        }
+
+        do {
+            _ = try cli.run(["history", "fail"], timeout: 5, maxBytes: 128)
+            Issue.record("expected tail stderr error message")
+        } catch SocketError.protocolError(let msg) {
+            #expect(msg == "tail failure")
+        }
+
+        let logs = try cli.runLogs(["history", "logs", "--progress", "plain", "--", "id1"], timeout: 5, maxBytes: 32)
+        #expect(logs.truncated)
+        #expect(logs.text == "line-1\nline-2\n")
+    }
 }

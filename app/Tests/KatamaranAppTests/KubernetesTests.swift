@@ -524,8 +524,11 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
         close(fd1)
         unlink(p1)
     }.start()
-    #expect(throws: SocketError.self) {
+    do {
         _ = try DaemonClient(socketPath: p1).call("status", timeout: 2)
+        Issue.record("expected mismatched response id error")
+    } catch SocketError.protocolError(let msg) {
+        #expect(msg == "mismatched response id")
     }
 
     // 2. Enforces 1 MiB max line cap.
@@ -541,8 +544,11 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
         close(fd2)
         unlink(p2)
     }.start()
-    #expect(throws: SocketError.self) {
+    do {
         _ = try DaemonClient(socketPath: p2).call("status", timeout: 2)
+        Issue.record("expected response line too long error")
+    } catch SocketError.protocolError(let msg) {
+        #expect(msg == "response line too long")
     }
 
     // 3. Trickling server (sub-timeout chunks without newline) hits overall deadline with ETIMEDOUT.
@@ -669,4 +675,41 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
     #expect(model.lastError?.contains("unknown method k8s.reset_images") == true)
 
     #expect(recorder.snapshot == ["k8s.reset", "k8s.reset", "k8s.reset_images", "k8s.reset_images"])
+}
+
+@Test @MainActor func podLogsViewShowsErrorOnInvalidPodAndContainerNames() throws {
+    let statusJSON = """
+    {
+      "state": "running",
+      "since_ms": 0,
+      "daemon": {"pid": 1, "home": "/tmp/k"},
+      "versions": {"katamaran": "0.1.0", "protocol": 1},
+      "config": {"cpus": 2, "memory_mib": 2048, "mount": false, "launch_at_login": false},
+      "docker": {"state": "ready", "socket": "/tmp/d.sock"},
+      "k8s": {"enabled": true, "state": "running", "installed": true, "proxy_socket": "/tmp/k8s.sock"},
+      "mount": {"enabled": false, "mounted": false},
+      "ports": []
+    }
+    """
+    let daemonStatus = try JSONDecoder().decode(DaemonStatus.self, from: Data(statusJSON.utf8))
+    let store = K8sStore()
+    store.follow(daemonStatus)
+
+    let badPodJSON = """
+    {"metadata":{"name":"..","namespace":"default","uid":"u-bad"},
+     "spec":{"containers":[{"name":"app","image":"busybox"}]}}
+    """
+    let badPod = try JSONDecoder().decode(K8sPod.self, from: Data(badPodJSON.utf8))
+    let view = PodLogsView(store: store)
+    view.show(badPod)
+    view.setActive(true)
+    #expect(view.renderedLogText == "- invalid path segment -\n")
+
+    let badContainerJSON = """
+    {"metadata":{"name":"web","namespace":"default","uid":"u-badc"},
+     "spec":{"containers":[{"name":"..","image":"busybox"}]}}
+    """
+    let badContainerPod = try JSONDecoder().decode(K8sPod.self, from: Data(badContainerJSON.utf8))
+    view.show(badContainerPod)
+    #expect(view.renderedLogText == "- invalid path segment -\n")
 }

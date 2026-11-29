@@ -479,6 +479,7 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
     private let follow = NSButton(checkboxWithTitle: "Follow", target: nil, action: nil)
     private var shownLines = 0
     private var shownLog: BuildLog?
+    private var shownTruncatedNotice = false
     private var signature = ""
     private var liveCard: RunningCard?
     private var dockerfile: URL?
@@ -620,6 +621,7 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
         // Rebuilding the groups would reset the scroll position for nothing.
         let steps = log?.parser.steps ?? []
         let sig = [status.rawValue, info == nil ? "-" : "i", log?.finished == true ? "f" : "",
+                   log?.truncated == true ? "t" : "",
                    steps.map { "\($0.number)\($0.state)\($0.duration ?? -1)" }.joined(separator: ","),
                    "\(record.cachedSteps)/\(record.totalSteps)", dockerfile?.path ?? ""].joined(separator: "|")
         if sig != signature {
@@ -745,6 +747,11 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
             logText.clear()
             shownLog = log
             shownLines = 0
+            shownTruncatedNotice = false
+        }
+        if !shownTruncatedNotice && log.truncated {
+            shownTruncatedNotice = true
+            logText.append(["- Older build output was truncated (showing tail) -"], error: true)
         }
         guard log.lines.count > shownLines else { return }
         let new = Array(log.lines[shownLines...])
@@ -755,7 +762,10 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) { logText.filter = filter.stringValue }
 
-    @objc private func followChanged() { if follow.state == .on { logText.scrollToEnd() } }
+    @objc private func followChanged() {
+        logText.followsTail = follow.state == .on
+        if follow.state == .on { logText.scrollToEnd() }
+    }
 
     // MARK: Actions
 

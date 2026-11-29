@@ -49,9 +49,29 @@ final class StatsTabView: NSView, ContainerTabView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private func resetStats() {
+        history = ([], [], [], [])
+        prev = nil
+        for card in [cpu, mem, net, disk] {
+            card.valueLabel.stringValue = "-"
+            card.detailLabel.stringValue = " "
+            card.spark.values = []
+        }
+    }
+
     func show(_ c: ContainerSummary?, _ inspect: ContainerInspect?) {
         container = c
         empty.isHidden = c?.running ?? false
+        if let c, c.Id == lastID, !c.running {
+            wasStopped = true
+        }
+        inspectStartedAt = (inspect?.Id == c?.Id) ? inspect?.State.StartedAt : nil
+        if let started = inspectStartedAt, c?.Id == lastID {
+            if let old = lastStartedAt, old != started {
+                resetStats()
+            }
+            lastStartedAt = started
+        }
         update()
     }
 
@@ -66,15 +86,27 @@ final class StatsTabView: NSView, ContainerTabView {
         stream?.cancel()
         stream = nil
         streamID = want
-        if want != nil && want != lastID {
-            history = ([], [], [], [])
-            prev = nil
-            for card in [cpu, mem, net, disk] { card.valueLabel.stringValue = "-"; card.detailLabel.stringValue = " "; card.spark.values = [] }
+        prev = nil
+        if let want, want != lastID || wasStopped {
+            resetStats()
+            wasStopped = false
+            if want != lastID {
+                lastStartedAt = inspectStartedAt
+            } else if let inspectStartedAt {
+                lastStartedAt = inspectStartedAt
+            }
         }
-        guard let id = want, let socket = store.socket,
-              let encodedID = try? PathEncoding.segment(id)
-        else { return }
+        guard let id = want, let socket = store.socket else { return }
+        let encodedID: String
+        do {
+            encodedID = try PathEncoding.segment(id)
+        } catch {
+            return
+        }
         lastID = id
+        if let inspectStartedAt {
+            lastStartedAt = inspectStartedAt
+        }
         lines = LineSplitter()
         let s = DockerStream(socketPath: socket, path: "/containers/\(encodedID)/stats?stream=true")
         s.onData = { [weak self] d in self?.received(d) }
@@ -82,14 +114,24 @@ final class StatsTabView: NSView, ContainerTabView {
             guard let self, self.stream === s else { return }
             self.stream = nil
             self.streamID = nil
+            self.prev = nil
         }
         stream = s
         s.start()
     }
 
     private var lastID: String?
+    private var wasStopped = false
+    private var lastStartedAt: String?
+    private var inspectStartedAt: String?
 
-    private func received(_ data: Data) {
+    var hasPrevSample: Bool { prev != nil }
+    var historyCounts: (cpu: Int, mem: Int, net: Int, disk: Int) {
+        (history.cpu.count, history.mem.count, history.net.count, history.disk.count)
+    }
+    var netSummaryText: String { net.valueLabel.stringValue }
+
+    func received(_ data: Data) {
         for line in lines.feed(data) {
             guard let (cur, pre) = try? StatsSample.parse(line) else { continue }
             let cpuPct = pre.map { cur.cpuPercent(since: $0) } ?? 0

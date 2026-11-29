@@ -73,10 +73,17 @@ final class LogsTabView: NSView, ContainerTabView, NSSearchFieldDelegate {
         stream?.cancel()
         stream = nil
         streamID = want
-        guard let id = want, let socket = store.socket, let tty,
-              let encodedID = try? PathEncoding.segment(id)
-        else { return }
+        guard let id = want, let socket = store.socket, let tty else { return }
         text.clear()
+        let encodedID: String
+        do {
+            encodedID = try PathEncoding.segment(id)
+        } catch {
+            text.append(["- \(error.localizedDescription) -"], error: true)
+            if follow.state == .on { text.scrollToEnd() }
+            text.flushNow()
+            return
+        }
         demux = LogDemuxer(multiplexed: !tty)
         outLines = LineSplitter()
         errLines = LineSplitter()
@@ -112,7 +119,10 @@ final class LogsTabView: NSView, ContainerTabView, NSSearchFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) { text.filter = filter.stringValue }
 
-    @objc private func followChanged() { if follow.state == .on { text.scrollToEnd() } }
+    @objc private func followChanged() {
+        text.followsTail = follow.state == .on
+        if follow.state == .on { text.scrollToEnd() }
+    }
     @objc private func clearText() { text.clear() }
 }
 
@@ -125,18 +135,25 @@ final class LogTextView {
     private var pending: [(String, Bool)] = []
     private var pendingScroll = false
     private var flushWork: DispatchWorkItem?
-    private let maxLines = 10_000
+    private let maxLines: Int
     private let coalesceInterval: TimeInterval = 0.05
+    var followsTail = true {
+        didSet {
+            if !followsTail { pendingScroll = false }
+        }
+    }
+    private(set) var scrollToEndCount = 0
     var filter = "" {
         didSet {
             if filter != oldValue {
                 flushNow()
-                redraw()
+                redraw(scroll: followsTail)
             }
         }
     }
 
-    init() {
+    init(maxLines: Int = 10_000) {
+        self.maxLines = max(1, maxLines)
         let t = textView
         t.isEditable = false
         t.isSelectable = true
@@ -192,7 +209,7 @@ final class LogTextView {
             if let storage = textView.textStorage {
                 if lines.count > maxLines + 1000 {
                     lines.removeFirst(lines.count - maxLines)
-                    redraw()
+                    redraw(scroll: shouldScroll && followsTail)
                     return
                 }
                 let matching = batch.filter { matches($0.0) }
@@ -201,7 +218,7 @@ final class LogTextView {
                 }
             }
         }
-        if shouldScroll { textView.scrollToEndOfDocument(nil) }
+        if shouldScroll && followsTail { performScrollToEnd() }
     }
 
     func clear() {
@@ -217,12 +234,17 @@ final class LogTextView {
         if flushWork != nil || !pending.isEmpty {
             pendingScroll = true
         } else {
-            textView.scrollToEndOfDocument(nil)
+            performScrollToEnd()
         }
     }
 
-    private func redraw() {
+    private func redraw(scroll: Bool) {
         textView.textStorage?.setAttributedString(attributed(lines.filter { matches($0.0) }))
+        if scroll { performScrollToEnd() }
+    }
+
+    private func performScrollToEnd() {
+        scrollToEndCount += 1
         textView.scrollToEndOfDocument(nil)
     }
 }

@@ -1290,3 +1290,131 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     try await Task.sleep(for: .milliseconds(80))
     #expect(view.renderedText.isEmpty)
 }
+
+@Test @MainActor func logTextViewRespectsFollowsTailOnFilterAndTrim() {
+    let view = LogTextView(maxLines: 5)
+    view.followsTail = false
+    view.append(["alpha 1", "beta 2", "alpha 3"], error: false)
+    view.flushNow()
+    view.filter = "alpha"
+    #expect(view.scrollToEndCount == 0)
+    #expect(view.renderedText == "alpha 1\nalpha 3\n")
+
+    view.filter = ""
+    let many = (0..<1005).map { "row-\($0)" }
+    view.append(many, error: false)
+    view.flushNow()
+    #expect(view.scrollToEndCount == 0)
+    let renderedLines = view.renderedText.split(separator: "\n").map(String.init)
+    #expect(renderedLines == ["row-1000", "row-1001", "row-1002", "row-1003", "row-1004"])
+
+    view.followsTail = true
+    view.filter = "1004"
+    #expect(view.scrollToEndCount == 1)
+
+    view.filter = ""
+    #expect(view.scrollToEndCount == 2)
+    let more = (1005..<2010).map { "row-\($0)" }
+    view.append(more, error: false)
+    view.scrollToEnd()
+    view.flushNow()
+    #expect(view.scrollToEndCount == 3)
+    let trimmedLines = view.renderedText.split(separator: "\n").map(String.init)
+    #expect(trimmedLines == ["row-2005", "row-2006", "row-2007", "row-2008", "row-2009"])
+}
+
+@Test @MainActor func statsTabViewResetsPrevOnReconnectAndHistoryOnRestart() throws {
+    let (sockPath, fd) = try TestSocket.bindUnix(prefix: "kat-stats-tab")
+    let stop = DispatchSemaphore(value: 0)
+    Thread {
+        while true {
+            let c = TestSocket.acceptClient(fd)
+            if c < 0 { break }
+            Thread {
+                _ = TestSocket.readHTTPRequest(c)
+                TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                _ = stop.wait(timeout: .now() + 5)
+                close(c)
+            }.start()
+        }
+    }.start()
+    defer {
+        for _ in 0..<8 { stop.signal() }
+        close(fd)
+        unlink(sockPath)
+    }
+
+    let statusJSON = """
+    {
+      "state": "running",
+      "since_ms": 0,
+      "daemon": {"pid": 1, "home": "/tmp/k"},
+      "versions": {"katamaran": "0.1.0", "protocol": 1},
+      "config": {"cpus": 2, "memory_mib": 2048, "mount": false, "launch_at_login": false},
+      "docker": {"state": "ready", "socket": "\(sockPath)"},
+      "mount": {"enabled": false, "mounted": false},
+      "ports": []
+    }
+    """
+    let daemonStatus = try JSONDecoder().decode(DaemonStatus.self, from: Data(statusJSON.utf8))
+    let store = DockerStore(active: false)
+    store.follow(daemonStatus)
+
+    let id = String(repeating: "a", count: 64)
+    let running = container("web", state: "running", id: id)
+    let stopped = container("web", state: "exited", id: id)
+    let inspect1 = try JSONDecoder().decode(ContainerInspect.self, from: Data(#"{"Id":"\#(id)","Name":"/web","State":{"Status":"running","Running":true,"StartedAt":"2026-11-29T01:00:00Z"},"Config":{}}"#.utf8))
+    let inspect2 = try JSONDecoder().decode(ContainerInspect.self, from: Data(#"{"Id":"\#(id)","Name":"/web","State":{"Status":"running","Running":true,"StartedAt":"2026-11-29T02:00:00Z"},"Config":{}}"#.utf8))
+
+    func sampleJSON(read: String, rx: UInt64) -> Data {
+        Data("""
+        {"read":"\(read)","preread":"2026-11-29T01:00:00.000Z",\
+        "cpu_stats":{"cpu_usage":{"total_usage":2000},"system_cpu_usage":10000,"online_cpus":2},\
+        "precpu_stats":{"cpu_usage":{"total_usage":1000},"system_cpu_usage":8000,"online_cpus":2},\
+        "memory_stats":{"usage":1048576,"limit":4194304},\
+        "networks":{"eth0":{"rx_bytes":\(rx),"tx_bytes":0}},\
+        "blkio_stats":{"io_service_bytes_recursive":[]},"pids_stats":{"current":1}}
+
+        """.utf8)
+    }
+
+    let tab = StatsTabView(store: store)
+    tab.show(running, inspect1)
+    tab.setActive(true)
+
+    tab.received(sampleJSON(read: "2026-11-29T01:00:01.000Z", rx: 1000))
+    #expect(tab.hasPrevSample)
+    #expect(tab.historyCounts == (1, 1, 1, 1))
+
+    tab.received(sampleJSON(read: "2026-11-29T01:00:02.000Z", rx: 3048))
+    #expect(tab.historyCounts == (2, 2, 2, 2))
+    let zeroNet = "↓ \(rate(0))   ↑ \(rate(0))"
+    #expect(tab.netSummaryText != zeroNet && tab.netSummaryText != "-")
+
+    // Tab switch preserves history, but resets prev so reconnect does not compute a bogus rate delta.
+    tab.setActive(false)
+    #expect(!tab.hasPrevSample)
+    #expect(tab.historyCounts == (2, 2, 2, 2))
+    tab.setActive(true)
+    #expect(!tab.hasPrevSample)
+    tab.received(sampleJSON(read: "2026-11-29T01:00:10.000Z", rx: 9000))
+    #expect(tab.historyCounts == (3, 3, 3, 3))
+    #expect(tab.netSummaryText == zeroNet)
+
+    // Stop and start of the same container resets history and prev.
+    tab.show(stopped, nil)
+    tab.show(running, inspect1)
+    #expect(!tab.hasPrevSample)
+    #expect(tab.historyCounts == (0, 0, 0, 0))
+    #expect(tab.netSummaryText == "-")
+
+    // Off-tab restart detected via inspect.State.StartedAt change resets history and prev.
+    tab.received(sampleJSON(read: "2026-11-29T01:01:00.000Z", rx: 500))
+    #expect(tab.historyCounts == (1, 1, 1, 1))
+    tab.setActive(false)
+    tab.show(running, inspect2)
+    tab.setActive(true)
+    #expect(!tab.hasPrevSample)
+    #expect(tab.historyCounts == (0, 0, 0, 0))
+    #expect(tab.netSummaryText == "-")
+}

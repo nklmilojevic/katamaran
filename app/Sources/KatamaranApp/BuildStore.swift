@@ -5,6 +5,9 @@ import Foundation
 /// protobuf, the trace store), so the app asks Buildx instead of carrying its
 /// own HTTP/2 client. Blocking calls: run them off the main thread.
 struct BuildxCLI: Sendable {
+    static let maxCommandOutputBytes = 32 * 1024 * 1024
+    static let maxLogCaptureBytes = 32 * 1024 * 1024
+
     let docker: String
     let socket: String
 
@@ -41,13 +44,58 @@ struct BuildxCLI: Sendable {
     /// Run `docker buildx <args>` to the end; stdout (and stderr, where progress
     /// printers write, with `progress`), or the CLI's error.
     @discardableResult
-    func run(_ args: [String], timeout: TimeInterval = 30, progress: Bool = false) throws -> Data {
+    func run(
+        _ args: [String],
+        timeout: TimeInterval = 30,
+        progress: Bool = false,
+        maxBytes: Int = maxCommandOutputBytes
+    ) throws -> Data {
         let p = process(args)
-        let out = try ProcessRunner.run(p, timeout: timeout)
+        let out = try ProcessRunner.run(
+            p,
+            timeout: timeout,
+            maxStdoutBytes: maxBytes,
+            maxStderrBytes: maxBytes,
+            stdoutOverflow: progress ? .keepTail : .keepHead,
+            stderrOverflow: .keepTail
+        )
         guard out.status == 0 else {
             throw SocketError.protocolError(BuildxCLI.message(out.stderr) ?? "docker buildx \(args.prefix(2).joined(separator: " ")) failed")
         }
+        if !progress && out.stdoutTruncated {
+            let limitText = maxBytes >= 1024 * 1024 ? "\(maxBytes / (1024 * 1024)) MiB" : "\(maxBytes) bytes"
+            throw SocketError.protocolError("docker buildx output exceeded \(limitText) limit")
+        }
         return progress ? out.stdout + out.stderr : out.stdout
+    }
+
+    /// Run `docker buildx <args>` for log output, keeping the tail of both streams
+    /// if output exceeds `maxBytes` and trimming any split leading partial line.
+    func runLogs(
+        _ args: [String],
+        timeout: TimeInterval = 60,
+        maxBytes: Int = maxLogCaptureBytes
+    ) throws -> (text: String, truncated: Bool) {
+        let p = process(args)
+        let out = try ProcessRunner.run(
+            p,
+            timeout: timeout,
+            maxStdoutBytes: maxBytes,
+            maxStderrBytes: maxBytes,
+            stdoutOverflow: .keepTail,
+            stderrOverflow: .keepTail
+        )
+        guard out.status == 0 else {
+            throw SocketError.protocolError(BuildxCLI.message(out.stderr) ?? "docker buildx \(args.prefix(2).joined(separator: " ")) failed")
+        }
+        let stdout = Self.trimPartialLeadingLine(out.stdout, truncated: out.stdoutTruncated)
+        let stderr = Self.trimPartialLeadingLine(out.stderr, truncated: out.stderrTruncated)
+        return (String(decoding: stdout + stderr, as: UTF8.self), out.truncated)
+    }
+
+    static func trimPartialLeadingLine(_ data: Data, truncated: Bool) -> Data {
+        guard truncated, let nl = data.firstIndex(of: 0x0A) else { return data }
+        return Data(data[data.index(after: nl)...])
     }
 
     /// The CLI's last "ERROR: …" line, without the prefix.
@@ -74,6 +122,7 @@ final class BuildLog {
     private(set) var parser = BuildProgressParser()
     /// Every line, as `docker build --progress plain` prints them.
     private(set) var lines: [String] = []
+    private(set) var truncated = false
     private(set) var finished = false
     private(set) var error: String?
     fileprivate var process: Process?
@@ -101,6 +150,7 @@ final class BuildLog {
         lines.append(clean)
         if lines.count > Self.maxLines {
             lines.removeFirst(lines.count - Self.maxLines)
+            truncated = true
         }
         parser.feed(line: clean)
     }
@@ -114,9 +164,10 @@ final class BuildLog {
         process = nil
     }
 
-    fileprivate func set(_ text: String) {
+    fileprivate func set(_ text: String, truncated: Bool = false) {
         lines = []
         parser = BuildProgressParser()
+        self.truncated = truncated
         for l in text.split(separator: "\n", omittingEmptySubsequences: false) { add(String(l)) }
         while lines.last?.isEmpty == true { lines.removeLast() }
         finished = true
@@ -441,13 +492,18 @@ final class BuildStore {
             let sock = socket
             let epoch = connectionEpoch
             BlockingIO.run(on: BlockingIO.buildx) {
-                var text = "", problem: String? = nil
-                do { text = String(decoding: try cli.run(["history", "logs", "--progress", "plain", "--", id], timeout: 60, progress: true), as: UTF8.self) }
-                catch { problem = error.localizedDescription }
-                return (text, problem)
-            } completion: { [weak self] t, p in
+                var text = "", truncated = false, problem: String? = nil
+                do {
+                    let res = try cli.runLogs(["history", "logs", "--progress", "plain", "--", id], timeout: 60)
+                    text = res.text
+                    truncated = res.truncated
+                } catch {
+                    problem = error.localizedDescription
+                }
+                return (text, truncated, problem)
+            } completion: { [weak self] t, truncated, p in
                 guard let self, self.connectionEpoch == epoch, self.socket == sock, self.logs[id] === log else { return }
-                log.set(t)
+                log.set(t, truncated: truncated)
                 if let p { log.finish(p) }
                 self.trimLogs(keeping: id)
                 self.changed()
