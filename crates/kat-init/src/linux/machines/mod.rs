@@ -215,6 +215,10 @@ pub fn stop_all() -> usize {
     names.len()
 }
 
+fn create_user_ok(user: &str, uid: u32) -> bool {
+    machine::user_ok(user) && user != "root" && uid != 0
+}
+
 fn log(msg: &str) {
     eprintln!("kat-init: machines: {msg}");
 }
@@ -510,7 +514,7 @@ impl Machines {
                 "invalid machine name {name:?}: use lowercase letters, digits and dashes"
             ));
         }
-        if !machine::user_ok(&spec.user) || spec.uid == 0 {
+        if !create_user_ok(&spec.user, spec.uid) {
             return Err(format!("invalid user {:?} (uid {})", spec.user, spec.uid));
         }
         let t = Instant::now();
@@ -882,5 +886,15 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(captured.len(), MAX_TAR_OUTPUT);
         assert!(captured.bytes().all(|b| b == b'x'));
+    }
+
+    #[test]
+    fn create_user_ok_rejects_root_and_uid_zero_while_exec_allows_root() {
+        assert!(!create_user_ok("root", 501));
+        assert!(!create_user_ok("root", 0));
+        assert!(!create_user_ok("me", 0));
+        assert!(!create_user_ok("", 501));
+        assert!(create_user_ok("me", 501));
+        assert!(machine::user_ok("root"));
     }
 }

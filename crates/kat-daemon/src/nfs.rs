@@ -25,9 +25,11 @@
 //! instead.
 
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -244,21 +246,46 @@ fn read_port(port_file: &Path) -> anyhow::Result<u16> {
         .with_context(|| format!("bad port in {}", port_file.display()))
 }
 
+fn valid_abs_path(p: &Path) -> bool {
+    !p.as_os_str().is_empty() && p.is_absolute()
+}
+
+fn mount_point_from(
+    explicit: Option<&Path>,
+    env_mount: Option<&OsStr>,
+    env_home_set: bool,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return valid_abs_path(p).then(|| p.to_path_buf());
+    }
+    if let Some(p) = env_mount {
+        let p = Path::new(p);
+        return valid_abs_path(p).then(|| p.to_path_buf());
+    }
+    if env_home_set {
+        return None;
+    }
+    home.map(Path::new)
+        .filter(|h| valid_abs_path(h))
+        .map(|h| h.join("Katamaran"))
+}
+
 /// Where to mount: `--mount`, then `$KATAMARAN_MOUNT`, then `~/Katamaran`
 /// for the default state directory. An instance with its own
 /// `KATAMARAN_HOME` (a test or a second copy) mounts nothing unless told
 /// where, so it never takes `~/Katamaran` from the main one.
+/// Rejects empty and relative paths without falling through.
 pub fn mount_point(explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        return Some(p.to_path_buf());
-    }
-    if let Some(p) = std::env::var_os("KATAMARAN_MOUNT") {
-        return Some(PathBuf::from(p));
-    }
-    if std::env::var_os("KATAMARAN_HOME").is_some() {
-        return None;
-    }
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Katamaran"))
+    let env_mount = std::env::var_os("KATAMARAN_MOUNT");
+    let env_home_set = std::env::var_os("KATAMARAN_HOME").is_some();
+    let home = std::env::var_os("HOME");
+    mount_point_from(
+        explicit,
+        env_mount.as_deref(),
+        env_home_set,
+        home.as_deref(),
+    )
 }
 
 /// A mount, as the kernel lists it.
@@ -347,10 +374,18 @@ pub fn mounted_at(dir: &Path) -> Option<Mounted> {
         .map(|(_, m)| m)
 }
 
+fn ensure_abs_dir(dir: &Path) -> anyhow::Result<()> {
+    if !dir.is_absolute() {
+        bail!("mount path {} must be absolute", dir.display());
+    }
+    Ok(())
+}
+
 /// Remove a mount of ours left on `dir` by a daemon that crashed: forced,
 /// since its server is gone. Anything else mounted there is left alone and
 /// is an error.
 pub fn recover(dir: &Path, port_file: &Path) -> anyhow::Result<bool> {
+    ensure_abs_dir(dir)?;
     match mounted_at(dir) {
         None => Ok(false),
         Some(m) if m.is_ours(port_file) => {
@@ -624,12 +659,32 @@ fn acquire_mount_slot(
     }
 }
 
+fn our_mount_paths(port_file: &Path) -> Vec<String> {
+    mounts()
+        .into_iter()
+        .filter(|(_, m)| m.is_ours(port_file))
+        .map(|(on, _)| on)
+        .collect()
+}
+
+fn unmount_exact(path: &Path, force: bool) -> anyhow::Result<()> {
+    let p = CString::new(path.as_os_str().as_encoded_bytes())
+        .with_context(|| format!("invalid unmount path {}", path.display()))?;
+    let flags = if force { libc::MNT_FORCE } else { 0 };
+    if unsafe { libc::unmount(p.as_ptr(), flags) } != 0 {
+        let e = std::io::Error::last_os_error();
+        bail!("unmount {}: {e}", path.display());
+    }
+    Ok(())
+}
+
 /// Like [`mount`], but aborts promptly if `cancel` becomes `true`.
 pub fn mount_cancellable(
     dir: &Path,
     port_file: &Path,
     cancel: &AtomicBool,
 ) -> anyhow::Result<Duration> {
+    ensure_abs_dir(dir)?;
     let t = Instant::now();
     let deadline = t + MOUNT_TIMEOUT;
     if cancel.load(Ordering::Acquire) {
@@ -637,31 +692,63 @@ pub fn mount_cancellable(
     }
     let slot = match acquire_mount_slot(dir, cancel, deadline, MOUNT_TIMEOUT) {
         Ok(s) => s,
-        Err(MountSyscallErr::TimedOut(e)) => return Err(e),
+        Err(MountSyscallErr::TimedOut(e) | MountSyscallErr::CleanupFailed(e)) => return Err(e),
         Err(MountSyscallErr::Cancelled) => bail!("mount cancelled"),
         Err(MountSyscallErr::Os(e)) => return Err(e),
     };
     recover(dir, port_file)?;
     check_folder(dir)?;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut on_path = verify_mount_target(dir)?;
     let port = read_port(port_file)?;
     if cancel.load(Ordering::Acquire) {
         bail!("mount cancelled");
     }
-    match mount_syscall(dir, port_file, port, cancel, slot.clone(), deadline) {
+    let before_ours = our_mount_paths(port_file);
+    match mount_syscall(&on_path, port_file, port, cancel, slot.clone(), deadline) {
         Ok(()) => {}
         Err(MountSyscallErr::Os(e)) => {
             eprintln!(
                 "katamaran: mount(2) of {} failed, trying mount_nfs: {e:#}",
                 dir.display()
             );
-            mount_nfs(dir, port, cancel)?;
+            on_path = mount_nfs(dir, port_file, port, cancel, slot.clone())?;
         }
-        Err(MountSyscallErr::TimedOut(e)) => return Err(e),
+        Err(MountSyscallErr::CleanupFailed(e) | MountSyscallErr::TimedOut(e)) => return Err(e),
         Err(MountSyscallErr::Cancelled) => bail!("mount cancelled"),
     }
-    if !mounted_at(dir).is_some_and(|m| m.is_ours(port_file)) {
-        bail!("mounted but {} is not ours", dir.display());
+    let on_path_ok = mounted_at(&on_path).is_some_and(|m| m.is_ours(port_file));
+    let dir_ok = mounted_at(dir).is_some_and(|m| m.is_ours(port_file));
+    if !on_path_ok || !dir_ok {
+        let mut cleanup_errs = Vec::new();
+        if let Err(e) = unmount_exact(&on_path, true) {
+            cleanup_errs.push(format!("{e:#}"));
+        }
+        for (on, m) in mounts() {
+            if m.is_ours(port_file)
+                && !before_ours.iter().any(|b| {
+                    b.trim_end_matches('/')
+                        .eq_ignore_ascii_case(on.trim_end_matches('/'))
+                })
+                && let Err(e) = unmount_exact(Path::new(&on), true)
+            {
+                cleanup_errs.push(format!("{e:#}"));
+            }
+        }
+        if cleanup_errs.is_empty() {
+            bail!(
+                "mounted but {} (resolved {}) is not ours",
+                dir.display(),
+                on_path.display()
+            );
+        } else {
+            bail!(
+                "mounted but {} (resolved {}) is not ours (cleanup errors: {})",
+                dir.display(),
+                on_path.display(),
+                cleanup_errs.join("; ")
+            );
+        }
     }
     Ok(t.elapsed())
 }
@@ -671,6 +758,7 @@ enum MountSyscallErr {
     Os(anyhow::Error),
     TimedOut(anyhow::Error),
     Cancelled,
+    CleanupFailed(anyhow::Error),
 }
 
 enum MountOutcome {
@@ -683,22 +771,18 @@ enum MountOutcome {
 /// It runs on its own thread so that a server that never answers costs
 /// [`MOUNT_TIMEOUT`], not the daemon.
 fn mount_syscall(
-    dir: &Path,
+    on_path: &Path,
     port_file: &Path,
     port: u16,
     cancel: &AtomicBool,
     slot: Arc<MountSlotGuard>,
     deadline: Instant,
 ) -> Result<(), MountSyscallErr> {
-    let on_path = dir
-        .canonicalize()
-        .with_context(|| format!("resolve {}", dir.display()))
-        .map_err(MountSyscallErr::Os)?;
-    let on = CString::new(on_path.clone().into_os_string().into_encoded_bytes())
+    let on = CString::new(on_path.as_os_str().as_encoded_bytes())
         .map_err(|e| MountSyscallErr::Os(e.into()))?;
     let args = mount_args(port);
     let port_file_owned = port_file.to_path_buf();
-    let on_path_cleanup = on_path.clone();
+    let on_path_cleanup = on_path.to_path_buf();
     mount_syscall_with(
         slot,
         cancel,
@@ -740,18 +824,49 @@ where
     M: FnOnce() -> std::io::Result<()> + Send + 'static,
     U: Fn() -> anyhow::Result<()> + Send + Sync + 'static,
 {
+    mount_syscall_with_opts(
+        slot,
+        cancel,
+        deadline,
+        timeout,
+        cleanup_attempts,
+        cleanup_delay,
+        false,
+        move |_stop| mount_fn(),
+        unmount_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mount_syscall_with_opts<M, U>(
+    slot: Arc<MountSlotGuard>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+    cleanup_attempts: usize,
+    cleanup_delay: Duration,
+    cleanup_on_abandoned_err: bool,
+    mount_fn: M,
+    unmount_fn: U,
+) -> Result<(), MountSyscallErr>
+where
+    M: FnOnce(Arc<AtomicBool>) -> std::io::Result<()> + Send + 'static,
+    U: Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+{
     let state = Arc::new((Mutex::new(MountOutcome::Pending), Condvar::new()));
     let state_bg = state.clone();
     let slot_bg = slot.clone();
     let unmount = Arc::new(unmount_fn);
     let unmount_bg = unmount.clone();
+    let stop_bg = Arc::new(AtomicBool::new(false));
+    let stop_worker = stop_bg.clone();
     std::thread::Builder::new()
         .name("nfs-mount".into())
         .spawn(move || {
             // Keep `slot_bg` alive until `mount_fn` and any abandoned cleanup
             // have completed so no newer mount attempt can run concurrently.
             let _slot = slot_bg;
-            let res = mount_fn();
+            let res = mount_fn(stop_worker);
             let succeeded = res.is_ok();
             let (lock, cv) = &*state_bg;
             let was_abandoned = {
@@ -766,7 +881,7 @@ where
                 }
             };
             if was_abandoned {
-                if succeeded {
+                if succeeded || cleanup_on_abandoned_err {
                     match cleanup_late_mount(&*unmount_bg, cleanup_attempts, cleanup_delay) {
                         Ok(()) => {
                             _slot.slot.set_late_cleanup_failed(false);
@@ -805,7 +920,7 @@ where
                         );
                         record_failed_cleanup(&slot.key, msg);
                         slot.slot.set_late_cleanup_failed(true);
-                        return Err(MountSyscallErr::Os(
+                        return Err(MountSyscallErr::CleanupFailed(
                             e.context("unmount cancelled NFS mount"),
                         ));
                     }
@@ -820,11 +935,13 @@ where
             MountOutcome::Pending => {}
         }
         if cancel.load(Ordering::Acquire) {
+            stop_bg.store(true, Ordering::Release);
             *outcome = MountOutcome::Abandoned;
             return Err(MountSyscallErr::Cancelled);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            stop_bg.store(true, Ordering::Release);
             *outcome = MountOutcome::Abandoned;
             return Err(MountSyscallErr::TimedOut(anyhow::anyhow!(
                 "mount(2) did not finish in {}s",
@@ -838,42 +955,247 @@ where
     }
 }
 
-fn mount_nfs(dir: &Path, port: u16, cancel: &AtomicBool) -> anyhow::Result<()> {
-    let mut child = Command::new("/sbin/mount_nfs")
-        .arg("-o")
-        .arg(options(port))
-        .arg(format!("{ADDRESS}:/"))
-        .arg(dir)
+fn mount_nfs_args(port: u16, on_path: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("-o"),
+        OsString::from(options(port)),
+        OsString::from("--"),
+        OsString::from(format!("{ADDRESS}:/")),
+        on_path.as_os_str().to_os_string(),
+    ]
+}
+
+fn run_mount_command(
+    mut cmd: Command,
+    stop_bg: &AtomicBool,
+    deadline: Instant,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .context("run /sbin/mount_nfs")?;
-    let deadline = Instant::now() + MOUNT_TIMEOUT;
+        .spawn()?;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
         }
-        if cancel.load(Ordering::Acquire) {
-            child.kill().ok();
-            child.wait().ok();
-            bail!("mount_nfs cancelled");
+        if stop_bg.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("mount_nfs cancelled"));
         }
         if Instant::now() >= deadline {
-            child.kill().ok();
-            child.wait().ok();
-            bail!("mount_nfs did not finish in {}s", MOUNT_TIMEOUT.as_secs());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("mount_nfs did not finish in {}s", timeout.as_secs()),
+            ));
         }
-        std::thread::sleep(Duration::from_millis(2));
+        std::thread::sleep(Duration::from_millis(10));
     };
     if !status.success() {
         let mut err = String::new();
         if let Some(mut e) = child.stderr.take() {
             std::io::Read::read_to_string(&mut e, &mut err).ok();
         }
-        bail!("mount_nfs failed ({status}): {}", err.trim());
+        return Err(std::io::Error::other(format!(
+            "mount_nfs failed ({status}): {}",
+            err.trim()
+        )));
     }
     Ok(())
+}
+
+fn mount_nfs(
+    dir: &Path,
+    port_file: &Path,
+    port: u16,
+    cancel: &AtomicBool,
+    slot: Arc<MountSlotGuard>,
+) -> anyhow::Result<PathBuf> {
+    let on_path = verify_mount_target(dir)?;
+    let args = mount_nfs_args(port, &on_path);
+    let on_path_cleanup = on_path.clone();
+    let port_file_owned = port_file.to_path_buf();
+    let timeout = MOUNT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
+    let res = mount_syscall_with_opts(
+        slot,
+        cancel,
+        deadline,
+        timeout,
+        LATE_UNMOUNT_ATTEMPTS,
+        LATE_UNMOUNT_DELAY,
+        true,
+        move |stop_bg| {
+            let mut cmd = Command::new("/sbin/mount_nfs");
+            cmd.args(&args);
+            run_mount_command(cmd, &stop_bg, deadline + Duration::from_secs(1), timeout)
+        },
+        move || {
+            if mounted_at(&on_path_cleanup).is_some_and(|m| m.is_ours(&port_file_owned)) {
+                unmount_exact(&on_path_cleanup, true)
+            } else {
+                Ok(())
+            }
+        },
+    );
+    match res {
+        Ok(()) => Ok(on_path),
+        Err(
+            MountSyscallErr::Os(e)
+            | MountSyscallErr::TimedOut(e)
+            | MountSyscallErr::CleanupFailed(e),
+        ) => Err(e),
+        Err(MountSyscallErr::Cancelled) => bail!("mount_nfs cancelled"),
+    }
+}
+
+struct DirGuard(*mut libc::DIR);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+fn open_dir_nofollow(dir: &Path) -> anyhow::Result<OwnedFd> {
+    let c_dir = CString::new(dir.as_os_str().as_encoded_bytes())
+        .with_context(|| format!("invalid directory path {}", dir.display()))?;
+    let raw = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let e = std::io::Error::last_os_error();
+        bail!("open directory {}: {e}", dir.display());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn check_dir_empty_fd(fd: &OwnedFd, dir: &Path) -> anyhow::Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        let e = std::io::Error::last_os_error();
+        bail!("fstat {}: {e}", dir.display());
+    }
+    if ((st.st_mode as u32) & (libc::S_IFMT as u32)) != (libc::S_IFDIR as u32) {
+        bail!("{} is not a directory", dir.display());
+    }
+    let uid = unsafe { libc::getuid() };
+    if st.st_uid != uid {
+        bail!(
+            "{} belongs to uid {}, expected {uid}",
+            dir.display(),
+            st.st_uid
+        );
+    }
+    let dup_fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        let e = std::io::Error::last_os_error();
+        bail!("dup directory fd {}: {e}", dir.display());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(dup_fd);
+        }
+        bail!("fdopendir {}: {e}", dir.display());
+    }
+    let guard = DirGuard(dirp);
+    loop {
+        unsafe { *libc::__error() = 0 };
+        let ent = unsafe { libc::readdir(guard.0) };
+        if ent.is_null() {
+            let errno = unsafe { *libc::__error() };
+            if errno != 0 {
+                bail!(
+                    "read directory {}: {}",
+                    dir.display(),
+                    std::io::Error::from_raw_os_error(errno)
+                );
+            }
+            break;
+        }
+        let name_cstr = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_bytes = name_cstr.to_bytes();
+        if name_bytes != b"."
+            && name_bytes != b".."
+            && name_bytes != b".DS_Store"
+            && name_bytes != b".localized"
+        {
+            bail!(
+                "{} is not empty ({} is in it); not mounting over it",
+                dir.display(),
+                name_cstr.to_string_lossy()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn verify_mount_target(dir: &Path) -> anyhow::Result<PathBuf> {
+    if !dir.is_absolute() || dir.file_name().is_none() {
+        bail!(
+            "mount target {} must be a non-root absolute path",
+            dir.display()
+        );
+    }
+    if dir
+        .as_os_str()
+        .as_encoded_bytes()
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+        || dir
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        bail!(
+            "mount target {} must not contain '.' or '..'",
+            dir.display()
+        );
+    }
+    let fd = open_dir_nofollow(dir)?;
+    check_dir_empty_fd(&fd, dir)?;
+    let mut path_buf = vec![0u8; libc::PATH_MAX as usize];
+    if unsafe {
+        libc::fcntl(
+            fd.as_raw_fd(),
+            libc::F_GETPATH,
+            path_buf.as_mut_ptr() as *mut libc::c_void,
+        )
+    } != 0
+    {
+        let e = std::io::Error::last_os_error();
+        bail!("F_GETPATH {}: {e}", dir.display());
+    }
+    let nul = path_buf
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(path_buf.len());
+    let on_path = PathBuf::from(OsString::from_vec(path_buf[..nul].to_vec()));
+    let expected = table_path(dir);
+    let got_s = on_path.to_string_lossy();
+    let exp_s = expected.to_string_lossy();
+    if !got_s
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(exp_s.trim_end_matches('/'))
+    {
+        bail!(
+            "mount target {} resolved to {}, expected {}",
+            dir.display(),
+            on_path.display(),
+            expected.display()
+        );
+    }
+    Ok(on_path)
 }
 
 fn check_folder(dir: &Path) -> anyhow::Result<()> {
@@ -882,20 +1204,14 @@ fn check_folder(dir: &Path) -> anyhow::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
     };
+    if meta.file_type().is_symlink() {
+        bail!("{} is a symlink, refusing to mount over it", dir.display());
+    }
     if !meta.is_dir() {
         bail!("{} is not a directory", dir.display());
     }
-    for e in std::fs::read_dir(dir)? {
-        let name = e?.file_name();
-        if name != ".DS_Store" && name != ".localized" {
-            bail!(
-                "{} is not empty ({} is in it); not mounting over it",
-                dir.display(),
-                name.to_string_lossy()
-            );
-        }
-    }
-    Ok(())
+    let fd = open_dir_nofollow(dir)?;
+    check_dir_empty_fd(&fd, dir)
 }
 
 /// Unmount our mount on `dir`, if it is there: politely first, forced if
@@ -922,6 +1238,7 @@ pub fn finish_shutdown_cleanup(
     port_file: &Path,
     wait_timeout: Duration,
 ) -> anyhow::Result<bool> {
+    ensure_abs_dir(dir)?;
     let dir_owned = dir.to_path_buf();
     let port_file_owned = port_file.to_path_buf();
     finish_shutdown_cleanup_with(dir, wait_timeout, move || {
@@ -989,6 +1306,7 @@ where
 }
 
 fn unmount_impl(dir: &Path, port_file: &Path, force: bool) -> anyhow::Result<bool> {
+    ensure_abs_dir(dir)?;
     let key = mount_slot_key(dir);
     if !mounted_at(dir).is_some_and(|m| m.is_ours(port_file)) {
         clear_failed_cleanup(&key);
@@ -1002,12 +1320,7 @@ fn unmount_impl(dir: &Path, port_file: &Path, force: bool) -> anyhow::Result<boo
 }
 
 fn unmount_now(dir: &Path, force: bool) -> anyhow::Result<()> {
-    let p = CString::new(table_path(dir).into_os_string().into_encoded_bytes())?;
-    let flags = if force { libc::MNT_FORCE } else { 0 };
-    if unsafe { libc::unmount(p.as_ptr(), flags) } != 0 {
-        let e = std::io::Error::last_os_error();
-        bail!("unmount {}: {e}", dir.display());
-    }
+    unmount_exact(&table_path(dir), force)?;
     if mounted_at(dir).is_some() {
         bail!("{} is still mounted", dir.display());
     }
@@ -1455,5 +1768,271 @@ mod tests {
         assert_eq!(key_after, mount_slot_key(&mount_via_real));
 
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn mount_point_rejects_relative_and_empty_paths() {
+        assert_eq!(
+            mount_point_from(
+                Some(Path::new("rel/mount")),
+                Some(OsStr::new("/abs/env")),
+                false,
+                Some(OsStr::new("/Users/me")),
+            ),
+            None
+        );
+        assert_eq!(
+            mount_point_from(
+                Some(Path::new("")),
+                Some(OsStr::new("/abs/env")),
+                false,
+                Some(OsStr::new("/Users/me")),
+            ),
+            None
+        );
+        assert_eq!(
+            mount_point_from(
+                Some(Path::new("/abs/explicit")),
+                None,
+                true,
+                Some(OsStr::new("/Users/me")),
+            ),
+            Some(PathBuf::from("/abs/explicit"))
+        );
+        assert_eq!(
+            mount_point_from(
+                None,
+                Some(OsStr::new("relative")),
+                false,
+                Some(OsStr::new("/Users/me")),
+            ),
+            None
+        );
+        assert_eq!(
+            mount_point_from(
+                None,
+                Some(OsStr::new("")),
+                false,
+                Some(OsStr::new("/Users/me")),
+            ),
+            None
+        );
+        assert_eq!(
+            mount_point_from(
+                None,
+                Some(OsStr::new("/Volumes/Kat")),
+                true,
+                Some(OsStr::new("/Users/me")),
+            ),
+            Some(PathBuf::from("/Volumes/Kat"))
+        );
+        assert_eq!(
+            mount_point_from(None, None, true, Some(OsStr::new("/Users/me"))),
+            None
+        );
+        assert_eq!(
+            mount_point_from(None, None, false, Some(OsStr::new("relhome"))),
+            None
+        );
+        assert_eq!(
+            mount_point_from(None, None, false, Some(OsStr::new(""))),
+            None
+        );
+        assert_eq!(
+            mount_point_from(None, None, false, Some(OsStr::new("/Users/me"))),
+            Some(PathBuf::from("/Users/me/Katamaran"))
+        );
+    }
+
+    #[test]
+    fn verify_mount_target_rejects_symlink_file_relative_and_nonempty() {
+        let base = std::env::temp_dir().join(format!("kat-nfs-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_empty = base.join("Katamaran");
+        let target_dir = base.join("target");
+        let link_dir = base.join("link");
+        let regular_file = base.join("file");
+        std::fs::create_dir_all(&real_empty).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        std::fs::write(&regular_file, b"x").unwrap();
+
+        assert!(verify_mount_target(Path::new("relative/dir")).is_err());
+        assert!(verify_mount_target(Path::new("/")).is_err());
+        assert!(verify_mount_target(&base.join("Katamaran/.")).is_err());
+        assert!(verify_mount_target(&base.join("target/../Katamaran")).is_err());
+        assert!(verify_mount_target(&link_dir).is_err());
+        assert!(check_folder(&link_dir).is_err());
+        assert!(verify_mount_target(&regular_file).is_err());
+
+        // Empty directory with Finder metadata succeeds and resolves canonical F_GETPATH.
+        std::fs::write(real_empty.join(".DS_Store"), b"").unwrap();
+        let on_path = verify_mount_target(&real_empty).unwrap();
+        assert_eq!(on_path, table_path(&real_empty));
+
+        // On case-insensitive APFS, different casing still matches table_path case-insensitively.
+        let lower = base.join("katamaran");
+        if lower.exists() {
+            let on_lower = verify_mount_target(&lower).unwrap();
+            assert!(
+                on_lower
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&table_path(&lower).to_string_lossy())
+            );
+        }
+
+        // Non-empty directory fails.
+        std::fs::write(real_empty.join("data.txt"), b"x").unwrap();
+        assert!(verify_mount_target(&real_empty).is_err());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cancelled_mount_cleanup_failure_returns_cleanup_failed_without_os_fallback() {
+        static CANCEL: AtomicBool = AtomicBool::new(false);
+        CANCEL.store(false, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("kat-nfs-cleanup-fail-{}", std::process::id()));
+        let t = Duration::from_secs(2);
+        let d = Instant::now() + t;
+        let slot = acquire_mount_slot(&dir, &CANCEL, d, t).unwrap();
+        let res = mount_syscall_with(
+            slot,
+            &CANCEL,
+            d,
+            t,
+            1,
+            Duration::ZERO,
+            move || {
+                CANCEL.store(true, Ordering::Release);
+                Ok(())
+            },
+            move || bail!("EIO busy"),
+        );
+        assert!(matches!(res, Err(MountSyscallErr::CleanupFailed(_))));
+        let key = mount_slot_key(&dir);
+        assert!(
+            failed_cleanup_error(&key).is_some_and(|m| m.contains("EIO busy")),
+            "expected recorded failed cleanup"
+        );
+        clear_failed_cleanup(&key);
+    }
+
+    #[test]
+    fn mount_nfs_args_include_end_of_options_and_slow_child_cancels_promptly() {
+        let args = mount_nfs_args(20490, Path::new("/Users/me/Katamaran"));
+        let strs: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(strs[0], "-o");
+        assert!(strs[1].contains("port=20490"));
+        assert_eq!(strs[2], "--");
+        assert_eq!(strs[3], "127.0.0.1:/");
+        assert_eq!(strs[4], "/Users/me/Katamaran");
+
+        // Slow child under mount_syscall_with_opts cancels promptly without blocking foreground
+        // and runs cleanup_on_abandoned_err before releasing the slot.
+        let dir = std::env::temp_dir().join(format!("kat-nfs-slow-child-{}", std::process::id()));
+        let cancel = AtomicBool::new(false);
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let cleaned_bg = cleaned.clone();
+        let timeout = Duration::from_millis(80);
+        let deadline = Instant::now() + timeout;
+        let slot = acquire_mount_slot(&dir, &cancel, deadline, timeout).unwrap();
+        let t0 = Instant::now();
+        let res = mount_syscall_with_opts(
+            slot,
+            &cancel,
+            deadline,
+            timeout,
+            1,
+            Duration::ZERO,
+            true,
+            move |stop_bg| {
+                let mut cmd = Command::new("/bin/sleep");
+                cmd.arg("30");
+                run_mount_command(cmd, &stop_bg, deadline + Duration::from_secs(1), timeout)
+            },
+            move || {
+                cleaned_bg.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(MountSyscallErr::TimedOut(_))), "{res:?}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "foreground returned slowly: {:?}",
+            t0.elapsed()
+        );
+        // Re-acquiring the slot waits for background kill + cleanup_on_abandoned_err.
+        let d2 = Instant::now() + Duration::from_secs(2);
+        let slot2 = acquire_mount_slot(&dir, &cancel, d2, Duration::from_secs(2)).unwrap();
+        assert!(cleaned.load(Ordering::Acquire));
+        drop(slot2);
+
+        // Slow child also cancels promptly when `cancel` flips true.
+        static CANCEL_SLOW: AtomicBool = AtomicBool::new(false);
+        CANCEL_SLOW.store(false, Ordering::SeqCst);
+        let dir_c =
+            std::env::temp_dir().join(format!("kat-nfs-slow-cancel-{}", std::process::id()));
+        let cleaned_c = Arc::new(AtomicBool::new(false));
+        let cleaned_c_bg = cleaned_c.clone();
+        let timeout_c = Duration::from_secs(10);
+        let deadline_c = Instant::now() + timeout_c;
+        let slot_c = acquire_mount_slot(&dir_c, &CANCEL_SLOW, deadline_c, timeout_c).unwrap();
+        let stopper = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            CANCEL_SLOW.store(true, Ordering::Release);
+        });
+        let t1 = Instant::now();
+        let res_c = mount_syscall_with_opts(
+            slot_c,
+            &CANCEL_SLOW,
+            deadline_c,
+            timeout_c,
+            1,
+            Duration::ZERO,
+            true,
+            move |stop_bg| {
+                let mut cmd = Command::new("/bin/sleep");
+                cmd.arg("30");
+                run_mount_command(
+                    cmd,
+                    &stop_bg,
+                    deadline_c + Duration::from_secs(1),
+                    timeout_c,
+                )
+            },
+            move || {
+                cleaned_c_bg.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        stopper.join().unwrap();
+        assert!(
+            matches!(res_c, Err(MountSyscallErr::Cancelled)),
+            "{res_c:?}"
+        );
+        assert!(t1.elapsed() < Duration::from_secs(2));
+        let d3 = Instant::now() + Duration::from_secs(2);
+        let slot3 = acquire_mount_slot(&dir_c, &AtomicBool::new(false), d3, Duration::from_secs(2))
+            .unwrap();
+        assert!(cleaned_c.load(Ordering::Acquire));
+        drop(slot3);
+    }
+
+    #[test]
+    fn mount_and_unmount_reject_relative_paths() {
+        let cancel = AtomicBool::new(false);
+        let port_file = Path::new("/tmp/nfs.port");
+        assert!(mount_cancellable(Path::new("rel/kat"), port_file, &cancel).is_err());
+        assert!(recover(Path::new("rel/kat"), port_file).is_err());
+        assert!(unmount(Path::new("rel/kat"), port_file).is_err());
+        assert!(unmount_force(Path::new("rel/kat"), port_file).is_err());
+        assert!(
+            finish_shutdown_cleanup(Path::new("rel/kat"), port_file, Duration::from_millis(10))
+                .is_err()
+        );
     }
 }

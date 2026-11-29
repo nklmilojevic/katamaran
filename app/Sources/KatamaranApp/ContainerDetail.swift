@@ -427,8 +427,7 @@ final class InfoTabView: NSView, ContainerTabView {
     }
 
     private func volumeDirectory(_ name: String) -> URL? {
-        guard let root = model.status?.mount.path, model.status?.mount.mounted == true else { return nil }
-        return URL(fileURLWithPath: root).appendingPathComponent("docker/volumes/\(name)")
+        SafePaths.mountedDockerSubdirectory(mount: model.status?.mount, category: "volumes", name: name)
     }
 
     @objc private func openPort(_ sender: NSButton) {
@@ -436,8 +435,9 @@ final class InfoTabView: NSView, ContainerTabView {
     }
 
     @objc private func openPath(_ sender: NSButton) {
-        guard let path = sender.identifier?.rawValue else { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        guard let path = sender.identifier?.rawValue,
+              !path.isEmpty, !path.utf8.contains(0) else { return }
+        SafeOpen.revealInFinder(URL(fileURLWithPath: path))
     }
 }
 
@@ -506,10 +506,15 @@ final class ProjectInfoView: NSView {
         var groups: [NSView] = [FormGroup(header: "Services", rows: services)]
         var place: [NSView] = []
         if let dir = p.workingDir {
-            let link = linkButton((dir as NSString).abbreviatingWithTildeInPath, target: self, action: #selector(openDir(_:)))
-            link.identifier = .init(dir)
-            link.toolTip = "Show in Finder"
-            place.append(InfoRow("Directory", view: link))
+            let display = (dir as NSString).abbreviatingWithTildeInPath
+            if let url = SafePaths.validatedWorkingDirectory(dir) {
+                let link = linkButton(display, target: self, action: #selector(openDir(_:)))
+                link.identifier = .init(url.path)
+                link.toolTip = "Show in Finder"
+                place.append(InfoRow("Directory", view: link))
+            } else {
+                place.append(InfoRow("Directory", display, mono: true))
+            }
         }
         if let files = p.configFiles {
             place.append(InfoRow("Compose file", files.split(separator: ",").map {
@@ -523,8 +528,9 @@ final class ProjectInfoView: NSView {
     @objc private func select(_ sender: NSButton) { sender.identifier.map { onSelect($0.rawValue) } }
 
     @objc private func openDir(_ sender: NSButton) {
-        guard let path = sender.identifier?.rawValue else { return }
-        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        guard let path = sender.identifier?.rawValue,
+              let url = SafePaths.validatedWorkingDirectory(path) else { return }
+        SafeOpen.revealInFinder(url)
     }
 }
 
@@ -937,11 +943,23 @@ enum ExecCommand {
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
+    static func safeCommandFileName(_ container: String) -> String {
+        let mapped = container.utf8.map { b -> UInt8 in
+            switch b {
+            case 0, UInt8(ascii: "/"), UInt8(ascii: "\\"): return UInt8(ascii: "_")
+            default: return b
+            }
+        }
+        var stem = String(decoding: mapped, as: UTF8.self)
+        while stem.hasPrefix(".") { stem.removeFirst() }
+        if stem.isEmpty || stem == "." || stem == ".." { stem = "container" }
+        return "\(stem).command"
+    }
+
     static func open(container: String, socket: String) throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("katamaran-exec", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let safe = container.replacingOccurrences(of: "/", with: "_")
-        let file = dir.appendingPathComponent("\(safe).command")
+        let file = dir.appendingPathComponent(safeCommandFileName(container))
         try script(container: container, socket: socket, docker: dockerPath()).write(to: file, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
         NSWorkspace.shared.open(file)
@@ -1026,8 +1044,7 @@ final class FilesTabView: NSView, ContainerTabView, NSOutlineViewDataSource, NSO
     }
 
     private func directory(_ name: String) -> URL? {
-        guard let root = model.status?.mount.path, model.status?.mount.mounted == true else { return nil }
-        return URL(fileURLWithPath: root).appendingPathComponent("docker/containers/\(name)", isDirectory: true)
+        SafePaths.mountedDockerSubdirectory(mount: model.status?.mount, category: "containers", name: name)
     }
 
     private func load(_ name: String, force: Bool) {
@@ -1064,7 +1081,11 @@ final class FilesTabView: NSView, ContainerTabView, NSOutlineViewDataSource, NSO
     @objc private func openInFinder() {
         guard let name, let dir = directory(name) else { return }
         let picked = outline.selectedRowIndexes.compactMap { (outline.item(atRow: $0) as? FileNode)?.url }
-        if picked.isEmpty { NSWorkspace.shared.open(dir) } else { NSWorkspace.shared.activateFileViewerSelecting(picked) }
+        if picked.isEmpty {
+            SafeOpen.revealInFinder(dir, openDirectoryIfPlain: true)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting(picked)
+        }
     }
 
     @objc private func openItem() {

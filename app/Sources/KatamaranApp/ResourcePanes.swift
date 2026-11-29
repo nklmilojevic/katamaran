@@ -1,5 +1,121 @@
 import AppKit
 
+enum SafePaths {
+    static func isValidSingleComponent(_ name: String) -> Bool {
+        guard !name.isEmpty, name != ".", name != ".." else { return false }
+        return !name.utf8.contains(where: { $0 == 0 || $0 == UInt8(ascii: "/") })
+    }
+
+    static func mountedDockerSubdirectory(mount: MountInfo?, category: String, name: String) -> URL? {
+        guard let mount, mount.mounted, let root = mount.path,
+              !root.isEmpty, root.hasPrefix("/"), root.utf8.first == UInt8(ascii: "/"),
+              !root.utf8.contains(0), isValidSingleComponent(category), isValidSingleComponent(name) else {
+            return nil
+        }
+        return URL(fileURLWithPath: root, isDirectory: true)
+            .appendingPathComponent("docker", isDirectory: true)
+            .appendingPathComponent(category, isDirectory: true)
+            .appendingPathComponent(name, isDirectory: true)
+    }
+
+    static func validatedWorkingDirectory(_ raw: String) -> URL? {
+        guard !raw.isEmpty, raw.hasPrefix("/"), raw.utf8.first == UInt8(ascii: "/"),
+              !raw.utf8.contains(0) else { return nil }
+        let url = URL(fileURLWithPath: raw)
+        guard !url.pathComponents.contains("..") else { return nil }
+        return url
+    }
+}
+
+enum SafeOpen {
+    enum Action: Equatable {
+        case revealFileInFinder(URL)
+        case openDirectoryInFinder(URL)
+        case openWebURL(URL)
+    }
+
+    static func classifyReveal(_ url: URL) -> Action? {
+        if url.isFileURL {
+            let path = url.path
+            guard !path.isEmpty, url.host?.isEmpty != false, !path.utf8.contains(0),
+                  url.absoluteString.range(of: "%00", options: .caseInsensitive) == nil,
+                  !url.pathComponents.contains("..") else {
+                return nil
+            }
+            return .revealFileInFinder(url)
+        }
+        return isAllowedWebURL(url) ? .openWebURL(url) : nil
+    }
+
+    static func classifyDirectoryReveal(
+        _ url: URL,
+        isDirectory: Bool,
+        isSymbolicLink: Bool,
+        isPackage: Bool
+    ) -> Action? {
+        let path = url.path
+        guard url.isFileURL, !path.isEmpty, url.host?.isEmpty != false, !path.utf8.contains(0),
+              url.absoluteString.range(of: "%00", options: .caseInsensitive) == nil,
+              !url.pathComponents.contains("..") else {
+            return nil
+        }
+        if isDirectory && !isSymbolicLink && !isPackage {
+            return .openDirectoryInFinder(url)
+        }
+        return .revealFileInFinder(url)
+    }
+
+    static func isAllowedWebURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        return !url.absoluteString.utf8.contains(where: { $0 < 0x20 || $0 == 0x7f })
+    }
+
+    @MainActor @discardableResult
+    static func execute(_ action: Action, workspace: NSWorkspace = .shared) -> Bool {
+        switch action {
+        case .revealFileInFinder(let url):
+            workspace.activateFileViewerSelecting([url])
+            return true
+        case .openDirectoryInFinder(let url):
+            if !workspace.selectFile(nil, inFileViewerRootedAtPath: url.path) {
+                workspace.activateFileViewerSelecting([url])
+            }
+            return true
+        case .openWebURL(let url):
+            return workspace.open(url)
+        }
+    }
+
+    @MainActor @discardableResult
+    static func revealInFinder(_ url: URL, openDirectoryIfPlain: Bool = false) -> Bool {
+        guard url.isFileURL else { return false }
+        if openDirectoryIfPlain {
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey])
+            let isDir = vals?.isDirectory ?? false
+            let isSym = vals?.isSymbolicLink ?? true
+            let isPkg = (vals?.isPackage ?? false) || NSWorkspace.shared.isFilePackage(atPath: url.path)
+            guard let action = classifyDirectoryReveal(url, isDirectory: isDir, isSymbolicLink: isSym, isPackage: isPkg) else {
+                return false
+            }
+            return execute(action)
+        }
+        guard let action = classifyReveal(url), case .revealFileInFinder = action else { return false }
+        return execute(action)
+    }
+
+    @MainActor @discardableResult
+    static func revealResource(_ url: URL) -> Bool {
+        guard let action = classifyReveal(url) else { return false }
+        if case .revealFileInFinder(let fileURL) = action {
+            return revealInFinder(fileURL, openDirectoryIfPlain: true)
+        }
+        return execute(action)
+    }
+}
+
 /// A row of the volumes, images or networks list.
 struct ResourceRow: Equatable {
     var key: String
@@ -298,7 +414,7 @@ final class ResourceDetailViewController: NSViewController {
     private let tile = IconTile(size: 36)
     private let name = label(font: .systemFont(ofSize: 15, weight: .semibold), color: .labelColor)
     private let sub = label(font: .systemFont(ofSize: NSFont.smallSystemFontSize), color: .secondaryLabelColor)
-    private let reveal = NSButton(title: "Open in Finder", target: nil, action: nil)
+    let reveal = NSButton(title: "Open in Finder", target: nil, action: nil)
     private let delete = NSButton(title: "Delete", target: nil, action: nil)
     private let content = ScrollingStack()
     private let empty = EmptyStateView()
@@ -311,6 +427,7 @@ final class ResourceDetailViewController: NSViewController {
     private var bodyTop: NSLayoutYAxisAnchor?
     /// Told after the selection changes, before the reload.
     var onSelect: (String?) -> Void = { _ in }
+    var revealHandler: (URL) -> Void = { SafeOpen.revealResource($0) }
 
     init(pane: ResourceSource) {
         self.pane = pane
@@ -410,7 +527,7 @@ final class ResourceDetailViewController: NSViewController {
         name.stringValue = row.title
         sub.stringValue = pane.headerSubtitle(key)
         delete.isEnabled = row.deletable
-        reveal.isHidden = pane.reveal(key) == nil
+        reveal.isHidden = pane.reveal(key).flatMap(SafeOpen.classifyReveal) == nil
         reveal.title = pane.revealTitle
         reveal.image = NSImage(systemSymbolName: pane.revealSymbol, accessibilityDescription: nil)
         // Rebuilding the groups would reset the scroll position for nothing.
@@ -423,8 +540,10 @@ final class ResourceDetailViewController: NSViewController {
         }
     }
 
-    @objc private func doReveal() {
-        if let key, let url = pane.reveal(key) { NSWorkspace.shared.open(url) }
+    @objc func doReveal() {
+        if let key, let url = pane.reveal(key), SafeOpen.classifyReveal(url) != nil {
+            revealHandler(url)
+        }
     }
 
     @objc private func doDelete() {
@@ -514,8 +633,7 @@ final class VolumesPane: ResourcePane {
     }
 
     override func reveal(_ key: String) -> URL? {
-        guard let root = model.status?.mount.path, model.status?.mount.mounted == true else { return nil }
-        return URL(fileURLWithPath: root).appendingPathComponent("docker/volumes/\(key)")
+        SafePaths.mountedDockerSubdirectory(mount: model.status?.mount, category: "volumes", name: key)
     }
 
     override func deleteMessage(_ key: String) -> String {
