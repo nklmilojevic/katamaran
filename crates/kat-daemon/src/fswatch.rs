@@ -22,12 +22,11 @@
 //! path gone without a removed or renamed flag is held until its own event,
 //! or its object turning up elsewhere, tells which it was (see `Held`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,37 +46,192 @@ const RESCAN_DELAY: Duration = Duration::from_millis(30);
 /// FSEvents' following events show it renamed first. Also how long a rename
 /// split across batches keeps its cookie for the destination.
 const HOLD: Duration = Duration::from_millis(50);
-/// Events per message: far below kat-proto's frame limit even for 255-byte names.
-const BATCH: usize = 2000;
+/// Maximum serialized `FsEvent` bytes per `Msg::FsEvents` frame.
+const MAX_EVENT_BYTES: usize = kat_proto::MAX_FRAME - kat_proto::HEADER;
+/// Maximum queued FSEvents batches before coalescing to a full rescan.
+const MAX_INPUT_QUEUE: usize = 2048;
+/// Maximum watched paths/ids tracked at once.
+const MAX_WATCHES: usize = 16_384;
+/// Maximum directory entries indexed per watched directory.
+const MAX_CHILDREN_PER_DIR: usize = 32_768;
+/// Maximum held paths waiting for late rename resolution.
+const MAX_HELD: usize = 4096;
+/// Maximum cross-batch rename cookies retained.
+const MAX_MOVED_OUT: usize = 4096;
 /// A guest watch is set this long before the host hears of it, at most.
 const WATCH_SLACK: Duration = Duration::from_millis(50);
 /// Noisy trees left out of the streams unless a guest process watches inside them.
 const EXCLUDE: [&str; 2] = [".git/objects", "node_modules/.cache"];
 
 pub struct Watcher {
-    tx: Sender<Input>,
+    queue: Arc<FsQueue>,
     thread: Option<JoinHandle<()>>,
 }
 
-enum Input {
+enum ControlMsg {
     Watch { id: u64, dir: bool, path: String },
     Unwatch(u64),
     Reset,
-    Fs(Vec<fsevents::Event>),
-    Stop,
+}
+
+#[derive(Default)]
+struct InputQueue {
+    reset_pending: bool,
+    unwatches: BTreeSet<u64>,
+    watches: BTreeMap<u64, (bool, String)>,
+    fs: VecDeque<Vec<fsevents::Event>>,
+    rescan_all: bool,
+    stop: bool,
+}
+
+#[derive(Default)]
+struct FsQueue {
+    state: Mutex<InputQueue>,
+    cv: Condvar,
+}
+
+impl FsQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn push_control(&self, msg: ControlMsg) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if q.stop {
+            return;
+        }
+        match msg {
+            ControlMsg::Reset => {
+                q.reset_pending = true;
+                q.unwatches.clear();
+                q.watches.clear();
+            }
+            ControlMsg::Unwatch(id) => {
+                q.watches.remove(&id);
+                if !q.reset_pending {
+                    if q.unwatches.len() < MAX_WATCHES * 2 || q.unwatches.contains(&id) {
+                        q.unwatches.insert(id);
+                    } else {
+                        eprintln!(
+                            "katamaran: fswatch unwatch queue full ({}), dropping unwatch {id}",
+                            MAX_WATCHES * 2
+                        );
+                    }
+                }
+            }
+            ControlMsg::Watch { id, dir, path } => {
+                q.unwatches.remove(&id);
+                if q.watches.contains_key(&id) || q.watches.len() < MAX_WATCHES {
+                    q.watches.insert(id, (dir, path));
+                } else {
+                    eprintln!(
+                        "katamaran: fswatch watch queue full ({MAX_WATCHES}), dropping watch {id}"
+                    );
+                }
+            }
+        }
+        self.cv.notify_one();
+    }
+
+    fn push_fs(&self, events: Vec<fsevents::Event>) {
+        if events.is_empty() {
+            return;
+        }
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if q.stop {
+            return;
+        }
+        if q.fs.len() >= MAX_INPUT_QUEUE {
+            q.rescan_all = true;
+        } else {
+            q.fs.push_back(events);
+        }
+        self.cv.notify_one();
+    }
+
+    fn stop(&self) {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        q.stop = true;
+        self.cv.notify_all();
+    }
+
+    fn take_until(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Option<(Vec<ControlMsg>, Vec<fsevents::Event>, bool)> {
+        let mut q = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if q.stop {
+                return None;
+            }
+            if q.reset_pending
+                || !q.unwatches.is_empty()
+                || !q.watches.is_empty()
+                || !q.fs.is_empty()
+                || q.rescan_all
+            {
+                let mut controls = Vec::new();
+                if std::mem::take(&mut q.reset_pending) {
+                    controls.push(ControlMsg::Reset);
+                }
+                controls.extend(
+                    std::mem::take(&mut q.unwatches)
+                        .into_iter()
+                        .map(ControlMsg::Unwatch),
+                );
+                controls.extend(
+                    std::mem::take(&mut q.watches)
+                        .into_iter()
+                        .map(|(id, (dir, path))| ControlMsg::Watch { id, dir, path }),
+                );
+                let mut batch = Vec::new();
+                for evs in q.fs.drain(..) {
+                    batch.extend(evs);
+                }
+                let rescan_all = std::mem::take(&mut q.rescan_all);
+                return Some((controls, batch, rescan_all));
+            }
+            match deadline {
+                Some(at) => {
+                    let wait = at.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        return Some((Vec::new(), Vec::new(), false));
+                    }
+                    let (guard, timeout) = self
+                        .cv
+                        .wait_timeout(q, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    q = guard;
+                    if timeout.timed_out()
+                        && !q.stop
+                        && !q.reset_pending
+                        && q.unwatches.is_empty()
+                        && q.watches.is_empty()
+                        && q.fs.is_empty()
+                        && !q.rescan_all
+                    {
+                        return Some((Vec::new(), Vec::new(), false));
+                    }
+                }
+                None => {
+                    q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
 }
 
 impl Watcher {
     /// `shares` maps guest paths to host paths. Events go out on `out`.
     pub fn start(shares: Vec<(String, PathBuf)>, out: Control) -> Watcher {
-        let (tx, rx) = mpsc::channel();
-        let fs_tx = tx.clone();
+        let queue = FsQueue::new();
+        let run_queue = Arc::clone(&queue);
         let thread = thread::Builder::new()
             .name("fswatch".into())
-            .spawn(move || run(&rx, fs_tx, State::new(shares), out))
+            .spawn(move || run(&run_queue, State::new(shares), out))
             .expect("spawn fswatch thread");
         Watcher {
-            tx,
+            queue,
             thread: Some(thread),
         }
     }
@@ -85,12 +239,12 @@ impl Watcher {
     /// Take a guest watch message.
     pub fn handle(&self, msg: Msg) {
         let input = match msg {
-            Msg::FsWatch { id, dir, path } => Input::Watch { id, dir, path },
-            Msg::FsUnwatch { id } => Input::Unwatch(id),
-            Msg::FsWatchReset => Input::Reset,
+            Msg::FsWatch { id, dir, path } => ControlMsg::Watch { id, dir, path },
+            Msg::FsUnwatch { id } => ControlMsg::Unwatch(id),
+            Msg::FsWatchReset => ControlMsg::Reset,
             _ => return,
         };
-        let _ = self.tx.send(input);
+        self.queue.push_control(input);
     }
 
     /// Stop watching; no message is sent after this returns.
@@ -99,7 +253,7 @@ impl Watcher {
     }
 
     fn shutdown(&mut self) {
-        let _ = self.tx.send(Input::Stop);
+        self.queue.stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -112,45 +266,58 @@ impl Drop for Watcher {
     }
 }
 
-fn run(rx: &Receiver<Input>, fs_tx: Sender<Input>, mut st: State, out: Control) {
-    let fs_tx = Arc::new(Mutex::new(fs_tx));
-    let mut streams: HashMap<String, Stream> = HashMap::new();
+fn chunk_fs_events(events: Vec<FsEvent>) -> Vec<Vec<FsEvent>> {
+    let mut chunks = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_bytes = 0usize;
+    for e in events {
+        let cost = 26usize.saturating_add(e.name.len());
+        if cost > MAX_EVENT_BYTES {
+            eprintln!(
+                "katamaran: dropping oversized fswatch event ({} bytes > {MAX_EVENT_BYTES})",
+                e.name.len()
+            );
+            continue;
+        }
+        if !cur.is_empty() && cur_bytes + cost > MAX_EVENT_BYTES {
+            chunks.push(std::mem::take(&mut cur));
+            cur_bytes = 0;
+        }
+        cur_bytes += cost;
+        cur.push(e);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn run(queue: &Arc<FsQueue>, mut st: State, out: Control) {
+    let mut streams: HashMap<String, (Stream, Vec<String>)> = HashMap::new();
     let mut update_at: Option<Instant> = None;
     let mut rescans: Vec<(Instant, PathBuf)> = Vec::new();
     loop {
-        let now = Instant::now();
         let next = update_at
             .into_iter()
             .chain(rescans.iter().map(|r| r.0))
             .chain(st.held_until())
             .min();
-        let mut inputs = Vec::new();
-        let got = match next {
-            Some(t) => rx.recv_timeout(t.saturating_duration_since(now)),
-            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        let Some((controls, batch, rescan_all)) = queue.take_until(next) else {
+            return;
         };
-        match got {
-            Ok(i) => inputs.push(i),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        inputs.extend(rx.try_iter());
 
         let mut changed = false;
-        let mut batch = Vec::new();
-        for input in inputs {
+        for input in controls {
             match input {
-                Input::Stop => return,
-                Input::Watch { id, dir, path } => {
+                ControlMsg::Watch { id, dir, path } => {
                     debug(format_args!("watch {id} {path}"));
                     if let Some(new) = st.watch(id, dir, &path) {
                         rescans.push((Instant::now() + RESCAN_DELAY, new));
                         changed = true;
                     }
                 }
-                Input::Unwatch(id) => changed |= st.unwatch(id),
-                Input::Reset => changed |= st.reset(),
-                Input::Fs(events) => batch.extend(events),
+                ControlMsg::Unwatch(id) => changed |= st.unwatch(id),
+                ControlMsg::Reset => changed |= st.reset(),
             }
         }
         if changed {
@@ -161,20 +328,22 @@ fn run(rx: &Receiver<Input>, fs_tx: Sender<Input>, mut st: State, out: Control) 
         if update_at.is_some_and(|t| t <= now) {
             update_at = None;
             let roots = st.roots();
-            // New streams first, so a tree moving to a new covering root is
-            // never unwatched.
+            // Start replacement streams before dropping old ones so coverage has zero gap.
             for root in &roots {
-                if streams.contains_key(root) {
+                let excluded = st.exclusions(std::slice::from_ref(root));
+                if streams
+                    .get(root)
+                    .is_some_and(|(_, cur_ex)| *cur_ex == excluded)
+                {
                     continue;
                 }
-                let tx = fs_tx.clone();
-                let excluded = st.exclusions(std::slice::from_ref(root));
+                let q = Arc::clone(queue);
                 match Stream::start(std::slice::from_ref(root), &excluded, LATENCY, move |e| {
-                    let _ = tx.lock().unwrap().send(Input::Fs(e));
+                    q.push_fs(e);
                 }) {
                     Ok(s) => {
                         debug(format_args!("stream {root}"));
-                        streams.insert(root.clone(), s);
+                        streams.insert(root.clone(), (s, excluded));
                     }
                     Err(e) => eprintln!("katamaran: cannot watch {root} for the guest: {e}"),
                 }
@@ -187,12 +356,12 @@ fn run(rx: &Receiver<Input>, fs_tx: Sender<Input>, mut st: State, out: Control) 
             .map(|(_, p)| p)
             .collect();
         let held_due = st.held_until().is_some_and(|t| t <= now);
-        if !batch.is_empty() || !due.is_empty() || held_due {
+        if !batch.is_empty() || !due.is_empty() || held_due || rescan_all {
             debug(format_args!("fsevents {batch:?} rescan {due:?}"));
-            let events = st.process(batch, &due, now);
+            let events = st.process_batch(batch, &due, rescan_all, now);
             debug(format_args!("guest events {events:?}"));
-            for chunk in events.chunks(BATCH) {
-                if out.send(&Msg::FsEvents(chunk.to_vec())).is_err() {
+            for chunk in chunk_fs_events(events) {
+                if out.send(&Msg::FsEvents(chunk)).is_err() {
                     return;
                 }
             }
@@ -293,6 +462,8 @@ struct Node {
     meta: Option<Meta>,
     /// A watched directory's entries.
     children: HashMap<OsString, Meta>,
+    /// True when the directory had more entries than `max_children`.
+    children_truncated: bool,
     /// When the guest began watching (less the slack).
     since: (i64, i64),
     /// Entries (and the path itself) not looked at since the snapshot was
@@ -302,14 +473,23 @@ struct Node {
     fresh_self: bool,
 }
 
-fn list(dir: &Path) -> HashMap<OsString, Meta> {
+fn list(dir: &Path, max_children: usize) -> (HashMap<OsString, Meta>, bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return HashMap::new();
+        return (HashMap::new(), false);
     };
-    entries
-        .flatten()
-        .filter_map(|e| Some((e.file_name(), Meta::of(&e.metadata().ok()?))))
-        .collect()
+    let mut out = HashMap::new();
+    let mut truncated = false;
+    for entry in entries.flatten() {
+        let Some(meta) = entry.metadata().ok().map(|m| Meta::of(&m)) else {
+            continue;
+        };
+        if out.len() >= max_children {
+            truncated = true;
+            break;
+        }
+        out.insert(entry.file_name(), meta);
+    }
+    (out, truncated)
 }
 
 /// A changed path: what it was and is.
@@ -322,6 +502,8 @@ struct Change {
     flags: u32,
     /// Until when a path gone without a removed or renamed flag may be held.
     hold: Option<Instant>,
+    /// True when `parent` had `children_truncated` and this entry was not in `children`.
+    unindexed: bool,
 }
 
 /// A watched path that went without a removed or renamed flag: the event
@@ -341,6 +523,9 @@ impl Change {
 
     /// The object that arrived at the path, if one did.
     fn arrived(&self) -> Option<Meta> {
+        if self.unindexed && (self.flags & (flag::ITEM_CREATED | flag::ITEM_RENAMED) == 0) {
+            return None;
+        }
         self.new.filter(|n| self.old.is_none_or(|o| o.ino != n.ino))
     }
 }
@@ -354,6 +539,14 @@ struct State {
     /// Objects just reported moved out with no destination seen: inode,
     /// cookie and until when a destination in a later batch gets the cookie.
     moved_out: Vec<(u64, u32, Instant)>,
+    max_children: usize,
+}
+
+struct BatchTargets {
+    named: Vec<(PathBuf, OsString)>,
+    selves: Vec<PathBuf>,
+    flags: HashMap<PathBuf, u32>,
+    rescan: HashSet<PathBuf>,
 }
 
 impl State {
@@ -365,6 +558,7 @@ impl State {
             cookie: 0,
             held: Vec::new(),
             moved_out: Vec::new(),
+            max_children: MAX_CHILDREN_PER_DIR,
         }
     }
 
@@ -402,24 +596,52 @@ impl State {
         })
     }
 
-    /// Returns the host path if it was not watched before.
+    /// Returns the host path if it was not watched before (or upgraded to a dir).
     fn watch(&mut self, id: u64, dir: bool, guest: &str) -> Option<PathBuf> {
         let path = self.host_path(guest)?;
         self.unwatch(id);
-        self.watches.insert(id, path.clone());
-        if let Some(node) = self.nodes.get_mut(&path) {
-            node.ids.push(id);
+        if self.watches.len() >= MAX_WATCHES {
             return None;
         }
-        let children = if dir { list(&path) } else { HashMap::new() };
+        let since = unix_time(
+            SystemTime::now()
+                .checked_sub(WATCH_SLACK)
+                .unwrap_or(UNIX_EPOCH),
+        );
+        if let Some(node) = self.nodes.get_mut(&path) {
+            self.watches.insert(id, path.clone());
+            node.ids.push(id);
+            if dir && !node.dir {
+                let (children, truncated) = list(&path, self.max_children);
+                node.dir = true;
+                node.children = children;
+                node.children_truncated = truncated;
+                node.fresh = node.children.keys().cloned().collect();
+                node.meta = Meta::at(&path);
+                node.since = since;
+                node.fresh_self = true;
+                return Some(path);
+            }
+            return None;
+        }
+        if self.nodes.len() >= MAX_WATCHES {
+            return None;
+        }
+        self.watches.insert(id, path.clone());
+        let (children, children_truncated) = if dir {
+            list(&path, self.max_children)
+        } else {
+            (HashMap::new(), false)
+        };
         let node = Node {
             ids: vec![id],
             dir,
             meta: Meta::at(&path),
-            since: unix_time(SystemTime::now() - WATCH_SLACK),
+            since,
             fresh: children.keys().cloned().collect(),
             fresh_self: true,
             children,
+            children_truncated,
         };
         self.nodes.insert(path.clone(), node);
         Some(path)
@@ -485,35 +707,50 @@ impl State {
 
     /// The guest events for a batch of FSEvents, and for watched paths to
     /// look at again in full.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn process(
         &mut self,
         batch: Vec<fsevents::Event>,
         again: &[PathBuf],
         now: Instant,
     ) -> Vec<FsEvent> {
-        // Entries to look at, by watched directory, and watched paths, in order.
+        self.process_batch(batch, again, false, now)
+    }
+
+    fn collect_batch_targets(
+        &self,
+        batch: Vec<fsevents::Event>,
+        again: &[PathBuf],
+        rescan_all: bool,
+    ) -> BatchTargets {
         let mut named: Vec<(PathBuf, OsString)> = Vec::new();
         let mut selves: Vec<PathBuf> = Vec::new();
+        let mut selves_seen: HashSet<PathBuf> = HashSet::new();
         let mut flags: HashMap<PathBuf, u32> = HashMap::new();
         let mut rescan: HashSet<PathBuf> = HashSet::new();
+        let mut rescan_everything = rescan_all;
+        let mut rescan_paths: HashSet<PathBuf> = HashSet::new();
+
         for p in again {
             if let Some(node) = self.nodes.get(p) {
                 if node.dir {
                     rescan.insert(p.clone());
                 }
-                selves.push(p.clone());
+                if selves_seen.insert(p.clone()) {
+                    selves.push(p.clone());
+                }
             }
         }
-        for (p, f) in batch {
-            let path = PathBuf::from(p);
-            if f & flag::RESCAN != 0 {
-                for (n, node) in &self.nodes {
-                    if n.starts_with(&path) {
-                        if node.dir {
-                            rescan.insert(n.clone());
-                        }
-                        selves.push(n.clone());
-                    }
+        for (path, f) in batch {
+            if f & (flag::USER_DROPPED | flag::KERNEL_DROPPED | flag::EVENT_IDS_WRAPPED) != 0 {
+                rescan_everything = true;
+                continue;
+            }
+            if f & flag::RESCAN != 0 && !rescan_everything {
+                if path.as_os_str().is_empty() {
+                    rescan_everything = true;
+                } else {
+                    rescan_paths.insert(path.clone());
                 }
             }
             if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
@@ -521,16 +758,73 @@ impl State {
             {
                 named.push((parent.to_path_buf(), name.to_os_string()));
             }
-            if self.nodes.contains_key(&path) {
+            if self.nodes.contains_key(&path) && selves_seen.insert(path.clone()) {
                 selves.push(path.clone());
             }
             *flags.entry(path).or_default() |= f;
         }
+        if rescan_everything {
+            for (n, node) in &self.nodes {
+                if node.dir {
+                    rescan.insert(n.clone());
+                }
+                if selves_seen.insert(n.clone()) {
+                    selves.push(n.clone());
+                }
+            }
+        } else if !rescan_paths.is_empty() {
+            for (n, node) in &self.nodes {
+                if rescan_paths
+                    .iter()
+                    .any(|p| n.starts_with(p) || p.parent() == Some(n.as_path()))
+                {
+                    if node.dir {
+                        rescan.insert(n.clone());
+                    }
+                    if selves_seen.insert(n.clone()) {
+                        selves.push(n.clone());
+                    }
+                }
+            }
+        }
+        BatchTargets {
+            named,
+            selves,
+            flags,
+            rescan,
+        }
+    }
+
+    fn process_batch(
+        &mut self,
+        batch: Vec<fsevents::Event>,
+        again: &[PathBuf],
+        rescan_all: bool,
+        now: Instant,
+    ) -> Vec<FsEvent> {
+        // Entries to look at, by watched directory, and watched paths, in order.
+        let BatchTargets {
+            mut named,
+            selves,
+            flags,
+            rescan,
+        } = self.collect_batch_targets(batch, again, rescan_all);
         for dir in rescan {
-            let node = &self.nodes[&dir];
+            let max_children = self.max_children;
+            let node = self.nodes.get_mut(&dir).unwrap();
             let mut names: HashSet<OsString> = node.children.keys().cloned().collect();
+            let mut rescan_truncated = false;
             if let Ok(entries) = std::fs::read_dir(&dir) {
-                names.extend(entries.flatten().map(|e| e.file_name()));
+                for (seen_on_disk, entry) in entries.flatten().enumerate() {
+                    if seen_on_disk >= max_children {
+                        rescan_truncated = true;
+                        break;
+                    }
+                    names.insert(entry.file_name());
+                }
+            }
+            if rescan_truncated {
+                node.children_truncated = true;
             }
             named.extend(names.into_iter().map(|n| (dir.clone(), n)));
         }
@@ -543,12 +837,90 @@ impl State {
                 continue;
             }
             let new = Meta::at(&path);
+            let max_children = self.max_children;
             let node = self.nodes.get_mut(&dir).unwrap();
             let fresh = node.fresh.remove(&name);
+            let was_indexed = node.children.contains_key(&name);
             let mut old = match new {
-                Some(m) => node.children.insert(name, m),
+                Some(m) => {
+                    if was_indexed || node.children.len() < max_children {
+                        node.children.insert(name, m)
+                    } else {
+                        node.children_truncated = true;
+                        None
+                    }
+                }
                 None => node.children.remove(&name),
             };
+            if old.is_none() && !was_indexed && node.children_truncated {
+                let f = flags.get(&path).copied().unwrap_or(0);
+                if let Some(m) = new {
+                    if f == 0 {
+                        if m.born >= node.since {
+                            changes.push(Change {
+                                parent: Some(dir),
+                                path,
+                                old: None,
+                                new: Some(m),
+                                flags: 0,
+                                hold: None,
+                                unindexed: false,
+                            });
+                        } else if m.mtime >= node.since && !m.dir {
+                            changes.push(Change {
+                                parent: Some(dir),
+                                path,
+                                old: None,
+                                new: Some(m),
+                                flags: flag::ITEM_MODIFIED,
+                                hold: None,
+                                unindexed: true,
+                            });
+                        } else if m.ctime >= node.since {
+                            changes.push(Change {
+                                parent: Some(dir),
+                                path,
+                                old: None,
+                                new: Some(m),
+                                flags: flag::ITEM_INODE_META_MOD,
+                                hold: None,
+                                unindexed: true,
+                            });
+                        }
+                    } else if f & (flag::ITEM_CREATED | flag::ITEM_RENAMED) != 0 {
+                        changes.push(Change {
+                            parent: Some(dir),
+                            path,
+                            old: None,
+                            new: Some(m),
+                            flags: f,
+                            hold: Some(now + HOLD),
+                            unindexed: false,
+                        });
+                    } else {
+                        changes.push(Change {
+                            parent: Some(dir),
+                            path,
+                            old: None,
+                            new: Some(m),
+                            flags: f,
+                            hold: Some(now + HOLD),
+                            unindexed: true,
+                        });
+                    }
+                } else if f & (flag::ITEM_REMOVED | flag::ITEM_RENAMED) != 0 {
+                    changes.push(Change {
+                        parent: Some(dir),
+                        path,
+                        old: None,
+                        new: None,
+                        flags: f,
+                        hold: None,
+                        unindexed: true,
+                    });
+                }
+                continue;
+            }
             if fresh && old == new {
                 old = new.and_then(|n| n.before(node.since)).unwrap_or(old);
             } else if fresh
@@ -572,6 +944,7 @@ impl State {
                     new,
                     flags,
                     hold: named.then_some(now + HOLD),
+                    unindexed: false,
                 });
             }
         }
@@ -596,6 +969,7 @@ impl State {
                     new,
                     flags,
                     hold: named.then_some(now + HOLD),
+                    unindexed: false,
                 });
             }
         }
@@ -642,6 +1016,7 @@ impl State {
                 path: h.path,
                 old: Some(h.old),
                 new: None,
+                unindexed: false,
             });
         }
         out.extend(changes);
@@ -687,12 +1062,23 @@ impl State {
             }
             match &parent {
                 Some(dir) => {
+                    let max_children = self.max_children;
                     let node = self.nodes.get_mut(dir).unwrap();
                     let name = path.file_name().unwrap();
                     node.fresh.remove(name);
                     match new {
-                        Some(m) => node.children.insert(name.to_os_string(), m),
-                        None => node.children.remove(name),
+                        Some(m) => {
+                            if node.children.contains_key(name)
+                                || node.children.len() < max_children
+                            {
+                                node.children.insert(name.to_os_string(), m);
+                            } else {
+                                node.children_truncated = true;
+                            }
+                        }
+                        None => {
+                            node.children.remove(name);
+                        }
                     };
                 }
                 None => {
@@ -708,6 +1094,7 @@ impl State {
                 new,
                 flags: 0,
                 hold: None,
+                unindexed: false,
             });
         }
     }
@@ -759,8 +1146,11 @@ impl State {
                         Some((FsOp::MovedFrom, o))
                     }
                     (Some(o), None) if !removed && c.hold.is_some() => {
-                        self.hold(c, o);
-                        None
+                        if self.hold(c, o) {
+                            None
+                        } else {
+                            Some((FsOp::Delete, o))
+                        }
                     }
                     (Some(o), _) => Some((FsOp::Delete, o)),
                     (None, _) => None,
@@ -771,6 +1161,35 @@ impl State {
                 continue;
             };
             let name = c.path.file_name().unwrap().to_string_lossy();
+            if c.unindexed {
+                if let Some(n) = c.new {
+                    let op = if !n.dir && (c.flags & flag::ITEM_MODIFIED != 0) {
+                        FsOp::Modify
+                    } else {
+                        FsOp::Attrib
+                    };
+                    self.emit(&mut out, dir, &name, op, n, 0);
+                } else {
+                    let synthetic = Meta {
+                        ino: 0,
+                        dir: c.flags & flag::ITEM_IS_DIR != 0,
+                        file: false,
+                        size: 0,
+                        mtime: (0, 0),
+                        ctime: (0, 0),
+                        mode: 0,
+                        owner: (0, 0),
+                        born: (0, 0),
+                    };
+                    if removed {
+                        self.emit(&mut out, dir, &name, FsOp::Delete, synthetic, 0);
+                    } else if renamed {
+                        let cookie = self.next_cookie();
+                        self.emit(&mut out, dir, &name, FsOp::MovedFrom, synthetic, cookie);
+                    }
+                }
+                continue;
+            }
             if let (Some(o), Some(n)) = (c.old, c.new)
                 && o.ino == n.ino
             {
@@ -795,9 +1214,15 @@ impl State {
                     None if c.new.is_none() && renamed => {
                         let cookie = self.next_cookie();
                         self.emit(&mut out, dir, &name, FsOp::MovedFrom, o, cookie);
-                        self.moved_out.push((o.ino, cookie, now + HOLD));
+                        if self.moved_out.len() < MAX_MOVED_OUT {
+                            self.moved_out.push((o.ino, cookie, now + HOLD));
+                        }
                     }
-                    None if c.new.is_none() && !removed && c.hold.is_some() => self.hold(c, o),
+                    None if c.new.is_none() && !removed && c.hold.is_some() => {
+                        if !self.hold(c, o) {
+                            self.emit(&mut out, dir, &name, FsOp::Delete, o, 0);
+                        }
+                    }
                     None if c.new.is_none() || !renamed || created => {
                         self.emit(&mut out, dir, &name, FsOp::Delete, o, 0);
                     }
@@ -841,14 +1266,21 @@ impl State {
     }
 
     /// Wait for FSEvents to say why `c`'s path went.
-    fn hold(&mut self, c: &Change, old: Meta) {
+    fn hold(&mut self, c: &Change, old: Meta) -> bool {
+        let Some(until) = c.hold else {
+            return false;
+        };
+        if self.held.len() >= MAX_HELD {
+            return false;
+        }
         debug(format_args!("hold {}", c.path.display()));
         self.held.push(Held {
             parent: c.parent.clone(),
             path: c.path.clone(),
             old,
-            until: c.hold.unwrap(),
+            until,
         });
+        true
     }
 
     fn emit(
@@ -944,7 +1376,7 @@ mod tests {
     }
 
     fn ev(root: &Path, name: &str, f: u32) -> fsevents::Event {
-        (root.join(name).display().to_string(), f)
+        (root.join(name), f)
     }
 
     fn ops(events: &[FsEvent]) -> Vec<(u64, String, FsOp)> {
@@ -1295,7 +1727,7 @@ mod tests {
         let mut st = state(&t.0);
         fs::remove_file(t.0.join("gone")).unwrap();
         fs::write(t.0.join("new"), "").unwrap();
-        let mut out = ops(&st.batch(vec![(t.0.display().to_string(), flag::MUST_SCAN_SUB_DIRS)]));
+        let mut out = ops(&st.batch(vec![(t.0.clone(), flag::MUST_SCAN_SUB_DIRS)]));
         out.sort_by(|a, b| a.1.cmp(&b.1));
         assert_eq!(
             out,
@@ -1434,5 +1866,268 @@ mod tests {
         };
         assert_eq!(ops(&events), [op(9, "hello", FsOp::Create)]);
         w.stop();
+    }
+
+    #[test]
+    fn dir_upgrade_from_file_watch_populates_children_and_rescan_flags() {
+        let t = Tmp::new("upgrade");
+        fs::create_dir(t.0.join("sub")).unwrap();
+        let mut st = State::new(vec![("/g".into(), t.0.clone())]);
+
+        assert!(st.watch(1, false, "/g/sub").is_some());
+        assert_eq!(st.roots(), [t.0.display().to_string()]);
+
+        // Upgrading same path from dir=false to dir=true must populate children and return Some(path).
+        assert_eq!(st.watch(2, true, "/g/sub"), Some(t.0.join("sub")));
+        assert_eq!(st.roots(), [t.0.join("sub").display().to_string()]);
+
+        fs::write(t.0.join("sub/added"), "1").unwrap();
+        let out = ops(&st.batch(vec![(t.0.join("sub/child_mnt"), flag::MOUNT)]));
+        assert!(out.contains(&op(2, "added", FsOp::Create)));
+
+        // EVENT_IDS_WRAPPED with arbitrary path triggers rescan across all watched nodes.
+        fs::write(t.0.join("sub/wrapped"), "2").unwrap();
+        let out = ops(&st.batch(vec![(PathBuf::from("/"), flag::EVENT_IDS_WRAPPED)]));
+        assert!(out.contains(&op(2, "wrapped", FsOp::Create)));
+    }
+
+    #[test]
+    fn chunk_fs_events_bounds_encoded_frame_under_max_frame() {
+        let events: Vec<FsEvent> = (0..2000)
+            .map(|i| FsEvent {
+                id: i,
+                ino: i,
+                cookie: 0,
+                op: FsOp::Modify,
+                dir: false,
+                name: "x".repeat(600),
+            })
+            .collect();
+        let chunks = chunk_fs_events(events);
+        assert!(chunks.len() >= 2);
+        let mut total = 0;
+        for chunk in chunks {
+            total += chunk.len();
+            let encoded = Msg::FsEvents(chunk)
+                .encode()
+                .expect("chunk must fit MAX_FRAME");
+            assert!(encoded.len() - 4 <= kat_proto::MAX_FRAME);
+        }
+        assert_eq!(total, 2000);
+    }
+
+    #[test]
+    fn input_queue_coalesces_fs_overflow_to_rescan_all() {
+        let q = FsQueue::new();
+        for i in 0..(MAX_INPUT_QUEUE + 10) {
+            q.push_fs(vec![(PathBuf::from(format!("/tmp/f{i}")), 0x100)]);
+        }
+        let (_, batch, rescan_all) = q.take_until(Some(Instant::now())).unwrap();
+        assert_eq!(batch.len(), MAX_INPUT_QUEUE);
+        assert!(rescan_all);
+    }
+
+    #[test]
+    fn hold_overflow_emits_delete_for_children_and_self() {
+        let t = Tmp::new("hold-overflow");
+        fs::create_dir(t.0.join("other")).unwrap();
+        fs::write(t.0.join("other/solo"), "s").unwrap();
+        for i in 0..=MAX_HELD {
+            fs::write(t.0.join(format!("f{i}")), "x").unwrap();
+        }
+        let mut st = state(&t.0);
+        assert!(st.watch(2, false, "/g/other/solo").is_some());
+
+        let mut batch = Vec::with_capacity(MAX_HELD + 1);
+        for i in 0..=MAX_HELD {
+            let name = format!("f{i}");
+            fs::remove_file(t.0.join(&name)).unwrap();
+            batch.push(ev(&t.0, &name, STALE));
+        }
+        let t0 = Instant::now();
+        let out = st.process(batch, &[], t0);
+        assert_eq!(st.held.len(), MAX_HELD);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, 1);
+        assert_eq!(out[0].op, FsOp::Delete);
+
+        // With `held` at MAX_HELD, deleting a standalone watched file must emit Delete immediately.
+        fs::remove_file(t.0.join("other/solo")).unwrap();
+        let self_out = st.process(
+            vec![ev(&t.0, "other/solo", STALE)],
+            &[],
+            t0 + Duration::from_millis(1),
+        );
+        assert_eq!(ops(&self_out), [op(2, "", FsOp::Delete)]);
+
+        let rest = st.process(vec![], &[], t0 + HOLD);
+        assert_eq!(rest.len(), MAX_HELD);
+        assert!(rest.iter().all(|e| e.id == 1 && e.op == FsOp::Delete));
+    }
+
+    #[test]
+    fn control_queue_coalesces_churn_and_preserves_reset_and_unwatch() {
+        let q = FsQueue::new();
+        for i in 0..(MAX_WATCHES * 3) {
+            q.push_control(ControlMsg::Unwatch(1));
+            q.push_control(ControlMsg::Watch {
+                id: 1,
+                dir: true,
+                path: format!("/g/{i}"),
+            });
+        }
+        let (controls, _, rescan_all) = q.take_until(Some(Instant::now())).unwrap();
+        assert!(!rescan_all);
+        assert_eq!(controls.len(), 1);
+        assert!(matches!(
+            &controls[0],
+            ControlMsg::Watch { id: 1, dir: true, path } if path == &format!("/g/{}", MAX_WATCHES * 3 - 1)
+        ));
+
+        q.push_control(ControlMsg::Watch {
+            id: 1,
+            dir: false,
+            path: "/g/x".into(),
+        });
+        q.push_control(ControlMsg::Unwatch(1));
+        let (controls, _, rescan_all) = q.take_until(Some(Instant::now())).unwrap();
+        assert!(!rescan_all);
+        assert_eq!(controls.len(), 1);
+        assert!(matches!(controls[0], ControlMsg::Unwatch(1)));
+
+        for i in 1..=(MAX_WATCHES as u64) {
+            q.push_control(ControlMsg::Watch {
+                id: i,
+                dir: true,
+                path: format!("/g/{i}"),
+            });
+        }
+        q.push_control(ControlMsg::Reset);
+        let (controls, _, rescan_all) = q.take_until(Some(Instant::now())).unwrap();
+        assert!(!rescan_all);
+        assert_eq!(controls.len(), 1);
+        assert!(matches!(controls[0], ControlMsg::Reset));
+
+        for i in 1..=(MAX_WATCHES as u64) {
+            q.push_control(ControlMsg::Watch {
+                id: i,
+                dir: true,
+                path: format!("/g/{i}"),
+            });
+        }
+        q.push_control(ControlMsg::Unwatch(0));
+        let (controls, _, rescan_all) = q.take_until(Some(Instant::now())).unwrap();
+        assert!(!rescan_all);
+        assert_eq!(controls.len(), MAX_WATCHES + 1);
+        assert!(matches!(controls[0], ControlMsg::Unwatch(0)));
+    }
+
+    #[test]
+    fn truncated_dir_preserves_modify_attrib_delete_and_caps_children() {
+        let t = Tmp::new("trunc");
+        for i in 0..6 {
+            fs::write(t.0.join(format!("f{i}")), "x").unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let mut st = State::new(vec![("/g".into(), t.0.clone())]);
+        st.max_children = 4;
+        assert!(st.watch(1, true, "/g").is_some());
+
+        let node = &st.nodes[&t.0];
+        assert_eq!(node.children.len(), 4);
+        assert!(node.children_truncated);
+
+        let unindexed: Vec<String> = (0..6)
+            .map(|i| format!("f{i}"))
+            .filter(|name| !node.children.contains_key(OsString::from(name).as_os_str()))
+            .collect();
+        assert_eq!(unindexed.len(), 2);
+        let u0 = &unindexed[0];
+
+        fs::write(t.0.join(u0), "xy").unwrap();
+        assert_eq!(
+            ops(&st.batch(vec![ev(&t.0, u0, flag::ITEM_MODIFIED)])),
+            [op(1, u0, FsOp::Modify)]
+        );
+
+        fs::set_permissions(
+            t.0.join(u0),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(
+            ops(&st.batch(vec![ev(&t.0, u0, flag::ITEM_INODE_META_MOD)])),
+            [op(1, u0, FsOp::Attrib)]
+        );
+
+        fs::remove_file(t.0.join(u0)).unwrap();
+        let del = st.batch(vec![ev(&t.0, u0, flag::ITEM_REMOVED)]);
+        assert_eq!(ops(&del), [op(1, u0, FsOp::Delete)]);
+        assert_eq!(del[0].ino, 0);
+
+        fs::write(t.0.join("brand_new"), "data").unwrap();
+        assert_eq!(
+            ops(&st.batch(vec![ev(&t.0, "brand_new", flag::ITEM_CREATED)])),
+            [
+                op(1, "brand_new", FsOp::Create),
+                op(1, "brand_new", FsOp::Modify)
+            ]
+        );
+        assert!(st.nodes[&t.0].children.len() <= 4);
+
+        // Pre-existing unindexed entries must never emit Create on rescan.
+        // `brand_new` has `born >= node.since` and remains unindexed, so APFS
+        // `readdir` order determines whether the capped rescan visits it.
+        let rescan_out = ops(&st.batch(vec![(t.0.clone(), flag::MUST_SCAN_SUB_DIRS)]));
+        assert!(
+            rescan_out
+                .iter()
+                .all(|e| !(e.2 == FsOp::Create && e.1 != "brand_new")),
+            "unexpected Create for pre-existing entry on rescan: {rescan_out:?}"
+        );
+        assert!(st.nodes[&t.0].children.len() <= 4);
+    }
+
+    #[test]
+    fn dropped_and_wrapped_events_rescan_each_node_at_most_once() {
+        let t = Tmp::new("dropped-dedup");
+        let mut st = State::new(vec![("/g".into(), t.0.clone())]);
+        for i in 0..32 {
+            let dir = t.0.join(format!("d{i}"));
+            fs::create_dir(&dir).unwrap();
+            assert!(
+                st.watch((i + 1) as u64, true, &format!("/g/d{i}"))
+                    .is_some()
+            );
+        }
+        fs::write(t.0.join("d0/added"), "").unwrap();
+        fs::write(t.0.join("d31/added"), "").unwrap();
+
+        let mut batch = Vec::new();
+        for i in 0..200 {
+            let flag = match i % 3 {
+                0 => flag::USER_DROPPED,
+                1 => flag::KERNEL_DROPPED,
+                _ => flag::EVENT_IDS_WRAPPED,
+            };
+            batch.push((PathBuf::from("/"), flag));
+        }
+        for _ in 0..50 {
+            batch.push((t.0.join("d0"), flag::MOUNT));
+        }
+        let targets = st.collect_batch_targets(batch.clone(), &[], false);
+        assert!(
+            targets.selves.len() <= 32,
+            "selves.len() = {}",
+            targets.selves.len()
+        );
+        assert_eq!(targets.rescan.len(), 32);
+
+        let mut out = ops(&st.batch(batch));
+        out.sort_by_key(|e| e.0);
+        assert_eq!(
+            out,
+            [op(1, "added", FsOp::Create), op(32, "added", FsOp::Create)]
+        );
     }
 }

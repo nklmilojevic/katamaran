@@ -2,27 +2,36 @@
 //! on a serial dispatch queue. The FFI follows kiri's `daemon/watch.rs`
 //! (Apache-2.0).
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, OsString, c_char, c_void};
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 
 /// Event flags, as `FSEventStreamEventFlags`.
 pub mod flag {
     pub const MUST_SCAN_SUB_DIRS: u32 = 0x1;
     pub const USER_DROPPED: u32 = 0x2;
     pub const KERNEL_DROPPED: u32 = 0x4;
+    pub const EVENT_IDS_WRAPPED: u32 = 0x8;
     pub const HISTORY_DONE: u32 = 0x10;
     pub const ROOT_CHANGED: u32 = 0x20;
+    pub const MOUNT: u32 = 0x40;
+    pub const UNMOUNT: u32 = 0x80;
     pub const ITEM_CREATED: u32 = 0x100;
     pub const ITEM_REMOVED: u32 = 0x200;
+    pub const ITEM_INODE_META_MOD: u32 = 0x400;
     pub const ITEM_RENAMED: u32 = 0x800;
+    pub const ITEM_MODIFIED: u32 = 0x1000;
+    pub const ITEM_IS_DIR: u32 = 0x2_0000;
     /// Changes under the path were coalesced or lost: look again.
-    pub const RESCAN: u32 = MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED;
+    pub const RESCAN: u32 =
+        MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED | MOUNT | UNMOUNT;
 }
 
 /// `kFSEventStreamEventIdSinceNow`.
 const SINCE_NOW: u64 = u64::MAX;
 
 /// One delivered event: path, flags.
-pub type Event = (String, u32);
+pub type Event = (PathBuf, u32);
 
 type FSEventStreamRef = *mut c_void;
 type CFRef = *const c_void;
@@ -129,9 +138,8 @@ extern "C" fn on_events(
             continue;
         }
         // SAFETY: a non-null NUL-terminated path from FSEvents.
-        if let Ok(path) = unsafe { CStr::from_ptr(p) }.to_str() {
-            events.push((path.to_owned(), f));
-        }
+        let bytes = unsafe { CStr::from_ptr(p) }.to_bytes().to_vec();
+        events.push((PathBuf::from(OsString::from_vec(bytes)), f));
     }
     if !events.is_empty() {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -288,7 +296,7 @@ mod tests {
         let file = dir.join("hello");
         let t = Instant::now();
         std::fs::write(&file, "x").unwrap();
-        let want = file.display().to_string();
+        let want = file;
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut seen = None;
         while seen.is_none() && Instant::now() < deadline {
@@ -343,5 +351,43 @@ mod tests {
             flags.as_ptr(),
             std::ptr::null(),
         );
+    }
+
+    #[test]
+    fn on_events_preserves_non_utf8_paths_and_flags_include_wrapped_mount_unmount() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::{Arc, Mutex};
+
+        assert_eq!(flag::EVENT_IDS_WRAPPED, 0x8);
+        assert_eq!(flag::MOUNT, 0x40);
+        assert_eq!(flag::UNMOUNT, 0x80);
+        assert_ne!(flag::RESCAN & flag::MOUNT, 0);
+        assert_ne!(flag::RESCAN & flag::UNMOUNT, 0);
+
+        let delivered: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        let delivered_cb = Arc::clone(&delivered);
+        let info = Box::new(Info {
+            sink: Box::new(move |ev| {
+                delivered_cb.lock().unwrap().extend(ev);
+            }),
+        });
+        let raw_non_utf8 = b"/tmp/\xff\xfe/file\0";
+        let paths: [*const c_char; 2] = [raw_non_utf8.as_ptr().cast(), c"/tmp/mnt".as_ptr()];
+        let flags: [u32; 2] = [flag::ITEM_CREATED, flag::MOUNT];
+        on_events(
+            std::ptr::null_mut(),
+            (&*info as *const Info).cast_mut().cast(),
+            paths.len(),
+            paths.as_ptr().cast_mut().cast(),
+            flags.as_ptr(),
+            std::ptr::null(),
+        );
+
+        let got = delivered.lock().unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0.as_os_str().as_bytes(), b"/tmp/\xff\xfe/file");
+        assert_eq!(got[0].1, flag::ITEM_CREATED);
+        assert_eq!(got[1].0, PathBuf::from("/tmp/mnt"));
+        assert_eq!(got[1].1, flag::MOUNT);
     }
 }

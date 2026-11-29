@@ -13,7 +13,8 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -518,16 +519,124 @@ pub fn uninstall(args: UninstallArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Wait until nothing answers on the daemon socket and (if known) its PID has exited.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PidWait {
+    Exited,
+    StillAlive,
+}
+
+/// Wait until nothing answers on the daemon socket and (if known) its lock/PID has exited.
 pub fn wait_gone(sock: &Path, pid: Option<u32>, timeout: Duration) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
-    while Client::connect(sock).is_ok() || pid.is_some_and(pid_alive) {
-        if Instant::now() > deadline {
+    let lock_path = sock.parent().map(|p| p.join("katamaran.lock"));
+    loop {
+        let sock_up = Client::connect(sock).is_ok();
+        let (has_lock, lock_held) = lock_path
+            .as_deref()
+            .map(check_lock_held)
+            .unwrap_or((false, false));
+        // If `katamaran.lock` exists, it is an authoritative liveness anchor
+        // that avoids waiting on a recycled PID after the daemon already exited.
+        if !sock_up && has_lock && !lock_held {
+            return Ok(());
+        }
+        if !sock_up && !has_lock {
+            let Some(p) = pid else {
+                return Ok(());
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("the daemon did not exit within {}s", timeout.as_secs());
+            }
+            if wait_pid_exit_slice(p, left) == PidWait::Exited {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                bail!("the daemon did not exit within {}s", timeout.as_secs());
+            }
+            continue;
+        }
+        let now = Instant::now();
+        if now >= deadline {
             bail!("the daemon did not exit within {}s", timeout.as_secs());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(100));
+        if let Some(p) = pid.filter(|_| !has_lock || lock_held) {
+            let _ = wait_pid_exit_slice(p, step);
+        } else {
+            std::thread::sleep(step);
+        }
     }
-    Ok(())
+}
+
+/// Returns `(lock_file_exists, currently_locked_by_another_process)`.
+fn check_lock_held(lock_path: &Path) -> (bool, bool) {
+    let f = match OpenOptions::new().read(true).open(lock_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (false, false),
+        Err(_) => return (true, true),
+    };
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        (true, false)
+    } else {
+        (true, true)
+    }
+}
+
+/// Wait up to `timeout` for `pid` to exit using kqueue `EVFILT_PROC` (`NOTE_EXIT`).
+fn wait_pid_exit_slice(pid: u32, timeout: Duration) -> PidWait {
+    let Ok(pid_i) = i32::try_from(pid) else {
+        return PidWait::Exited;
+    };
+    if pid_i <= 0 {
+        return PidWait::Exited;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw >= 0 {
+            let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+            let kev = libc::kevent {
+                ident: pid_i as libc::uintptr_t,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+            let ts = libc::timespec {
+                tv_sec: timeout.as_secs() as libc::time_t,
+                tv_nsec: timeout.subsec_nanos() as libc::c_long,
+            };
+            let rc = unsafe { libc::kevent(kq.as_raw_fd(), &kev, 1, &mut out, 1, &ts) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                    return PidWait::Exited;
+                }
+            } else if rc > 0 {
+                if (out.flags & libc::EV_ERROR) != 0 {
+                    if out.data == libc::ESRCH as isize {
+                        return PidWait::Exited;
+                    }
+                } else if (out.fflags & libc::NOTE_EXIT) != 0 {
+                    return PidWait::Exited;
+                }
+            } else {
+                return PidWait::StillAlive;
+            }
+        }
+    }
+    std::thread::sleep(timeout);
+    if pid_alive(pid) {
+        PidWait::StillAlive
+    } else {
+        PidWait::Exited
+    }
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -556,6 +665,13 @@ fn wait_unloaded(label: &str, timeout: Duration) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+        && fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+}
+
 fn find_docker() -> PathBuf {
     let candidates = [
         Some(PathBuf::from("/opt/homebrew/bin/docker")),
@@ -568,7 +684,7 @@ fn find_docker() -> PathBuf {
         )),
     ];
     for path in candidates.into_iter().flatten() {
-        if path.is_file() {
+        if is_executable_file(&path) {
             return path;
         }
     }
@@ -813,6 +929,54 @@ mod tests {
         // Non-existent socket with no PID returns immediately.
         let sock = std::env::temp_dir().join(format!("kat-missing-{}.sock", std::process::id()));
         wait_gone(&sock, None, Duration::from_secs(1)).unwrap();
+
+        // Released `katamaran.lock` lets wait_gone return even if the recorded PID
+        // was recycled to an unrelated live process (simulated by our own PID).
+        let dir = std::env::temp_dir().join(format!("kat-wait-gone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_file = dir.join("katamaran.lock");
+        let lock_sock = dir.join("daemon.sock");
+        let guard = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_file)
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX) }, 0);
+        assert!(
+            wait_gone(
+                &lock_sock,
+                Some(std::process::id()),
+                Duration::from_millis(80)
+            )
+            .is_err()
+        );
+        drop(guard);
+        wait_gone(&lock_sock, Some(std::process::id()), Duration::from_secs(1)).unwrap();
+
+        // Without katamaran.lock, wait_gone tracks a child PID exit promptly via EVFILT_PROC.
+        let _ = fs::remove_file(&lock_file);
+        let mut child = Command::new("sleep")
+            .arg("0.05")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let cpid = child.id();
+        wait_gone(&lock_sock, Some(cpid), Duration::from_secs(2)).unwrap();
+        let _ = child.wait();
+
+        // is_executable_file requires at least one execute bit.
+        let non_exec = dir.join("docker-noexec");
+        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&non_exec));
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&non_exec));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

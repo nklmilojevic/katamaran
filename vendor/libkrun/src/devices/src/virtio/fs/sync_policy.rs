@@ -164,7 +164,7 @@ impl SyncPolicy {
     }
 
     fn get(&self, nodeid: u64) -> Option<NodeInfo> {
-        if !self.any.load(Ordering::Relaxed) {
+        if !self.any.load(Ordering::Acquire) {
             return None;
         }
         self.nodes.read().unwrap().get(&nodeid).copied()
@@ -176,7 +176,49 @@ impl SyncPolicy {
         e.flags |= info.flags;
         e.dev = info.dev;
         e.ino = info.ino;
-        self.any.store(true, Ordering::Relaxed);
+        self.any.store(true, Ordering::Release);
+    }
+
+    pub fn forget(&self, nodeid: u64) {
+        if !self.any.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.nodes.read().unwrap().contains_key(&nodeid) {
+            return;
+        }
+        let mut nodes = self.nodes.write().unwrap();
+        nodes.remove(&nodeid);
+        if nodes.is_empty() {
+            self.any.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn batch_forget(&self, nodeids: &[u64]) {
+        if nodeids.is_empty() || !self.any.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let nodes = self.nodes.read().unwrap();
+            if !nodeids.iter().any(|id| nodes.contains_key(id)) {
+                return;
+            }
+        }
+        let mut nodes = self.nodes.write().unwrap();
+        for id in nodeids {
+            nodes.remove(id);
+        }
+        if nodes.is_empty() {
+            self.any.store(false, Ordering::Release);
+        }
+    }
+
+    pub fn clear(&self) {
+        if !self.any.load(Ordering::Acquire) {
+            return;
+        }
+        let mut nodes = self.nodes.write().unwrap();
+        nodes.clear();
+        self.any.store(false, Ordering::Release);
     }
 
     /// The node is async-only from now on (a bounded open on it timed out).
@@ -246,14 +288,17 @@ impl SyncPolicy {
         let mut flags = 0;
         if pflags & ASYNC_TREE != 0
             || !self.boundaries.is_safe_dev(dev)
-            || (pflags & LIBRARY != 0 && LIBRARY_ASYNC_NAMES.contains(&name))
+            || (pflags & LIBRARY != 0
+                && LIBRARY_ASYNC_NAMES
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(name)))
         {
             flags |= ASYNC_TREE;
         } else if dir {
             if self.boundaries.is_boundary_parent(dev, ino) {
                 flags |= BOUNDARY;
             }
-            if name == b"Library" {
+            if name.eq_ignore_ascii_case(b"Library") {
                 flags |= LIBRARY;
             }
         }
@@ -385,5 +430,18 @@ mod tests {
         // Opcodes that always block stay async on any node.
         assert_eq!(p.route(&peek(Opcode::Setxattr, 1)), Route::Async);
         assert_eq!(p.route(&peek(Opcode::Fsync, 31)), Route::Async);
+
+        // Case-insensitive APFS Library matching.
+        p.note_entry(1, b"library", 40, 1, 41, true);
+        p.note_entry(40, b"mobile documents", 42, 1, 43, true);
+        assert_eq!(p.route(&peek(Opcode::Open, 42)), Route::Async);
+
+        // Forget & clear remove tracked node state.
+        p.forget(42);
+        assert_eq!(p.route(&peek(Opcode::Open, 42)), Route::BoundedOpen);
+        p.batch_forget(&[31, 40]);
+        assert_eq!(p.route(&peek(Opcode::Open, 31)), Route::BoundedOpen);
+        p.clear();
+        assert_eq!(p.route(&peek(Opcode::Getattr, 10)), Route::Sync);
     }
 }

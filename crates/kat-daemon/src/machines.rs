@@ -129,13 +129,47 @@ pub fn simple(home: &Path, req: &MachineMsg) -> anyhow::Result<()> {
 /// The Mac user machines are created for: login name and uid.
 pub fn mac_user() -> anyhow::Result<(String, u32)> {
     let uid = unsafe { libc::getuid() };
-    let pw = unsafe { libc::getpwuid(uid) };
-    let name = if pw.is_null() {
-        std::env::var("USER").context("cannot tell the user name")?
-    } else {
-        unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
-            .to_string_lossy()
-            .into_owned()
+    let init_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 => (n as usize).clamp(1024, 1 << 20),
+        _ => 4096,
+    };
+    let mut buf = vec![0u8; init_len];
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut name_opt = None;
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if !result.is_null() {
+                let pwd_ref = unsafe { pwd.assume_init_ref() };
+                if !pwd_ref.pw_name.is_null() {
+                    name_opt = Some(
+                        unsafe { std::ffi::CStr::from_ptr(pwd_ref.pw_name) }
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
+            break;
+        }
+        if rc == libc::ERANGE && buf.len() < (1 << 20) {
+            let next = (buf.len() * 2).min(1 << 20);
+            buf.resize(next, 0);
+            continue;
+        }
+        break;
+    }
+    let name = match name_opt {
+        Some(n) if !n.is_empty() => n,
+        _ => std::env::var("USER").context("cannot tell the user name")?,
     };
     let name = name.to_lowercase();
     if !machine::user_ok(&name) {

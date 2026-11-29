@@ -33,11 +33,36 @@ const HELPER_SPIN: Duration = Duration::from_micros(250);
 /// Helpers stuck in abandoned opens are not reused; stop adding more past this.
 const MAX_HELPERS: usize = 64;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpenStamp {
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub size_or_nlink: u64,
+}
+
+impl OpenStamp {
+    pub fn from_stat(st: &libc::stat) -> Self {
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        Self {
+            mtime_sec: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+            ctime_sec: st.st_ctime,
+            ctime_nsec: st.st_ctime_nsec,
+            size_or_nlink: if is_dir {
+                u64::from(st.st_nlink)
+            } else {
+                st.st_size as u64
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LastStat {
     fd: c_int,
-    mtime: u64,
-    dir_stamp: u64,
+    stamp: OpenStamp,
     hardlinked: bool,
 }
 
@@ -50,18 +75,11 @@ thread_local! {
     static LAST_STAT: Cell<Option<LastStat>> = const { Cell::new(None) };
 }
 
-/// The mtime in nanoseconds of `fd` if this thread's last inline open returned it; clears it.
-pub fn take_mtime(fd: c_int) -> Option<u64> {
+/// The open cache stamp of `fd` if this thread's last inline open returned it; clears it.
+pub fn take_stamp(fd: c_int) -> Option<OpenStamp> {
     LAST_STAT
         .with(|m| m.take())
-        .and_then(|s| (s.fd == fd).then_some(s.mtime))
-}
-
-/// The directory stamp (mtime + ctime + nlink) of `fd` if this thread's last inline open returned it; clears it.
-pub fn take_dir_stamp(fd: c_int) -> Option<u64> {
-    LAST_STAT
-        .with(|m| m.take())
-        .and_then(|s| (s.fd == fd).then_some(s.dir_stamp))
+        .and_then(|s| (s.fd == fd).then_some(s.stamp))
 }
 
 /// Whether `fd` had `st_nlink > 1` when this thread's last inline open statted it.
@@ -71,30 +89,9 @@ pub fn peek_hardlinked(fd: c_int) -> Option<bool> {
         .and_then(|s| (s.fd == fd).then_some(s.hardlinked))
 }
 
-/// Forgets the last inline open's stat, before an open that may not go inline.
-pub fn clear_mtime() {
+/// Forgets the last inline open's stat, before an open that may not go inline or after metadata mutation.
+pub fn clear_stamp() {
     LAST_STAT.with(|m| m.set(None));
-}
-
-pub fn mtime_ns(st: &libc::stat) -> u64 {
-    (st.st_mtime as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(st.st_mtime_nsec as u64)
-}
-
-/// Fingerprint of a directory's contents from its stat: mtime, ctime and entry count (st_nlink).
-pub fn dir_stamp(st: &libc::stat) -> u64 {
-    let mtime = mtime_ns(st);
-    let ctime = (st.st_ctime as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(st.st_ctime_nsec as u64);
-    let mut h = mtime
-        ^ ctime.rotate_left(21)
-        ^ (u64::from(st.st_nlink)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 27;
-    if h == 0 { 1 } else { h }
 }
 
 // <sys/resource.h>
@@ -420,8 +417,7 @@ unsafe fn open_inline_with(
         LAST_STAT.with(|m| {
             m.set(Some(LastStat {
                 fd,
-                mtime: mtime_ns(&st),
-                dir_stamp: dir_stamp(&st),
+                stamp: OpenStamp::from_stat(&st),
                 hardlinked: (st.st_mode & libc::S_IFMT) != libc::S_IFDIR && st.st_nlink > 1,
             }))
         });
@@ -502,9 +498,9 @@ mod tests {
         let before = helper_opens();
         let fd = unsafe { open(path.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600) };
         assert!(fd >= 0);
-        // The inline open stats the file, so its mtime comes along.
-        assert!(take_mtime(fd).is_some());
-        assert_eq!(take_mtime(fd), None);
+        // The inline open stats the file, so its stamp comes along.
+        assert!(take_stamp(fd).is_some());
+        assert_eq!(take_stamp(fd), None);
         unsafe { libc::close(fd) };
         let fd = unsafe { open(dpath.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY, 0) };
         assert!(fd >= 0);

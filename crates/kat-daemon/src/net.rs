@@ -70,9 +70,9 @@ impl Gvproxy {
         let run_dir =
             &fs::canonicalize(run_dir).with_context(|| format!("resolve {}", run_dir.display()))?;
         let pid_file = run_dir.join("gvproxy.pid");
-        kill_stale(&pid_file);
         let vfkit_socket = run_dir.join("gvproxy-net.sock");
         let api_socket = run_dir.join("gvproxy-api.sock");
+        kill_stale(&pid_file, &api_socket, Some(bin));
         for p in [&vfkit_socket, &api_socket] {
             if p.as_os_str().len() >= SUN_PATH_MAX {
                 bail!("socket path {} is too long for macOS", p.display());
@@ -140,8 +140,8 @@ impl Gvproxy {
     ) -> anyhow::Result<Gvproxy> {
         let run_dir =
             &fs::canonicalize(run_dir).with_context(|| format!("resolve {}", run_dir.display()))?;
-        kill_stale(&run_dir.join("gvproxy.pid"));
         let api_socket = run_dir.join("gvproxy-api.sock");
+        kill_stale(&run_dir.join("gvproxy.pid"), &api_socket, None);
         if api_socket.as_os_str().len() >= SUN_PATH_MAX {
             bail!("socket path {} is too long for macOS", api_socket.display());
         }
@@ -259,15 +259,16 @@ fn watch(child: &Mutex<Child>, stopping: &AtomicBool, log: &Path) {
 }
 
 /// A gvproxy left behind by a daemon that was killed still holds its
-/// sockets and forwarded ports. Kill it, but only if the pid is a gvproxy.
-fn kill_stale(pid_file: &Path) {
+/// sockets and forwarded ports. Kill it, but only if the pid belongs to
+/// our UID, runs gvproxy (matching `bin` if given), and serves this `api_socket`.
+fn kill_stale(pid_file: &Path, api_socket: &Path, bin: Option<&Path>) {
     let Some(pid) = fs::read_to_string(pid_file)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
     else {
         return;
     };
-    if pid > 1 && process_name(pid).is_some_and(|n| n == "gvproxy") {
+    if pid > 1 && is_matching_gvproxy(pid, api_socket, bin) {
         eprintln!("katamaran: stopping stale gvproxy (pid {pid})");
         unsafe { libc::kill(pid, libc::SIGKILL) };
         for _ in 0..200 {
@@ -280,30 +281,150 @@ fn kill_stale(pid_file: &Path) {
     let _ = fs::remove_file(pid_file);
 }
 
-fn process_name(pid: i32) -> Option<String> {
-    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    if n <= 0 {
+fn is_matching_gvproxy(pid: i32, api_socket: &Path, bin: Option<&Path>) -> bool {
+    if pid_uid(pid) != Some(unsafe { libc::geteuid() }) {
+        return false;
+    }
+    let Some((exec_path, args)) = process_exec_and_args(pid) else {
+        return false;
+    };
+    matches_gvproxy_cmd(&exec_path, &args, api_socket, bin)
+}
+
+fn matches_gvproxy_cmd(
+    exec_path: &Path,
+    args: &[String],
+    api_socket: &Path,
+    bin: Option<&Path>,
+) -> bool {
+    if exec_path.file_name().and_then(|n| n.to_str()) != Some("gvproxy") {
+        return false;
+    }
+    if let Some(expected) = bin {
+        let same_bin = exec_path == expected
+            || (fs::canonicalize(exec_path).ok().is_some()
+                && fs::canonicalize(exec_path).ok() == fs::canonicalize(expected).ok());
+        if !same_bin {
+            return false;
+        }
+    }
+    let want_svc = format!("unix://{}", api_socket.display());
+    args.windows(2)
+        .any(|w| w[0] == "-services" && w[1] == want_svc)
+}
+
+fn pid_uid(pid: i32) -> Option<u32> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n == size {
+        Some(unsafe { info.assume_init() }.pbi_uid)
+    } else {
+        None
+    }
+}
+
+fn process_exec_and_args(pid: i32) -> Option<(PathBuf, Vec<String>)> {
+    let mut max_arg: libc::c_int = 0;
+    let mut max_len = std::mem::size_of::<libc::c_int>();
+    let mut argmax_mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
+    if unsafe {
+        libc::sysctl(
+            argmax_mib.as_mut_ptr(),
+            2,
+            (&raw mut max_arg).cast(),
+            &raw mut max_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || max_arg <= 0
+    {
+        max_arg = 256 * 1024;
+    }
+    let cap = (max_arg as usize).min(1 << 20);
+    let mut buf = vec![0u8; cap];
+    let mut len = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || len < 4
+    {
         return None;
     }
-    buf.truncate(n as usize);
-    let path = PathBuf::from(String::from_utf8(buf).ok()?);
-    Some(path.file_name()?.to_string_lossy().into_owned())
+    buf.truncate(len);
+    parse_procargrs2(&buf)
 }
+
+fn parse_procargrs2(buf: &[u8]) -> Option<(PathBuf, Vec<String>)> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?).max(0) as usize;
+    let rest = &buf[4..];
+    let exec_end = rest.iter().position(|&b| b == 0)?;
+    let exec_path = PathBuf::from(String::from_utf8(rest[..exec_end].to_vec()).ok()?);
+    let mut pos = exec_end + 1;
+    while pos < rest.len() && rest[pos] == 0 {
+        pos += 1;
+    }
+    let mut args = Vec::with_capacity(argc.min(128));
+    for _ in 0..argc {
+        if pos >= rest.len() {
+            break;
+        }
+        let end = rest[pos..].iter().position(|&b| b == 0)?;
+        args.push(String::from_utf8_lossy(&rest[pos..pos + end]).into_owned());
+        pos += end + 1;
+    }
+    Some((exec_path, args))
+}
+
+static TOKEN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 32 random bytes as hex, in a 0600 file (gvproxy refuses other modes).
 fn write_token(path: &Path) -> anyhow::Result<()> {
     let mut raw = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut raw)?;
     let hex: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-    let _ = fs::remove_file(path);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .and_then(|mut f| f.write_all(hex.as_bytes()))
-        .with_context(|| format!("write {}", path.display()))
+    let seq = TOKEN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gvproxy.token");
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(hex.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", path.display()));
+    }
+    Ok(())
 }
 
 /// Why a forwarder API call failed.
@@ -381,6 +502,17 @@ fn is_proxy_not_found(err: &ForwardError) -> bool {
 pub struct GvproxyApi {
     pub socket: PathBuf,
     pub guest: Ipv4Addr,
+    uncertain: BTreeSet<(PortProto, u16)>,
+}
+
+impl GvproxyApi {
+    pub fn new(socket: PathBuf, guest: Ipv4Addr) -> Self {
+        Self {
+            socket,
+            guest,
+            uncertain: BTreeSet::new(),
+        }
+    }
 }
 
 impl ForwardApi for GvproxyApi {
@@ -390,7 +522,27 @@ impl ForwardApi for GvproxyApi {
             self.guest,
             proto.as_str()
         );
-        post(&self.socket, "/services/forwarder/expose", &body)
+        match post(&self.socket, "/services/forwarder/expose", &body) {
+            Ok(()) => {
+                self.uncertain.remove(&(proto, port));
+                Ok(())
+            }
+            Err(e @ ForwardError::Transient(_)) => {
+                self.uncertain.insert((proto, port));
+                Err(e)
+            }
+            Err(ref e) if is_proxy_already_running(e) => {
+                if self.uncertain.remove(&(proto, port)) {
+                    Ok(())
+                } else {
+                    Err(ForwardError::Refused(e.to_string()))
+                }
+            }
+            Err(e) => {
+                self.uncertain.remove(&(proto, port));
+                Err(e)
+            }
+        }
     }
 
     fn unexpose(&mut self, proto: PortProto, port: u16) -> Result<(), ForwardError> {
@@ -401,9 +553,23 @@ impl ForwardApi for GvproxyApi {
         // gvproxy reports "proxy not found" when the listener is already gone,
         // e.g. a retry after the reply to a successful unexpose was lost.
         match post(&self.socket, "/services/forwarder/unexpose", &body) {
-            Err(e) if is_proxy_not_found(&e) => Ok(()),
-            other => other,
+            Ok(()) => {
+                self.uncertain.remove(&(proto, port));
+                Ok(())
+            }
+            Err(ref e) if is_proxy_not_found(e) => {
+                self.uncertain.remove(&(proto, port));
+                Ok(())
+            }
+            Err(e) => {
+                self.uncertain.insert((proto, port));
+                Err(e)
+            }
         }
+    }
+
+    fn has_pending_cleanup(&self, proto: PortProto, port: u16) -> bool {
+        self.uncertain.contains(&(proto, port))
     }
 }
 
@@ -684,7 +850,10 @@ impl ForwardApi for AddressesApi {
     }
 
     fn has_pending_cleanup(&self, proto: PortProto, port: u16) -> bool {
-        proto == PortProto::Tcp && self.upstream.contains_key(&port)
+        if proto != PortProto::Tcp {
+            return self.gvproxy.has_pending_cleanup(proto, port);
+        }
+        self.upstream.contains_key(&port)
     }
 
     fn listener_budget(&self) -> Option<crate::autofwd::RelayBudget> {
@@ -713,13 +882,132 @@ impl Drop for AddressesApi {
     }
 }
 
+const API_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_API_RESP_BYTES: usize = 64 * 1024;
+
+fn connect_unix_timeout(socket: &Path, timeout: Duration) -> io::Result<UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_bytes = socket.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() || path_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unix socket path too long or contains NUL",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+
+    let fd_raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd_raw` is a valid freshly opened socket checked >= 0.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd_raw) };
+    let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+    if fd_flags < 0
+        || unsafe {
+            libc::fcntl(
+                owned.as_raw_fd(),
+                libc::F_SETFD,
+                fd_flags | libc::FD_CLOEXEC,
+            )
+        } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let fl = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0 || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let rc = unsafe {
+        libc::connect(
+            owned.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) && err.kind() != io::ErrorKind::WouldBlock
+        {
+            return Err(err);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "unix socket connect timed out",
+                ));
+            }
+            let mut pfd = libc::pollfd {
+                fd: owned.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let ms = left.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+            let prc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if prc < 0 {
+                let pe = io::Error::last_os_error();
+                if pe.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(pe);
+            }
+            if prc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "unix socket connect timed out",
+                ));
+            }
+            let mut so_err: libc::c_int = 0;
+            let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            if unsafe {
+                libc::getsockopt(
+                    owned.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut so_err).cast(),
+                    &raw mut so_len,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(io::Error::from_raw_os_error(so_err));
+            }
+            break;
+        }
+    }
+    let stream = UnixStream::from(owned);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 fn post(socket: &Path, path: &str, body: &str) -> Result<(), ForwardError> {
     let send = || -> io::Result<String> {
-        let mut s = UnixStream::connect(socket)?;
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut s = connect_unix_timeout(socket, API_IO_TIMEOUT)?;
+        s.set_read_timeout(Some(API_IO_TIMEOUT))?;
+        s.set_write_timeout(Some(API_IO_TIMEOUT))?;
         s.write_all(http_post(path, body).as_bytes())?;
         let mut resp = String::new();
-        s.read_to_string(&mut resp)?;
+        (&s).take((MAX_API_RESP_BYTES + 1) as u64)
+            .read_to_string(&mut resp)?;
+        if resp.len() > MAX_API_RESP_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gvproxy API response too large",
+            ));
+        }
         Ok(resp)
     };
     let resp = send().map_err(|e| ForwardError::Transient(format!("gvproxy API: {e}")))?;
@@ -1755,7 +2043,7 @@ fn bind_darwin_lo0(ip: Ipv4Addr, port: u16) -> io::Result<TcpListener> {
     Ok(TcpListener::from(fd))
 }
 
-/// Hand out distinct privileged ports in `900..=1023` across parallel tests
+/// Hand out distinct privileged ports in `512..=1023` across parallel tests
 /// without opening a throwaway probe socket (which a parallel test subprocess
 /// could inherit during macOS's non-atomic `socket()` + `FIOCLEX` window).
 #[cfg(test)]
@@ -1764,11 +2052,11 @@ pub(crate) fn try_test_low_port<T, E: std::fmt::Debug>(
 ) -> (u16, T) {
     static NEXT: Mutex<u16> = Mutex::new(1023);
     let mut last_err = None;
-    for _ in 0..124 {
+    for _ in 0..512 {
         let port = {
             let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
             let p = *next;
-            *next = if p <= 900 { 1023 } else { p - 1 };
+            *next = if p <= 512 { 1023 } else { p - 1 };
             p
         };
         match f(port) {
@@ -1776,7 +2064,7 @@ pub(crate) fn try_test_low_port<T, E: std::fmt::Debug>(
             Err(e) => last_err = Some(e),
         }
     }
-    panic!("no free privileged port in 900..=1023: {last_err:?}");
+    panic!("no free privileged port in 512..=1023: {last_err:?}");
 }
 
 #[cfg(test)]
@@ -1967,7 +2255,7 @@ mod tests {
                 fail_times: Arc::new(AtomicUsize::new(1)),
                 calls: calls.clone(),
             },
-            Duration::from_millis(50),
+            Duration::from_millis(500),
             move |e| {
                 let _ = ev_tx.send(e);
             },
@@ -1989,8 +2277,8 @@ mod tests {
             Event::RemoveDone(TCP, 8081, 1)
         );
         assert!(ev_rx.recv_timeout(Duration::from_millis(150)).is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
         drop(tx);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2063,7 +2351,7 @@ mod tests {
                 fail_unexpose_times: Arc::new(AtomicUsize::new(1)),
                 unexpose_calls: unexpose_calls.clone(),
             },
-            Duration::from_millis(50),
+            Duration::from_millis(500),
             move |e| {
                 let _ = ev_tx.send(e);
             },
@@ -2091,8 +2379,8 @@ mod tests {
             Event::Forwarded(TCP, 9101, vec![Ipv4Addr::LOCALHOST])
         );
         assert!(ev_rx.recv_timeout(Duration::from_millis(150)).is_err());
-        assert_eq!(unexpose_calls.load(Ordering::SeqCst), 1);
         drop(tx);
+        assert_eq!(unexpose_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2101,10 +2389,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let fake = FakeGvproxy::start(&dir);
-        let mut api = GvproxyApi {
-            socket: fake.api_sock.clone(),
-            guest: GUEST,
-        };
+        let mut api = GvproxyApi::new(fake.api_sock.clone(), GUEST);
         // gvproxy already closed the listener (e.g. the first reply was lost).
         assert_eq!(api.unexpose(TCP, 18_080), Ok(()));
         drop(fake);
@@ -2177,10 +2462,7 @@ mod tests {
 
         let (ev_tx, ev_rx) = mpsc::channel();
         let tx = spawn_forwarder_with(
-            GvproxyApi {
-                socket: sock,
-                guest: GUEST,
-            },
+            GvproxyApi::new(sock, GUEST),
             Duration::from_millis(10),
             move |e| {
                 let _ = ev_tx.send(e);
@@ -2567,10 +2849,7 @@ mod tests {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
 
-        let mut api = GvproxyApi {
-            socket: gv.api_socket.clone(),
-            guest: GUEST,
-        };
+        let mut api = GvproxyApi::new(gv.api_socket.clone(), GUEST);
         api.expose(TCP, port).unwrap();
         assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err());
         assert_eq!(
@@ -2609,10 +2888,7 @@ mod tests {
             configured.push(a.addr);
         }
         let mut addrs = AddressesApi::new(
-            GvproxyApi {
-                socket: gv.api_socket.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(gv.api_socket.clone(), GUEST),
             &gv_dir,
             &configured,
         );
@@ -2812,10 +3088,7 @@ mod tests {
             configured.push(a.addr);
         }
         let mut addrs = AddressesApi::new(
-            GvproxyApi {
-                socket: gv.api_socket.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(gv.api_socket.clone(), GUEST),
             &gv_dir,
             &configured,
         );
@@ -3256,28 +3529,22 @@ mod tests {
         out
     }
 
-    /// Hand out distinct high ports across parallel tests without opening a
-    /// throwaway listening socket (which a parallel test subprocess could
-    /// briefly inherit during macOS's non-atomic `socket()` + `FIOCLEX` window).
+    /// Hand out distinct high ports across parallel tests outside macOS's
+    /// ephemeral port range (`49152..=65535`).
     fn free_high_port() -> u16 {
         static NEXT: Mutex<u16> = Mutex::new(0);
         let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
         if *next == 0 {
-            *next = 40_000 + ((std::process::id() % 1000) as u16) * 20;
+            *next = 30_000 + ((std::process::id() % 250) as u16) * 20;
         }
         loop {
             let candidate = *next;
-            *next = if candidate >= 59_999 {
-                40_000
+            *next = if candidate >= 35_999 {
+                30_000
             } else {
                 candidate + 1
             };
-            if TcpStream::connect_timeout(
-                &SocketAddr::from((Ipv4Addr::LOCALHOST, candidate)),
-                Duration::from_millis(20),
-            )
-            .is_err()
-            {
+            if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, candidate)).is_ok() {
                 return candidate;
             }
         }
@@ -3287,7 +3554,7 @@ mod tests {
     /// `AddrInUse` in case a parallel test subprocess briefly inherited the fd
     /// during macOS's non-atomic `socket()` + `FIOCLEX` window.
     fn assert_port_rebindable(port: u16) {
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match LoopbackTcpListener::bind(port) {
                 Ok(rebound) => {
@@ -3309,20 +3576,14 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let fake = FakeGvproxy::start(&dir);
         let api = AddressesApi::new(
-            GvproxyApi {
-                socket: fake.api_sock.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(fake.api_sock.clone(), GUEST),
             &dir,
             &[Ipv4Addr::LOCALHOST],
         );
         // UDP reports 127.0.0.1 even when configured with extra addresses.
         let alias = Ipv4Addr::new(172, 16, 1, 200);
         let udp_check = AddressesApi::new(
-            GvproxyApi {
-                socket: fake.api_sock.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(fake.api_sock.clone(), GUEST),
             &dir,
             &[Ipv4Addr::LOCALHOST, alias],
         );
@@ -3422,10 +3683,7 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel();
         let worker = spawn_forwarder_with(
             AddressesApi::new(
-                GvproxyApi {
-                    socket: fake.api_sock.clone(),
-                    guest: GUEST,
-                },
+                GvproxyApi::new(fake.api_sock.clone(), GUEST),
                 &dir,
                 &[Ipv4Addr::LOCALHOST],
             ),
@@ -3479,10 +3737,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let fake = FakeGvproxy::start(&dir);
         let mut fwd = Forwards::new(AddressesApi::new(
-            GvproxyApi {
-                socket: fake.api_sock.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(fake.api_sock.clone(), GUEST),
             &dir,
             &[Ipv4Addr::LOCALHOST],
         ));
@@ -3541,10 +3796,7 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel();
         let worker = spawn_forwarder_with(
             AddressesApi::new(
-                GvproxyApi {
-                    socket: fake.api_sock.clone(),
-                    guest: GUEST,
-                },
+                GvproxyApi::new(fake.api_sock.clone(), GUEST),
                 &dir,
                 &[Ipv4Addr::LOCALHOST],
             ),
@@ -3595,14 +3847,11 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel();
         let worker = spawn_forwarder_with(
             AddressesApi::new(
-                GvproxyApi {
-                    socket: fake.api_sock.clone(),
-                    guest: GUEST,
-                },
+                GvproxyApi::new(fake.api_sock.clone(), GUEST),
                 &dir,
                 &[Ipv4Addr::LOCALHOST],
             ),
-            Duration::from_millis(50),
+            Duration::from_millis(500),
             move |e| {
                 let _ = ev_tx.send(e);
             },
@@ -3727,10 +3976,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let fake = FakeGvproxy::start(&dir);
         let mut api = AddressesApi::new(
-            GvproxyApi {
-                socket: fake.api_sock.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(fake.api_sock.clone(), GUEST),
             &dir,
             &[Ipv4Addr::LOCALHOST],
         );
@@ -3762,10 +4008,7 @@ mod tests {
         // 6 listener fds fits 2 single-address ports (3 fds each).
         let budget = crate::autofwd::RelayBudget::with_limits(6, 4);
         let mut api = AddressesApi::with_budget(
-            GvproxyApi {
-                socket: fake.api_sock.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(fake.api_sock.clone(), GUEST),
             &dir,
             &[Ipv4Addr::LOCALHOST],
             budget.clone(),
@@ -3823,10 +4066,7 @@ mod tests {
         let budget = crate::autofwd::RelayBudget::with_limits(3, 4);
         let configured = [Ipv4Addr::LOCALHOST, missing];
         let mut api = AddressesApi::with_budget(
-            GvproxyApi {
-                socket: fake.api_sock.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(fake.api_sock.clone(), GUEST),
             &dir,
             &configured,
             budget.clone(),
@@ -3858,10 +4098,7 @@ mod tests {
             let both = [Ipv4Addr::LOCALHOST, alias.addr];
             if unsafe { libc::geteuid() } != 0 {
                 let mut api2 = AddressesApi::with_budget(
-                    GvproxyApi {
-                        socket: fake.api_sock.clone(),
-                        guest: GUEST,
-                    },
+                    GvproxyApi::new(fake.api_sock.clone(), GUEST),
                     &dir,
                     &both,
                     budget.clone(),
@@ -3878,10 +4115,7 @@ mod tests {
             } else {
                 let budget4 = crate::autofwd::RelayBudget::with_limits(4, 4);
                 let mut api2 = AddressesApi::with_budget(
-                    GvproxyApi {
-                        socket: fake.api_sock.clone(),
-                        guest: GUEST,
-                    },
+                    GvproxyApi::new(fake.api_sock.clone(), GUEST),
                     &dir,
                     &both,
                     budget4.clone(),
@@ -3897,10 +4131,7 @@ mod tests {
                 drop(api2);
 
                 let mut api_tight = AddressesApi::with_budget(
-                    GvproxyApi {
-                        socket: fake.api_sock.clone(),
-                        guest: GUEST,
-                    },
+                    GvproxyApi::new(fake.api_sock.clone(), GUEST),
                     &dir,
                     &both,
                     budget.clone(),
@@ -3919,10 +4150,7 @@ mod tests {
             let busy_alias = TcpListener::bind((alias.addr, 0)).unwrap();
             let partial_port = busy_alias.local_addr().unwrap().port();
             let mut api_partial = AddressesApi::with_budget(
-                GvproxyApi {
-                    socket: fake.api_sock.clone(),
-                    guest: GUEST,
-                },
+                GvproxyApi::new(fake.api_sock.clone(), GUEST),
                 &dir,
                 &both,
                 budget.clone(),
@@ -4051,10 +4279,7 @@ mod tests {
         // 6 listener fds = 2 single-address ports.
         let budget = crate::autofwd::RelayBudget::with_limits(6, 4);
         let api = AddressesApi::with_budget(
-            GvproxyApi {
-                socket: fake.api_sock.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(fake.api_sock.clone(), GUEST),
             &dir,
             &[Ipv4Addr::LOCALHOST],
             budget.clone(),
@@ -4512,10 +4737,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let fake = FakeGvproxy::start(&dir);
         let mut api = AddressesApi::new(
-            GvproxyApi {
-                socket: fake.api_sock.clone(),
-                guest: GUEST,
-            },
+            GvproxyApi::new(fake.api_sock.clone(), GUEST),
             &dir,
             &configured,
         );
@@ -4567,5 +4789,180 @@ mod tests {
         let err = bind_darwin_lo0(Ipv4Addr::UNSPECIFIED, port).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
         drop(first);
+    }
+
+    #[test]
+    fn gvproxy_api_tracks_uncertain_state_and_addresses_api_delegates_udp_cleanup() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("kat-gvapi-unc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("api.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            // 1. Expose UDP 5353: accept and close without replying -> Transient.
+            let (conn1, _) = listener.accept().unwrap();
+            drop(conn1);
+
+            // 2. Retry expose UDP 5353: reply 500 "proxy already running" -> GvproxyApi reconciles to Ok(()).
+            let (mut conn2, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn2.read(&mut buf);
+            let _ = conn2.write_all(
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 21\r\n\r\nproxy already running",
+            );
+            drop(conn2);
+
+            // 3. Expose UDP 5354: Transient again -> left uncertain for Forwards cleanup.
+            let (conn3, _) = listener.accept().unwrap();
+            drop(conn3);
+        });
+
+        let mut api = AddressesApi::new(GvproxyApi::new(sock, GUEST), &dir, &[Ipv4Addr::LOCALHOST]);
+
+        let err = api.expose(PortProto::Udp, 5353).unwrap_err();
+        assert!(matches!(err, ForwardError::Transient(_)));
+        assert!(api.has_pending_cleanup(PortProto::Udp, 5353));
+
+        // Retry gets "proxy already running", reconciles cleanly, and clears pending cleanup.
+        api.expose(PortProto::Udp, 5353).unwrap();
+        assert!(!api.has_pending_cleanup(PortProto::Udp, 5353));
+
+        // Uncertain UDP port propagates has_pending_cleanup through AddressesApi.
+        assert!(matches!(
+            api.expose(PortProto::Udp, 5354),
+            Err(ForwardError::Transient(_))
+        ));
+        assert!(api.has_pending_cleanup(PortProto::Udp, 5354));
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_rejects_oversized_response_body() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("kat-post-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("api.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = conn.read(&mut buf);
+            let body = "x".repeat(MAX_API_RESP_BYTES + 128);
+            let hdr = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(hdr.as_bytes());
+            let _ = conn.write_all(body.as_bytes());
+        });
+
+        let err = post(&sock, "/services/forwarder/expose", "{}").unwrap_err();
+        assert!(
+            matches!(err, ForwardError::Transient(ref m) if m.contains("too large")),
+            "unexpected error: {err:?}"
+        );
+
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kill_stale_ignores_unrelated_process() {
+        let dir = std::env::temp_dir().join(format!("kat-kill-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("gvproxy.pid");
+        let api_sock = dir.join("gvproxy-api.sock");
+
+        let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+        fs::write(&pid_file, format!("{}\n", child.id())).unwrap();
+
+        kill_stale(&pid_file, &api_sock, None);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "unrelated process must not be killed"
+        );
+        assert!(!pid_file.exists());
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_procargrs2_parses_exec_padding_args_and_ignores_env() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3i32.to_ne_bytes());
+        buf.extend_from_slice(b"/opt/bin/gvproxy\0\0\0");
+        buf.extend_from_slice(b"gvproxy\0-services\0unix:///tmp/api.sock\0HOME=/tmp\0PATH=/bin\0");
+        let (exec_path, args) = parse_procargrs2(&buf).unwrap();
+        assert_eq!(exec_path, PathBuf::from("/opt/bin/gvproxy"));
+        assert_eq!(args, vec!["gvproxy", "-services", "unix:///tmp/api.sock"]);
+
+        assert!(parse_procargrs2(&[]).is_none());
+        assert!(parse_procargrs2(&[1, 2, 3]).is_none());
+
+        let mut neg_argc = Vec::new();
+        neg_argc.extend_from_slice(&(-1i32).to_ne_bytes());
+        neg_argc.extend_from_slice(b"/bin/sleep\0");
+        let (exec_path, args) = parse_procargrs2(&neg_argc).unwrap();
+        assert_eq!(exec_path, PathBuf::from("/bin/sleep"));
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn process_exec_and_args_reads_current_process() {
+        let pid = std::process::id() as i32;
+        let (exec_path, args) = process_exec_and_args(pid).expect("current process KERN_PROCARGS2");
+        assert!(!exec_path.as_os_str().is_empty());
+        assert!(!args.is_empty());
+    }
+
+    #[test]
+    fn matches_gvproxy_cmd_validates_binary_and_services_socket() {
+        let sock = PathBuf::from("/tmp/kat-run/gvproxy-api.sock");
+        let args = vec![
+            "gvproxy".into(),
+            "-services".into(),
+            "unix:///tmp/kat-run/gvproxy-api.sock".into(),
+        ];
+        assert!(matches_gvproxy_cmd(
+            Path::new("/opt/bin/gvproxy"),
+            &args,
+            &sock,
+            None
+        ));
+        assert!(matches_gvproxy_cmd(
+            Path::new("/opt/bin/gvproxy"),
+            &args,
+            &sock,
+            Some(Path::new("/opt/bin/gvproxy"))
+        ));
+        assert!(!matches_gvproxy_cmd(
+            Path::new("/opt/bin/other"),
+            &args,
+            &sock,
+            None
+        ));
+        assert!(!matches_gvproxy_cmd(
+            Path::new("/opt/bin/gvproxy"),
+            &args,
+            &sock,
+            Some(Path::new("/usr/local/bin/gvproxy"))
+        ));
+        assert!(!matches_gvproxy_cmd(
+            Path::new("/opt/bin/gvproxy"),
+            &args,
+            Path::new("/tmp/other.sock"),
+            None
+        ));
     }
 }

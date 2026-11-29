@@ -55,6 +55,98 @@ pub(super) struct InodeAltKey {
     pub(super) dev: i32,
 }
 
+#[derive(Default)]
+struct OpenCacheState {
+    stamp: Option<syncopen::OpenStamp>,
+    in_flight: usize,
+    inval_active: bool,
+    in_flight_stamp: Option<syncopen::OpenStamp>,
+    mixed: bool,
+}
+
+struct OpenCacheGuard<'a> {
+    state: &'a Mutex<OpenCacheState>,
+    committed: bool,
+}
+
+impl<'a> OpenCacheGuard<'a> {
+    fn enter(state: &'a Mutex<OpenCacheState>) -> Self {
+        let mut st = state.lock().unwrap();
+        st.in_flight += 1;
+        Self {
+            state,
+            committed: false,
+        }
+    }
+
+    fn record_stamp(&mut self, new_stamp: syncopen::OpenStamp) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let can_keep = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
+        if can_keep {
+            match st.in_flight_stamp {
+                None => st.in_flight_stamp = Some(new_stamp),
+                Some(prev) if prev == new_stamp => {}
+                Some(_) => {
+                    st.mixed = true;
+                    st.in_flight_stamp = None;
+                    st.stamp = None;
+                    st.inval_active = true;
+                    return false;
+                }
+            }
+            true
+        } else {
+            st.stamp = None;
+            st.inval_active = true;
+            if !st.mixed {
+                match st.in_flight_stamp {
+                    None => st.in_flight_stamp = Some(new_stamp),
+                    Some(prev) if prev == new_stamp => {}
+                    Some(_) => {
+                        st.mixed = true;
+                        st.in_flight_stamp = None;
+                    }
+                }
+            }
+            false
+        }
+    }
+
+    fn clear_stamp(&mut self) {
+        let mut st = self.state.lock().unwrap();
+        st.stamp = None;
+        st.inval_active = true;
+        st.mixed = true;
+        st.in_flight_stamp = None;
+    }
+
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for OpenCacheGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.state.lock().unwrap();
+        st.in_flight -= 1;
+        if !self.committed {
+            st.mixed = true;
+            st.in_flight_stamp = None;
+            st.stamp = None;
+        }
+        if st.in_flight == 0 {
+            if !st.mixed {
+                st.stamp = st.in_flight_stamp.take();
+            } else {
+                st.stamp = None;
+                st.in_flight_stamp = None;
+            }
+            st.inval_active = false;
+            st.mixed = false;
+        }
+    }
+}
+
 pub(super) struct InodeData {
     pub(super) inode: Inode,
     ino: u64,
@@ -74,9 +166,8 @@ pub(super) struct InodeData {
     // Set when the non-directory inode was observed with st_nlink > 1 or hardlinked via FUSE.
     hardlinked: AtomicBool,
     open_handles: AtomicU32,
-    // One more than the host mtime (ns) at the last open (or dir stamp for directories),
-    // zero before the first: an open of an unchanged file/directory keeps the guest's cache.
-    open_mtime: AtomicU64,
+    // Open cache stamp and in-flight invalidation barrier for CachePolicy::Auto.
+    open_cache: Mutex<OpenCacheState>,
 }
 
 impl InodeData {
@@ -93,10 +184,21 @@ impl InodeData {
             pin: (kind == libc::S_IFDIR).then(Arc::default),
             anchor: Mutex::new(None),
             anchor_parent: AtomicU64::new(0),
-            hardlinked: AtomicBool::new(kind != libc::S_IFDIR && st.st_nlink > 1),
+            hardlinked: AtomicBool::new(false),
             open_handles: AtomicU32::new(0),
-            open_mtime: AtomicU64::new(0),
+            open_cache: Mutex::new(OpenCacheState::default()),
         }
+    }
+
+    fn mark_hardlinked(&self, cache: &super::guest_cache::GuestCache) {
+        if self.kind != libc::S_IFDIR && !self.hardlinked.swap(true, Ordering::AcqRel) {
+            cache.note_hardlinked();
+        }
+    }
+
+    #[cfg(test)]
+    fn has_cached_open_stamp(&self) -> bool {
+        self.open_cache.lock().unwrap().stamp.is_some()
     }
 
     fn set_anchor(&self, parent: Inode, name: &CStr) -> bool {
@@ -1164,7 +1266,7 @@ impl PassthroughFs {
             _ => return None,
         };
         if (st.st_dev as i64, st.st_ino) != (data.dev as i64, data.ino) {
-            syncopen::clear_mtime();
+            syncopen::clear_stamp();
             unsafe { libc::close(fd) };
             return None;
         }
@@ -1328,7 +1430,7 @@ impl PassthroughFs {
         // When writeback caching is enabled, the kernel may send read requests even if the
         // userspace program opened the file write-only. So we need to ensure that we have opened
         // the file for reading as well as writing.
-        let writeback = self.writeback.load(Ordering::Relaxed);
+        let writeback = self.writeback.load(Ordering::Acquire);
         if writeback && flags & libc::O_ACCMODE == libc::O_WRONLY {
             flags &= !libc::O_ACCMODE;
             flags |= libc::O_RDWR;
@@ -1469,7 +1571,7 @@ impl PassthroughFs {
         let mut attr_flags: u32 = 0;
 
         if st.st_mode & libc::S_IFMT == libc::S_IFDIR
-            && self.announce_submounts.load(Ordering::Relaxed)
+            && self.announce_submounts.load(Ordering::Acquire)
             && (st.st_dev != parent_data.dev)
         {
             attr_flags |= fuse::ATTR_SUBMOUNT;
@@ -1502,7 +1604,7 @@ impl PassthroughFs {
             data
         });
         if data.kind != libc::S_IFDIR && st.st_nlink > 1 {
-            data.hardlinked.store(true, Ordering::Release);
+            data.mark_hardlinked(&self.cfg.guest_cache);
         }
         if data.set_anchor(parent_data.inode, name)
             && u32::from(data.kind) == libc::S_IFDIR as u32
@@ -1560,13 +1662,14 @@ impl PassthroughFs {
         }
 
         let data = self.node(inode)?;
-        syncopen::clear_mtime();
+        let mut open_guard = OpenCacheGuard::enter(&data.open_cache);
+        syncopen::clear_stamp();
         let file = self.open_file(&data, flags, directory)?;
 
         if !directory {
             let fd = file.read().unwrap().as_raw_fd();
             if syncopen::peek_hardlinked(fd) == Some(true) {
-                data.hardlinked.store(true, Ordering::Release);
+                data.mark_hardlinked(&self.cfg.guest_cache);
             }
         }
 
@@ -1592,17 +1695,21 @@ impl PassthroughFs {
                     error!("Couldn't clear suid/sgid for inode {inode}: {err}");
                 }
             }
+            // Clearing capabilities or suid/sgid mutates ctime after open_inline's fstat.
+            syncopen::clear_stamp();
         }
 
         let opts = match self.cfg.cache_policy {
             CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
             CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
             CachePolicy::Always => OpenOptions::KEEP_CACHE,
-            CachePolicy::Auto if directory => self.keep_dir_cache_if_unchanged(&data, &file),
-            CachePolicy::Auto => self.keep_cache_if_unchanged(&data, &file),
+            CachePolicy::Auto => {
+                self.keep_cache_if_unchanged(&data, &file, directory, &mut open_guard)
+            }
             _ => OpenOptions::empty(),
         };
 
+        open_guard.commit();
         let handle = self
             .handles
             .insert(Arc::new(HandleData::new(data, self.open_tracker.clone(), file)));
@@ -1610,50 +1717,40 @@ impl PassthroughFs {
         Ok((Some(handle), opts))
     }
 
-    /// KEEP_CACHE when the file's mtime is the one its previous open saw: nothing has written it
-    /// since, so the pages the guest read then are still current.
-    fn keep_cache_if_unchanged(&self, data: &InodeData, file: &RwLock<File>) -> OpenOptions {
-        let fd = file.read().unwrap().as_raw_fd();
-        let mtime = match syncopen::take_mtime(fd) {
-            Some(mtime) => mtime,
-            None => {
-                let mut st = MaybeUninit::<libc::stat>::uninit();
-                if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
-                    return OpenOptions::empty();
-                }
-                let st = unsafe { st.assume_init_ref() };
-                if st.st_nlink > 1 {
-                    data.hardlinked.store(true, Ordering::Release);
-                }
-                syncopen::mtime_ns(st)
-            }
-        }
-        .wrapping_add(1);
-        if data.open_mtime.swap(mtime, Ordering::Relaxed) == mtime {
-            OpenOptions::KEEP_CACHE
+    /// KEEP_CACHE when the file or directory's stamp (`mtime`, `ctime`, `st_size`/`st_nlink`)
+    /// matches its previous open and no concurrent invalidation is in flight.
+    fn keep_cache_if_unchanged(
+        &self,
+        data: &InodeData,
+        file: &RwLock<File>,
+        directory: bool,
+        guard: &mut OpenCacheGuard<'_>,
+    ) -> OpenOptions {
+        let base = if directory {
+            OpenOptions::CACHE_DIR
         } else {
             OpenOptions::empty()
-        }
-    }
-
-    /// CACHE_DIR, plus KEEP_CACHE when the directory's stamp (mtime, ctime, entry count) matches
-    /// its previous open: unchanged directories can be served straight from the guest's page cache.
-    fn keep_dir_cache_if_unchanged(&self, data: &InodeData, file: &RwLock<File>) -> OpenOptions {
+        };
         let fd = file.read().unwrap().as_raw_fd();
-        let stamp = match syncopen::take_dir_stamp(fd) {
+        let stamp = match syncopen::take_stamp(fd) {
             Some(stamp) => stamp,
             None => {
                 let mut st = MaybeUninit::<libc::stat>::uninit();
                 if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
-                    return OpenOptions::empty();
+                    guard.clear_stamp();
+                    return base;
                 }
-                syncopen::dir_stamp(unsafe { st.assume_init_ref() })
+                let st = unsafe { st.assume_init_ref() };
+                if !directory && st.st_nlink > 1 {
+                    data.mark_hardlinked(&self.cfg.guest_cache);
+                }
+                syncopen::OpenStamp::from_stat(st)
             }
         };
-        if data.open_mtime.swap(stamp, Ordering::Relaxed) == stamp {
-            OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE
+        if guard.record_stamp(stamp) {
+            base | OpenOptions::KEEP_CACHE
         } else {
-            OpenOptions::CACHE_DIR
+            base
         }
     }
 
@@ -2189,7 +2286,10 @@ fn forget_one(
     None
 }
 
-fn finish_forget(data: Arc<InodeData>) {
+fn finish_forget(data: Arc<InodeData>, cache: &super::guest_cache::GuestCache) {
+    if data.hardlinked.swap(false, Ordering::AcqRel) {
+        cache.unnote_hardlinked();
+    }
     let fd = data.unlinked_fd.swap(-1, Ordering::AcqRel);
     if fd >= 0 {
         unsafe { libc::close(fd as RawFd) };
@@ -2254,12 +2354,12 @@ impl FileSystem for PassthroughFs {
         let mut opts = FsOptions::empty();
         if self.cfg.writeback && capable.contains(FsOptions::WRITEBACK_CACHE) {
             opts |= FsOptions::WRITEBACK_CACHE;
-            self.writeback.store(true, Ordering::Relaxed);
+            self.writeback.store(true, Ordering::Release);
         }
 
         if capable.contains(FsOptions::SUBMOUNTS) {
             opts |= FsOptions::SUBMOUNTS;
-            self.announce_submounts.store(true, Ordering::Relaxed);
+            self.announce_submounts.store(true, Ordering::Release);
         }
 
         // Every lookup costs a round trip through the VMM, so let the kernel fetch a directory's
@@ -2276,6 +2376,7 @@ impl FileSystem for PassthroughFs {
     fn destroy(&self) {
         self.handles.clear();
         self.inodes.write().unwrap().clear();
+        self.cfg.guest_cache.reset_hardlinked();
         self.cfg.guest_cache.note_dir_change();
     }
 
@@ -2365,21 +2466,32 @@ impl FileSystem for PassthroughFs {
         self.cfg.negative_timeout
     }
 
-    fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
+    fn forget(&self, ctx: Context, inode: Inode, count: u64) {
+        let _ = self.forget_evicted(ctx, inode, count);
+    }
+
+    fn forget_evicted(&self, _ctx: Context, inode: Inode, count: u64) -> bool {
         let evicted = {
             let mut inodes = self.inodes.write().unwrap();
             forget_one(&mut inodes, inode, count)
         };
         if let Some(data) = evicted {
             let is_dir = u32::from(data.kind) == libc::S_IFDIR as u32;
-            finish_forget(data);
+            finish_forget(data, &self.cfg.guest_cache);
             if is_dir {
                 self.cfg.guest_cache.note_dir_change();
             }
+            true
+        } else {
+            false
         }
     }
 
-    fn batch_forget(&self, _ctx: Context, requests: Vec<(Inode, u64)>) {
+    fn batch_forget(&self, ctx: Context, requests: Vec<(Inode, u64)>) {
+        let _ = self.batch_forget_evicted(ctx, requests);
+    }
+
+    fn batch_forget_evicted(&self, _ctx: Context, requests: Vec<(Inode, u64)>) -> Vec<u64> {
         let mut evicted = Vec::new();
         {
             let mut inodes = self.inodes.write().unwrap();
@@ -2389,16 +2501,19 @@ impl FileSystem for PassthroughFs {
                 }
             }
         }
+        let mut evicted_ids = Vec::with_capacity(evicted.len());
         let mut dir_evicted = false;
         for data in evicted {
+            evicted_ids.push(data.inode);
             if u32::from(data.kind) == libc::S_IFDIR as u32 {
                 dir_evicted = true;
             }
-            finish_forget(data);
+            finish_forget(data, &self.cfg.guest_cache);
         }
         if dir_evicted {
             self.cfg.guest_cache.note_dir_change();
         }
+        evicted_ids
     }
 
     fn opendir(
@@ -2526,7 +2641,7 @@ impl FileSystem for PassthroughFs {
                     let evicted = forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
                     if let Some(data) = evicted {
                         let is_dir = u32::from(data.kind) == libc::S_IFDIR as u32;
-                        finish_forget(data);
+                        finish_forget(data, &self.cfg.guest_cache);
                         if is_dir {
                             self.cfg.guest_cache.note_dir_change();
                         }
@@ -2537,7 +2652,7 @@ impl FileSystem for PassthroughFs {
                     let evicted = forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
                     if let Some(data) = evicted {
                         let is_dir = u32::from(data.kind) == libc::S_IFDIR as u32;
-                        finish_forget(data);
+                        finish_forget(data, &self.cfg.guest_cache);
                         if is_dir {
                             self.cfg.guest_cache.note_dir_change();
                         }
@@ -3054,7 +3169,7 @@ impl FileSystem for PassthroughFs {
         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
         if res == 0 {
             if let Ok(node) = self.node(inode) {
-                node.hardlinked.store(true, Ordering::Release);
+                node.mark_hardlinked(&self.cfg.guest_cache);
             }
             self.lookup(ctx, newparent, newname)
         } else {
@@ -3846,15 +3961,18 @@ impl PassthroughFs {
             let old = inodes.remove(&inode).ok_or_else(ebadf)?;
             let mut data = InodeData::new(inode, &st, old.refcount.load(Ordering::Acquire));
             data.pin = old.pin.clone();
-            // Do not copy `old.open_mtime` or `old.read_only_file`: `new_node` represents a
-            // newly cloned host inode, so `open_mtime` must start at 0 (no stale KEEP_CACHE)
+            // Do not copy `old.open_cache` or `old.read_only_file`: `new_node` represents a
+            // newly cloned host inode, so `open_cache` must start empty (no stale KEEP_CACHE)
             // and `read_only_file` must start as `Weak::new()` (no stale pre-clone fd).
             if let Some((parent, name)) = old.anchor.lock().unwrap().clone() {
                 data.anchor_parent.store(parent, Ordering::Release);
                 *data.anchor.lock().unwrap() = Some((parent, name));
             }
-            if old.hardlinked.load(Ordering::Acquire) {
+            if old.hardlinked.swap(false, Ordering::AcqRel) {
                 data.hardlinked.store(true, Ordering::Release);
+            } else if st.st_mode & libc::S_IFMT != libc::S_IFDIR && st.st_nlink > 1 {
+                data.hardlinked.store(true, Ordering::Release);
+                self.cfg.guest_cache.note_hardlinked();
             }
             let new_node = Arc::new(data);
             inodes.insert(
@@ -5784,7 +5902,7 @@ mod tests {
         let src_h = open_handle(&fs, src).unwrap();
 
         // Part A: deterministic check when old node has an active `read_only_file` and
-        // non-zero `open_mtime` prior to `retarget_inode`.
+        // a cached open stamp prior to `retarget_inode`.
         fs::write(dir.join("det_dst"), b"").unwrap();
         let det_ino = lookup_in(&fs, fuse::ROOT_ID, "det_dst").unwrap().inode;
         let (det_ro_old, det_opts_before) = fs
@@ -5792,7 +5910,7 @@ mod tests {
             .unwrap();
         let det_ro_old = det_ro_old.unwrap();
         assert_eq!(det_opts_before, OpenOptions::empty());
-        assert_ne!(fs.node(det_ino).unwrap().open_mtime.load(Ordering::Acquire), 0);
+        assert!(fs.node(det_ino).unwrap().has_cached_open_stamp());
         assert!(
             fs.node(det_ino)
                 .unwrap()
@@ -5809,7 +5927,7 @@ mod tests {
         fs.retarget_inode(det_ino, cloned_file).unwrap();
 
         let det_new = fs.node(det_ino).unwrap();
-        assert_eq!(det_new.open_mtime.load(Ordering::Acquire), 0);
+        assert!(!det_new.has_cached_open_stamp());
         assert!(det_new.read_only_file.lock().unwrap().upgrade().is_none());
 
         // Subsequent O_RDONLY open must see fresh CachePolicy::Auto state (not KEEP_CACHE) and
@@ -6026,5 +6144,86 @@ mod tests {
         assert_eq!(err.raw_os_error(), Some(expected_eio));
 
         share.fs.do_release(inode, handle).unwrap();
+    }
+
+    #[test]
+    fn keep_cache_invalidates_on_ctime_or_size_change_and_concurrent_open_barrier() {
+        let dir = super::super::test_util::TempDir::new();
+        let file_path = dir.0.join("stamped");
+        fs::write(&file_path, b"abcd").unwrap();
+        let cfg = Config {
+            root_dir: dir.0.to_str().unwrap().to_string(),
+            semantics: PermissionSemantics::LinuxSimplifiedFixedOwner,
+            fixed_owner: Some((0, 0)),
+            cache_policy: CachePolicy::Auto,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+
+        let ino = lookup_in(&fs, fuse::ROOT_ID, "stamped").unwrap().inode;
+        let (h1, o1) = fs.open(CTX, ino, false, libc::O_RDONLY as u32).unwrap();
+        assert_eq!(o1, OpenOptions::empty());
+        fs.release(CTX, ino, 0, h1.unwrap(), false, false, None)
+            .unwrap();
+
+        // Unchanged file keeps cache.
+        let (h2, o2) = fs.open(CTX, ino, false, libc::O_RDONLY as u32).unwrap();
+        assert_eq!(o2, OpenOptions::KEEP_CACHE);
+        fs.release(CTX, ino, 0, h2.unwrap(), false, false, None)
+            .unwrap();
+
+        // Change size while restoring exact original mtime.
+        let orig_st = fs::metadata(&file_path).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let orig_times = [
+            libc::timespec {
+                tv_sec: orig_st.atime(),
+                tv_nsec: orig_st.atime_nsec(),
+            },
+            libc::timespec {
+                tv_sec: orig_st.mtime(),
+                tv_nsec: orig_st.mtime_nsec(),
+            },
+        ];
+        fs::write(&file_path, b"abcdef").unwrap();
+        let c_path = CString::new(file_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), orig_times.as_ptr(), 0) },
+            0
+        );
+        let (h3, o3) = fs.open(CTX, ino, false, libc::O_RDONLY as u32).unwrap();
+        assert_eq!(
+            o3,
+            OpenOptions::empty(),
+            "size/ctime change must invalidate even if mtime matches"
+        );
+        fs.release(CTX, ino, 0, h3.unwrap(), false, false, None)
+            .unwrap();
+
+        // Concurrent open while an invalidating open is still in-flight must not get KEEP_CACHE.
+        let data = fs.node(ino).unwrap();
+        let mut guard1 = OpenCacheGuard::enter(&data.open_cache);
+        let stamp_new = syncopen::OpenStamp {
+            mtime_sec: 999,
+            mtime_nsec: 1,
+            ctime_sec: 999,
+            ctime_nsec: 1,
+            size_or_nlink: 6,
+        };
+        assert!(!guard1.record_stamp(stamp_new));
+
+        let mut guard2 = OpenCacheGuard::enter(&data.open_cache);
+        assert!(
+            !guard2.record_stamp(stamp_new),
+            "overlapping open must not observe KEEP_CACHE before first open finishes"
+        );
+        guard1.commit();
+        guard2.commit();
+
+        // After both complete, a third open with the same stamp sees KEEP_CACHE.
+        let mut guard3 = OpenCacheGuard::enter(&data.open_cache);
+        assert!(guard3.record_stamp(stamp_new));
+        guard3.commit();
     }
 }

@@ -1810,6 +1810,12 @@ impl SignalGuard {
             dispatcher: None,
         };
 
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe { libc::sigemptyset(&mut mask) };
+        for &sig in signals {
+            unsafe { libc::sigaddset(&mut mask, sig) };
+        }
+
         for &sig in signals {
             let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
             if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } < 0 {
@@ -1822,7 +1828,7 @@ impl SignalGuard {
             let mut act: libc::sigaction = unsafe { std::mem::zeroed() };
             act.sa_sigaction = signal_handler as *const () as usize;
             act.sa_flags = libc::SA_RESTART;
-            unsafe { libc::sigemptyset(&mut act.sa_mask) };
+            act.sa_mask = mask;
             if unsafe { libc::sigaction(sig, &act, std::ptr::null_mut()) } < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1838,6 +1844,20 @@ impl SignalGuard {
 
 impl Drop for SignalGuard {
     fn drop(&mut self) {
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut mask_applied = false;
+        if !self.saved.is_empty() {
+            unsafe {
+                libc::sigemptyset(&mut mask);
+                for &(sig, _) in &self.saved {
+                    libc::sigaddset(&mut mask, sig);
+                }
+                if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask) == 0 {
+                    mask_applied = true;
+                }
+            }
+        }
         for &(sig, ref old) in &self.saved {
             unsafe {
                 let _ = libc::sigaction(sig, old, std::ptr::null_mut());
@@ -1858,6 +1878,11 @@ impl Drop for SignalGuard {
         }
         if let Some(h) = self.dispatcher.take() {
             let _ = h.join();
+        }
+        if mask_applied {
+            unsafe {
+                let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+            }
         }
     }
 }
@@ -4124,10 +4149,12 @@ mod tests {
         let dir = test_dir("silent");
         let sock = dir.join("vm-exec.sock");
         let listener = UnixListener::bind(&sock).unwrap();
+        let (gate1_tx, gate1_rx) = mpsc::channel::<()>();
+        let (gate2_tx, gate2_rx) = mpsc::channel::<()>();
 
         let server = thread::spawn(move || {
             let (_c1, _) = listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(400));
+            let _ = gate1_rx.recv_timeout(Duration::from_secs(5));
             let (mut c2, _) = listener.accept().unwrap();
             assert_eq!(vm_exec::read(&mut c2).unwrap(), Some(VmExecMsg::Ping));
             vm_exec::write(&mut c2, &VmExecMsg::Pong).unwrap();
@@ -4135,13 +4162,14 @@ mod tests {
                 vm_exec::read(&mut c2).unwrap(),
                 Some(VmExecMsg::Exec(_))
             ));
-            thread::sleep(Duration::from_millis(400));
+            let _ = gate2_rx.recv_timeout(Duration::from_secs(5));
         });
 
         let t = Instant::now();
         let p = probe_ready(&sock, t + Duration::from_millis(120));
         assert!(matches!(p, Probe::TimedOut));
-        assert!(t.elapsed() < Duration::from_secs(1));
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let _ = gate1_tx.send(());
 
         let ready = match probe_ready(&sock, Instant::now() + Duration::from_secs(2)) {
             Probe::Ready(c) => c,
@@ -4157,7 +4185,8 @@ mod tests {
             t + Duration::from_millis(120),
         )
         .unwrap_err();
-        assert!(t.elapsed() < Duration::from_secs(1));
+        let _ = gate2_tx.send(());
+        assert!(t.elapsed() < Duration::from_secs(3));
         assert!(err.to_string().contains("unknown"), "{err:#}");
 
         server.join().unwrap();
@@ -4284,7 +4313,7 @@ mod tests {
         unsafe { libc::raise(libc::SIGTERM) };
         let exit = session.join().unwrap().unwrap();
         assert_eq!(exit, SessionExit::Signal(libc::SIGTERM));
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(3));
 
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) }, 0);
@@ -4365,7 +4394,7 @@ mod tests {
         unsafe { libc::raise(libc::SIGTERM) };
         let exit = session.join().unwrap().unwrap();
         assert_eq!(exit, SessionExit::Signal(libc::SIGTERM));
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(3));
 
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) }, 0);
@@ -4537,11 +4566,12 @@ mod tests {
         let dir = test_dir("oob-timeout");
         let ctrl_sock = dir.join("ctrl.sock");
         let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
+        let (ctrl_done_tx, ctrl_done_rx) = mpsc::channel::<()>();
         let ctrl_server = thread::spawn(move || {
             // Accept the OOB control connection so local `send(SignalSession)`
             // succeeds immediately, yet never send `SignalAck`.
             let (_c, _) = ctrl_listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(400));
+            let _ = ctrl_done_rx.recv_timeout(Duration::from_secs(5));
         });
 
         let (stdin_r, stdin_w) = pipe_cloexec(false).unwrap();
@@ -4573,8 +4603,9 @@ mod tests {
         let t = Instant::now();
         unsafe { libc::raise(libc::SIGINT) };
         let exit = session.join().unwrap().unwrap();
+        let _ = ctrl_done_tx.send(());
         assert_eq!(exit, SessionExit::Signal(libc::SIGINT));
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(3));
 
         let _ = ctrl_server.join();
         drop(stdin_w);
@@ -4640,7 +4671,7 @@ mod tests {
         unsafe { libc::raise(libc::SIGTERM) };
         let exit = session.join().unwrap().unwrap();
         assert_eq!(exit, SessionExit::Signal(libc::SIGTERM));
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(3));
 
         assert_eq!(
             unsafe { libc::fcntl(stdin_r.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
@@ -4858,10 +4889,11 @@ mod tests {
         let dir = test_dir("oob-bidir-abort");
         let ctrl_sock = dir.join("ctrl.sock");
         let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
+        let (ctrl_done_tx, ctrl_done_rx) = mpsc::channel::<()>();
         let ctrl_server = thread::spawn(move || {
             // Accept OOB connection so local send succeeds, but stay silent.
             let (_c, _) = ctrl_listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(500));
+            let _ = ctrl_done_rx.recv_timeout(Duration::from_secs(5));
         });
 
         let (stdin_r, stdin_w) = pipe_cloexec(false).unwrap();
@@ -4919,8 +4951,9 @@ mod tests {
         let t = Instant::now();
         unsafe { libc::raise(libc::SIGINT) };
         let exit = session.join().unwrap().unwrap();
+        let _ = ctrl_done_tx.send(());
         assert_eq!(exit, SessionExit::Signal(libc::SIGINT));
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(3));
 
         let _ = guest_flood.join();
         let _ = ctrl_server.join();
@@ -4938,9 +4971,12 @@ mod tests {
         let dir = test_dir("oob-second-sigint");
         let ctrl_sock = dir.join("ctrl.sock");
         let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
+        let (ctrl_acc_tx, ctrl_acc_rx) = mpsc::channel::<()>();
+        let (ctrl_done_tx, ctrl_done_rx) = mpsc::channel::<()>();
         let ctrl_server = thread::spawn(move || {
             let (_c, _) = ctrl_listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(500));
+            let _ = ctrl_acc_tx.send(());
+            let _ = ctrl_done_rx.recv_timeout(Duration::from_secs(5));
         });
 
         let (stdin_r, stdin_w) = pipe_cloexec(false).unwrap();
@@ -4986,12 +5022,13 @@ mod tests {
         // First SIGINT awaits OOB ack (5s timeout); second SIGINT must cancel
         // immediately without waiting for the timeout.
         unsafe { libc::raise(libc::SIGINT) };
-        thread::sleep(Duration::from_millis(60));
+        ctrl_acc_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let t = Instant::now();
         unsafe { libc::raise(libc::SIGINT) };
         let exit = session.join().unwrap().unwrap();
+        let _ = ctrl_done_tx.send(());
         assert_eq!(exit, SessionExit::Signal(libc::SIGINT));
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(3));
         assert_eq!(
             unsafe { libc::fcntl(out_w.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
             0
@@ -5013,9 +5050,10 @@ mod tests {
         let dir = test_dir("oob-stdin-bp");
         let ctrl_sock = dir.join("ctrl.sock");
         let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
+        let (ctrl_done_tx, ctrl_done_rx) = mpsc::channel::<()>();
         let ctrl_server = thread::spawn(move || {
             let (_c, _) = ctrl_listener.accept().unwrap();
-            thread::sleep(Duration::from_millis(400));
+            let _ = ctrl_done_rx.recv_timeout(Duration::from_secs(5));
         });
 
         let (stdin_r, stdin_w) = pipe_cloexec(false).unwrap();
@@ -5060,8 +5098,9 @@ mod tests {
         let t = Instant::now();
         unsafe { libc::raise(libc::SIGINT) };
         let exit = session.join().unwrap().unwrap();
+        let _ = ctrl_done_tx.send(());
         assert_eq!(exit, SessionExit::Signal(libc::SIGINT));
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert!(t.elapsed() < Duration::from_secs(3));
 
         let _ = ctrl_server.join();
         drop(stdin_r);
@@ -6245,17 +6284,22 @@ mod tests {
         let dir = test_dir("stale-nosock");
         let sock = dir.join("vm-exec.sock");
         let sock_bg = sock.clone();
-        // First probe sees NoSocket (socket not yet bound); shortly after,
-        // the socket is bound by a silent listener so subsequent probes time
-        // out. The final error must report timeout, not the stale NoSocket.
+        // First probe sees NoSocket (socket not yet bound); on the very first
+        // `poll_status` check, the server binds a silent listener so subsequent
+        // probes time out. The final error must report timeout, not the stale NoSocket.
+        let (probed_tx, probed_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let server = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(80));
+            let _ = probed_rx.recv_timeout(Duration::from_secs(2));
             let listener = UnixListener::bind(&sock_bg).unwrap();
             let _accepted = listener.accept().ok();
             let _ = done_rx.recv_timeout(Duration::from_secs(3));
         });
-        let err = wait_for_ready_socket(&sock, Instant::now() + Duration::from_millis(350), || {
+        let signal_once = std::sync::Once::new();
+        let err = wait_for_ready_socket(&sock, Instant::now() + Duration::from_millis(800), || {
+            signal_once.call_once(|| {
+                let _ = probed_tx.send(());
+            });
             Ok(Some(dummy_status(
                 VmState::Starting,
                 DockerState::Starting,

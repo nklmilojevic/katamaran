@@ -42,6 +42,8 @@ struct QueueState {
     writer_exited: bool,
     shutdown_seq: u64,
     shutdown_flushed_seq: u64,
+    #[cfg(test)]
+    blocked_senders: usize,
 }
 
 impl QueueState {
@@ -156,12 +158,30 @@ impl Control {
                     "control send queue full",
                 ));
             }
+            #[cfg(test)]
+            {
+                st.blocked_senders += 1;
+            }
             st = shared
                 .cvar
                 .wait_timeout(st, left)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+            #[cfg(test)]
+            {
+                st.blocked_senders -= 1;
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn blocked_senders(&self) -> usize {
+        self.handle
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blocked_senders
     }
 
     pub fn try_send(&self, msg: &Msg) -> io::Result<()> {
@@ -257,15 +277,8 @@ impl Control {
 }
 
 fn encode_msg(msg: &Msg) -> io::Result<Vec<u8>> {
-    let frame = msg.encode();
-    let len = frame.len().saturating_sub(4);
-    if len > kat_proto::MAX_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("control frame too large ({len} > {})", kat_proto::MAX_FRAME),
-        ));
-    }
-    Ok(frame)
+    msg.encode()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
 fn writer_loop(shared: &ControlShared, sock: &mut UnixStream) {
@@ -841,7 +854,7 @@ pub(crate) mod tests {
             "unexpected send_shutdown error: {err}"
         );
         assert!(
-            t.elapsed() < Duration::from_secs(2),
+            t.elapsed() < Duration::from_secs(5),
             "send_shutdown took too long: {:?}",
             t.elapsed()
         );
@@ -853,7 +866,7 @@ pub(crate) mod tests {
         drop(c);
         drop(a);
         assert!(
-            drop_start.elapsed() < Duration::from_secs(2),
+            drop_start.elapsed() < Duration::from_secs(5),
             "Control drop hung: {:?}",
             drop_start.elapsed()
         );

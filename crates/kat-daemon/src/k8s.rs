@@ -9,9 +9,9 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -614,12 +614,81 @@ fn verify_sha256(path: &Path, expected: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn set_nonblock_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn wakeup_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: freshly created pipe descriptors checked >= 0.
+    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    set_nonblock_cloexec(r.as_raw_fd())?;
+    set_nonblock_cloexec(w.as_raw_fd())?;
+    Ok((r, w))
+}
+
+fn wake_and_close(wake_w: &mut Option<OwnedFd>) {
+    if let Some(w) = wake_w.take() {
+        let _ = unsafe { libc::write(w.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        drop(w);
+    }
+}
+
+fn poll_readable_or_wake(fd: RawFd, wake_r: RawFd) -> io::Result<bool> {
+    let mut pfds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_r,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if pfds[1].revents != 0 {
+            return Ok(false);
+        }
+        if pfds[0].revents != 0 {
+            return Ok(true);
+        }
+    }
+}
+
 /// Relays `127.0.0.1:<port>` on macOS to `<home>/run/k8s-api.sock`, and
 /// `<home>/run/k8s-proxy.sock` to the guest's `kubectl proxy`.
 pub struct ApiProxy {
     pub port: u16,
-    addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    wake_w: Option<OwnedFd>,
     thread: Option<JoinHandle<()>>,
     rest: Option<RestProxy>,
 }
@@ -630,47 +699,60 @@ impl ApiProxy {
         let api_socket = api_socket_path(home);
         let listener = TcpListener::bind(("127.0.0.1", DEFAULT_API_PORT))
             .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
-        let addr = listener.local_addr()?;
-        let port = addr.port();
+        set_nonblock_cloexec(listener.as_raw_fd())?;
+        let port = listener.local_addr()?.port();
+        let (wake_r, wake_w) = wakeup_pipe()?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let active = Arc::new(AtomicUsize::new(0));
         let thread = thread::Builder::new()
             .name(format!("k8s-api-{port}"))
             .spawn(move || {
-                for conn in listener.incoming() {
-                    if flag.load(Ordering::SeqCst) {
+                loop {
+                    if flag.load(Ordering::Acquire) {
                         return;
                     }
-                    let client = match conn {
-                        Ok(c) => c,
-                        Err(e) => {
-                            eprintln!("katamaran: k8s api accept: {e}");
-                            thread::sleep(Duration::from_millis(50));
-                            continue;
+                    match poll_readable_or_wake(listener.as_raw_fd(), wake_r.as_raw_fd()) {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => return,
+                    }
+                    loop {
+                        if flag.load(Ordering::Acquire) {
+                            return;
                         }
-                    };
-                    let Some(guard) = ConnGuard::try_acquire(&active, MAX_CONNS) else {
-                        eprintln!("katamaran: k8s api: connection limit ({MAX_CONNS}) reached");
-                        continue;
-                    };
-                    let sock = api_socket.clone();
-                    if let Err(e) =
-                        thread::Builder::new()
-                            .name("k8s-api-conn".into())
-                            .spawn(move || {
-                                let _guard = guard;
-                                let _ = relay_tcp_to_unix(client, &sock);
-                            })
-                    {
-                        eprintln!("katamaran: k8s api spawn worker: {e}");
+                        let client = match listener.accept() {
+                            Ok((c, _)) => c,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                eprintln!("katamaran: k8s api accept: {e}");
+                                thread::sleep(Duration::from_millis(50));
+                                break;
+                            }
+                        };
+                        let _ = client.set_nonblocking(false);
+                        let Some(guard) = ConnGuard::try_acquire(&active, MAX_CONNS) else {
+                            eprintln!("katamaran: k8s api: connection limit ({MAX_CONNS}) reached");
+                            continue;
+                        };
+                        let sock = api_socket.clone();
+                        if let Err(e) =
+                            thread::Builder::new()
+                                .name("k8s-api-conn".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    let _ = relay_tcp_to_unix(client, &sock);
+                                })
+                        {
+                            eprintln!("katamaran: k8s api spawn worker: {e}");
+                        }
                     }
                 }
             })?;
         Ok(ApiProxy {
             port,
-            addr,
             stop,
+            wake_w: Some(wake_w),
             thread: Some(thread),
             rest: Some(rest),
         })
@@ -681,8 +763,8 @@ impl ApiProxy {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        self.stop.store(true, Ordering::Release);
+        wake_and_close(&mut self.wake_w);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -695,12 +777,12 @@ impl ApiProxy {
 struct RestProxy {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    wake_w: Option<OwnedFd>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl RestProxy {
     fn start(home: &Path) -> io::Result<RestProxy> {
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
 
         let path = proxy_socket_path(home);
@@ -710,6 +792,17 @@ impl RestProxy {
             let _ = fs::remove_file(&path);
             return Err(e);
         }
+        if let Err(e) = set_nonblock_cloexec(listener.as_raw_fd()) {
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        let (wake_r, wake_w) = match wakeup_pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = fs::remove_file(&path);
+                return Err(e);
+            }
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let home = home.to_path_buf();
@@ -717,38 +810,52 @@ impl RestProxy {
         let thread = match thread::Builder::new()
             .name("k8s-rest".into())
             .spawn(move || {
-                for conn in listener.incoming() {
-                    if flag.load(Ordering::SeqCst) {
+                loop {
+                    if flag.load(Ordering::Acquire) {
                         return;
                     }
-                    let client = match conn {
-                        Ok(c) => c,
-                        Err(e) => {
-                            eprintln!("katamaran: k8s rest accept: {e}");
-                            thread::sleep(Duration::from_millis(50));
+                    match poll_readable_or_wake(listener.as_raw_fd(), wake_r.as_raw_fd()) {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => return,
+                    }
+                    loop {
+                        if flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let client = match listener.accept() {
+                            Ok((c, _)) => c,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                eprintln!("katamaran: k8s rest accept: {e}");
+                                thread::sleep(Duration::from_millis(50));
+                                break;
+                            }
+                        };
+                        let _ = client.set_nonblocking(false);
+                        if !crate::peer_is_current_user(&client) {
+                            eprintln!("katamaran: k8s rest: rejecting peer with mismatched UID");
                             continue;
                         }
-                    };
-                    if !crate::peer_is_current_user(&client) {
-                        eprintln!("katamaran: k8s rest: rejecting peer with mismatched UID");
-                        continue;
-                    }
-                    let Some(guard) = ConnGuard::try_acquire(&active, MAX_CONNS) else {
-                        eprintln!("katamaran: k8s rest: connection limit ({MAX_CONNS}) reached");
-                        continue;
-                    };
-                    let home = home.clone();
-                    if let Err(e) =
-                        thread::Builder::new()
-                            .name("k8s-rest-conn".into())
-                            .spawn(move || {
-                                let _guard = guard;
-                                if let Err(e) = relay_k8s_proxy(&home, client) {
-                                    eprintln!("katamaran: k8s rest: {e:#}");
-                                }
-                            })
-                    {
-                        eprintln!("katamaran: k8s rest spawn worker: {e}");
+                        let Some(guard) = ConnGuard::try_acquire(&active, MAX_CONNS) else {
+                            eprintln!(
+                                "katamaran: k8s rest: connection limit ({MAX_CONNS}) reached"
+                            );
+                            continue;
+                        };
+                        let home = home.clone();
+                        if let Err(e) =
+                            thread::Builder::new()
+                                .name("k8s-rest-conn".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    if let Err(e) = relay_k8s_proxy(&home, client) {
+                                        eprintln!("katamaran: k8s rest: {e:#}");
+                                    }
+                                })
+                        {
+                            eprintln!("katamaran: k8s rest spawn worker: {e}");
+                        }
                     }
                 }
             }) {
@@ -761,6 +868,7 @@ impl RestProxy {
         Ok(RestProxy {
             path,
             stop,
+            wake_w: Some(wake_w),
             thread: Some(thread),
         })
     }
@@ -768,8 +876,8 @@ impl RestProxy {
 
 impl Drop for RestProxy {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.path);
+        self.stop.store(true, Ordering::Release);
+        wake_and_close(&mut self.wake_w);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -1370,6 +1478,10 @@ fn write_and_merge_kubeconfig_in(
     Ok(local_path)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
 /// Locate `kubectl` even under a minimal LaunchAgent `PATH`.
 fn find_kubectl() -> PathBuf {
     let candidates = [
@@ -1380,7 +1492,7 @@ fn find_kubectl() -> PathBuf {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/kubectl")),
     ];
     for path in candidates.into_iter().flatten() {
-        if path.is_file() {
+        if is_executable_file(&path) {
             return path;
         }
     }
@@ -1391,7 +1503,7 @@ fn resolve_kubectl_bin() -> PathBuf {
     if let Ok(path) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path) {
             let candidate = dir.join("kubectl");
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return candidate;
             }
         }
@@ -1672,6 +1784,7 @@ pub struct DnsServer {
     pub port: u16,
     pub isolated: bool,
     stop: Arc<AtomicBool>,
+    wake_w: Option<OwnedFd>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1729,31 +1842,38 @@ impl DnsServer {
 
     fn serve(sock: UdpSocket, isolated: bool) -> io::Result<DnsServer> {
         let port = sock.local_addr()?.port();
-        sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+        set_nonblock_cloexec(sock.as_raw_fd())?;
+        let (wake_r, wake_w) = wakeup_pipe()?;
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let thread = thread::Builder::new()
             .name(format!("k8s-dns-{port}"))
             .spawn(move || {
                 let mut buf = [0u8; 512];
-                while !flag.load(Ordering::Relaxed) {
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            if let Some(resp) = build_dns_response(&buf[..n], Ipv4Addr::LOCALHOST) {
-                                let _ = sock.send_to(&resp, peer);
+                loop {
+                    if flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match poll_readable_or_wake(sock.as_raw_fd(), wake_r.as_raw_fd()) {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => return,
+                    }
+                    loop {
+                        if flag.load(Ordering::Acquire) {
+                            return;
+                        }
+                        match sock.recv_from(&mut buf) {
+                            Ok((n, peer)) => {
+                                if let Some(resp) =
+                                    build_dns_response(&buf[..n], Ipv4Addr::LOCALHOST)
+                                {
+                                    let _ = sock.send_to(&resp, peer);
+                                }
                             }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => return,
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock
-                                    | io::ErrorKind::TimedOut
-                                    | io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(_) => return,
                     }
                 }
             })?;
@@ -1761,12 +1881,14 @@ impl DnsServer {
             port,
             isolated,
             stop,
+            wake_w: Some(wake_w),
             thread: Some(thread),
         })
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        wake_and_close(&mut self.wake_w);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -3158,5 +3280,40 @@ users:
             progress,
             vec!["waiting for active guest Kubernetes operation"]
         );
+    }
+
+    #[test]
+    fn is_executable_file_requires_execute_bit() {
+        let dir = std::env::temp_dir().join(format!("kat-k8s-exec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let non_exec = dir.join("kubectl-plain");
+        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&non_exec));
+
+        let exec = dir.join("kubectl-exec");
+        fs::write(&exec, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&exec));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_proxy_and_dns_server_stop_via_wakeup_pipe_without_self_connect() {
+        let dir = std::env::temp_dir().join(format!("kat-k8s-wake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+
+        let mut proxy = ApiProxy::start(&dir).unwrap();
+        assert!(proxy.rest_socket().unwrap().exists());
+        proxy.stop();
+        assert!(!dir.join("run").join(PROXY_SOCKET_NAME).exists());
+
+        let mut dns = DnsServer::start_ephemeral().unwrap();
+        assert_ne!(dns.port, 0);
+        dns.stop();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

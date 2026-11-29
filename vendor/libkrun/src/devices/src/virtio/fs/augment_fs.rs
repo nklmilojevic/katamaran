@@ -203,9 +203,22 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         }
     }
 
+    fn forget_evicted(&self, ctx: Context, inode: Inode, count: u64) -> bool {
+        if !self.is_virtual(inode) {
+            self.inner.forget_evicted(ctx, inode, count)
+        } else {
+            false
+        }
+    }
+
     fn batch_forget(&self, ctx: Context, mut requests: Vec<(Inode, u64)>) {
         requests.retain(|(ino, _)| !self.is_virtual(*ino));
         self.inner.batch_forget(ctx, requests);
+    }
+
+    fn batch_forget_evicted(&self, ctx: Context, mut requests: Vec<(Inode, u64)>) -> Vec<u64> {
+        requests.retain(|(ino, _)| !self.is_virtual(*ino));
+        self.inner.batch_forget_evicted(ctx, requests)
     }
 
     fn getattr(

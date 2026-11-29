@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::CStr;
 use std::io;
 use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,9 +79,11 @@ impl MountTable {
     }
 
     pub fn is_unsafe_mountpoint(&self, dev: u64, ino: u64, name: &[u8]) -> bool {
-        self.parents
-            .get(&(dev, ino))
-            .is_some_and(|names| names.iter().any(|n| n == name))
+        self.parents.get(&(dev, ino)).is_some_and(|names| {
+            names
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name) || !n.is_ascii() || !name.is_ascii())
+        })
     }
 }
 
@@ -140,7 +143,8 @@ fn lstat_dir(path: &[u8]) -> Option<(u64, u64)> {
 pub struct MountBoundaries {
     table: RwLock<Arc<MountTable>>,
     last_rebuild: Mutex<Instant>,
-    /// Fast path for the most recently seen safe device; cleared on rebuild.
+    table_gen: AtomicU64,
+    /// Fast path for the most recently seen safe device (`(gen << 32) | dev`); cleared on rebuild.
     safe_dev_fast: AtomicU64,
 }
 
@@ -156,6 +160,7 @@ impl MountBoundaries {
             let b = Arc::new(MountBoundaries {
                 table: RwLock::new(Arc::new(MountTable::default())),
                 last_rebuild: Mutex::new(Instant::now()),
+                table_gen: AtomicU64::new(1),
                 safe_dev_fast: AtomicU64::new(0),
             });
             b.rebuild();
@@ -177,7 +182,9 @@ impl MountBoundaries {
                     t.safe.len(),
                     t.parents.len()
                 );
-                *self.table.write().unwrap() = Arc::new(t);
+                let mut table = self.table.write().unwrap();
+                self.table_gen.fetch_add(1, Ordering::AcqRel);
+                *table = Arc::new(t);
                 self.safe_dev_fast.store(0, Ordering::Release);
             }
             Err(e) => warn!("failed to enumerate mounts: {e}"),
@@ -186,47 +193,112 @@ impl MountBoundaries {
     }
 
     fn watch(&self) {
-        let kq = unsafe { libc::kqueue() };
-        if kq < 0 {
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
             warn!("mount watcher: kqueue: {}", io::Error::last_os_error());
             return;
         }
+        // SAFETY: `kq_raw` is a freshly created kqueue fd checked >= 0.
+        let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+        let _ = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
         let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
         ev.filter = libc::EVFILT_FS;
         ev.flags = libc::EV_ADD | libc::EV_CLEAR;
-        if unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+        if unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                &ev,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        } < 0
+        {
             warn!("mount watcher: EVFILT_FS: {}", io::Error::last_os_error());
             return;
         }
         loop {
             let mut out: libc::kevent = unsafe { std::mem::zeroed() };
-            let n = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, std::ptr::null()) };
+            let n = unsafe {
+                libc::kevent(
+                    kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    &mut out,
+                    1,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                warn!("mount watcher: kevent wait: {err}");
+                break;
+            }
             if n > 0 {
+                if (out.flags & libc::EV_ERROR) != 0 {
+                    warn!(
+                        "mount watcher: EVFILT_FS error: {}",
+                        io::Error::from_raw_os_error(out.data as i32)
+                    );
+                    break;
+                }
                 // Mounts often come in bursts (a disk image with several volumes).
                 thread::sleep(Duration::from_millis(50));
                 self.rebuild();
             }
         }
     }
+
+    fn cache_safe_dev(&self, epoch: u64, dev: u64) {
+        if dev != 0 && u32::try_from(dev).is_ok() && self.table_gen.load(Ordering::Acquire) == epoch
+        {
+            self.safe_dev_fast
+                .store((epoch << 32) | dev, Ordering::Release);
+        }
+    }
 }
 
 impl Boundaries for MountBoundaries {
     fn is_safe_dev(&self, dev: u64) -> bool {
-        if dev != 0 && self.safe_dev_fast.load(Ordering::Acquire) == dev {
-            return true;
-        }
-        if let Some(safe) = self.table.read().unwrap().dev_safe(dev) {
-            if safe && dev != 0 {
-                self.safe_dev_fast.store(dev, Ordering::Relaxed);
+        if dev != 0 && u32::try_from(dev).is_ok() {
+            let g = self.table_gen.load(Ordering::Acquire);
+            if self.safe_dev_fast.load(Ordering::Acquire) == ((g << 32) | dev) {
+                return true;
             }
-            return safe;
         }
-        if self.last_rebuild.lock().unwrap().elapsed() >= REBUILD_INTERVAL {
+        {
+            let table = self.table.read().unwrap();
+            let g = self.table_gen.load(Ordering::Acquire);
+            if let Some(safe) = table.dev_safe(dev) {
+                drop(table);
+                if safe {
+                    self.cache_safe_dev(g, dev);
+                }
+                return safe;
+            }
+        }
+        let should_rebuild = {
+            let mut last = self.last_rebuild.lock().unwrap();
+            if last.elapsed() >= REBUILD_INTERVAL {
+                *last = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if should_rebuild {
             self.rebuild();
         }
-        let safe = self.table.read().unwrap().dev_safe(dev).unwrap_or(false);
-        if safe && dev != 0 {
-            self.safe_dev_fast.store(dev, Ordering::Relaxed);
+        let table = self.table.read().unwrap();
+        let g = self.table_gen.load(Ordering::Acquire);
+        let safe = table.dev_safe(dev).unwrap_or(false);
+        drop(table);
+        if safe {
+            self.cache_safe_dev(g, dev);
         }
         safe
     }
@@ -294,8 +366,10 @@ mod tests {
         assert!(t.is_boundary_parent(11, 200));
         assert!(!t.is_boundary_parent(11, 300));
         assert!(t.is_unsafe_mountpoint(11, 100, b"vmshare"));
+        assert!(t.is_unsafe_mountpoint(11, 100, b"VmShare"));
         assert!(!t.is_unsafe_mountpoint(11, 100, b"dev"));
         assert!(t.is_unsafe_mountpoint(11, 200, b"nas"));
+        assert!(t.is_unsafe_mountpoint(11, 200, b"NAS"));
         assert!(t.is_unsafe_mountpoint(11, 200, b"sshfs"));
         // devfs at /dev: the parent "/" was not resolvable in this fake.
         assert!(!t.is_boundary_parent(10, 2));

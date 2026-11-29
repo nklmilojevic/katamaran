@@ -49,7 +49,7 @@ pub const K8S_API_PORT: u32 = 1052;
 pub const VM_EXEC_PORT: u32 = 1053;
 pub const MAX_FRAME: usize = 1 << 20;
 
-pub(crate) const HEADER: usize = 6;
+pub const HEADER: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
@@ -300,7 +300,7 @@ mod kind {
 
 impl Msg {
     /// Encode as a complete frame, header included.
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         let mut buf = vec![0u8; HEADER];
         let k = match self {
             Msg::Hello(h) => {
@@ -308,7 +308,7 @@ impl Msg {
                 put_u64(&mut buf, h.init_start_ns);
                 put_u64(&mut buf, h.ready_ns);
                 put_u64(&mut buf, h.mem_total_kib);
-                put_str(&mut buf, &h.kernel_release);
+                checked_put_str(&mut buf, &h.kernel_release)?;
                 kind::HELLO
             }
             Msg::SetTime { unix_ns } => {
@@ -325,13 +325,13 @@ impl Msg {
             }
             Msg::Shutdown => kind::SHUTDOWN,
             Msg::ServiceReady { name, at_ns } => {
-                put_str(&mut buf, name);
+                checked_put_str(&mut buf, name)?;
                 put_u64(&mut buf, *at_ns);
                 kind::SERVICE_READY
             }
             Msg::ServiceFailed { name, error } => {
-                put_str(&mut buf, name);
-                put_str(&mut buf, error);
+                checked_put_str(&mut buf, name)?;
+                checked_put_str(&mut buf, error)?;
                 kind::SERVICE_FAILED
             }
             Msg::PortAdd { proto, port } => {
@@ -367,7 +367,7 @@ impl Msg {
             Msg::FsWatch { id, dir, path } => {
                 put_u64(&mut buf, *id);
                 buf.push(u8::from(*dir));
-                put_str(&mut buf, path);
+                checked_put_str(&mut buf, path)?;
                 kind::FS_WATCH
             }
             Msg::FsUnwatch { id } => {
@@ -376,21 +376,36 @@ impl Msg {
             }
             Msg::FsWatchReset => kind::FS_WATCH_RESET,
             Msg::FsEvents(events) => {
-                put_u32(&mut buf, events.len() as u32);
+                let count = u32::try_from(events.len())
+                    .map_err(|_| ProtoError::FrameTooLarge(usize::MAX))?;
+                let min_len = 2usize
+                    .saturating_add(4)
+                    .saturating_add(events.len().saturating_mul(26));
+                if min_len > MAX_FRAME {
+                    return Err(ProtoError::FrameTooLarge(min_len));
+                }
+                put_u32(&mut buf, count);
                 for e in events {
+                    let next = (buf.len() - 4)
+                        .checked_add(26)
+                        .and_then(|n| n.checked_add(e.name.len()))
+                        .ok_or(ProtoError::FrameTooLarge(usize::MAX))?;
+                    if next > MAX_FRAME {
+                        return Err(ProtoError::FrameTooLarge(next));
+                    }
                     put_u64(&mut buf, e.id);
                     put_u64(&mut buf, e.ino);
                     put_u32(&mut buf, e.cookie);
                     buf.push(e.op as u8);
                     buf.push(u8::from(e.dir));
-                    put_str(&mut buf, &e.name);
+                    checked_put_str(&mut buf, &e.name)?;
                 }
                 kind::FS_EVENTS
             }
             Msg::Trim => kind::TRIM,
             Msg::TrimDone { bytes, error } => {
                 put_u64(&mut buf, *bytes);
-                put_str(&mut buf, error);
+                checked_put_str(&mut buf, error)?;
                 kind::TRIM_DONE
             }
             Msg::StatsRequest => kind::STATS_REQUEST,
@@ -403,10 +418,14 @@ impl Msg {
                 kind::STATS
             }
         };
-        let len = (buf.len() - 4) as u32;
+        let frame_len = buf.len() - 4;
+        if frame_len > MAX_FRAME {
+            return Err(ProtoError::FrameTooLarge(frame_len));
+        }
+        let len = u32::try_from(frame_len).map_err(|_| ProtoError::FrameTooLarge(frame_len))?;
         buf[0..4].copy_from_slice(&len.to_le_bytes());
         buf[4..6].copy_from_slice(&k.to_le_bytes());
-        buf
+        Ok(buf)
     }
 
     /// Decode the body of a frame: `kind` and the payload that follows it.
@@ -478,7 +497,8 @@ impl Msg {
                         id,
                         ino,
                         cookie,
-                        op: FsOp::from_u8(op).ok_or(ProtoError::UnknownKind(kind))?,
+                        op: FsOp::from_u8(op)
+                            .ok_or(ProtoError::InvalidValue("fs op", op.into()))?,
                         dir: r.u8()? != 0,
                         name: r.string()?,
                     });
@@ -508,11 +528,7 @@ impl Msg {
 }
 
 pub fn write_msg<W: Write>(w: &mut W, msg: &Msg) -> io::Result<()> {
-    let frame = msg.encode();
-    let len = frame.len() - 4;
-    if len > MAX_FRAME {
-        return Err(ProtoError::FrameTooLarge(len).into());
-    }
+    let frame = msg.encode()?;
     w.write_all(&frame)?;
     w.flush()
 }
@@ -568,6 +584,21 @@ pub(crate) fn put_u64(buf: &mut Vec<u8>, v: u64) {
 pub(crate) fn put_str(buf: &mut Vec<u8>, s: &str) {
     put_u32(buf, s.len() as u32);
     buf.extend_from_slice(s.as_bytes());
+}
+
+fn checked_put_str(buf: &mut Vec<u8>, s: &str) -> Result<(), ProtoError> {
+    let str_len = u32::try_from(s.len()).map_err(|_| ProtoError::FrameTooLarge(s.len()))?;
+    let cur_frame = buf.len().saturating_sub(4);
+    let next = cur_frame
+        .checked_add(4)
+        .and_then(|n| n.checked_add(s.len()))
+        .ok_or(ProtoError::FrameTooLarge(usize::MAX))?;
+    if next > MAX_FRAME {
+        return Err(ProtoError::FrameTooLarge(next));
+    }
+    put_u32(buf, str_len);
+    buf.extend_from_slice(s.as_bytes());
+    Ok(())
 }
 
 pub(crate) struct Cursor<'a> {
@@ -718,7 +749,7 @@ mod tests {
 
     #[test]
     fn header_counts_kind_and_payload() {
-        let f = Msg::Ping { seq: 1 }.encode();
+        let f = Msg::Ping { seq: 1 }.encode().unwrap();
         assert_eq!(
             u32::from_le_bytes(f[0..4].try_into().unwrap()) as usize,
             f.len() - 4
@@ -792,9 +823,13 @@ mod tests {
             dir: false,
             name: "x".into(),
         }])
-        .encode();
+        .encode()
+        .unwrap();
         frame[6 + 4 + 8 + 8 + 4] = 99;
-        assert!(Msg::decode(kind::FS_EVENTS, &frame[6..]).is_err());
+        assert_eq!(
+            Msg::decode(kind::FS_EVENTS, &frame[6..]),
+            Err(ProtoError::InvalidValue("fs op", 99))
+        );
     }
 
     #[test]
@@ -807,7 +842,7 @@ mod tests {
 
     #[test]
     fn eof_inside_frame_is_an_error() {
-        let f = Msg::Ping { seq: 1 }.encode();
+        let f = Msg::Ping { seq: 1 }.encode().unwrap();
         assert!(read_msg(&mut &f[..f.len() - 1]).is_err());
     }
 
@@ -827,9 +862,41 @@ mod tests {
             name: "x".into(),
             error: "a".repeat(MAX_FRAME),
         };
+        assert!(matches!(msg.encode(), Err(ProtoError::FrameTooLarge(_))));
         let mut out = Vec::new();
         let err = write_msg(&mut out, &msg).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn encode_rejects_oversized_fs_events() {
+        let many: Vec<FsEvent> = (0..(MAX_FRAME / 26 + 1))
+            .map(|i| FsEvent {
+                id: i as u64,
+                ino: 0,
+                cookie: 0,
+                op: FsOp::Create,
+                dir: false,
+                name: String::new(),
+            })
+            .collect();
+        assert!(matches!(
+            Msg::FsEvents(many).encode(),
+            Err(ProtoError::FrameTooLarge(_))
+        ));
+
+        let big_name = vec![FsEvent {
+            id: 1,
+            ino: 0,
+            cookie: 0,
+            op: FsOp::Create,
+            dir: false,
+            name: "a".repeat(MAX_FRAME),
+        }];
+        assert!(matches!(
+            Msg::FsEvents(big_name).encode(),
+            Err(ProtoError::FrameTooLarge(_))
+        ));
     }
 }

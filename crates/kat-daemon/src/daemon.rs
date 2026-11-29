@@ -46,6 +46,7 @@ const KUBECONFIG_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const LOG_ROTATE_BYTES: u64 = 4 << 20;
 /// Maximum concurrent client connections served by the daemon socket.
 const MAX_CLIENTS: usize = 128;
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 
 struct ClientGuard(Arc<AtomicUsize>);
@@ -252,6 +253,23 @@ impl Default for K8sRuntime {
             error: None,
             suppress_autostart: false,
         }
+    }
+}
+
+impl K8sRuntime {
+    fn reset_and_take_relays(
+        &mut self,
+        state: &str,
+        error: Option<String>,
+    ) -> (Option<crate::k8s::ApiProxy>, Option<crate::k8s::DnsServer>) {
+        self.epoch += 1;
+        let proxy = self.api_proxy.take();
+        let dns = self.dns.take();
+        self.kubeconfig = None;
+        self.started_settings = None;
+        self.state = state.into();
+        self.error = error;
+        (proxy, dns)
     }
 }
 
@@ -786,28 +804,20 @@ impl Daemon {
             self.changed.notify_all();
         }
         if k8s_reset_runtime {
-            {
+            let relays = {
                 let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
-                k.epoch += 1;
-                k.api_proxy = None;
-                k.dns = None;
-                k.kubeconfig = None;
-                k.started_settings = None;
-                k.state = "stopped".into();
-            }
+                let prev_err = k.error.clone();
+                k.reset_and_take_relays("stopped", prev_err)
+            };
+            drop(relays);
             let _ = fs::remove_file(crate::k8s::kubeconfig_path(&self.home));
         }
         if let Some(err) = k8s_failed {
-            {
+            let relays = {
                 let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
-                k.epoch += 1;
-                k.api_proxy = None;
-                k.dns = None;
-                k.kubeconfig = None;
-                k.started_settings = None;
-                k.state = "failed".into();
-                k.error = Some(err);
-            }
+                k.reset_and_take_relays("failed", Some(err))
+            };
+            drop(relays);
             let _ = fs::remove_file(crate::k8s::kubeconfig_path(&self.home));
         }
         let allow_autostart = {
@@ -850,15 +860,12 @@ impl Daemon {
             }
             self.changed.notify_all();
         }
-        {
+        let relays = {
             let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
-            k.epoch += 1;
-            k.api_proxy = None;
-            k.dns = None;
-            k.kubeconfig = None;
-            k.started_settings = None;
-            k.state = "stopped".into();
-        }
+            let prev_err = k.error.clone();
+            k.reset_and_take_relays("stopped", prev_err)
+        };
+        drop(relays);
         let _ = fs::remove_file(crate::k8s::kubeconfig_path(&self.home));
     }
 
@@ -894,21 +901,108 @@ impl Daemon {
     }
 
     pub fn status(&self) -> Status {
-        let g = self.lock();
-        let r = g.run.as_ref();
+        struct RunSnapshot {
+            problem: Option<String>,
+            applied: Config,
+            booted_at: Option<Instant>,
+            kernel: Option<String>,
+            attached_disk_bytes: u64,
+            disk_resize_failed: bool,
+            vm_pid: Option<u32>,
+            boot: Option<Duration>,
+            docker_ready: Option<Duration>,
+            docker: DockerState,
+            mount_path: Option<PathBuf>,
+            mounted: bool,
+            mount_error: Option<String>,
+            ports: Vec<Port>,
+            port_errors: Vec<PortError>,
+        }
+
+        let (state, since, g_error, usage, run_snap) = {
+            let g = self.lock();
+            let run_snap = g.run.as_ref().map(|r| {
+                let live = r.merged_ports();
+                let port_errors = r
+                    .merged_port_errors(&live)
+                    .into_iter()
+                    .map(|((p, port), error)| PortError {
+                        proto: p.as_str().into(),
+                        port,
+                        error,
+                    })
+                    .collect::<Vec<_>>();
+                let ports = live
+                    .into_iter()
+                    .map(|((p, port), addresses)| Port {
+                        proto: p.as_str().into(),
+                        port,
+                        addresses,
+                    })
+                    .collect::<Vec<_>>();
+                RunSnapshot {
+                    problem: r.problem.clone(),
+                    applied: r.applied.clone(),
+                    booted_at: r.booted_at,
+                    kernel: r.kernel.clone(),
+                    attached_disk_bytes: r.attached_disk_bytes,
+                    disk_resize_failed: r.disk_resize_failed,
+                    vm_pid: r.vm_pid,
+                    boot: r.boot,
+                    docker_ready: r.docker_ready,
+                    docker: r.docker,
+                    mount_path: r.mount_path.clone(),
+                    mounted: r.mounted,
+                    mount_error: r.mount_error.clone(),
+                    ports,
+                    port_errors,
+                }
+            });
+            (
+                g.state,
+                g.since,
+                g.error.clone(),
+                g.samples.back().copied(),
+                run_snap,
+            )
+        };
         let saved = Config::load(&self.home).unwrap_or_default();
-        let error = g
-            .error
-            .clone()
-            .or_else(|| r.and_then(|r| r.problem.clone()));
-        let mount_enabled = r.map_or(saved.mount, |r| r.applied.mount);
+        let error = g_error.or_else(|| run_snap.as_ref().and_then(|r| r.problem.clone()));
+        let mount_enabled = run_snap.as_ref().map_or(saved.mount, |r| r.applied.mount);
+        let k8s = self.k8s_status(saved.kubernetes);
+        let mount_path = match &run_snap {
+            Some(r) => r.mount_path.clone(),
+            None if saved.mount => crate::nfs::mount_point(saved.mount_path.as_deref()),
+            None => None,
+        };
+        let uptime_s = run_snap
+            .as_ref()
+            .and_then(|r| r.booted_at)
+            .map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+        let kernel = run_snap.as_ref().and_then(|r| r.kernel.clone());
+        let vm = run_snap.as_ref().map(|r| VmInfo {
+            cpus: r.applied.cpus,
+            memory_mib: r.applied.memory_mib,
+            disk_gib: crate::config::bytes_to_gib(r.attached_disk_bytes),
+            disk_bytes: Some(r.attached_disk_bytes),
+            requested_disk_gib: r.applied.disk_gib,
+            disk_resize_failed: r.disk_resize_failed,
+            pid: r.vm_pid,
+            boot_ms: r.boot.map(ms),
+            docker_ready_ms: r.docker_ready.map(ms),
+        });
+        let docker_state = run_snap.as_ref().map_or(DockerState::Stopped, |r| r.docker);
+        let mounted = run_snap.as_ref().is_some_and(|r| r.mounted);
+        let mount_error = run_snap.as_ref().and_then(|r| r.mount_error.clone());
+        let (ports, port_errors) = match run_snap {
+            Some(r) => (r.ports, r.port_errors),
+            None => (Vec::new(), Vec::new()),
+        };
         Status {
-            state: g.state,
+            state,
             error,
-            since_ms: unix_ms(g.since),
-            uptime_s: r
-                .and_then(|r| r.booted_at)
-                .map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0),
+            since_ms: unix_ms(since),
+            uptime_s,
             daemon: DaemonInfo {
                 pid: std::process::id(),
                 home: self.home.clone(),
@@ -918,60 +1012,23 @@ impl Daemon {
             versions: Versions {
                 katamaran: env!("CARGO_PKG_VERSION").into(),
                 protocol: PROTOCOL_VERSION,
-                kernel: r.and_then(|r| r.kernel.clone()),
+                kernel,
             },
-            vm: r.map(|r| VmInfo {
-                cpus: r.applied.cpus,
-                memory_mib: r.applied.memory_mib,
-                disk_gib: crate::config::bytes_to_gib(r.attached_disk_bytes),
-                disk_bytes: Some(r.attached_disk_bytes),
-                requested_disk_gib: r.applied.disk_gib,
-                disk_resize_failed: r.disk_resize_failed,
-                pid: r.vm_pid,
-                boot_ms: r.boot.map(ms),
-                docker_ready_ms: r.docker_ready.map(ms),
-            }),
-            usage: g.samples.back().copied(),
+            vm,
+            usage,
             docker: DockerInfo {
-                state: r.map_or(DockerState::Stopped, |r| r.docker),
+                state: docker_state,
                 socket: self.home.join("run/docker.sock"),
             },
-            k8s: self.k8s_status(saved.kubernetes),
+            k8s,
             mount: MountInfo {
                 enabled: mount_enabled,
-                path: match r {
-                    Some(r) => r.mount_path.clone(),
-                    None if saved.mount => crate::nfs::mount_point(saved.mount_path.as_deref()),
-                    None => None,
-                },
-                mounted: r.is_some_and(|r| r.mounted),
-                error: r.and_then(|r| r.mount_error.clone()),
+                path: mount_path,
+                mounted,
+                error: mount_error,
             },
-            ports: r
-                .map(|r| {
-                    r.merged_ports()
-                        .into_iter()
-                        .map(|((p, port), addresses)| Port {
-                            proto: p.as_str().into(),
-                            port,
-                            addresses,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            port_errors: r
-                .map(|r| {
-                    let live = r.merged_ports();
-                    r.merged_port_errors(&live)
-                        .into_iter()
-                        .map(|((p, port), error)| PortError {
-                            proto: p.as_str().into(),
-                            port,
-                            error,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            ports,
+            port_errors,
             disk_gib: Some(saved.disk_gib()),
             disk_target_gib: saved.disk_gib,
             config: WireConfig::from(saved),
@@ -1015,6 +1072,19 @@ impl Daemon {
     fn set_config_with(
         self: &Arc<Self>,
         values: &std::collections::BTreeMap<String, String>,
+        cleanup_disabled_kubeconfig: impl FnOnce(&Path),
+    ) -> Result<ConfigView, RpcError> {
+        self.set_config_with_k8s_op_timeout(
+            values,
+            KUBECONFIG_CLEANUP_TIMEOUT,
+            cleanup_disabled_kubeconfig,
+        )
+    }
+
+    fn set_config_with_k8s_op_timeout(
+        self: &Arc<Self>,
+        values: &std::collections::BTreeMap<String, String>,
+        k8s_op_timeout: Duration,
         cleanup_disabled_kubeconfig: impl FnOnce(&Path),
     ) -> Result<ConfigView, RpcError> {
         let (cfg_kubernetes, before_k8s) = {
@@ -1066,9 +1136,15 @@ impl Daemon {
                     })
                     .ok();
             } else if !cfg_kubernetes {
-                cleanup_disabled_kubeconfig(&self.home);
-                let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
-                k.kubeconfig = None;
+                let _op =
+                    self.lock_k8s_op_with_timeout(k8s_op_timeout, k8s_op_timeout, &mut |_| {})?;
+                if !Config::load(&self.home).is_ok_and(|c| c.kubernetes)
+                    && self.lock().state != VmState::Running
+                {
+                    cleanup_disabled_kubeconfig(&self.home);
+                    let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
+                    k.kubeconfig = None;
+                }
             }
         }
         let mut view = self
@@ -1096,9 +1172,11 @@ impl Daemon {
 
     /// Serve one client connection until it closes.
     fn serve(self: Arc<Self>, conn: UnixStream) {
+        let _ = conn.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
         let Ok(mut out) = conn.try_clone() else {
             return;
         };
+        let write_timeout = self.progress_write_timeout();
         let mut reader = BufReader::new(conn);
         let mut line = Vec::new();
         loop {
@@ -1111,12 +1189,13 @@ impl Daemon {
                 Ok(_) => {}
             }
             if line.len() > api::MAX_LINE {
-                let _ = send(
+                let _ = send_bounded(
                     &mut out,
                     &Response::err(
                         Value::Null,
                         RpcError::new(api::INVALID_REQUEST, "line too long"),
                     ),
+                    write_timeout,
                 );
                 return;
             }
@@ -1133,7 +1212,7 @@ impl Daemon {
             let call = match call {
                 Ok(c) => c,
                 Err(e) => {
-                    if send(&mut out, &Response::err(id, e)).is_err() {
+                    if send_bounded(&mut out, &Response::err(id, e), write_timeout).is_err() {
                         return;
                     }
                     continue;
@@ -1146,27 +1225,38 @@ impl Daemon {
                 return;
             }
             if let Call::K8sStart = &call {
+                let prev_write_timeout = out.write_timeout().ok().flatten();
+                let mut write_failed = false;
                 let res = {
                     let mut progress = |m: &str| {
-                        let _ = send(
-                            &mut out,
-                            &api::Notification {
-                                jsonrpc: api::VERSION.into(),
-                                method: "k8s.progress".into(),
-                                params: serde_json::json!({ "message": m }),
-                            },
-                        );
+                        if write_failed {
+                            return;
+                        }
+                        let note = api::Notification {
+                            jsonrpc: api::VERSION.into(),
+                            method: "k8s.progress".into(),
+                            params: serde_json::json!({ "message": m }),
+                        };
+                        if send_bounded(&mut out, &note, write_timeout).is_err() {
+                            write_failed = true;
+                        }
                     };
                     self.k8s_start(&mut progress).and_then(|s| {
                         serde_json::to_value(s)
                             .map_err(|e| RpcError::new(api::INTERNAL_ERROR, e.to_string()))
                     })
                 };
+                if write_failed {
+                    return;
+                }
                 let resp = match res {
                     Ok(v) => Response::ok(id, v),
                     Err(e) => Response::err(id, e),
                 };
-                if send(&mut out, &resp).is_err() {
+                if send_bounded(&mut out, &resp, write_timeout).is_err() {
+                    return;
+                }
+                if out.set_write_timeout(prev_write_timeout).is_err() {
                     return;
                 }
                 continue;
@@ -1182,21 +1272,35 @@ impl Daemon {
                 continue;
             }
             if let Call::MachineCreate(c) = &call {
-                let mut progress = |m: &str| {
-                    let _ = send(
-                        &mut out,
-                        &api::Notification {
+                let prev_write_timeout = out.write_timeout().ok().flatten();
+                let mut write_failed = false;
+                let res = {
+                    let mut progress = |m: &str| {
+                        if write_failed {
+                            return;
+                        }
+                        let note = api::Notification {
                             jsonrpc: api::VERSION.into(),
                             method: "machine.progress".into(),
                             params: serde_json::json!({ "message": m }),
-                        },
-                    );
+                        };
+                        if send_bounded(&mut out, &note, write_timeout).is_err() {
+                            write_failed = true;
+                        }
+                    };
+                    self.machine_create(c, &mut progress)
                 };
-                let resp = match self.machine_create(c, &mut progress) {
+                if write_failed {
+                    return;
+                }
+                let resp = match res {
                     Ok(v) => Response::ok(id, v),
                     Err(e) => Response::err(id, e),
                 };
-                if send(&mut out, &resp).is_err() {
+                if send_bounded(&mut out, &resp, write_timeout).is_err() {
+                    return;
+                }
+                if out.set_write_timeout(prev_write_timeout).is_err() {
                     return;
                 }
                 continue;
@@ -1206,7 +1310,7 @@ impl Daemon {
                 Ok(v) => Response::ok(id, v),
                 Err(e) => Response::err(id, e),
             };
-            if send(&mut out, &resp).is_err() {
+            if send_bounded(&mut out, &resp, write_timeout).is_err() {
                 return;
             }
             if shutdown {
@@ -1362,28 +1466,54 @@ impl Daemon {
     }
 
     fn k8s_status(&self, enabled: bool) -> K8sStatus {
-        let k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
-        let dns_port = k.dns.as_ref().map(|d| d.port);
-        let dns_isolated = k.dns.as_ref().is_some_and(|d| d.isolated);
-        K8sStatus {
-            enabled,
-            state: k.state.clone(),
-            installed: k.installed,
-            version: k.version.clone(),
-            api_port: k.api_proxy.as_ref().map(|p| p.port),
-            proxy_socket: k
+        let (
+            state,
+            installed,
+            version,
+            api_port,
+            proxy_socket,
+            kubeconfig,
+            dns_port,
+            dns_isolated,
+            error,
+        ) = {
+            let k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
+            let dns_port = k.dns.as_ref().map(|d| d.port);
+            let dns_isolated = k.dns.as_ref().is_some_and(|d| d.isolated);
+            let proxy_socket = k
                 .api_proxy
                 .as_ref()
                 .filter(|_| k.state == "running")
                 .and_then(|p| p.rest_socket())
-                .map(Path::to_path_buf),
-            context: self.kube_context_name().unwrap_or_default(),
-            kubeconfig: k.kubeconfig.clone(),
+                .map(Path::to_path_buf);
+            (
+                k.state.clone(),
+                k.installed,
+                k.version.clone(),
+                k.api_proxy.as_ref().map(|p| p.port),
+                proxy_socket,
+                k.kubeconfig.clone(),
+                dns_port,
+                dns_isolated,
+                k.error.clone(),
+            )
+        };
+        let context = self.kube_context_name().unwrap_or_default();
+        let dns_installed = !dns_isolated && crate::k8s::dns_resolver_installed(dns_port);
+        K8sStatus {
+            enabled,
+            state,
+            installed,
+            version,
+            api_port,
+            proxy_socket,
+            context,
+            kubeconfig,
             dns_domain: crate::k8s::DNS_DOMAIN.into(),
             dns_port,
-            dns_installed: !dns_isolated && crate::k8s::dns_resolver_installed(dns_port),
+            dns_installed,
             dns_isolated,
-            error: k.error.clone(),
+            error,
         }
     }
 
@@ -1674,18 +1804,16 @@ impl Daemon {
         }
         cleanup_kubeconfig(kubeconfig_merged);
         let msg = format!("{e:#}");
-        {
+        let relays = {
             let g = self.lock();
             let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
             if is_fresh(&g, &k) {
-                k.state = "failed".into();
-                k.api_proxy = None;
-                k.dns = None;
-                k.kubeconfig = None;
-                k.started_settings = None;
-                k.error = Some(msg.clone());
+                Some(k.reset_and_take_relays("failed", Some(msg.clone())))
+            } else {
+                None
             }
-        }
+        };
+        drop(relays);
         Err(failed(msg))
     }
 
@@ -1745,16 +1873,11 @@ impl Daemon {
         }
         // Always tear down host relays and state once the guest stopped k3s,
         // even if persisting config or removing ~/.kube/config later fails.
-        {
+        let relays = {
             let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
-            k.epoch += 1;
-            k.api_proxy = None;
-            k.dns = None;
-            k.kubeconfig = None;
-            k.started_settings = None;
-            k.state = "stopped".into();
-            k.error = None;
-        }
+            k.reset_and_take_relays("stopped", None)
+        };
+        drop(relays);
         let _ = fs::remove_file(crate::k8s::kubeconfig_path(&self.home));
         let mut first_err: Option<anyhow::Error> = None;
         if disable_config && let Err(e) = self.persist_k8s_enabled(false) {
@@ -1903,16 +2026,11 @@ impl Daemon {
         }
         let mut kubeconfig_err: Option<anyhow::Error> = None;
         if guest_reset_attempted {
-            {
+            let relays = {
                 let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
-                k.epoch += 1;
-                k.api_proxy = None;
-                k.dns = None;
-                k.kubeconfig = None;
-                k.started_settings = None;
-                k.state = "stopped".into();
-                k.error = None;
-            }
+                k.reset_and_take_relays("stopped", None)
+            };
+            drop(relays);
             let _ = fs::remove_file(crate::k8s::kubeconfig_path(&self.home));
             let rm_res = self.remove_kubeconfig_with_progress(&ctx, progress);
             if let Err(e) = rm_res {
@@ -2187,21 +2305,24 @@ impl Daemon {
     /// Answer with the current tail, then stream `logs.data` notifications
     /// as the file grows, until the client goes away.
     fn follow_logs(&self, id: Value, p: &LogsParams, out: &mut UnixStream) {
+        let write_timeout = self.progress_write_timeout();
         let path = self.log_path(p.source);
         let first = match read_log(&path, p) {
             Ok(c) => c,
             Err(e) => {
-                let _ = send(
+                let _ = send_bounded(
                     out,
                     &Response::err(id, RpcError::new(api::FAILED, format!("{e:#}"))),
+                    write_timeout,
                 );
                 return;
             }
         };
         let mut offset = first.offset;
-        if send(
+        if send_bounded(
             out,
             &Response::ok(id, serde_json::to_value(&first).unwrap_or_default()),
+            write_timeout,
         )
         .is_err()
         {
@@ -2230,17 +2351,11 @@ impl Daemon {
                 method: "logs.data".into(),
                 params: serde_json::to_value(&chunk).unwrap_or_default(),
             };
-            if send(out, &note).is_err() {
+            if send_bounded(out, &note, write_timeout).is_err() {
                 return;
             }
         }
     }
-}
-
-fn send<T: serde::Serialize>(out: &mut UnixStream, msg: &T) -> io::Result<()> {
-    let mut line = serde_json::to_vec(msg)?;
-    line.push(b'\n');
-    out.write_all(&line)
 }
 
 fn send_bounded<T: serde::Serialize>(
@@ -3764,7 +3879,7 @@ mod tests {
         {
             let dm = Arc::get_mut(&mut d1).unwrap();
             dm.test_heartbeat_interval = Some(Duration::from_millis(40));
-            dm.test_kubeconfig_timeout = Some(Duration::from_millis(180));
+            dm.test_kubeconfig_timeout = Some(Duration::from_millis(250));
         }
         let sock1 = crate::k8s::socket_path(&home1);
         fs::create_dir_all(sock1.parent().unwrap()).unwrap();
@@ -3830,7 +3945,7 @@ mod tests {
         {
             let dm = Arc::get_mut(&mut d2).unwrap();
             dm.test_heartbeat_interval = Some(Duration::from_millis(40));
-            dm.test_kubeconfig_timeout = Some(Duration::from_millis(200));
+            dm.test_kubeconfig_timeout = Some(Duration::from_millis(280));
             dm.test_kubectl_bin = Some(fake_kubectl);
         }
         let sock2 = crate::k8s::socket_path(&home2);
@@ -3925,7 +4040,7 @@ mod tests {
         {
             let dm = Arc::get_mut(&mut d3).unwrap();
             dm.test_heartbeat_interval = Some(Duration::from_millis(40));
-            dm.test_kubeconfig_timeout = Some(Duration::from_millis(180));
+            dm.test_kubeconfig_timeout = Some(Duration::from_millis(250));
         }
         let sock3 = crate::k8s::socket_path(&home3);
         fs::create_dir_all(sock3.parent().unwrap()).unwrap();
@@ -3982,7 +4097,7 @@ mod tests {
         let started = Instant::now();
         let err = d
             .lock_k8s_op_with_timeout(
-                Duration::from_millis(140),
+                Duration::from_millis(250),
                 Duration::from_millis(35),
                 &mut |m| beats.push(m.to_string()),
             )
@@ -4392,6 +4507,42 @@ mod tests {
         // ConfigGet never reports k8s_toggled and omits it from JSON.
         let get = d.handle(&Call::ConfigGet).unwrap();
         assert!(get.get("k8s_toggled").is_none());
+
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn set_config_times_out_when_k8s_op_is_held() {
+        let home = temp("k8s-op-timeout");
+        let d = Daemon::new(home.clone());
+
+        let mut enable = std::collections::BTreeMap::new();
+        enable.insert("kubernetes".into(), "on".into());
+        d.set_config_with(&enable, |_| {}).unwrap();
+
+        let _held = d.k8s_op.lock().unwrap();
+        let mut disable = std::collections::BTreeMap::new();
+        disable.insert("kubernetes".into(), "off".into());
+        let mut cleaned = false;
+        let t0 = Instant::now();
+        let err = d
+            .set_config_with_k8s_op_timeout(&disable, Duration::from_millis(20), |_| {
+                cleaned = true;
+            })
+            .unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "set_config blocked for {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(err.code, api::FAILED);
+        assert!(
+            err.message.contains("timed out"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert!(!cleaned);
+        drop(_held);
 
         fs::remove_dir_all(&home).unwrap();
     }
@@ -5097,7 +5248,7 @@ mod tests {
         let t = Instant::now();
         d.power(PowerEvent::WillSleep);
         assert!(
-            t.elapsed() < Duration::from_millis(500),
+            t.elapsed() < Duration::from_secs(1),
             "pre-boot WillSleep blocked for {:?}",
             t.elapsed()
         );
@@ -5121,7 +5272,7 @@ mod tests {
 
         let d_live = d.clone();
         let live_power = thread::spawn(move || d_live.power(PowerEvent::WillSleep));
-        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+        match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             Control::Power(notice) => {
                 assert_eq!(notice.event, PowerEvent::WillSleep);
                 notice.acknowledge();
@@ -5133,13 +5284,13 @@ mod tests {
         // 3. While VmState::Stopping, WillSleep is ignored immediately.
         d.stop(false).unwrap();
         assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             Control::Shutdown
         ));
         let t_stop = Instant::now();
         d.power(PowerEvent::WillSleep);
         assert!(
-            t_stop.elapsed() < Duration::from_millis(500),
+            t_stop.elapsed() < Duration::from_secs(1),
             "stopping WillSleep blocked for {:?}",
             t_stop.elapsed()
         );

@@ -118,21 +118,24 @@ impl<F: FileSystem + Sync> Server<F> {
 
     /// Decide where later requests on a node returned to the guest run.
     fn note(&self, parent: u64, name: &[u8], entry: &Entry) {
-        if entry.inode == 0 {
+        self.note_stat(parent, name, entry.inode, &entry.attr);
+    }
+
+    fn note_stat(&self, parent: u64, name: &[u8], nodeid: u64, st: &bindings::stat64) {
+        if nodeid == 0 {
             return;
         }
         let name = name
             .iter()
             .position(|&b| b == 0)
             .map_or(name, |nul| &name[..nul]);
-        let st = &entry.attr;
         let dir = st.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFDIR as u32;
         #[cfg(target_os = "macos")]
         let dev = st.st_dev as u32 as u64;
         #[cfg(not(target_os = "macos"))]
         let dev = st.st_dev as u64;
         self.policy
-            .note_entry(parent, name, entry.inode, dev, st.st_ino, dir);
+            .note_entry(parent, name, nodeid, dev, st.st_ino, dir);
     }
 
     #[cfg(test)]
@@ -367,8 +370,12 @@ impl<F: FileSystem + Sync> Server<F> {
     fn forget(&self, in_header: InHeader, mut r: Reader) -> Result<usize> {
         let ForgetIn { nlookup } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        self.fs
-            .forget(Context::from(in_header), in_header.nodeid.into(), nlookup);
+        if self
+            .fs
+            .forget_evicted(Context::from(in_header), in_header.nodeid.into(), nlookup)
+        {
+            self.policy.forget(in_header.nodeid);
+        }
 
         // There is no reply for forget messages.
         Ok(0)
@@ -467,7 +474,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
         let linkname_cstr = bytes_to_cstr(linkname)?;
 
-        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
+        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
 
         let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
 
@@ -505,7 +512,7 @@ impl<F: FileSystem + Sync> Server<F> {
             return reply_error(e, in_header.unique, w);
         }
 
-        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
+        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
@@ -543,7 +550,7 @@ impl<F: FileSystem + Sync> Server<F> {
             return reply_error(e, in_header.unique, w);
         }
 
-        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
+        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
@@ -1113,7 +1120,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 // enables it) to the offer.
                 let want = want & FsOptions::WRITEBACK_CACHE;
                 let enabled = (capable & (want | supported)).bits();
-                self.options.store(enabled, Ordering::Relaxed);
+                self.options.store(enabled, Ordering::Release);
 
                 let out = InitOut {
                     major: KERNEL_VERSION,
@@ -1202,8 +1209,14 @@ impl<F: FileSystem + Sync> Server<F> {
                 size,
                 offset,
                 |d, e| {
-                    self.note(in_header.nodeid, d.name, &e);
-                    add_dirent(&mut cursor, size, d, Some(e))
+                    let name = d.name;
+                    let nodeid = e.inode;
+                    let st = e.attr;
+                    let added = add_dirent(&mut cursor, size, d, Some(e))?;
+                    if added > 0 && nodeid != 0 {
+                        self.note_stat(in_header.nodeid, name, nodeid, &st);
+                    }
+                    Ok(added)
                 },
             )
         } else {
@@ -1330,7 +1343,7 @@ impl<F: FileSystem + Sync> Server<F> {
             return reply_error(e, in_header.unique, w);
         }
 
-        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
+        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
 
         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
 
@@ -1390,6 +1403,7 @@ impl<F: FileSystem + Sync> Server<F> {
     fn destroy(&self) -> Result<usize> {
         // No reply to this function.
         self.fs.destroy();
+        self.policy.clear();
 
         Ok(0)
     }
@@ -1482,7 +1496,10 @@ impl<F: FileSystem + Sync> Server<F> {
             );
         }
 
-        self.fs.batch_forget(Context::from(in_header), requests);
+        let evicted = self
+            .fs
+            .batch_forget_evicted(Context::from(in_header), requests);
+        self.policy.batch_forget(&evicted);
 
         // No reply for forget messages.
         Ok(0)
@@ -2748,5 +2765,145 @@ mod tests {
             assert_eq!(out.error, expected_einval);
             assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn forget_batch_forget_and_destroy_clear_sync_policy_only_on_eviction() {
+        use super::super::inode_alloc::InodeAllocator;
+        use super::super::macos::passthrough::{Config, PassthroughFs};
+        use super::super::sync_policy::{Boundaries, Peek, Route};
+
+        struct TmpDir(std::path::PathBuf);
+        impl TmpDir {
+            fn new() -> Self {
+                let p = std::env::temp_dir().join(format!(
+                    "libkrun-server-policy-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                std::fs::create_dir_all(&p).unwrap();
+                Self(p)
+            }
+        }
+        impl Drop for TmpDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        struct FakeBounds;
+        impl Boundaries for FakeBounds {
+            fn is_safe_dev(&self, dev: u64) -> bool {
+                dev != 999
+            }
+            fn is_boundary_parent(&self, _dev: u64, _ino: u64) -> bool {
+                false
+            }
+            fn is_unsafe_mountpoint(&self, _dev: u64, _ino: u64, _name: &[u8]) -> bool {
+                false
+            }
+        }
+
+        let dir = TmpDir::new();
+        let lib = dir.0.join("Library");
+        let cloud = lib.join("CloudStorage");
+        std::fs::create_dir_all(&cloud).unwrap();
+        std::fs::write(cloud.join("doc1"), b"1").unwrap();
+        std::fs::write(cloud.join("doc2"), b"2").unwrap();
+
+        let cfg = Config {
+            root_dir: dir.0.to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        let policy = Arc::new(SyncPolicy::new(Arc::new(FakeBounds)));
+        let s = Server::with_policy(fs, Arc::clone(&policy));
+
+        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0x1000), 0x10000)]).unwrap();
+        let exit_code = Arc::new(AtomicI32::new(0));
+        let dispatch = |opcode: Opcode, nodeid: u64, body: &[u8]| {
+            let req_len = (size_of::<InHeader>() + body.len()) as u32;
+            let header = InHeader {
+                len: req_len,
+                opcode: opcode as u32,
+                unique: 1,
+                nodeid,
+                ..Default::default()
+            };
+            mem.write_obj(header, GuestAddress(0x1000)).unwrap();
+            mem.write_slice(body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
+                .unwrap();
+            let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)]).unwrap();
+            let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
+            s.handle_message(r, w, false, &None, &exit_code, &None)
+                .unwrap();
+            let out: OutHeader = mem.read_obj(GuestAddress(0x4000)).unwrap();
+            let entry: EntryOut = mem
+                .read_obj(GuestAddress(0x4000 + size_of::<OutHeader>() as u64))
+                .unwrap();
+            (out, entry)
+        };
+
+        // Init
+        let init_in = InitInCompat {
+            major: KERNEL_VERSION,
+            minor: KERNEL_MINOR_VERSION,
+            ..Default::default()
+        };
+        dispatch(Opcode::Init, 0, init_in.as_slice());
+
+        let (_, lib_e) = dispatch(Opcode::Lookup, ROOT_ID, b"Library\0");
+        let (_, cloud_e) = dispatch(Opcode::Lookup, lib_e.nodeid, b"CloudStorage\0");
+        let (_, doc1_e) = dispatch(Opcode::Lookup, cloud_e.nodeid, b"doc1\0");
+        // Look up doc1 twice so refcount == 2.
+        let (_, doc1_e2) = dispatch(Opcode::Lookup, cloud_e.nodeid, b"doc1\0");
+        assert_eq!(doc1_e.nodeid, doc1_e2.nodeid);
+        let (_, doc2_e) = dispatch(Opcode::Lookup, cloud_e.nodeid, b"doc2\0");
+
+        let peek_open = |nodeid: u64| Peek {
+            opcode: Opcode::Open as u32,
+            nodeid,
+            io_size: 0,
+            name: None,
+        };
+        assert_eq!(policy.route(&peek_open(doc1_e.nodeid)), Route::Async);
+        assert_eq!(policy.route(&peek_open(doc2_e.nodeid)), Route::Async);
+
+        // Partial forget (refcount 2 -> 1) MUST NOT clear policy for doc1.
+        dispatch(
+            Opcode::Forget,
+            doc1_e.nodeid,
+            ForgetIn { nlookup: 1 }.as_slice(),
+        );
+        assert_eq!(policy.route(&peek_open(doc1_e.nodeid)), Route::Async);
+
+        // Final forget (refcount 1 -> 0) evicts doc1 and clears its policy.
+        dispatch(
+            Opcode::Forget,
+            doc1_e.nodeid,
+            ForgetIn { nlookup: 1 }.as_slice(),
+        );
+        assert_eq!(policy.route(&peek_open(doc1_e.nodeid)), Route::BoundedOpen);
+
+        // Batch forget evicts doc2.
+        let mut bf = BatchForgetIn { count: 1, dummy: 0 }.as_slice().to_vec();
+        bf.extend_from_slice(
+            ForgetOne {
+                nodeid: doc2_e.nodeid,
+                nlookup: 1,
+            }
+            .as_slice(),
+        );
+        dispatch(Opcode::BatchForget, 0, &bf);
+        assert_eq!(policy.route(&peek_open(doc2_e.nodeid)), Route::BoundedOpen);
+
+        // Destroy clears remaining flagged nodes (e.g. cloud_e).
+        assert_eq!(policy.route(&peek_open(cloud_e.nodeid)), Route::Async);
+        dispatch(Opcode::Destroy, 0, &[]);
+        assert_eq!(policy.route(&peek_open(cloud_e.nodeid)), Route::BoundedOpen);
     }
 }

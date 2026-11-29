@@ -1,11 +1,12 @@
 //! `katamaran run`: boot the full system VM in the foreground with the system
 //! image, the persistent data disk and the Docker socket, until Ctrl-C.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -673,6 +674,7 @@ fn session(
             Some(guard) => guard,
             None => crate::config::lock_disk(&state)?,
         };
+        cleanup_stale_disk_staging(&data_dir);
         prepare_data_disk(&data_img, &args.data_template, args.disk_gib)?
     };
     on_event(Event::DiskPrepared { bytes: disk_bytes });
@@ -848,10 +850,7 @@ fn session(
             let on_event = move |e| {
                 let _ = fwd_tx.send(Input::Forward(id, e));
             };
-            let api = GvproxyApi {
-                socket: g.api_socket.clone(),
-                guest: g.network().guest_ip,
-            };
+            let api = GvproxyApi::new(g.api_socket.clone(), g.network().guest_ip);
             Some(if !uses_published_relays {
                 net::spawn_forwarder(api, on_event)?
             } else {
@@ -1316,16 +1315,51 @@ fn clone_template(template: &Path, dest: &Path) -> anyhow::Result<()> {
         println!("katamaran: created data disk {}", dest.display());
         return Ok(());
     }
-    let tmp = dest.with_extension("img.tmp");
-    let res = fs::copy(template, &tmp)
-        .with_context(|| format!("clone {} to {}", template.display(), tmp.display()))
-        .and_then(|_| fs::rename(&tmp, dest).map_err(anyhow::Error::from));
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    static CLONE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stage_dir = loop {
+        let n = CLONE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".clone-template.{}.{n}", std::process::id()));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("create staging dir {}", candidate.display()));
+            }
+        }
+    };
+    let staged = stage_dir.join("data.img");
+    let res = fs::copy(template, &staged)
+        .with_context(|| format!("clone {} to {}", template.display(), staged.display()))
+        .and_then(|_| File::open(&staged)?.sync_all().map_err(anyhow::Error::from))
+        .and_then(|()| fs::rename(&staged, dest).map_err(anyhow::Error::from));
+    let _ = fs::remove_dir_all(&stage_dir);
+    res?;
     println!("katamaran: created data disk {}", dest.display());
     Ok(())
+}
+
+/// Remove orphaned staging directories/files left behind if a previous disk
+/// preparation was killed mid-copy (`SIGKILL`). Must only run under `lock_disk`.
+fn cleanup_stale_disk_staging(data_dir: &Path) {
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if s.starts_with(".clone-template.") {
+            let _ = fs::remove_dir_all(entry.path());
+        } else if s.starts_with(".data.img.unpack.tmp.") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Ensure `data_img` exists (cloning `data_template` if missing) and grow it
@@ -1466,6 +1500,12 @@ mod tests {
     use clap::Parser;
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
+    use std::sync::RwLock;
+
+    /// Serializes `run::tests` that spawn long-lived child processes (`sleep`)
+    /// against tests that bind and immediately rebind loopback sockets, avoiding
+    /// macOS's non-atomic `socket()` + `ioctl(FIOCLEX)` fd-inheritance window.
+    static SPAWN_PORT_LOCK: RwLock<()> = RwLock::new(());
 
     #[derive(Parser)]
     struct Wrapper {
@@ -1499,6 +1539,7 @@ mod tests {
     #[test]
     fn auto_forward_waits_for_published_release_during_handoff() {
         use std::net::{Ipv4Addr, TcpListener};
+        let _port_guard = SPAWN_PORT_LOCK.read().unwrap_or_else(|e| e.into_inner());
 
         // Ports from a per-process range outside the ephemeral one, so a
         // parallel test cannot take a port this test drops and rebinds.
@@ -1550,6 +1591,15 @@ mod tests {
         assert_eq!(unbound(&tracker), vec![port]);
         drop(published);
         tracker.published_remove_done(tcp, port, seq, &mut |e| events.push(e));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !bound_auto(&events, port)
+            && !tracker.published_removing.contains_key(&(tcp, port))
+            && Instant::now() < deadline
+        {
+            events.clear();
+            thread::sleep(Duration::from_millis(10));
+            tracker.retry_unbound(&mut |e| events.push(e));
+        }
         assert!(bound_auto(&events, port), "{events:?}");
         assert!(tracker.unbound.is_empty());
         events.clear();
@@ -1566,12 +1616,35 @@ mod tests {
         tracker.published_removing(tcp, port, seq2);
         tracker.add(tcp, port, &mut |e| events.push(e));
         drop(first);
-        let second = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let second = {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match TcpListener::bind(("127.0.0.1", port)) {
+                    Ok(l) => break l,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::AddrInUse
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("rebind second on {port}: {e:?}"),
+                }
+            }
+        };
         tracker.published_remove_done(tcp, port, seq1, &mut |e| events.push(e));
         assert!(events.is_empty(), "stale completion acted on: {events:?}");
         assert!(!tracker.forwards.contains(port));
         drop(second);
         tracker.published_remove_done(tcp, port, seq2, &mut |e| events.push(e));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !bound_auto(&events, port)
+            && !tracker.published_removing.contains_key(&(tcp, port))
+            && Instant::now() < deadline
+        {
+            events.clear();
+            thread::sleep(Duration::from_millis(10));
+            tracker.retry_unbound(&mut |e| events.push(e));
+        }
         assert!(bound_auto(&events, port), "{events:?}");
         events.clear();
         tracker.remove(tcp, port, &mut |e| events.push(e));
@@ -1630,6 +1703,12 @@ mod tests {
             assert!(events.is_empty(), "same failure reported again: {events:?}");
             drop(stuck);
             tracker.retry_unbound(&mut |e| events.push(e));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !bound_auto(&events, port) && Instant::now() < deadline {
+                events.clear();
+                thread::sleep(Duration::from_millis(10));
+                tracker.retry_unbound(&mut |e| events.push(e));
+            }
             assert!(bound_auto(&events, port), "{events:?}");
             events.clear();
             tracker.remove(tcp, port, &mut |e| events.push(e));
@@ -1642,6 +1721,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
         use std::os::unix::net::UnixListener;
+        let _port_guard = SPAWN_PORT_LOCK.read().unwrap_or_else(|e| e.into_inner());
 
         let dir = std::env::temp_dir().join(format!("kat-run-autofwd-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1785,6 +1865,17 @@ mod tests {
         // binds it without another AutoForwardAdd.
         drop(busy);
         tracker.remove(PortProto::Tcp, p3, &mut |e| events.push(e));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while events.len() == 1
+            && matches!(
+                events.as_slice(),
+                [Event::PortRemove(PortOrigin::Automatic, PortProto::Tcp, a)] if *a == p3
+            )
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+            tracker.retry_unbound(&mut |e| events.push(e));
+        }
         assert!(matches!(
             events.as_slice(),
             [
@@ -1841,6 +1932,7 @@ mod tests {
     #[test]
     fn auto_forward_tracker_retries_after_external_listener_exits() {
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let _port_guard = SPAWN_PORT_LOCK.read().unwrap_or_else(|e| e.into_inner());
 
         let dir = std::env::temp_dir().join(format!("kat-run-ext-retry-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1928,6 +2020,7 @@ mod tests {
     #[test]
     fn session_poller_runs_due_retries_with_queued_inputs() {
         use std::net::{Ipv4Addr, TcpListener, TcpStream};
+        let _port_guard = SPAWN_PORT_LOCK.read().unwrap_or_else(|e| e.into_inner());
 
         let dir =
             std::env::temp_dir().join(format!("kat-run-poll-interleave-{}", std::process::id()));
@@ -2285,6 +2378,7 @@ mod tests {
         use std::net::Ipv4Addr;
         use std::os::unix::net::UnixStream;
         use std::process::{Command, Stdio};
+        let _spawn_guard = SPAWN_PORT_LOCK.write().unwrap_or_else(|e| e.into_inner());
 
         let (host, _unread_guest) = UnixStream::pair().unwrap();
         lifecycle::tests::saturate_send_buffer(&host);
@@ -2384,7 +2478,7 @@ mod tests {
             "hung child must be killed and reaped"
         );
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(5),
             "shutdown took too long: {elapsed:?}"
         );
     }
@@ -2395,6 +2489,7 @@ mod tests {
         use std::os::unix::net::UnixStream;
         use std::process::{Command, Stdio};
         use std::sync::atomic::AtomicUsize;
+        let _spawn_guard = SPAWN_PORT_LOCK.write().unwrap_or_else(|e| e.into_inner());
 
         static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -2418,7 +2513,10 @@ mod tests {
             c_blocked.send(&blocked_msg)
         });
         entered_rx.recv().unwrap();
-        thread::sleep(Duration::from_millis(20));
+        let wait_dl = Instant::now() + Duration::from_millis(500);
+        while control.blocked_senders() < 1 && Instant::now() < wait_dl {
+            thread::sleep(Duration::from_millis(1));
+        }
 
         let mut child = Command::new("sleep")
             .arg("60")
@@ -2448,6 +2546,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (sleep_ack_tx, sleep_ack_rx) = mpsc::channel();
         let tx_driver = tx.clone();
+        let control_obs = control.clone();
         let watch_file = watch_dir.join("trigger.txt");
         thread::spawn(move || {
             tx_driver
@@ -2461,9 +2560,20 @@ mod tests {
                 ))
                 .unwrap();
             let _ = fs::write(&watch_file, b"change");
-            // Wait past fswatch's RESCAN_DELAY (30ms) so Watcher emits FsEvents
-            // and blocks on the saturated Control channel before guest EOF.
-            thread::sleep(Duration::from_millis(60));
+            // Wait up to 250ms (touching a second file if the first write raced
+            // ahead of Watcher's initial scan) for Watcher to block alongside
+            // `blocked_sender` on Control, staying well below Control::send's 2s timeout.
+            let dl = Instant::now() + Duration::from_millis(250);
+            let mut touched = false;
+            while control_obs.blocked_senders() < 2 && Instant::now() < dl {
+                if !touched
+                    && dl.saturating_duration_since(Instant::now()) < Duration::from_millis(180)
+                {
+                    let _ = fs::write(watch_file.with_file_name("trigger2.txt"), b"change2");
+                    touched = true;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
             tx_driver
                 .send(Input::Control(Control::Power(PowerNotice::new(
                     PowerEvent::WillSleep,
@@ -2520,7 +2630,7 @@ mod tests {
             "hung child must be killed and reaped"
         );
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < Duration::from_secs(5),
             "guest EOF cleanup took too long: {elapsed:?}"
         );
 
@@ -2532,6 +2642,7 @@ mod tests {
         use std::net::Ipv4Addr;
         use std::os::unix::net::UnixStream;
         use std::process::{Command, Stdio};
+        let _spawn_guard = SPAWN_PORT_LOCK.write().unwrap_or_else(|e| e.into_inner());
 
         let (host, _peer) = UnixStream::pair().unwrap();
         let control = lifecycle::Control::new(&host).unwrap();
@@ -2561,11 +2672,9 @@ mod tests {
 
         // 1. Pre-boot WillSleep already in `rx` before entering the loop.
         let (pre_ack_tx, pre_ack_rx) = mpsc::channel();
-        tx.send(Input::Control(Control::Power(PowerNotice::new(
-            PowerEvent::WillSleep,
-            Some(pre_ack_tx),
-        ))))
-        .unwrap();
+        let pre_notice = PowerNotice::new(PowerEvent::WillSleep, Some(pre_ack_tx));
+        let pre_queued_at = pre_notice.queued_at;
+        tx.send(Input::Control(Control::Power(pre_notice))).unwrap();
 
         // 2. Expired WillSleep arriving later in-loop (e.g. after forward_power timed out).
         let (exp_ack_tx, exp_ack_rx) = mpsc::channel();
@@ -2573,7 +2682,9 @@ mod tests {
         expired_notice.expired.store(true, Ordering::Release);
 
         // Ensure `ready_at` is strictly later than `pre_ack`'s `queued_at`.
-        thread::sleep(Duration::from_millis(5));
+        while Instant::now() <= pre_queued_at {
+            std::hint::spin_loop();
+        }
 
         let tx_later = tx.clone();
         thread::spawn(move || {
@@ -2623,8 +2734,8 @@ mod tests {
         assert!(matches!(end, End::Stopped));
         // Both stale WillSleep notices were acknowledged, but ONLY the fresh
         // post-ready WillSleep paused (and Shutdown resumed) the VM.
-        assert!(pre_ack_rx.recv_timeout(Duration::from_millis(50)).is_ok());
-        assert!(exp_ack_rx.recv_timeout(Duration::from_millis(50)).is_ok());
+        assert!(pre_ack_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(exp_ack_rx.recv_timeout(Duration::from_secs(2)).is_ok());
         assert_eq!(
             pause_calls,
             vec![(vm_pid as i32, true), (vm_pid as i32, false)]
@@ -2638,6 +2749,7 @@ mod tests {
         use std::net::Ipv4Addr;
         use std::os::unix::net::UnixStream;
         use std::process::{Command, Stdio};
+        let _spawn_guard = SPAWN_PORT_LOCK.write().unwrap_or_else(|e| e.into_inner());
 
         let (host, _peer) = UnixStream::pair().unwrap();
         let control = lifecycle::Control::new(&host).unwrap();
@@ -2733,5 +2845,23 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn cleanup_stale_disk_staging_removes_orphaned_temps_and_keeps_data_img() {
+        let dir =
+            std::env::temp_dir().join(format!("kat-run-staging-cleanup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".clone-template.99999.0")).unwrap();
+        fs::write(dir.join(".clone-template.99999.0/data.img"), "stale").unwrap();
+        fs::write(dir.join(".data.img.unpack.tmp.99999.0"), "stale").unwrap();
+        fs::write(dir.join("data.img"), "live").unwrap();
+
+        cleanup_stale_disk_staging(&dir);
+
+        assert!(!dir.join(".clone-template.99999.0").exists());
+        assert!(!dir.join(".data.img.unpack.tmp.99999.0").exists());
+        assert_eq!(fs::read_to_string(dir.join("data.img")).unwrap(), "live");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

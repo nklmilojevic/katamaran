@@ -90,8 +90,16 @@ impl FileSystem for PassthroughFsRo {
         self.inner.forget(ctx, inode, count)
     }
 
+    fn forget_evicted(&self, ctx: Context, inode: Inode, count: u64) -> bool {
+        self.inner.forget_evicted(ctx, inode, count)
+    }
+
     fn batch_forget(&self, ctx: Context, requests: Vec<(Inode, u64)>) {
         self.inner.batch_forget(ctx, requests)
+    }
+
+    fn batch_forget_evicted(&self, ctx: Context, requests: Vec<(Inode, u64)>) -> Vec<u64> {
+        self.inner.batch_forget_evicted(ctx, requests)
     }
 
     fn getattr(

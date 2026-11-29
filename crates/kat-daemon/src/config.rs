@@ -334,23 +334,27 @@ impl Config {
     pub fn save(&self, home: &Path) -> anyhow::Result<()> {
         crate::ensure_private_state_dir(home)?;
         let path = Config::path(home);
-        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = home.join(format!("{FILE_NAME}.tmp.{}.{n}", std::process::id()));
-        // A crash mid-save can leave this name behind for a later process
-        // with the same PID; `create_new` below would then always fail.
-        let _ = fs::remove_file(&tmp);
         let text = format!(
             "# katamaran settings; applied at the next VM start.\n{}",
             toml::to_string(self)?
         );
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&tmp)
-            .with_context(|| format!("write {}", tmp.display()))?;
+        let (tmp, mut f) = loop {
+            let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = home.join(format!("{FILE_NAME}.tmp.{}.{n}", std::process::id()));
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&candidate)
+            {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).with_context(|| format!("write {}", candidate.display())),
+            }
+        };
         let write_res = f
             .write_all(text.as_bytes())
+            .and_then(|()| f.sync_all())
             .with_context(|| format!("write {}", tmp.display()));
         drop(f);
         let res = write_res.and_then(|()| {

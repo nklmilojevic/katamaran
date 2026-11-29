@@ -1,0 +1,1444 @@
+Subject: virtio-fs: harden keep_cache, hardlink tracking, sync_policy, and boundaries
+
+- macos/syncopen.rs, passthrough.rs: replace open_mtime with OpenStamp
+  (mtime, ctime, st_size/st_nlink nanosecond precision) and RAII
+  OpenCacheGuard mutex across do_open; clear LAST_STAT after kill_priv.
+- macos/guest_cache.rs, passthrough.rs: maintain hardlinked_nodes counter
+  and GuestCacheView::has_hardlinked() for uncached-dir invalidation.
+- sync_policy.rs, server.rs, filesystem.rs, read_only.rs, augment_fs.rs:
+  wire forget_evicted / batch_forget_evicted / SyncPolicy::clear on
+  destroy; gate readdirplus note_stat on add_dirent Ok(n) if n > 0;
+  make Library and LIBRARY_ASYNC_NAMES matching case-insensitive.
+- macos/boundaries.rs: case-insensitive mountpoint matching, OwnedFd +
+  FD_CLOEXEC on kq, EINTR/EV_ERROR handling in watch(), packed
+  (epoch << 32) | dev + table_gen Acquire/Release against resurrection.
+
+Refs: KAT-10
+
+diff --git a/src/devices/src/virtio/fs/augment_fs.rs b/src/devices/src/virtio/fs/augment_fs.rs
+index ab4aea9..7b5a471 100644
+--- a/src/devices/src/virtio/fs/augment_fs.rs
++++ b/src/devices/src/virtio/fs/augment_fs.rs
+@@ -203,11 +203,24 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T>
+         }
+     }
+ 
++    fn forget_evicted(&self, ctx: Context, inode: Inode, count: u64) -> bool {
++        if !self.is_virtual(inode) {
++            self.inner.forget_evicted(ctx, inode, count)
++        } else {
++            false
++        }
++    }
++
+     fn batch_forget(&self, ctx: Context, mut requests: Vec<(Inode, u64)>) {
+         requests.retain(|(ino, _)| !self.is_virtual(*ino));
+         self.inner.batch_forget(ctx, requests);
+     }
+ 
++    fn batch_forget_evicted(&self, ctx: Context, mut requests: Vec<(Inode, u64)>) -> Vec<u64> {
++        requests.retain(|(ino, _)| !self.is_virtual(*ino));
++        self.inner.batch_forget_evicted(ctx, requests)
++    }
++
+     fn getattr(
+         &self,
+         ctx: Context,
+diff --git a/src/devices/src/virtio/fs/filesystem.rs b/src/devices/src/virtio/fs/filesystem.rs
+index a49c124..d4c7482 100644
+--- a/src/devices/src/virtio/fs/filesystem.rs
++++ b/src/devices/src/virtio/fs/filesystem.rs
+@@ -443,6 +443,12 @@ pub trait FileSystem {
+     /// count by `count` causes it to go to zero, then the implementation may delete the `Inode`.
+     fn forget(&self, ctx: Context, inode: Self::Inode, count: u64) {}
+ 
++    /// Forget about an inode, returning `true` if its lookup count reached zero and it was evicted.
++    fn forget_evicted(&self, ctx: Context, inode: Self::Inode, count: u64) -> bool {
++        self.forget(ctx, inode, count);
++        true
++    }
++
+     /// Forget about multiple inodes.
+     ///
+     /// `requests` is a vector of `(inode, count)` pairs. See the documentation for `forget` for
+@@ -453,6 +459,18 @@ pub trait FileSystem {
+         }
+     }
+ 
++    /// Forget about multiple inodes, returning the inode IDs whose lookup counts reached zero.
++    fn batch_forget_evicted(&self, ctx: Context, requests: Vec<(Self::Inode, u64)>) -> Vec<u64> {
++        let mut evicted = Vec::new();
++        for (inode, count) in requests {
++            let id = inode.into();
++            if self.forget_evicted(ctx, id.into(), count) {
++                evicted.push(id);
++            }
++        }
++        evicted
++    }
++
+     /// Get attributes for a file / directory.
+     ///
+     /// If `handle` is not `None`, then it contains the handle previously returned by the
+diff --git a/src/devices/src/virtio/fs/macos/boundaries.rs b/src/devices/src/virtio/fs/macos/boundaries.rs
+index ac32416..2cded1c 100644
+--- a/src/devices/src/virtio/fs/macos/boundaries.rs
++++ b/src/devices/src/virtio/fs/macos/boundaries.rs
+@@ -11,6 +11,7 @@ use std::collections::HashMap;
+ use std::ffi::CStr;
+ use std::io;
+ use std::mem::MaybeUninit;
++use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+ use std::os::unix::ffi::OsStrExt;
+ use std::path::Path;
+ use std::sync::atomic::{AtomicU64, Ordering};
+@@ -78,9 +79,11 @@ impl MountTable {
+     }
+ 
+     pub fn is_unsafe_mountpoint(&self, dev: u64, ino: u64, name: &[u8]) -> bool {
+-        self.parents
+-            .get(&(dev, ino))
+-            .is_some_and(|names| names.iter().any(|n| n == name))
++        self.parents.get(&(dev, ino)).is_some_and(|names| {
++            names
++                .iter()
++                .any(|n| n.eq_ignore_ascii_case(name) || !n.is_ascii() || !name.is_ascii())
++        })
+     }
+ }
+ 
+@@ -140,7 +143,8 @@ fn lstat_dir(path: &[u8]) -> Option<(u64, u64)> {
+ pub struct MountBoundaries {
+     table: RwLock<Arc<MountTable>>,
+     last_rebuild: Mutex<Instant>,
+-    /// Fast path for the most recently seen safe device; cleared on rebuild.
++    table_gen: AtomicU64,
++    /// Fast path for the most recently seen safe device (`(gen << 32) | dev`); cleared on rebuild.
+     safe_dev_fast: AtomicU64,
+ }
+ 
+@@ -156,6 +160,7 @@ impl MountBoundaries {
+             let b = Arc::new(MountBoundaries {
+                 table: RwLock::new(Arc::new(MountTable::default())),
+                 last_rebuild: Mutex::new(Instant::now()),
++                table_gen: AtomicU64::new(1),
+                 safe_dev_fast: AtomicU64::new(0),
+             });
+             b.rebuild();
+@@ -177,7 +182,9 @@ impl MountBoundaries {
+                     t.safe.len(),
+                     t.parents.len()
+                 );
+-                *self.table.write().unwrap() = Arc::new(t);
++                let mut table = self.table.write().unwrap();
++                self.table_gen.fetch_add(1, Ordering::AcqRel);
++                *table = Arc::new(t);
+                 self.safe_dev_fast.store(0, Ordering::Release);
+             }
+             Err(e) => warn!("failed to enumerate mounts: {e}"),
+@@ -186,47 +193,112 @@ impl MountBoundaries {
+     }
+ 
+     fn watch(&self) {
+-        let kq = unsafe { libc::kqueue() };
+-        if kq < 0 {
++        let kq_raw = unsafe { libc::kqueue() };
++        if kq_raw < 0 {
+             warn!("mount watcher: kqueue: {}", io::Error::last_os_error());
+             return;
+         }
++        // SAFETY: `kq_raw` is a freshly created kqueue fd checked >= 0.
++        let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
++        let _ = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+         let mut ev: libc::kevent = unsafe { std::mem::zeroed() };
+         ev.filter = libc::EVFILT_FS;
+         ev.flags = libc::EV_ADD | libc::EV_CLEAR;
+-        if unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
++        if unsafe {
++            libc::kevent(
++                kq.as_raw_fd(),
++                &ev,
++                1,
++                std::ptr::null_mut(),
++                0,
++                std::ptr::null(),
++            )
++        } < 0
++        {
+             warn!("mount watcher: EVFILT_FS: {}", io::Error::last_os_error());
+             return;
+         }
+         loop {
+             let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+-            let n = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut out, 1, std::ptr::null()) };
++            let n = unsafe {
++                libc::kevent(
++                    kq.as_raw_fd(),
++                    std::ptr::null(),
++                    0,
++                    &mut out,
++                    1,
++                    std::ptr::null(),
++                )
++            };
++            if n < 0 {
++                let err = io::Error::last_os_error();
++                if err.kind() == io::ErrorKind::Interrupted {
++                    continue;
++                }
++                warn!("mount watcher: kevent wait: {err}");
++                break;
++            }
+             if n > 0 {
++                if (out.flags & libc::EV_ERROR) != 0 {
++                    warn!(
++                        "mount watcher: EVFILT_FS error: {}",
++                        io::Error::from_raw_os_error(out.data as i32)
++                    );
++                    break;
++                }
+                 // Mounts often come in bursts (a disk image with several volumes).
+                 thread::sleep(Duration::from_millis(50));
+                 self.rebuild();
+             }
+         }
+     }
++
++    fn cache_safe_dev(&self, epoch: u64, dev: u64) {
++        if dev != 0 && u32::try_from(dev).is_ok() && self.table_gen.load(Ordering::Acquire) == epoch
++        {
++            self.safe_dev_fast
++                .store((epoch << 32) | dev, Ordering::Release);
++        }
++    }
+ }
+ 
+ impl Boundaries for MountBoundaries {
+     fn is_safe_dev(&self, dev: u64) -> bool {
+-        if dev != 0 && self.safe_dev_fast.load(Ordering::Acquire) == dev {
+-            return true;
++        if dev != 0 && u32::try_from(dev).is_ok() {
++            let g = self.table_gen.load(Ordering::Acquire);
++            if self.safe_dev_fast.load(Ordering::Acquire) == ((g << 32) | dev) {
++                return true;
++            }
+         }
+-        if let Some(safe) = self.table.read().unwrap().dev_safe(dev) {
+-            if safe && dev != 0 {
+-                self.safe_dev_fast.store(dev, Ordering::Relaxed);
++        {
++            let table = self.table.read().unwrap();
++            let g = self.table_gen.load(Ordering::Acquire);
++            if let Some(safe) = table.dev_safe(dev) {
++                drop(table);
++                if safe {
++                    self.cache_safe_dev(g, dev);
++                }
++                return safe;
+             }
+-            return safe;
+         }
+-        if self.last_rebuild.lock().unwrap().elapsed() >= REBUILD_INTERVAL {
++        let should_rebuild = {
++            let mut last = self.last_rebuild.lock().unwrap();
++            if last.elapsed() >= REBUILD_INTERVAL {
++                *last = Instant::now();
++                true
++            } else {
++                false
++            }
++        };
++        if should_rebuild {
+             self.rebuild();
+         }
+-        let safe = self.table.read().unwrap().dev_safe(dev).unwrap_or(false);
+-        if safe && dev != 0 {
+-            self.safe_dev_fast.store(dev, Ordering::Relaxed);
++        let table = self.table.read().unwrap();
++        let g = self.table_gen.load(Ordering::Acquire);
++        let safe = table.dev_safe(dev).unwrap_or(false);
++        drop(table);
++        if safe {
++            self.cache_safe_dev(g, dev);
+         }
+         safe
+     }
+@@ -294,8 +366,10 @@ mod tests {
+         assert!(t.is_boundary_parent(11, 200));
+         assert!(!t.is_boundary_parent(11, 300));
+         assert!(t.is_unsafe_mountpoint(11, 100, b"vmshare"));
++        assert!(t.is_unsafe_mountpoint(11, 100, b"VmShare"));
+         assert!(!t.is_unsafe_mountpoint(11, 100, b"dev"));
+         assert!(t.is_unsafe_mountpoint(11, 200, b"nas"));
++        assert!(t.is_unsafe_mountpoint(11, 200, b"NAS"));
+         assert!(t.is_unsafe_mountpoint(11, 200, b"sshfs"));
+         // devfs at /dev: the parent "/" was not resolvable in this fake.
+         assert!(!t.is_boundary_parent(10, 2));
+diff --git a/src/devices/src/virtio/fs/macos/guest_cache.rs b/src/devices/src/virtio/fs/macos/guest_cache.rs
+index e54d784..b9acc88 100644
+--- a/src/devices/src/virtio/fs/macos/guest_cache.rs
++++ b/src/devices/src/virtio/fs/macos/guest_cache.rs
+@@ -4,7 +4,7 @@
+ 
+ use std::ffi::CString;
+ use std::fmt;
+-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+ use std::sync::{Arc, Mutex, RwLock, Weak};
+ 
+ use super::super::multikey::MultikeyBTreeMap;
+@@ -20,6 +20,7 @@ struct State {
+     activity: AtomicU64,
+     /// Incremented whenever the set of cached directories or a directory's anchor changes.
+     dir_seq: AtomicU64,
++    hardlinked_nodes: AtomicUsize,
+     activity_armed: AtomicBool,
+     dir_armed: AtomicBool,
+     on_wake: Mutex<Option<WakeCallback>>,
+@@ -31,6 +32,7 @@ impl Default for State {
+             table: Mutex::new(Weak::new()),
+             activity: AtomicU64::new(0),
+             dir_seq: AtomicU64::new(0),
++            hardlinked_nodes: AtomicUsize::new(0),
+             activity_armed: AtomicBool::new(false),
+             dir_armed: AtomicBool::new(false),
+             on_wake: Mutex::new(None),
+@@ -127,6 +129,22 @@ impl GuestCache {
+         }
+     }
+ 
++    #[inline]
++    pub(super) fn note_hardlinked(&self) {
++        self.0.hardlinked_nodes.fetch_add(1, Ordering::Release);
++    }
++
++    #[inline]
++    pub(super) fn unnote_hardlinked(&self) {
++        let prev = self.0.hardlinked_nodes.fetch_sub(1, Ordering::AcqRel);
++        debug_assert!(prev > 0);
++    }
++
++    #[inline]
++    pub(super) fn reset_hardlinked(&self) {
++        self.0.hardlinked_nodes.store(0, Ordering::Release);
++    }
++
+     fn wake(&self) {
+         let cb = self
+             .0
+@@ -205,6 +223,10 @@ impl GuestCacheView {
+     pub fn dir_seq(&self) -> u64 {
+         self.state.dir_seq.load(Ordering::SeqCst)
+     }
++
++    pub fn has_hardlinked(&self) -> bool {
++        self.state.hardlinked_nodes.load(Ordering::Acquire) > 0
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -362,4 +384,35 @@ mod tests {
+         assert_eq!(wakes.load(Ordering::SeqCst), 2);
+         assert_eq!(view.dirs().len(), 1);
+     }
++
++    #[test]
++    fn tracks_hardlinked_nodes_until_forgotten() {
++        let dir = TempDir::new();
++        std::fs::write(dir.0.join("a"), "x").unwrap();
++        std::fs::hard_link(dir.0.join("a"), dir.0.join("b")).unwrap();
++
++        let cache = GuestCache::default();
++        let fs = share(&dir, &cache);
++        let view = cache.view().unwrap();
++        assert!(!view.has_hardlinked());
++
++        let a = fs
++            .lookup(CTX, ROOT_ID, &CString::new("a").unwrap())
++            .unwrap();
++        assert!(view.has_hardlinked());
++
++        let b = fs
++            .lookup(CTX, ROOT_ID, &CString::new("b").unwrap())
++            .unwrap();
++        assert_eq!(a.inode, b.inode);
++        assert!(view.has_hardlinked());
++
++        // Refcount 2 -> 1 must keep has_hardlinked() true.
++        fs.forget(CTX, a.inode, 1);
++        assert!(view.has_hardlinked());
++
++        // Refcount 1 -> 0 must clear has_hardlinked().
++        fs.forget(CTX, a.inode, 1);
++        assert!(!view.has_hardlinked());
++    }
+ }
+diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
+index fa6c0c3..38629ec 100644
+--- a/src/devices/src/virtio/fs/macos/passthrough.rs
++++ b/src/devices/src/virtio/fs/macos/passthrough.rs
+@@ -55,6 +55,98 @@ pub(super) struct InodeAltKey {
+     pub(super) dev: i32,
+ }
+ 
++#[derive(Default)]
++struct OpenCacheState {
++    stamp: Option<syncopen::OpenStamp>,
++    in_flight: usize,
++    inval_active: bool,
++    in_flight_stamp: Option<syncopen::OpenStamp>,
++    mixed: bool,
++}
++
++struct OpenCacheGuard<'a> {
++    state: &'a Mutex<OpenCacheState>,
++    committed: bool,
++}
++
++impl<'a> OpenCacheGuard<'a> {
++    fn enter(state: &'a Mutex<OpenCacheState>) -> Self {
++        let mut st = state.lock().unwrap();
++        st.in_flight += 1;
++        Self {
++            state,
++            committed: false,
++        }
++    }
++
++    fn record_stamp(&mut self, new_stamp: syncopen::OpenStamp) -> bool {
++        let mut st = self.state.lock().unwrap();
++        let can_keep = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
++        if can_keep {
++            match st.in_flight_stamp {
++                None => st.in_flight_stamp = Some(new_stamp),
++                Some(prev) if prev == new_stamp => {}
++                Some(_) => {
++                    st.mixed = true;
++                    st.in_flight_stamp = None;
++                    st.stamp = None;
++                    st.inval_active = true;
++                    return false;
++                }
++            }
++            true
++        } else {
++            st.stamp = None;
++            st.inval_active = true;
++            if !st.mixed {
++                match st.in_flight_stamp {
++                    None => st.in_flight_stamp = Some(new_stamp),
++                    Some(prev) if prev == new_stamp => {}
++                    Some(_) => {
++                        st.mixed = true;
++                        st.in_flight_stamp = None;
++                    }
++                }
++            }
++            false
++        }
++    }
++
++    fn clear_stamp(&mut self) {
++        let mut st = self.state.lock().unwrap();
++        st.stamp = None;
++        st.inval_active = true;
++        st.mixed = true;
++        st.in_flight_stamp = None;
++    }
++
++    fn commit(mut self) {
++        self.committed = true;
++    }
++}
++
++impl Drop for OpenCacheGuard<'_> {
++    fn drop(&mut self) {
++        let mut st = self.state.lock().unwrap();
++        st.in_flight -= 1;
++        if !self.committed {
++            st.mixed = true;
++            st.in_flight_stamp = None;
++            st.stamp = None;
++        }
++        if st.in_flight == 0 {
++            if !st.mixed {
++                st.stamp = st.in_flight_stamp.take();
++            } else {
++                st.stamp = None;
++                st.in_flight_stamp = None;
++            }
++            st.inval_active = false;
++            st.mixed = false;
++        }
++    }
++}
++
+ pub(super) struct InodeData {
+     pub(super) inode: Inode,
+     ino: u64,
+@@ -74,9 +166,8 @@ pub(super) struct InodeData {
+     // Set when the non-directory inode was observed with st_nlink > 1 or hardlinked via FUSE.
+     hardlinked: AtomicBool,
+     open_handles: AtomicU32,
+-    // One more than the host mtime (ns) at the last open (or dir stamp for directories),
+-    // zero before the first: an open of an unchanged file/directory keeps the guest's cache.
+-    open_mtime: AtomicU64,
++    // Open cache stamp and in-flight invalidation barrier for CachePolicy::Auto.
++    open_cache: Mutex<OpenCacheState>,
+ }
+ 
+ impl InodeData {
+@@ -93,12 +184,23 @@ impl InodeData {
+             pin: (kind == libc::S_IFDIR).then(Arc::default),
+             anchor: Mutex::new(None),
+             anchor_parent: AtomicU64::new(0),
+-            hardlinked: AtomicBool::new(kind != libc::S_IFDIR && st.st_nlink > 1),
++            hardlinked: AtomicBool::new(false),
+             open_handles: AtomicU32::new(0),
+-            open_mtime: AtomicU64::new(0),
++            open_cache: Mutex::new(OpenCacheState::default()),
++        }
++    }
++
++    fn mark_hardlinked(&self, cache: &super::guest_cache::GuestCache) {
++        if self.kind != libc::S_IFDIR && !self.hardlinked.swap(true, Ordering::AcqRel) {
++            cache.note_hardlinked();
+         }
+     }
+ 
++    #[cfg(test)]
++    fn has_cached_open_stamp(&self) -> bool {
++        self.open_cache.lock().unwrap().stamp.is_some()
++    }
++
+     fn set_anchor(&self, parent: Inode, name: &CStr) -> bool {
+         let mut anchor = self.anchor.lock().unwrap();
+         if anchor
+@@ -1164,7 +1266,7 @@ impl PassthroughFs {
+             _ => return None,
+         };
+         if (st.st_dev as i64, st.st_ino) != (data.dev as i64, data.ino) {
+-            syncopen::clear_mtime();
++            syncopen::clear_stamp();
+             unsafe { libc::close(fd) };
+             return None;
+         }
+@@ -1328,7 +1430,7 @@ impl PassthroughFs {
+         // When writeback caching is enabled, the kernel may send read requests even if the
+         // userspace program opened the file write-only. So we need to ensure that we have opened
+         // the file for reading as well as writing.
+-        let writeback = self.writeback.load(Ordering::Relaxed);
++        let writeback = self.writeback.load(Ordering::Acquire);
+         if writeback && flags & libc::O_ACCMODE == libc::O_WRONLY {
+             flags &= !libc::O_ACCMODE;
+             flags |= libc::O_RDWR;
+@@ -1469,7 +1571,7 @@ impl PassthroughFs {
+         let mut attr_flags: u32 = 0;
+ 
+         if st.st_mode & libc::S_IFMT == libc::S_IFDIR
+-            && self.announce_submounts.load(Ordering::Relaxed)
++            && self.announce_submounts.load(Ordering::Acquire)
+             && (st.st_dev != parent_data.dev)
+         {
+             attr_flags |= fuse::ATTR_SUBMOUNT;
+@@ -1502,7 +1604,7 @@ impl PassthroughFs {
+             data
+         });
+         if data.kind != libc::S_IFDIR && st.st_nlink > 1 {
+-            data.hardlinked.store(true, Ordering::Release);
++            data.mark_hardlinked(&self.cfg.guest_cache);
+         }
+         if data.set_anchor(parent_data.inode, name)
+             && u32::from(data.kind) == libc::S_IFDIR as u32
+@@ -1560,13 +1662,14 @@ impl PassthroughFs {
+         }
+ 
+         let data = self.node(inode)?;
+-        syncopen::clear_mtime();
++        let mut open_guard = OpenCacheGuard::enter(&data.open_cache);
++        syncopen::clear_stamp();
+         let file = self.open_file(&data, flags, directory)?;
+ 
+         if !directory {
+             let fd = file.read().unwrap().as_raw_fd();
+             if syncopen::peek_hardlinked(fd) == Some(true) {
+-                data.hardlinked.store(true, Ordering::Release);
++                data.mark_hardlinked(&self.cfg.guest_cache);
+             }
+         }
+ 
+@@ -1592,17 +1695,21 @@ impl PassthroughFs {
+                     error!("Couldn't clear suid/sgid for inode {inode}: {err}");
+                 }
+             }
++            // Clearing capabilities or suid/sgid mutates ctime after open_inline's fstat.
++            syncopen::clear_stamp();
+         }
+ 
+         let opts = match self.cfg.cache_policy {
+             CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
+             CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
+             CachePolicy::Always => OpenOptions::KEEP_CACHE,
+-            CachePolicy::Auto if directory => self.keep_dir_cache_if_unchanged(&data, &file),
+-            CachePolicy::Auto => self.keep_cache_if_unchanged(&data, &file),
++            CachePolicy::Auto => {
++                self.keep_cache_if_unchanged(&data, &file, directory, &mut open_guard)
++            }
+             _ => OpenOptions::empty(),
+         };
+ 
++        open_guard.commit();
+         let handle = self
+             .handles
+             .insert(Arc::new(HandleData::new(data, self.open_tracker.clone(), file)));
+@@ -1610,50 +1717,40 @@ impl PassthroughFs {
+         Ok((Some(handle), opts))
+     }
+ 
+-    /// KEEP_CACHE when the file's mtime is the one its previous open saw: nothing has written it
+-    /// since, so the pages the guest read then are still current.
+-    fn keep_cache_if_unchanged(&self, data: &InodeData, file: &RwLock<File>) -> OpenOptions {
+-        let fd = file.read().unwrap().as_raw_fd();
+-        let mtime = match syncopen::take_mtime(fd) {
+-            Some(mtime) => mtime,
+-            None => {
+-                let mut st = MaybeUninit::<libc::stat>::uninit();
+-                if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+-                    return OpenOptions::empty();
+-                }
+-                let st = unsafe { st.assume_init_ref() };
+-                if st.st_nlink > 1 {
+-                    data.hardlinked.store(true, Ordering::Release);
+-                }
+-                syncopen::mtime_ns(st)
+-            }
+-        }
+-        .wrapping_add(1);
+-        if data.open_mtime.swap(mtime, Ordering::Relaxed) == mtime {
+-            OpenOptions::KEEP_CACHE
++    /// KEEP_CACHE when the file or directory's stamp (`mtime`, `ctime`, `st_size`/`st_nlink`)
++    /// matches its previous open and no concurrent invalidation is in flight.
++    fn keep_cache_if_unchanged(
++        &self,
++        data: &InodeData,
++        file: &RwLock<File>,
++        directory: bool,
++        guard: &mut OpenCacheGuard<'_>,
++    ) -> OpenOptions {
++        let base = if directory {
++            OpenOptions::CACHE_DIR
+         } else {
+             OpenOptions::empty()
+-        }
+-    }
+-
+-    /// CACHE_DIR, plus KEEP_CACHE when the directory's stamp (mtime, ctime, entry count) matches
+-    /// its previous open: unchanged directories can be served straight from the guest's page cache.
+-    fn keep_dir_cache_if_unchanged(&self, data: &InodeData, file: &RwLock<File>) -> OpenOptions {
++        };
+         let fd = file.read().unwrap().as_raw_fd();
+-        let stamp = match syncopen::take_dir_stamp(fd) {
++        let stamp = match syncopen::take_stamp(fd) {
+             Some(stamp) => stamp,
+             None => {
+                 let mut st = MaybeUninit::<libc::stat>::uninit();
+                 if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
+-                    return OpenOptions::empty();
++                    guard.clear_stamp();
++                    return base;
++                }
++                let st = unsafe { st.assume_init_ref() };
++                if !directory && st.st_nlink > 1 {
++                    data.mark_hardlinked(&self.cfg.guest_cache);
+                 }
+-                syncopen::dir_stamp(unsafe { st.assume_init_ref() })
++                syncopen::OpenStamp::from_stat(st)
+             }
+         };
+-        if data.open_mtime.swap(stamp, Ordering::Relaxed) == stamp {
+-            OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE
++        if guard.record_stamp(stamp) {
++            base | OpenOptions::KEEP_CACHE
+         } else {
+-            OpenOptions::CACHE_DIR
++            base
+         }
+     }
+ 
+@@ -2189,7 +2286,10 @@ fn forget_one(
+     None
+ }
+ 
+-fn finish_forget(data: Arc<InodeData>) {
++fn finish_forget(data: Arc<InodeData>, cache: &super::guest_cache::GuestCache) {
++    if data.hardlinked.swap(false, Ordering::AcqRel) {
++        cache.unnote_hardlinked();
++    }
+     let fd = data.unlinked_fd.swap(-1, Ordering::AcqRel);
+     if fd >= 0 {
+         unsafe { libc::close(fd as RawFd) };
+@@ -2254,12 +2354,12 @@ impl FileSystem for PassthroughFs {
+         let mut opts = FsOptions::empty();
+         if self.cfg.writeback && capable.contains(FsOptions::WRITEBACK_CACHE) {
+             opts |= FsOptions::WRITEBACK_CACHE;
+-            self.writeback.store(true, Ordering::Relaxed);
++            self.writeback.store(true, Ordering::Release);
+         }
+ 
+         if capable.contains(FsOptions::SUBMOUNTS) {
+             opts |= FsOptions::SUBMOUNTS;
+-            self.announce_submounts.store(true, Ordering::Relaxed);
++            self.announce_submounts.store(true, Ordering::Release);
+         }
+ 
+         // Every lookup costs a round trip through the VMM, so let the kernel fetch a directory's
+@@ -2276,6 +2376,7 @@ impl FileSystem for PassthroughFs {
+     fn destroy(&self) {
+         self.handles.clear();
+         self.inodes.write().unwrap().clear();
++        self.cfg.guest_cache.reset_hardlinked();
+         self.cfg.guest_cache.note_dir_change();
+     }
+ 
+@@ -2365,21 +2466,32 @@ impl FileSystem for PassthroughFs {
+         self.cfg.negative_timeout
+     }
+ 
+-    fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
++    fn forget(&self, ctx: Context, inode: Inode, count: u64) {
++        let _ = self.forget_evicted(ctx, inode, count);
++    }
++
++    fn forget_evicted(&self, _ctx: Context, inode: Inode, count: u64) -> bool {
+         let evicted = {
+             let mut inodes = self.inodes.write().unwrap();
+             forget_one(&mut inodes, inode, count)
+         };
+         if let Some(data) = evicted {
+             let is_dir = u32::from(data.kind) == libc::S_IFDIR as u32;
+-            finish_forget(data);
++            finish_forget(data, &self.cfg.guest_cache);
+             if is_dir {
+                 self.cfg.guest_cache.note_dir_change();
+             }
++            true
++        } else {
++            false
+         }
+     }
+ 
+-    fn batch_forget(&self, _ctx: Context, requests: Vec<(Inode, u64)>) {
++    fn batch_forget(&self, ctx: Context, requests: Vec<(Inode, u64)>) {
++        let _ = self.batch_forget_evicted(ctx, requests);
++    }
++
++    fn batch_forget_evicted(&self, _ctx: Context, requests: Vec<(Inode, u64)>) -> Vec<u64> {
+         let mut evicted = Vec::new();
+         {
+             let mut inodes = self.inodes.write().unwrap();
+@@ -2389,16 +2501,19 @@ impl FileSystem for PassthroughFs {
+                 }
+             }
+         }
++        let mut evicted_ids = Vec::with_capacity(evicted.len());
+         let mut dir_evicted = false;
+         for data in evicted {
++            evicted_ids.push(data.inode);
+             if u32::from(data.kind) == libc::S_IFDIR as u32 {
+                 dir_evicted = true;
+             }
+-            finish_forget(data);
++            finish_forget(data, &self.cfg.guest_cache);
+         }
+         if dir_evicted {
+             self.cfg.guest_cache.note_dir_change();
+         }
++        evicted_ids
+     }
+ 
+     fn opendir(
+@@ -2526,7 +2641,7 @@ impl FileSystem for PassthroughFs {
+                     let evicted = forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
+                     if let Some(data) = evicted {
+                         let is_dir = u32::from(data.kind) == libc::S_IFDIR as u32;
+-                        finish_forget(data);
++                        finish_forget(data, &self.cfg.guest_cache);
+                         if is_dir {
+                             self.cfg.guest_cache.note_dir_change();
+                         }
+@@ -2537,7 +2652,7 @@ impl FileSystem for PassthroughFs {
+                     let evicted = forget_one(&mut self.inodes.write().unwrap(), looked_up, 1);
+                     if let Some(data) = evicted {
+                         let is_dir = u32::from(data.kind) == libc::S_IFDIR as u32;
+-                        finish_forget(data);
++                        finish_forget(data, &self.cfg.guest_cache);
+                         if is_dir {
+                             self.cfg.guest_cache.note_dir_change();
+                         }
+@@ -3054,7 +3169,7 @@ impl FileSystem for PassthroughFs {
+         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
+         if res == 0 {
+             if let Ok(node) = self.node(inode) {
+-                node.hardlinked.store(true, Ordering::Release);
++                node.mark_hardlinked(&self.cfg.guest_cache);
+             }
+             self.lookup(ctx, newparent, newname)
+         } else {
+@@ -3846,15 +3961,18 @@ impl PassthroughFs {
+             let old = inodes.remove(&inode).ok_or_else(ebadf)?;
+             let mut data = InodeData::new(inode, &st, old.refcount.load(Ordering::Acquire));
+             data.pin = old.pin.clone();
+-            // Do not copy `old.open_mtime` or `old.read_only_file`: `new_node` represents a
+-            // newly cloned host inode, so `open_mtime` must start at 0 (no stale KEEP_CACHE)
++            // Do not copy `old.open_cache` or `old.read_only_file`: `new_node` represents a
++            // newly cloned host inode, so `open_cache` must start empty (no stale KEEP_CACHE)
+             // and `read_only_file` must start as `Weak::new()` (no stale pre-clone fd).
+             if let Some((parent, name)) = old.anchor.lock().unwrap().clone() {
+                 data.anchor_parent.store(parent, Ordering::Release);
+                 *data.anchor.lock().unwrap() = Some((parent, name));
+             }
+-            if old.hardlinked.load(Ordering::Acquire) {
++            if old.hardlinked.swap(false, Ordering::AcqRel) {
++                data.hardlinked.store(true, Ordering::Release);
++            } else if st.st_mode & libc::S_IFMT != libc::S_IFDIR && st.st_nlink > 1 {
+                 data.hardlinked.store(true, Ordering::Release);
++                self.cfg.guest_cache.note_hardlinked();
+             }
+             let new_node = Arc::new(data);
+             inodes.insert(
+@@ -5784,7 +5902,7 @@ mod tests {
+         let src_h = open_handle(&fs, src).unwrap();
+ 
+         // Part A: deterministic check when old node has an active `read_only_file` and
+-        // non-zero `open_mtime` prior to `retarget_inode`.
++        // a cached open stamp prior to `retarget_inode`.
+         fs::write(dir.join("det_dst"), b"").unwrap();
+         let det_ino = lookup_in(&fs, fuse::ROOT_ID, "det_dst").unwrap().inode;
+         let (det_ro_old, det_opts_before) = fs
+@@ -5792,7 +5910,7 @@ mod tests {
+             .unwrap();
+         let det_ro_old = det_ro_old.unwrap();
+         assert_eq!(det_opts_before, OpenOptions::empty());
+-        assert_ne!(fs.node(det_ino).unwrap().open_mtime.load(Ordering::Acquire), 0);
++        assert!(fs.node(det_ino).unwrap().has_cached_open_stamp());
+         assert!(
+             fs.node(det_ino)
+                 .unwrap()
+@@ -5809,7 +5927,7 @@ mod tests {
+         fs.retarget_inode(det_ino, cloned_file).unwrap();
+ 
+         let det_new = fs.node(det_ino).unwrap();
+-        assert_eq!(det_new.open_mtime.load(Ordering::Acquire), 0);
++        assert!(!det_new.has_cached_open_stamp());
+         assert!(det_new.read_only_file.lock().unwrap().upgrade().is_none());
+ 
+         // Subsequent O_RDONLY open must see fresh CachePolicy::Auto state (not KEEP_CACHE) and
+@@ -6027,4 +6145,85 @@ mod tests {
+ 
+         share.fs.do_release(inode, handle).unwrap();
+     }
++
++    #[test]
++    fn keep_cache_invalidates_on_ctime_or_size_change_and_concurrent_open_barrier() {
++        let dir = super::super::test_util::TempDir::new();
++        let file_path = dir.0.join("stamped");
++        fs::write(&file_path, b"abcd").unwrap();
++        let cfg = Config {
++            root_dir: dir.0.to_str().unwrap().to_string(),
++            semantics: PermissionSemantics::LinuxSimplifiedFixedOwner,
++            fixed_owner: Some((0, 0)),
++            cache_policy: CachePolicy::Auto,
++            ..Default::default()
++        };
++        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
++        fs.init(FsOptions::empty()).unwrap();
++
++        let ino = lookup_in(&fs, fuse::ROOT_ID, "stamped").unwrap().inode;
++        let (h1, o1) = fs.open(CTX, ino, false, libc::O_RDONLY as u32).unwrap();
++        assert_eq!(o1, OpenOptions::empty());
++        fs.release(CTX, ino, 0, h1.unwrap(), false, false, None)
++            .unwrap();
++
++        // Unchanged file keeps cache.
++        let (h2, o2) = fs.open(CTX, ino, false, libc::O_RDONLY as u32).unwrap();
++        assert_eq!(o2, OpenOptions::KEEP_CACHE);
++        fs.release(CTX, ino, 0, h2.unwrap(), false, false, None)
++            .unwrap();
++
++        // Change size while restoring exact original mtime.
++        let orig_st = fs::metadata(&file_path).unwrap();
++        use std::os::unix::fs::MetadataExt;
++        let orig_times = [
++            libc::timespec {
++                tv_sec: orig_st.atime(),
++                tv_nsec: orig_st.atime_nsec(),
++            },
++            libc::timespec {
++                tv_sec: orig_st.mtime(),
++                tv_nsec: orig_st.mtime_nsec(),
++            },
++        ];
++        fs::write(&file_path, b"abcdef").unwrap();
++        let c_path = CString::new(file_path.to_str().unwrap()).unwrap();
++        assert_eq!(
++            unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), orig_times.as_ptr(), 0) },
++            0
++        );
++        let (h3, o3) = fs.open(CTX, ino, false, libc::O_RDONLY as u32).unwrap();
++        assert_eq!(
++            o3,
++            OpenOptions::empty(),
++            "size/ctime change must invalidate even if mtime matches"
++        );
++        fs.release(CTX, ino, 0, h3.unwrap(), false, false, None)
++            .unwrap();
++
++        // Concurrent open while an invalidating open is still in-flight must not get KEEP_CACHE.
++        let data = fs.node(ino).unwrap();
++        let mut guard1 = OpenCacheGuard::enter(&data.open_cache);
++        let stamp_new = syncopen::OpenStamp {
++            mtime_sec: 999,
++            mtime_nsec: 1,
++            ctime_sec: 999,
++            ctime_nsec: 1,
++            size_or_nlink: 6,
++        };
++        assert!(!guard1.record_stamp(stamp_new));
++
++        let mut guard2 = OpenCacheGuard::enter(&data.open_cache);
++        assert!(
++            !guard2.record_stamp(stamp_new),
++            "overlapping open must not observe KEEP_CACHE before first open finishes"
++        );
++        guard1.commit();
++        guard2.commit();
++
++        // After both complete, a third open with the same stamp sees KEEP_CACHE.
++        let mut guard3 = OpenCacheGuard::enter(&data.open_cache);
++        assert!(guard3.record_stamp(stamp_new));
++        guard3.commit();
++    }
+ }
+diff --git a/src/devices/src/virtio/fs/macos/syncopen.rs b/src/devices/src/virtio/fs/macos/syncopen.rs
+index e6e1867..9c0cfc9 100644
+--- a/src/devices/src/virtio/fs/macos/syncopen.rs
++++ b/src/devices/src/virtio/fs/macos/syncopen.rs
+@@ -33,11 +33,36 @@ const HELPER_SPIN: Duration = Duration::from_micros(250);
+ /// Helpers stuck in abandoned opens are not reused; stop adding more past this.
+ const MAX_HELPERS: usize = 64;
+ 
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct OpenStamp {
++    pub mtime_sec: i64,
++    pub mtime_nsec: i64,
++    pub ctime_sec: i64,
++    pub ctime_nsec: i64,
++    pub size_or_nlink: u64,
++}
++
++impl OpenStamp {
++    pub fn from_stat(st: &libc::stat) -> Self {
++        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
++        Self {
++            mtime_sec: st.st_mtime,
++            mtime_nsec: st.st_mtime_nsec,
++            ctime_sec: st.st_ctime,
++            ctime_nsec: st.st_ctime_nsec,
++            size_or_nlink: if is_dir {
++                u64::from(st.st_nlink)
++            } else {
++                st.st_size as u64
++            },
++        }
++    }
++}
++
+ #[derive(Clone, Copy)]
+ struct LastStat {
+     fd: c_int,
+-    mtime: u64,
+-    dir_stamp: u64,
++    stamp: OpenStamp,
+     hardlinked: bool,
+ }
+ 
+@@ -50,18 +75,11 @@ thread_local! {
+     static LAST_STAT: Cell<Option<LastStat>> = const { Cell::new(None) };
+ }
+ 
+-/// The mtime in nanoseconds of `fd` if this thread's last inline open returned it; clears it.
+-pub fn take_mtime(fd: c_int) -> Option<u64> {
++/// The open cache stamp of `fd` if this thread's last inline open returned it; clears it.
++pub fn take_stamp(fd: c_int) -> Option<OpenStamp> {
+     LAST_STAT
+         .with(|m| m.take())
+-        .and_then(|s| (s.fd == fd).then_some(s.mtime))
+-}
+-
+-/// The directory stamp (mtime + ctime + nlink) of `fd` if this thread's last inline open returned it; clears it.
+-pub fn take_dir_stamp(fd: c_int) -> Option<u64> {
+-    LAST_STAT
+-        .with(|m| m.take())
+-        .and_then(|s| (s.fd == fd).then_some(s.dir_stamp))
++        .and_then(|s| (s.fd == fd).then_some(s.stamp))
+ }
+ 
+ /// Whether `fd` had `st_nlink > 1` when this thread's last inline open statted it.
+@@ -71,32 +89,11 @@ pub fn peek_hardlinked(fd: c_int) -> Option<bool> {
+         .and_then(|s| (s.fd == fd).then_some(s.hardlinked))
+ }
+ 
+-/// Forgets the last inline open's stat, before an open that may not go inline.
+-pub fn clear_mtime() {
++/// Forgets the last inline open's stat, before an open that may not go inline or after metadata mutation.
++pub fn clear_stamp() {
+     LAST_STAT.with(|m| m.set(None));
+ }
+ 
+-pub fn mtime_ns(st: &libc::stat) -> u64 {
+-    (st.st_mtime as u64)
+-        .wrapping_mul(1_000_000_000)
+-        .wrapping_add(st.st_mtime_nsec as u64)
+-}
+-
+-/// Fingerprint of a directory's contents from its stat: mtime, ctime and entry count (st_nlink).
+-pub fn dir_stamp(st: &libc::stat) -> u64 {
+-    let mtime = mtime_ns(st);
+-    let ctime = (st.st_ctime as u64)
+-        .wrapping_mul(1_000_000_000)
+-        .wrapping_add(st.st_ctime_nsec as u64);
+-    let mut h = mtime
+-        ^ ctime.rotate_left(21)
+-        ^ (u64::from(st.st_nlink)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+-    h ^= h >> 30;
+-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+-    h ^= h >> 27;
+-    if h == 0 { 1 } else { h }
+-}
+-
+ // <sys/resource.h>
+ const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES: c_int = 3;
+ const IOPOL_SCOPE_THREAD: c_int = 1;
+@@ -420,8 +417,7 @@ unsafe fn open_inline_with(
+         LAST_STAT.with(|m| {
+             m.set(Some(LastStat {
+                 fd,
+-                mtime: mtime_ns(&st),
+-                dir_stamp: dir_stamp(&st),
++                stamp: OpenStamp::from_stat(&st),
+                 hardlinked: (st.st_mode & libc::S_IFMT) != libc::S_IFDIR && st.st_nlink > 1,
+             }))
+         });
+@@ -502,9 +498,9 @@ mod tests {
+         let before = helper_opens();
+         let fd = unsafe { open(path.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o600) };
+         assert!(fd >= 0);
+-        // The inline open stats the file, so its mtime comes along.
+-        assert!(take_mtime(fd).is_some());
+-        assert_eq!(take_mtime(fd), None);
++        // The inline open stats the file, so its stamp comes along.
++        assert!(take_stamp(fd).is_some());
++        assert_eq!(take_stamp(fd), None);
+         unsafe { libc::close(fd) };
+         let fd = unsafe { open(dpath.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY, 0) };
+         assert!(fd >= 0);
+diff --git a/src/devices/src/virtio/fs/read_only.rs b/src/devices/src/virtio/fs/read_only.rs
+index 4214574..3a34c15 100644
+--- a/src/devices/src/virtio/fs/read_only.rs
++++ b/src/devices/src/virtio/fs/read_only.rs
+@@ -90,10 +90,18 @@ impl FileSystem for PassthroughFsRo {
+         self.inner.forget(ctx, inode, count)
+     }
+ 
++    fn forget_evicted(&self, ctx: Context, inode: Inode, count: u64) -> bool {
++        self.inner.forget_evicted(ctx, inode, count)
++    }
++
+     fn batch_forget(&self, ctx: Context, requests: Vec<(Inode, u64)>) {
+         self.inner.batch_forget(ctx, requests)
+     }
+ 
++    fn batch_forget_evicted(&self, ctx: Context, requests: Vec<(Inode, u64)>) -> Vec<u64> {
++        self.inner.batch_forget_evicted(ctx, requests)
++    }
++
+     fn getattr(
+         &self,
+         ctx: Context,
+diff --git a/src/devices/src/virtio/fs/server.rs b/src/devices/src/virtio/fs/server.rs
+index 333767a..84992c3 100644
+--- a/src/devices/src/virtio/fs/server.rs
++++ b/src/devices/src/virtio/fs/server.rs
+@@ -118,21 +118,24 @@ impl<F: FileSystem + Sync> Server<F> {
+ 
+     /// Decide where later requests on a node returned to the guest run.
+     fn note(&self, parent: u64, name: &[u8], entry: &Entry) {
+-        if entry.inode == 0 {
++        self.note_stat(parent, name, entry.inode, &entry.attr);
++    }
++
++    fn note_stat(&self, parent: u64, name: &[u8], nodeid: u64, st: &bindings::stat64) {
++        if nodeid == 0 {
+             return;
+         }
+         let name = name
+             .iter()
+             .position(|&b| b == 0)
+             .map_or(name, |nul| &name[..nul]);
+-        let st = &entry.attr;
+         let dir = st.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFDIR as u32;
+         #[cfg(target_os = "macos")]
+         let dev = st.st_dev as u32 as u64;
+         #[cfg(not(target_os = "macos"))]
+         let dev = st.st_dev as u64;
+         self.policy
+-            .note_entry(parent, name, entry.inode, dev, st.st_ino, dir);
++            .note_entry(parent, name, nodeid, dev, st.st_ino, dir);
+     }
+ 
+     #[cfg(test)]
+@@ -367,8 +370,12 @@ impl<F: FileSystem + Sync> Server<F> {
+     fn forget(&self, in_header: InHeader, mut r: Reader) -> Result<usize> {
+         let ForgetIn { nlookup } = r.read_obj().map_err(Error::DecodeMessage)?;
+ 
+-        self.fs
+-            .forget(Context::from(in_header), in_header.nodeid.into(), nlookup);
++        if self
++            .fs
++            .forget_evicted(Context::from(in_header), in_header.nodeid.into(), nlookup)
++        {
++            self.policy.forget(in_header.nodeid);
++        }
+ 
+         // There is no reply for forget messages.
+         Ok(0)
+@@ -467,7 +474,7 @@ impl<F: FileSystem + Sync> Server<F> {
+         }
+         let linkname_cstr = bytes_to_cstr(linkname)?;
+ 
+-        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
++        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
+ 
+         let extensions = get_extensions(options, name.len() + linkname.len(), buf.as_slice())?;
+ 
+@@ -505,7 +512,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             return reply_error(e, in_header.unique, w);
+         }
+ 
+-        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
++        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
+ 
+         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+ 
+@@ -543,7 +550,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             return reply_error(e, in_header.unique, w);
+         }
+ 
+-        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
++        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
+ 
+         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+ 
+@@ -1113,7 +1120,7 @@ impl<F: FileSystem + Sync> Server<F> {
+                 // enables it) to the offer.
+                 let want = want & FsOptions::WRITEBACK_CACHE;
+                 let enabled = (capable & (want | supported)).bits();
+-                self.options.store(enabled, Ordering::Relaxed);
++                self.options.store(enabled, Ordering::Release);
+ 
+                 let out = InitOut {
+                     major: KERNEL_VERSION,
+@@ -1202,8 +1209,14 @@ impl<F: FileSystem + Sync> Server<F> {
+                 size,
+                 offset,
+                 |d, e| {
+-                    self.note(in_header.nodeid, d.name, &e);
+-                    add_dirent(&mut cursor, size, d, Some(e))
++                    let name = d.name;
++                    let nodeid = e.inode;
++                    let st = e.attr;
++                    let added = add_dirent(&mut cursor, size, d, Some(e))?;
++                    if added > 0 && nodeid != 0 {
++                        self.note_stat(in_header.nodeid, name, nodeid, &st);
++                    }
++                    Ok(added)
+                 },
+             )
+         } else {
+@@ -1330,7 +1343,7 @@ impl<F: FileSystem + Sync> Server<F> {
+             return reply_error(e, in_header.unique, w);
+         }
+ 
+-        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Relaxed));
++        let options = FsOptions::from_bits_truncate(self.options.load(Ordering::Acquire));
+ 
+         let extensions = get_extensions(options, name.len(), buf.as_slice())?;
+ 
+@@ -1390,6 +1403,7 @@ impl<F: FileSystem + Sync> Server<F> {
+     fn destroy(&self) -> Result<usize> {
+         // No reply to this function.
+         self.fs.destroy();
++        self.policy.clear();
+ 
+         Ok(0)
+     }
+@@ -1482,7 +1496,10 @@ impl<F: FileSystem + Sync> Server<F> {
+             );
+         }
+ 
+-        self.fs.batch_forget(Context::from(in_header), requests);
++        let evicted = self
++            .fs
++            .batch_forget_evicted(Context::from(in_header), requests);
++        self.policy.batch_forget(&evicted);
+ 
+         // No reply for forget messages.
+         Ok(0)
+@@ -2749,4 +2766,144 @@ mod tests {
+             assert_eq!(s.fs.calls.load(Ordering::Relaxed), 0);
+         }
+     }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn forget_batch_forget_and_destroy_clear_sync_policy_only_on_eviction() {
++        use super::super::inode_alloc::InodeAllocator;
++        use super::super::macos::passthrough::{Config, PassthroughFs};
++        use super::super::sync_policy::{Boundaries, Peek, Route};
++
++        struct TmpDir(std::path::PathBuf);
++        impl TmpDir {
++            fn new() -> Self {
++                let p = std::env::temp_dir().join(format!(
++                    "libkrun-server-policy-{}-{}",
++                    std::process::id(),
++                    std::time::SystemTime::now()
++                        .duration_since(std::time::UNIX_EPOCH)
++                        .unwrap()
++                        .as_nanos()
++                ));
++                std::fs::create_dir_all(&p).unwrap();
++                Self(p)
++            }
++        }
++        impl Drop for TmpDir {
++            fn drop(&mut self) {
++                let _ = std::fs::remove_dir_all(&self.0);
++            }
++        }
++
++        struct FakeBounds;
++        impl Boundaries for FakeBounds {
++            fn is_safe_dev(&self, dev: u64) -> bool {
++                dev != 999
++            }
++            fn is_boundary_parent(&self, _dev: u64, _ino: u64) -> bool {
++                false
++            }
++            fn is_unsafe_mountpoint(&self, _dev: u64, _ino: u64, _name: &[u8]) -> bool {
++                false
++            }
++        }
++
++        let dir = TmpDir::new();
++        let lib = dir.0.join("Library");
++        let cloud = lib.join("CloudStorage");
++        std::fs::create_dir_all(&cloud).unwrap();
++        std::fs::write(cloud.join("doc1"), b"1").unwrap();
++        std::fs::write(cloud.join("doc2"), b"2").unwrap();
++
++        let cfg = Config {
++            root_dir: dir.0.to_str().unwrap().to_string(),
++            ..Default::default()
++        };
++        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
++        let policy = Arc::new(SyncPolicy::new(Arc::new(FakeBounds)));
++        let s = Server::with_policy(fs, Arc::clone(&policy));
++
++        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0x1000), 0x10000)]).unwrap();
++        let exit_code = Arc::new(AtomicI32::new(0));
++        let dispatch = |opcode: Opcode, nodeid: u64, body: &[u8]| {
++            let req_len = (size_of::<InHeader>() + body.len()) as u32;
++            let header = InHeader {
++                len: req_len,
++                opcode: opcode as u32,
++                unique: 1,
++                nodeid,
++                ..Default::default()
++            };
++            mem.write_obj(header, GuestAddress(0x1000)).unwrap();
++            mem.write_slice(body, GuestAddress(0x1000 + size_of::<InHeader>() as u64))
++                .unwrap();
++            let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)]).unwrap();
++            let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
++            s.handle_message(r, w, false, &None, &exit_code, &None)
++                .unwrap();
++            let out: OutHeader = mem.read_obj(GuestAddress(0x4000)).unwrap();
++            let entry: EntryOut = mem
++                .read_obj(GuestAddress(0x4000 + size_of::<OutHeader>() as u64))
++                .unwrap();
++            (out, entry)
++        };
++
++        // Init
++        let init_in = InitInCompat {
++            major: KERNEL_VERSION,
++            minor: KERNEL_MINOR_VERSION,
++            ..Default::default()
++        };
++        dispatch(Opcode::Init, 0, init_in.as_slice());
++
++        let (_, lib_e) = dispatch(Opcode::Lookup, ROOT_ID, b"Library\0");
++        let (_, cloud_e) = dispatch(Opcode::Lookup, lib_e.nodeid, b"CloudStorage\0");
++        let (_, doc1_e) = dispatch(Opcode::Lookup, cloud_e.nodeid, b"doc1\0");
++        // Look up doc1 twice so refcount == 2.
++        let (_, doc1_e2) = dispatch(Opcode::Lookup, cloud_e.nodeid, b"doc1\0");
++        assert_eq!(doc1_e.nodeid, doc1_e2.nodeid);
++        let (_, doc2_e) = dispatch(Opcode::Lookup, cloud_e.nodeid, b"doc2\0");
++
++        let peek_open = |nodeid: u64| Peek {
++            opcode: Opcode::Open as u32,
++            nodeid,
++            io_size: 0,
++            name: None,
++        };
++        assert_eq!(policy.route(&peek_open(doc1_e.nodeid)), Route::Async);
++        assert_eq!(policy.route(&peek_open(doc2_e.nodeid)), Route::Async);
++
++        // Partial forget (refcount 2 -> 1) MUST NOT clear policy for doc1.
++        dispatch(
++            Opcode::Forget,
++            doc1_e.nodeid,
++            ForgetIn { nlookup: 1 }.as_slice(),
++        );
++        assert_eq!(policy.route(&peek_open(doc1_e.nodeid)), Route::Async);
++
++        // Final forget (refcount 1 -> 0) evicts doc1 and clears its policy.
++        dispatch(
++            Opcode::Forget,
++            doc1_e.nodeid,
++            ForgetIn { nlookup: 1 }.as_slice(),
++        );
++        assert_eq!(policy.route(&peek_open(doc1_e.nodeid)), Route::BoundedOpen);
++
++        // Batch forget evicts doc2.
++        let mut bf = BatchForgetIn { count: 1, dummy: 0 }.as_slice().to_vec();
++        bf.extend_from_slice(
++            ForgetOne {
++                nodeid: doc2_e.nodeid,
++                nlookup: 1,
++            }
++            .as_slice(),
++        );
++        dispatch(Opcode::BatchForget, 0, &bf);
++        assert_eq!(policy.route(&peek_open(doc2_e.nodeid)), Route::BoundedOpen);
++
++        // Destroy clears remaining flagged nodes (e.g. cloud_e).
++        assert_eq!(policy.route(&peek_open(cloud_e.nodeid)), Route::Async);
++        dispatch(Opcode::Destroy, 0, &[]);
++        assert_eq!(policy.route(&peek_open(cloud_e.nodeid)), Route::BoundedOpen);
++    }
+ }
+diff --git a/src/devices/src/virtio/fs/sync_policy.rs b/src/devices/src/virtio/fs/sync_policy.rs
+index 6704b3a..214b38a 100644
+--- a/src/devices/src/virtio/fs/sync_policy.rs
++++ b/src/devices/src/virtio/fs/sync_policy.rs
+@@ -164,7 +164,7 @@ impl SyncPolicy {
+     }
+ 
+     fn get(&self, nodeid: u64) -> Option<NodeInfo> {
+-        if !self.any.load(Ordering::Relaxed) {
++        if !self.any.load(Ordering::Acquire) {
+             return None;
+         }
+         self.nodes.read().unwrap().get(&nodeid).copied()
+@@ -176,7 +176,49 @@ impl SyncPolicy {
+         e.flags |= info.flags;
+         e.dev = info.dev;
+         e.ino = info.ino;
+-        self.any.store(true, Ordering::Relaxed);
++        self.any.store(true, Ordering::Release);
++    }
++
++    pub fn forget(&self, nodeid: u64) {
++        if !self.any.load(Ordering::Acquire) {
++            return;
++        }
++        if !self.nodes.read().unwrap().contains_key(&nodeid) {
++            return;
++        }
++        let mut nodes = self.nodes.write().unwrap();
++        nodes.remove(&nodeid);
++        if nodes.is_empty() {
++            self.any.store(false, Ordering::Release);
++        }
++    }
++
++    pub fn batch_forget(&self, nodeids: &[u64]) {
++        if nodeids.is_empty() || !self.any.load(Ordering::Acquire) {
++            return;
++        }
++        {
++            let nodes = self.nodes.read().unwrap();
++            if !nodeids.iter().any(|id| nodes.contains_key(id)) {
++                return;
++            }
++        }
++        let mut nodes = self.nodes.write().unwrap();
++        for id in nodeids {
++            nodes.remove(id);
++        }
++        if nodes.is_empty() {
++            self.any.store(false, Ordering::Release);
++        }
++    }
++
++    pub fn clear(&self) {
++        if !self.any.load(Ordering::Acquire) {
++            return;
++        }
++        let mut nodes = self.nodes.write().unwrap();
++        nodes.clear();
++        self.any.store(false, Ordering::Release);
+     }
+ 
+     /// The node is async-only from now on (a bounded open on it timed out).
+@@ -246,14 +288,17 @@ impl SyncPolicy {
+         let mut flags = 0;
+         if pflags & ASYNC_TREE != 0
+             || !self.boundaries.is_safe_dev(dev)
+-            || (pflags & LIBRARY != 0 && LIBRARY_ASYNC_NAMES.contains(&name))
++            || (pflags & LIBRARY != 0
++                && LIBRARY_ASYNC_NAMES
++                    .iter()
++                    .any(|n| n.eq_ignore_ascii_case(name)))
+         {
+             flags |= ASYNC_TREE;
+         } else if dir {
+             if self.boundaries.is_boundary_parent(dev, ino) {
+                 flags |= BOUNDARY;
+             }
+-            if name == b"Library" {
++            if name.eq_ignore_ascii_case(b"Library") {
+                 flags |= LIBRARY;
+             }
+         }
+@@ -385,5 +430,18 @@ mod tests {
+         // Opcodes that always block stay async on any node.
+         assert_eq!(p.route(&peek(Opcode::Setxattr, 1)), Route::Async);
+         assert_eq!(p.route(&peek(Opcode::Fsync, 31)), Route::Async);
++
++        // Case-insensitive APFS Library matching.
++        p.note_entry(1, b"library", 40, 1, 41, true);
++        p.note_entry(40, b"mobile documents", 42, 1, 43, true);
++        assert_eq!(p.route(&peek(Opcode::Open, 42)), Route::Async);
++
++        // Forget & clear remove tracked node state.
++        p.forget(42);
++        assert_eq!(p.route(&peek(Opcode::Open, 42)), Route::BoundedOpen);
++        p.batch_forget(&[31, 40]);
++        assert_eq!(p.route(&peek(Opcode::Open, 31)), Route::BoundedOpen);
++        p.clear();
++        assert_eq!(p.route(&peek(Opcode::Getattr, 10)), Route::Sync);
+     }
+ }

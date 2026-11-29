@@ -124,6 +124,7 @@ pub trait Nodes {
     }
     fn activity(&self) -> u64;
     fn dir_seq(&self) -> u64;
+    fn has_hardlinked(&self) -> bool;
 }
 
 impl Nodes for GuestCacheView {
@@ -150,6 +151,10 @@ impl Nodes for GuestCacheView {
     fn dir_seq(&self) -> u64 {
         GuestCacheView::dir_seq(self)
     }
+
+    fn has_hardlinked(&self) -> bool {
+        GuestCacheView::has_hardlinked(self)
+    }
 }
 
 fn ascii_lower(bytes: &[u8]) -> Vec<u8> {
@@ -161,7 +166,6 @@ type AnchorKey = (u64, Vec<u8>);
 /// In-memory index of the directory tree the guest currently holds in a share,
 /// used to reject FSEvents for uncached paths without touching the host
 /// filesystem.
-#[derive(Default)]
 pub struct DirIndex {
     dir_seq: Option<u64>,
     root_id: Option<u64>,
@@ -183,11 +187,54 @@ pub struct DirIndex {
     /// yet seen at a new cached parent, along with their `GuestCache` anchor
     /// at that moment.
     moved_dirs: HashMap<u64, Option<AnchorKey>>,
+    /// Host paths in uncached directories observed pointing to a cached hardlinked
+    /// inode (`path -> nodeid`), so unlinking them can still invalidate `st_nlink`/`ctime`.
+    hardlink_paths: HashMap<PathBuf, u64>,
+    /// Last `(nodes.len(), nodes.activity())` at which `hardlink_paths` was pruned.
+    hardlink_prune_sig: Option<(usize, u64)>,
+    max_hardlink_paths: usize,
+}
+
+const MAX_HARDLINK_PATHS: usize = 4096;
+
+impl Default for DirIndex {
+    fn default() -> Self {
+        Self {
+            dir_seq: None,
+            root_id: None,
+            dir_ids: HashSet::new(),
+            anchors: HashMap::new(),
+            children: HashMap::new(),
+            aliases: HashMap::new(),
+            non_ascii_parents: HashSet::new(),
+            has_orphan: false,
+            moved_dirs: HashMap::new(),
+            hardlink_paths: HashMap::new(),
+            hardlink_prune_sig: None,
+            max_hardlink_paths: MAX_HARDLINK_PATHS,
+        }
+    }
 }
 
 impl DirIndex {
+    fn prune_hardlink_paths(&mut self, nodes: &impl Nodes) {
+        let sig = (nodes.len(), nodes.activity());
+        if self.hardlink_prune_sig == Some(sig) {
+            return;
+        }
+        let live: HashSet<u64> = nodes.all().into_iter().map(|n| n.nodeid).collect();
+        self.hardlink_paths.retain(|_, id| live.contains(id));
+        self.hardlink_prune_sig = Some(sig);
+    }
+
     /// Rebuild from `nodes` only when its directory sequence number has moved.
     pub fn refresh(&mut self, nodes: &impl Nodes) {
+        if !nodes.has_hardlinked() {
+            self.hardlink_paths.clear();
+            self.hardlink_prune_sig = None;
+        } else if self.hardlink_paths.len() >= self.max_hardlink_paths {
+            self.prune_hardlink_paths(nodes);
+        }
         let seq = nodes.dir_seq();
         if self.dir_seq == Some(seq) {
             return;
@@ -368,6 +415,20 @@ impl DirIndex {
         }
         self.moved_dirs.remove(&nodeid);
     }
+
+    fn record_hardlink_path(&mut self, nodes: &impl Nodes, path: &Path, nodeid: u64) {
+        if self.hardlink_paths.len() >= self.max_hardlink_paths
+            && !self.hardlink_paths.contains_key(path)
+        {
+            self.prune_hardlink_paths(nodes);
+            if self.hardlink_paths.len() >= self.max_hardlink_paths
+                && let Some(evict) = self.hardlink_paths.keys().next().cloned()
+            {
+                self.hardlink_paths.remove(&evict);
+            }
+        }
+        self.hardlink_paths.insert(path.to_path_buf(), nodeid);
+    }
 }
 
 fn node_at(nodes: &impl Nodes, path: &Path) -> Option<CachedNode> {
@@ -402,12 +463,12 @@ fn plan_with_index(
     let mut batch_moved_out: Vec<(u64, Option<AnchorKey>)> = Vec::new();
     let mut batch_relocated: HashSet<u64> = HashSet::new();
     for (p, flags) in events {
-        if flags & (flag::USER_DROPPED | flag::KERNEL_DROPPED) != 0 {
+        if flags & (flag::USER_DROPPED | flag::KERNEL_DROPPED | flag::EVENT_IDS_WRAPPED) != 0 {
             return everything(nodes, share);
         }
-        let path = Path::new(p);
+        let path = p.as_path();
         if flags & flag::RESCAN != 0
-            && (p.is_empty()
+            && (path.as_os_str().is_empty()
                 || root.starts_with(path)
                 || (path.starts_with(root) && index.may_hold_dir(root, path)))
         {
@@ -428,7 +489,32 @@ fn plan_with_index(
                 });
                 match held {
                     Some(id) => Some((id, name.as_encoded_bytes())),
-                    None => continue,
+                    None => {
+                        // Parent directory is uncached; probe only if hardlinked inodes exist
+                        // and emit `Inval::Inode` only (never `Inval::Entry` for an uncached dir).
+                        if flags & ITEM_IS_HARDLINK != 0
+                            || nodes.has_hardlinked()
+                            || index.hardlink_paths.contains_key(path)
+                        {
+                            if let Some(node) = node_at(nodes, path) {
+                                push(Inval::Inode {
+                                    share,
+                                    node: node.nodeid,
+                                    data: !node.dir,
+                                });
+                                if !node.dir {
+                                    index.record_hardlink_path(nodes, path, node.nodeid);
+                                }
+                            } else if let Some(nodeid) = index.hardlink_paths.remove(path) {
+                                push(Inval::Inode {
+                                    share,
+                                    node: nodeid,
+                                    data: false,
+                                });
+                            }
+                        }
+                        continue;
+                    }
                 }
             }
             _ => continue,
@@ -861,7 +947,7 @@ fn serve_with_disconnect<N: Nodes, S>(
     let mut last_dir_seq: Vec<u64> = vec![0; n_shares];
     let mut had_activity: Vec<bool> = vec![false; n_shares];
     let mut idle_since: Option<Instant> = None;
-    let mut again: VecDeque<(Instant, Vec<u64>, Vec<fsevents::Event>)> = VecDeque::new();
+    let mut again: VecDeque<(Instant, Vec<fsevents::Event>)> = VecDeque::new();
     let mut again_events: usize = 0;
     let mut rescan_again: Option<Instant> = None;
 
@@ -875,7 +961,7 @@ fn serve_with_disconnect<N: Nodes, S>(
             stream_retry_at
         };
         let next_deadline = [
-            again.front().map(|(at, _, _)| *at),
+            again.front().map(|(at, _)| *at),
             rescan_again,
             idle_deadline,
         ]
@@ -1178,11 +1264,6 @@ fn serve_with_disconnect<N: Nodes, S>(
             }
         }
 
-        let seq_before: Vec<u64> = views
-            .iter()
-            .map(|v| v.as_ref().map_or(0, Nodes::activity))
-            .collect();
-
         if !rescan && !events.is_empty() {
             if again.len() >= QUEUE_BOUND
                 || again_events.saturating_add(events.len()) > MAX_RECHECK_EVENTS
@@ -1193,7 +1274,7 @@ fn serve_with_disconnect<N: Nodes, S>(
                 schedule_rescan_recheck = true;
             } else {
                 again_events += events.len();
-                again.push_back((now + recheck, seq_before.clone(), events.clone()));
+                again.push_back((now + recheck, events.clone()));
             }
         }
         if let Some(at) = rescan_again
@@ -1207,17 +1288,9 @@ fn serve_with_disconnect<N: Nodes, S>(
             again_events = 0;
             rescan_again = Some(now + recheck);
         }
-        while let Some((_, prev_seq, due)) = again.pop_front_if(|(at, _, _)| *at <= now) {
+        while let Some((_, due)) = again.pop_front_if(|(at, _)| *at <= now) {
             again_events = again_events.saturating_sub(due.len());
-            // Skip re-planning a batch if no share saw any lookup/readdir activity
-            // since the first pass.
-            let changed = views.iter().enumerate().any(|(i, view)| {
-                view.as_ref()
-                    .is_some_and(|v| v.activity() != prev_seq.get(i).copied().unwrap_or(0))
-            });
-            if changed {
-                events.extend(due);
-            }
+            events.extend(due);
         }
 
         if !rescan && events.is_empty() {
@@ -1294,6 +1367,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct Table {
         nodes: Arc<Mutex<HashMap<(i32, u64), CachedNode>>>,
+        hardlinked_nodes: Arc<Mutex<HashSet<u64>>>,
         activity: Arc<AtomicU64>,
         dir_seq: Arc<AtomicU64>,
         activity_armed: Arc<AtomicBool>,
@@ -1335,6 +1409,10 @@ mod tests {
         fn dir_seq(&self) -> u64 {
             self.dir_seq.load(Ordering::SeqCst)
         }
+
+        fn has_hardlinked(&self) -> bool {
+            !self.hardlinked_nodes.lock().unwrap().is_empty()
+        }
     }
 
     impl CacheHooks for Table {
@@ -1371,6 +1449,9 @@ mod tests {
         fn hold(&self, path: &Path, node: u64, anchor: Option<(u64, &str)>) {
             let m = fs::symlink_metadata(path).unwrap();
             let dir = m.is_dir();
+            if !dir && m.nlink() > 1 {
+                self.hardlinked_nodes.lock().unwrap().insert(node);
+            }
             self.nodes.lock().unwrap().insert(
                 (m.dev() as i32, m.ino()),
                 CachedNode {
@@ -1386,6 +1467,7 @@ mod tests {
         }
 
         fn forget(&self, node: u64) {
+            self.hardlinked_nodes.lock().unwrap().remove(&node);
             let mut g = self.nodes.lock().unwrap();
             let mut dir_removed = false;
             g.retain(|_, v| {
@@ -1426,7 +1508,7 @@ mod tests {
         } else {
             root.join(rel)
         };
-        (p.display().to_string(), f)
+        (p, f)
     }
 
     fn inode(node: u64, data: bool) -> Inval {
@@ -1687,28 +1769,57 @@ mod tests {
         );
         assert_eq!(out, all);
 
-        // USER_DROPPED and KERNEL_DROPPED arrive with "" or "/" (outside root).
+        // USER_DROPPED, KERNEL_DROPPED, and EVENT_IDS_WRAPPED arrive with "" or "/" (outside root).
         for path in ["", "/", "/some/other/path"] {
             assert_eq!(
-                plan(&nodes, 0, &t.0, &[(path.into(), flag::USER_DROPPED)]),
+                plan(
+                    &nodes,
+                    0,
+                    &t.0,
+                    &[(PathBuf::from(path), flag::USER_DROPPED)]
+                ),
                 all,
                 "USER_DROPPED on {path:?}"
             );
             assert_eq!(
-                plan(&nodes, 0, &t.0, &[(path.into(), flag::KERNEL_DROPPED)]),
+                plan(
+                    &nodes,
+                    0,
+                    &t.0,
+                    &[(PathBuf::from(path), flag::KERNEL_DROPPED)]
+                ),
                 all,
                 "KERNEL_DROPPED on {path:?}"
             );
+            assert_eq!(
+                plan(
+                    &nodes,
+                    0,
+                    &t.0,
+                    &[(PathBuf::from(path), flag::EVENT_IDS_WRAPPED)]
+                ),
+                all,
+                "EVENT_IDS_WRAPPED on {path:?}"
+            );
         }
 
+        // MOUNT / UNMOUNT on root or cached dir trigger rescan.
+        assert_eq!(plan(&nodes, 0, &t.0, &[ev(&t.0, "d", flag::MOUNT)]), all);
+        assert_eq!(plan(&nodes, 0, &t.0, &[ev(&t.0, "d", flag::UNMOUNT)]), all);
+
         // MUST_SCAN_SUB_DIRS on an ancestor of root (or empty path) drops everything.
-        let ancestor = t.0.parent().unwrap().display().to_string();
+        let ancestor = t.0.parent().unwrap().to_path_buf();
         assert_eq!(
             plan(&nodes, 0, &t.0, &[(ancestor, flag::MUST_SCAN_SUB_DIRS)]),
             all
         );
         assert_eq!(
-            plan(&nodes, 0, &t.0, &[("".into(), flag::MUST_SCAN_SUB_DIRS)]),
+            plan(
+                &nodes,
+                0,
+                &t.0,
+                &[(PathBuf::new(), flag::MUST_SCAN_SUB_DIRS)]
+            ),
             all
         );
 
@@ -1725,10 +1836,7 @@ mod tests {
         );
 
         // MUST_SCAN_SUB_DIRS on an unrelated sibling does not drop this share.
-        let sibling =
-            t.0.with_file_name("unrelated-sibling")
-                .display()
-                .to_string();
+        let sibling = t.0.with_file_name("unrelated-sibling");
         assert!(plan(&nodes, 0, &t.0, &[(sibling, flag::MUST_SCAN_SUB_DIRS)]).is_empty());
     }
 
@@ -1959,8 +2067,41 @@ mod tests {
     }
 
     #[test]
-    fn recheck_skips_batch_when_guest_had_no_activity() {
-        let (t, table) = setup("skip-recheck");
+    fn hardlink_in_uncached_dir_invalidates_cached_inode_only() {
+        let (t, nodes) = setup("hardlink-uncached");
+        fs::create_dir(t.0.join("uncached")).unwrap();
+        let hl = t.0.join("uncached/hl");
+        fs::hard_link(t.0.join("d/f"), &hl).unwrap();
+        // Re-hold d/f now that st_nlink > 1 (simulates GuestCache observing hardlinked).
+        nodes.hold(&t.0.join("d/f"), 3, Some((2, "f")));
+
+        let mut idx = DirIndex::default();
+        // Editing the hardlink in an uncached directory invalidates node 3 (Inode only, no Entry).
+        fs::write(&hl, "edited via uncached hardlink").unwrap();
+        let out = plan_with_index(
+            &nodes,
+            &mut idx,
+            0,
+            &t.0,
+            &[ev(&t.0, "uncached/hl", 0x1000)],
+        );
+        assert_eq!(out, [inode(3, true)]);
+
+        // Unlinking the hardlink in the uncached directory still invalidates node 3 attributes.
+        fs::remove_file(&hl).unwrap();
+        let out = plan_with_index(
+            &nodes,
+            &mut idx,
+            0,
+            &t.0,
+            &[ev(&t.0, "uncached/hl", flag::ITEM_REMOVED)],
+        );
+        assert_eq!(out, [inode(3, false)]);
+    }
+
+    #[test]
+    fn recheck_runs_unconditionally_even_when_activity_did_not_advance() {
+        let (t, table) = setup("unconditional-recheck");
         let (mut guest_rx, host_tx) = UnixStream::pair().unwrap();
         guest_rx
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -2002,8 +2143,8 @@ mod tests {
                 .is_some()
         );
 
-        // Host edits cached file while guest is quiet: first pass invalidates it,
-        // and the 40ms recheck is skipped because `activity()` did not advance.
+        // Host edits cached file without any subsequent guest activity:
+        // both pass 1 and the delayed recheck must run so in-flight LOOKUP replies cannot stick.
         fs::write(t.0.join("d/f"), "changed").unwrap();
         tx.send(Input::Fs(vec![ev(&t.0, "d/f", 0x1000)])).unwrap();
         assert!(
@@ -2013,17 +2154,12 @@ mod tests {
         );
         assert_eq!(buf, encode(&[inode(3, true)])[0]);
 
-        guest_rx
-            .set_read_timeout(Some(Duration::from_millis(120)))
-            .unwrap();
-        let err = kat_proto::fscache::read_frame(&mut guest_rx, &mut buf).unwrap_err();
         assert!(
-            matches!(
-                err.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ),
-            "recheck should have been skipped when idle, got {err:?}"
+            kat_proto::fscache::read_frame(&mut guest_rx, &mut buf)
+                .unwrap()
+                .is_some()
         );
+        assert_eq!(buf, encode(&[inode(3, true)])[0]);
 
         drop(tx);
         h.join().unwrap();
@@ -2531,5 +2667,134 @@ mod tests {
         let _ = fs::remove_file(&sock);
         serve_thread.join().unwrap();
         conn_thread.join().unwrap();
+    }
+
+    #[test]
+    fn stale_hardlink_paths_are_pruned_at_capacity_when_other_hardlinks_live() {
+        struct CountingNodes<'a> {
+            inner: &'a Table,
+            all_calls: AtomicU64,
+        }
+
+        impl Nodes for CountingNodes<'_> {
+            fn get(&self, dev: i32, ino: u64) -> Option<CachedNode> {
+                self.inner.get(dev, ino)
+            }
+            fn all(&self) -> Vec<CachedNode> {
+                self.all_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.all()
+            }
+            fn dirs(&self) -> Vec<CachedNode> {
+                self.inner.dirs()
+            }
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+            fn activity(&self) -> u64 {
+                self.inner.activity()
+            }
+            fn dir_seq(&self) -> u64 {
+                self.inner.dir_seq()
+            }
+            fn has_hardlinked(&self) -> bool {
+                self.inner.has_hardlinked()
+            }
+        }
+
+        let (t, nodes) = setup("hardlink-prune");
+        fs::hard_link(t.0.join("d/f"), t.0.join("d/f_hl")).unwrap();
+        nodes.hold(&t.0.join("d/f"), 3, Some((2, "f")));
+        fs::create_dir(t.0.join("uncached")).unwrap();
+
+        for i in 0..4u64 {
+            let p = t.0.join(format!("uncached/h{i}"));
+            let hl = t.0.join(format!("uncached/h{i}_hl"));
+            fs::write(&p, "x").unwrap();
+            fs::hard_link(&p, &hl).unwrap();
+            nodes.hold(&p, 10 + i, Some((999, "uncached")));
+        }
+
+        let mut idx = DirIndex {
+            max_hardlink_paths: 4,
+            ..Default::default()
+        };
+
+        let evs: Vec<_> = (0..4)
+            .map(|i| ev(&t.0, &format!("uncached/h{i}"), ITEM_IS_HARDLINK))
+            .collect();
+        plan_with_index(&nodes, &mut idx, 0, &t.0, &evs);
+        assert_eq!(idx.hardlink_paths.len(), 4);
+
+        // Forget h0 and h1 while d/f (node 3) stays hardlinked; dir_seq does not change.
+        let seq_before = nodes.dir_seq();
+        nodes.forget(10);
+        nodes.forget(11);
+        assert_eq!(nodes.dir_seq(), seq_before);
+
+        let counting = CountingNodes {
+            inner: &nodes,
+            all_calls: AtomicU64::new(0),
+        };
+        idx.refresh(&counting);
+        assert_eq!(counting.all_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(idx.hardlink_paths.len(), 2);
+        assert!(!idx.hardlink_paths.contains_key(&t.0.join("uncached/h0")));
+        assert!(!idx.hardlink_paths.contains_key(&t.0.join("uncached/h1")));
+        assert!(idx.hardlink_paths.contains_key(&t.0.join("uncached/h2")));
+        assert!(idx.hardlink_paths.contains_key(&t.0.join("uncached/h3")));
+
+        // Hold h4 and h5 (changing (len, activity)) and fill back to capacity (4), then verify
+        // refresh scans nodes.all() once at the new signature and skips it on repeated calls.
+        for i in 4..7u64 {
+            let p = t.0.join(format!("uncached/h{i}"));
+            let hl = t.0.join(format!("uncached/h{i}_hl"));
+            fs::write(&p, "x").unwrap();
+            fs::hard_link(&p, &hl).unwrap();
+            nodes.hold(&p, 10 + i, Some((999, "uncached")));
+        }
+        plan_with_index(
+            &counting,
+            &mut idx,
+            0,
+            &t.0,
+            &[
+                ev(&t.0, "uncached/h4", ITEM_IS_HARDLINK),
+                ev(&t.0, "uncached/h5", ITEM_IS_HARDLINK),
+            ],
+        );
+        assert_eq!(idx.hardlink_paths.len(), 4);
+        let calls_before_idle = counting.all_calls.load(Ordering::SeqCst);
+        idx.refresh(&counting);
+        let calls_after_first = counting.all_calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_first, calls_before_idle + 1);
+        idx.refresh(&counting);
+        assert_eq!(counting.all_calls.load(Ordering::SeqCst), calls_after_first);
+
+        // Mid-batch forget + new hardlink arrival prunes stale h4 instead of evicting live h2/h3/h5.
+        nodes.forget(14);
+        plan_with_index(
+            &counting,
+            &mut idx,
+            0,
+            &t.0,
+            &[ev(&t.0, "uncached/h6", ITEM_IS_HARDLINK)],
+        );
+        assert_eq!(idx.hardlink_paths.len(), 4);
+        assert!(!idx.hardlink_paths.contains_key(&t.0.join("uncached/h4")));
+        assert!(idx.hardlink_paths.contains_key(&t.0.join("uncached/h2")));
+        assert!(idx.hardlink_paths.contains_key(&t.0.join("uncached/h3")));
+        assert!(idx.hardlink_paths.contains_key(&t.0.join("uncached/h5")));
+        assert!(idx.hardlink_paths.contains_key(&t.0.join("uncached/h6")));
+
+        // Unlinking h2 still invalidates node 12.
+        fs::remove_file(t.0.join("uncached/h2")).unwrap();
+        let out = plan_with_index(
+            &counting,
+            &mut idx,
+            0,
+            &t.0,
+            &[ev(&t.0, "uncached/h2", flag::ITEM_REMOVED)],
+        );
+        assert_eq!(out, [inode(12, false)]);
     }
 }

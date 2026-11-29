@@ -4,7 +4,7 @@
 
 use std::ffi::CString;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use super::super::multikey::MultikeyBTreeMap;
@@ -20,6 +20,7 @@ struct State {
     activity: AtomicU64,
     /// Incremented whenever the set of cached directories or a directory's anchor changes.
     dir_seq: AtomicU64,
+    hardlinked_nodes: AtomicUsize,
     activity_armed: AtomicBool,
     dir_armed: AtomicBool,
     on_wake: Mutex<Option<WakeCallback>>,
@@ -31,6 +32,7 @@ impl Default for State {
             table: Mutex::new(Weak::new()),
             activity: AtomicU64::new(0),
             dir_seq: AtomicU64::new(0),
+            hardlinked_nodes: AtomicUsize::new(0),
             activity_armed: AtomicBool::new(false),
             dir_armed: AtomicBool::new(false),
             on_wake: Mutex::new(None),
@@ -127,6 +129,22 @@ impl GuestCache {
         }
     }
 
+    #[inline]
+    pub(super) fn note_hardlinked(&self) {
+        self.0.hardlinked_nodes.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn unnote_hardlinked(&self) {
+        let prev = self.0.hardlinked_nodes.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0);
+    }
+
+    #[inline]
+    pub(super) fn reset_hardlinked(&self) {
+        self.0.hardlinked_nodes.store(0, Ordering::Release);
+    }
+
     fn wake(&self) {
         let cb = self
             .0
@@ -204,6 +222,10 @@ impl GuestCacheView {
 
     pub fn dir_seq(&self) -> u64 {
         self.state.dir_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn has_hardlinked(&self) -> bool {
+        self.state.hardlinked_nodes.load(Ordering::Acquire) > 0
     }
 }
 
@@ -361,5 +383,36 @@ mod tests {
         assert!(view.dir_seq() > dir_seq_before);
         assert_eq!(wakes.load(Ordering::SeqCst), 2);
         assert_eq!(view.dirs().len(), 1);
+    }
+
+    #[test]
+    fn tracks_hardlinked_nodes_until_forgotten() {
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("a"), "x").unwrap();
+        std::fs::hard_link(dir.0.join("a"), dir.0.join("b")).unwrap();
+
+        let cache = GuestCache::default();
+        let fs = share(&dir, &cache);
+        let view = cache.view().unwrap();
+        assert!(!view.has_hardlinked());
+
+        let a = fs
+            .lookup(CTX, ROOT_ID, &CString::new("a").unwrap())
+            .unwrap();
+        assert!(view.has_hardlinked());
+
+        let b = fs
+            .lookup(CTX, ROOT_ID, &CString::new("b").unwrap())
+            .unwrap();
+        assert_eq!(a.inode, b.inode);
+        assert!(view.has_hardlinked());
+
+        // Refcount 2 -> 1 must keep has_hardlinked() true.
+        fs.forget(CTX, a.inode, 1);
+        assert!(view.has_hardlinked());
+
+        // Refcount 1 -> 0 must clear has_hardlinked().
+        fs.forget(CTX, a.inode, 1);
+        assert!(!view.has_hardlinked());
     }
 }

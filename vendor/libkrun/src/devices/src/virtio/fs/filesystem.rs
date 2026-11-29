@@ -443,6 +443,12 @@ pub trait FileSystem {
     /// count by `count` causes it to go to zero, then the implementation may delete the `Inode`.
     fn forget(&self, ctx: Context, inode: Self::Inode, count: u64) {}
 
+    /// Forget about an inode, returning `true` if its lookup count reached zero and it was evicted.
+    fn forget_evicted(&self, ctx: Context, inode: Self::Inode, count: u64) -> bool {
+        self.forget(ctx, inode, count);
+        true
+    }
+
     /// Forget about multiple inodes.
     ///
     /// `requests` is a vector of `(inode, count)` pairs. See the documentation for `forget` for
@@ -451,6 +457,18 @@ pub trait FileSystem {
         for (inode, count) in requests {
             self.forget(ctx, inode, count)
         }
+    }
+
+    /// Forget about multiple inodes, returning the inode IDs whose lookup counts reached zero.
+    fn batch_forget_evicted(&self, ctx: Context, requests: Vec<(Self::Inode, u64)>) -> Vec<u64> {
+        let mut evicted = Vec::new();
+        for (inode, count) in requests {
+            let id = inode.into();
+            if self.forget_evicted(ctx, id.into(), count) {
+                evicted.push(id);
+            }
+        }
+        evicted
     }
 
     /// Get attributes for a file / directory.

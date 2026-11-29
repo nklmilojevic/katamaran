@@ -108,11 +108,18 @@ pub fn read_ready(r: &mut impl Read) -> io::Result<()> {
 
 /// Send one chunk as a frame.
 pub fn write_frame(w: &mut impl Write, chunk: &[u8]) -> io::Result<()> {
+    if chunk.is_empty() || !chunk.len().is_multiple_of(8) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad frame length",
+        ));
+    }
     if chunk.len() > FRAME_MAX {
         return Err(crate::ProtoError::FrameTooLarge(chunk.len()).into());
     }
     w.write_all(&(chunk.len() as u32).to_le_bytes())?;
-    w.write_all(chunk)
+    w.write_all(chunk)?;
+    w.flush()
 }
 
 /// Read one frame (the agent's side). `None` at end of stream.
@@ -120,7 +127,7 @@ pub fn read_frame(r: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<Option<()>
     let Some(len) = crate::read_len(r)? else {
         return Ok(None);
     };
-    if len > FRAME_MAX || !len.is_multiple_of(8) {
+    if len == 0 || len > FRAME_MAX || !len.is_multiple_of(8) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bad frame length",
@@ -219,6 +226,58 @@ mod tests {
         let err = write_frame(&mut out, &big).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn rejects_empty_and_unaligned_frames_and_flushes() {
+        struct FlushCheck {
+            buf: Vec<u8>,
+            flushed: usize,
+        }
+        impl Write for FlushCheck {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed += 1;
+                Ok(())
+            }
+        }
+
+        let mut out = FlushCheck {
+            buf: Vec::new(),
+            flushed: 0,
+        };
+        assert_eq!(
+            write_frame(&mut out, &[]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            write_frame(&mut out, &[1, 2, 3]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(out.buf.is_empty());
+        assert_eq!(out.flushed, 0);
+
+        write_frame(&mut out, &[1; 8]).unwrap();
+        assert_eq!(out.flushed, 1);
+
+        let mut buf = Vec::new();
+        let zero = 0u32.to_le_bytes();
+        assert_eq!(
+            read_frame(&mut zero.as_slice(), &mut buf)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let unaligned = 7u32.to_le_bytes();
+        assert_eq!(
+            read_frame(&mut unaligned.as_slice(), &mut buf)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

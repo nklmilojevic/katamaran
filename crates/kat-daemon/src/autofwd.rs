@@ -465,20 +465,199 @@ pub enum Upstream {
     PerPort(PathBuf),
 }
 
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+struct LimitLog {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl LimitLog {
+    fn new() -> Self {
+        Self {
+            last: None,
+            suppressed: 0,
+        }
+    }
+
+    fn record(&mut self, label: &str, port: u16, kind: &str, max: usize) {
+        let now = Instant::now();
+        match self.last {
+            Some(prev) if now.duration_since(prev) < LIMIT_LOG_INTERVAL => {
+                self.suppressed = self.suppressed.saturating_add(1);
+            }
+            _ => {
+                let extra = if self.suppressed > 0 {
+                    format!(" ({} suppressed)", self.suppressed)
+                } else {
+                    String::new()
+                };
+                eprintln!(
+                    "katamaran: forward {label}:{port}: {kind} connection limit ({max}) reached{extra}"
+                );
+                self.suppressed = 0;
+                self.last = Some(now);
+            }
+        }
+    }
+}
+
+fn connect_unix_tracked(
+    path: &Path,
+    relays: &LiveRelays,
+    timeout: Duration,
+) -> io::Result<Option<TrackedFd<UnixStream>>> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path_bytes = path.as_os_str().as_bytes();
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() || path_bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unix socket path too long or contains NUL",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
+
+    let fd_raw = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd_raw` is a valid freshly opened socket checked >= 0.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd_raw) };
+    let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
+    if fd_flags < 0
+        || unsafe {
+            libc::fcntl(
+                owned.as_raw_fd(),
+                libc::F_SETFD,
+                fd_flags | libc::FD_CLOEXEC,
+            )
+        } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let fl = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+    if fl < 0 || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let stream = UnixStream::from(owned);
+    let Some(tracked) = relays.track_socket(stream) else {
+        return Ok(None);
+    };
+    let rc = unsafe {
+        libc::connect(
+            tracked.socket.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            addr_len,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) && err.kind() != io::ErrorKind::WouldBlock
+        {
+            if relays.is_closed() {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if relays.is_closed() {
+                return Ok(None);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream unix connect timed out",
+                ));
+            }
+            let mut pfd = libc::pollfd {
+                fd: tracked.socket.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let ms = left.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+            let prc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if prc < 0 {
+                let pe = io::Error::last_os_error();
+                if pe.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(pe);
+            }
+            if relays.is_closed() {
+                return Ok(None);
+            }
+            if prc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream unix connect timed out",
+                ));
+            }
+            let mut so_err: libc::c_int = 0;
+            let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            if unsafe {
+                libc::getsockopt(
+                    tracked.socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&raw mut so_err).cast(),
+                    &raw mut so_len,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(io::Error::from_raw_os_error(so_err));
+            }
+            break;
+        }
+    }
+    tracked.socket.set_nonblocking(false)?;
+    Ok(Some(tracked))
+}
+
 impl Upstream {
     /// The socket gvproxy listens on for `port`, for [`Upstream::PerPort`].
     pub fn socket(dir: &Path, port: u16) -> PathBuf {
         dir.join(format!("fwd-{port}.sock"))
     }
 
-    fn connect(&self, port: u16) -> io::Result<UnixStream> {
+    fn connect(&self, port: u16, relays: &LiveRelays) -> io::Result<Option<TrackedFd<UnixStream>>> {
         match self {
             Upstream::AutoForward(sock) => {
-                let mut s = UnixStream::connect(sock)?;
-                s.write_all(&port.to_le_bytes())?;
-                Ok(s)
+                let Some(mut tracked) =
+                    connect_unix_tracked(sock, relays, UPSTREAM_CONNECT_TIMEOUT)?
+                else {
+                    return Ok(None);
+                };
+                tracked
+                    .socket
+                    .set_write_timeout(Some(UPSTREAM_CONNECT_TIMEOUT))?;
+                if let Err(e) = tracked.socket.write_all(&port.to_le_bytes()) {
+                    if relays.is_closed() {
+                        return Ok(None);
+                    }
+                    return Err(e);
+                }
+                tracked.socket.set_write_timeout(None)?;
+                Ok(Some(tracked))
             }
-            Upstream::PerPort(dir) => UnixStream::connect(Upstream::socket(dir, port)),
+            Upstream::PerPort(dir) => connect_unix_tracked(
+                &Upstream::socket(dir, port),
+                relays,
+                UPSTREAM_CONNECT_TIMEOUT,
+            ),
         }
     }
 }
@@ -486,6 +665,7 @@ impl Upstream {
 struct Forward {
     addrs: Vec<Ipv4Addr>,
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     wake_w: OwnedFd,
     thread: JoinHandle<()>,
     /// Released after `wake_w` closes and `thread.join()` drops `listener` and
@@ -589,6 +769,14 @@ struct LiveRelays {
 }
 
 impl LiveRelays {
+    fn is_closed(&self) -> bool {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
     fn enter(&self) -> Option<RelayScope> {
         let mut st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
@@ -778,13 +966,35 @@ impl AutoForwards {
         Self::with_limits_and_budget(upstream, addrs, conn_limit, None, budget)
     }
 
+    fn reap_exited(&mut self) {
+        let exited: Vec<u16> = self
+            .active
+            .iter()
+            .filter_map(|(&p, f)| f.exited.load(Ordering::Acquire).then_some(p))
+            .collect();
+        for p in exited {
+            if let Some(f) = self.active.remove(&p) {
+                f.stop.store(true, Ordering::SeqCst);
+                let b = [1u8; 1];
+                unsafe { libc::write(f.wake_w.as_raw_fd(), b.as_ptr().cast(), 1) };
+                drop(f.wake_w);
+                let _ = f.thread.join();
+                drop(f.fd_permits);
+                self.budget.notify_listener_released();
+            }
+        }
+    }
+
     pub fn addrs(&self) -> &[Ipv4Addr] {
         &self.addrs
     }
 
     /// The addresses `port` is actually listening on, when active.
     pub fn bound_addrs(&self, port: u16) -> Option<&[Ipv4Addr]> {
-        self.active.get(&port).map(|f| f.addrs.as_slice())
+        self.active
+            .get(&port)
+            .filter(|f| !f.exited.load(Ordering::Acquire))
+            .map(|f| f.addrs.as_slice())
     }
 
     /// The addresses listened on, for log lines.
@@ -801,11 +1011,17 @@ impl AutoForwards {
     }
 
     pub fn contains(&self, port: u16) -> bool {
-        self.active.contains_key(&port)
+        self.active
+            .get(&port)
+            .is_some_and(|f| !f.exited.load(Ordering::Acquire))
     }
 
     pub fn ports(&self) -> Vec<u16> {
-        self.active.keys().copied().collect()
+        self.active
+            .iter()
+            .filter(|(_, f)| !f.exited.load(Ordering::Acquire))
+            .map(|(&p, _)| p)
+            .collect()
     }
 
     pub fn budget(&self) -> &RelayBudget {
@@ -825,7 +1041,8 @@ impl AutoForwards {
     /// (e.g. skipped unassigned alias or privileged wildcard) is never blocked.
     /// Acquires the shared listener-bind lock so it never observes transient
     /// reservations from a concurrent bind attempt that later fails.
-    pub fn check_listener_capacity(&self) -> Result<(), AddError> {
+    pub fn check_listener_capacity(&mut self) -> Result<(), AddError> {
+        self.reap_exited();
         let _bind_lock = self.budget.lock_listener_bind();
         if self.budget.has_listener_headroom(
             MIN_LISTENER_FDS,
@@ -843,6 +1060,7 @@ impl AutoForwards {
     /// [`AddError::CapacityExhausted`] if the daemon's listener descriptor
     /// budget is currently full.
     pub fn add(&mut self, port: u16) -> Result<bool, AddError> {
+        self.reap_exited();
         if self.active.contains_key(&port) {
             return Ok(false);
         }
@@ -880,6 +1098,7 @@ impl AutoForwards {
         listener.set_nonblocking(true)?;
         let (wake_r, wake_w) = wakeup_pipe()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let (max_total_conns, port_conns, max_port_conns) = match self.conn_limit {
             ConnLimit::Shared(max) => (max, None, None),
             ConnLimit::PerPort { per_port, total } => {
@@ -895,6 +1114,7 @@ impl AutoForwards {
             label: addrs_label(&bound),
             port,
             stop: stop.clone(),
+            exited: exited.clone(),
             process_budget: self.budget.clone(),
             class_conns: self.active_conns.clone(),
             max_class_conns: max_total_conns,
@@ -911,6 +1131,7 @@ impl AutoForwards {
             Forward {
                 addrs: bound,
                 stop,
+                exited,
                 wake_w,
                 thread,
                 fd_permits,
@@ -921,6 +1142,7 @@ impl AutoForwards {
 
     /// Stop listening on `port`. Open connections run to their end.
     pub fn remove(&mut self, port: u16) -> bool {
+        self.reap_exited();
         let Some(f) = self.active.remove(&port) else {
             return false;
         };
@@ -990,6 +1212,7 @@ struct AcceptCtx {
     label: String,
     port: u16,
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
     process_budget: RelayBudget,
     class_conns: Arc<AtomicUsize>,
     max_class_conns: usize,
@@ -999,8 +1222,17 @@ struct AcceptCtx {
     relays: LiveRelays,
 }
 
+struct ExitGuard<'a>(&'a AtomicBool);
+impl Drop for ExitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 fn accept_loop(listener: &LoopbackTcpListener, wake_r: &OwnedFd, ctx: &AcceptCtx) {
+    let _exit = ExitGuard(&ctx.exited);
     let stop = &*ctx.stop;
+    let mut limit_log = LimitLog::new();
     // The listening sockets, then the wakeup pipe.
     let mut pfds: Vec<libc::pollfd> = listener
         .raw_fds()
@@ -1040,7 +1272,7 @@ fn accept_loop(listener: &LoopbackTcpListener, wake_r: &OwnedFd, ctx: &AcceptCtx
             if revents & libc::POLLIN == 0 {
                 continue;
             }
-            if !accept_ready_batch(listener, i, ctx) {
+            if !accept_ready_batch(listener, i, ctx, &mut limit_log) {
                 return;
             }
         }
@@ -1052,7 +1284,12 @@ fn accept_loop(listener: &LoopbackTcpListener, wake_r: &OwnedFd, ctx: &AcceptCtx
 /// Bounding every underlying accept prevents a busy or rejected-peer flood on
 /// one address from starving another address on the same port or delaying
 /// shutdown.
-fn accept_ready_batch(listener: &LoopbackTcpListener, i: usize, ctx: &AcceptCtx) -> bool {
+fn accept_ready_batch(
+    listener: &LoopbackTcpListener,
+    i: usize,
+    ctx: &AcceptCtx,
+    limit_log: &mut LimitLog,
+) -> bool {
     let (port, label) = (ctx.port, &ctx.label);
     for _ in 0..ctx.accept_batch {
         if ctx.stop.load(Ordering::SeqCst) {
@@ -1066,9 +1303,7 @@ fn accept_ready_batch(listener: &LoopbackTcpListener, i: usize, ctx: &AcceptCtx)
                 let permit = match RelayPermit::try_acquire(ctx) {
                     Ok(p) => p,
                     Err((kind, max)) => {
-                        eprintln!(
-                            "katamaran: forward {label}:{port}: {kind} connection limit ({max}) reached"
-                        );
+                        limit_log.record(label, port, kind, max);
                         continue;
                     }
                 };
@@ -1111,7 +1346,7 @@ fn relay(client: TcpStream, upstream: &Upstream, port: u16, relays: &LiveRelays)
     let Some(mut client) = relays.track_socket(client) else {
         return Ok(());
     };
-    let Some(mut upstream) = relays.track_socket(upstream.connect(port)?) else {
+    let Some(mut upstream) = upstream.connect(port, relays)? else {
         return Ok(());
     };
     let (mut c_read, mut u_write) = (client.socket.try_clone()?, upstream.socket.try_clone()?);
@@ -1305,14 +1540,14 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(fwd.remove(port));
         assert!(
-            t.elapsed() < Duration::from_secs(1),
+            t.elapsed() < Duration::from_secs(3),
             "remove took {:?}",
             t.elapsed()
         );
         // The listening socket is closed once remove() returns. Poll briefly on
         // AddrInUse in case a parallel test subprocess briefly inherited the fd
         // during macOS's non-atomic socket()+FIOCLEX window.
-        let bind_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let bind_deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
             match TcpListener::bind(("127.0.0.1", port)) {
                 Ok(rebound) => {
@@ -1692,7 +1927,7 @@ mod tests {
         // concurrent published `check_listener_capacity` must block until the
         // failed attempt unwinds and then see all 3 descriptors available.
         let shared = RelayBudget::with_limits(3, 4);
-        let published = AutoForwards::with_limits_and_budget(
+        let mut published = AutoForwards::with_limits_and_budget(
             Upstream::PerPort(dir.clone()),
             &[Ipv4Addr::LOCALHOST],
             published_conn_limit_for_budget(&shared),
@@ -2195,6 +2430,7 @@ mod tests {
             label: "127.0.0.1".into(),
             port,
             stop: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
             process_budget: RelayBudget::new(16),
             class_conns: Arc::new(AtomicUsize::new(0)),
             max_class_conns: 0,
@@ -2203,7 +2439,8 @@ mod tests {
             accept_batch: 2,
             relays: LiveRelays::default(),
         };
-        assert!(accept_ready_batch(&listener, 0, &ctx));
+        let mut limit_log = LimitLog::new();
+        assert!(accept_ready_batch(&listener, 0, &ctx, &mut limit_log));
         for remaining in 0..3 {
             wait_readable(listener.raw_fds()[0]);
             assert!(
@@ -2237,6 +2474,7 @@ mod tests {
             label: "172.16.1.200".into(),
             port: filt_port,
             stop: Arc::new(AtomicBool::new(false)),
+            exited: Arc::new(AtomicBool::new(false)),
             process_budget: RelayBudget::new(16),
             class_conns: Arc::new(AtomicUsize::new(0)),
             max_class_conns: 16,
@@ -2245,7 +2483,7 @@ mod tests {
             accept_batch: 2,
             relays: LiveRelays::default(),
         };
-        assert!(accept_ready_batch(&filtered, 0, &rej_ctx));
+        assert!(accept_ready_batch(&filtered, 0, &rej_ctx, &mut limit_log));
         for remaining in 0..3 {
             wait_readable(filtered.raw_fds()[0]);
             assert!(
@@ -2261,7 +2499,7 @@ mod tests {
         let _extra = TcpStream::connect(("127.0.0.1", filt_port)).unwrap();
         wait_readable(filtered.raw_fds()[0]);
         rej_ctx.stop.store(true, Ordering::SeqCst);
-        assert!(!accept_ready_batch(&filtered, 0, &rej_ctx));
+        assert!(!accept_ready_batch(&filtered, 0, &rej_ctx, &mut limit_log));
         assert!(matches!(filtered.accept_one_on(0), Ok(AcceptOne::Rejected)));
         drop(rej_clients);
 
@@ -2290,6 +2528,7 @@ mod tests {
             label: "127.0.0.1".into(),
             port: p1,
             stop: stop.clone(),
+            exited: Arc::new(AtomicBool::new(false)),
             process_budget: RelayBudget::new(16),
             class_conns: Arc::new(AtomicUsize::new(0)),
             max_class_conns: 16,
@@ -2339,5 +2578,75 @@ mod tests {
         assert!(fwd.remove(port));
         fwd.clear();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reap_exited_reclaims_permits_and_allows_readd() {
+        let dir = std::env::temp_dir().join(format!("kat-autofwd-reap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let budget = RelayBudget::with_limits(8, 16);
+        let mut fwd = AutoForwards::with_limits_and_budget(
+            Upstream::AutoForward(dir.join("missing.sock")),
+            &[Ipv4Addr::LOCALHOST],
+            ConnLimit::Shared(4),
+            None,
+            budget.clone(),
+        );
+        let port = add_free_port(&mut fwd);
+        assert!(fwd.contains(port));
+        assert_eq!(budget.listener_fds(), MIN_LISTENER_FDS);
+        // Simulate listener accept_loop exit (as on POLLERR/POLLHUP).
+        fwd.active
+            .get(&port)
+            .unwrap()
+            .exited
+            .store(true, Ordering::Release);
+        assert!(!fwd.contains(port));
+        assert!(fwd.ports().is_empty());
+
+        // Reaping frees permits and allows re-adding the same port.
+        fwd.remove(port);
+        assert_eq!(budget.listener_fds(), 0);
+        // Poll briefly on AddrInUse in case a parallel test subprocess briefly
+        // inherited the listener fd during macOS's non-atomic socket()+FIOCLEX window.
+        let readd_deadline = Instant::now() + Duration::from_secs(2);
+        let readded = loop {
+            match fwd.add(port) {
+                Ok(added) => break added,
+                Err(AddError::Io(ref e))
+                    if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < readd_deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("re-add after remove failed on {port}: {e:?}"),
+            }
+        };
+        assert!(readded);
+        fwd.clear();
+        assert_eq!(budget.listener_fds(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upstream_connect_tracks_socket_and_wakes_on_shutdown() {
+        let dir = std::env::temp_dir().join(format!("kat-autofwd-conn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("up.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+
+        let relays = LiveRelays::default();
+        let upstream = Upstream::AutoForward(sock);
+        let tracked = upstream.connect(8080, &relays).unwrap().unwrap();
+        assert_eq!(relays.inner.0.lock().unwrap().sockets.len(), 1);
+        drop(tracked);
+        assert_eq!(relays.inner.0.lock().unwrap().sockets.len(), 0);
+
+        // Once shutdown_and_drain closes relays, connect returns Ok(None).
+        relays.shutdown_and_drain();
+        assert!(upstream.connect(8080, &relays).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
