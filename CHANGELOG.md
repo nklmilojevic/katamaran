@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.12.1 - 2026-11-29
+
+This release makes Kubernetes views update faster with less background work. It also gives you a way to unfreeze a VM that stays paused after sleep.
+
+### Fixes
+
+- `kat resume` now thaws a VM that `pause_on_sleep` froze. Before, a VM stayed frozen if macOS did not send the wake notice.
+- The guest init process now handles a child that dies early during start. This removes a rare failure when the guest starts a process.
+
+### Other changes
+
+- The app and the guest now watch Kubernetes pods and services. Before, they polled the cluster every 2 seconds. Changes show faster, and the VM does less background work.
+- The `NodePort` and `LoadBalancer` port forwarding now reacts at once when a service changes.
+
 ## v0.12.0 - 2026-11-29
 
 This release adds the `kat pause` and `kat resume` commands. It also closes many security holes between the guest, the host, and the app.
