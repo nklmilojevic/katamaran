@@ -518,4 +518,97 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(logs.truncated)
         #expect(logs.text == "line-1\nline-2\n")
     }
+
+    @Test @MainActor func buildDetailReloadLogsHandlesStreamingTruncationAtAndAcrossMaxLines() {
+        let notice = "- Older build output was truncated (showing tail) -"
+        let dockerStore = DockerStore(active: false)
+        let buildStore = BuildStore()
+        let pane = BuildsPane(store: dockerStore, builds: buildStore)
+        _ = pane.listVC.view
+        _ = pane.detailVC.view
+
+        // 1. Streaming past BuildLog.maxLines while already viewing Logs tab at shownLines == maxLines.
+        let running = BuildRecord(ref: "default/default/run-1", name: "streaming", status: "Running", createdAt: Date())
+        let log1 = BuildLog()
+        for i in 0..<BuildLog.maxLines {
+            log1.add(String(format: "line-%05d", i))
+        }
+        buildStore.setRecordForTesting(running, log: log1)
+        pane.select(name: "run-1")
+        pane.selectedTab = 1
+
+        let beforeLines = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log1.trimGeneration == 0)
+        #expect(!log1.truncated)
+        #expect(beforeLines.count == BuildLog.maxLines)
+        #expect(beforeLines.first == "line-00000")
+        #expect(beforeLines.last == "line-09999")
+        #expect(!beforeLines.contains(notice))
+
+        for i in BuildLog.maxLines..<(BuildLog.maxLines + 25) {
+            log1.add(String(format: "line-%05d", i))
+        }
+        pane.detailVC.reload()
+        let batch1Lines = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log1.truncated)
+        #expect(log1.trimGeneration == 25)
+        #expect(batch1Lines.count == BuildLog.maxLines + 1)
+        #expect(batch1Lines.first == notice)
+        #expect(batch1Lines.filter { $0 == notice }.count == 1)
+        #expect(batch1Lines.dropFirst().first == "line-00025")
+        #expect(batch1Lines.last == "line-10024")
+
+        for i in (BuildLog.maxLines + 25)..<(BuildLog.maxLines + 50) {
+            log1.add(String(format: "line-%05d", i))
+        }
+        pane.detailVC.reload()
+        let batch2Lines = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log1.trimGeneration == 50)
+        #expect(batch2Lines.count == BuildLog.maxLines + 1)
+        #expect(batch2Lines.first == notice)
+        #expect(batch2Lines.filter { $0 == notice }.count == 1)
+        #expect(batch2Lines.dropFirst().first == "line-00050")
+        #expect(batch2Lines.contains("line-10024"))
+        #expect(batch2Lines.last == "line-10049")
+
+        // 2. Mid-burst case: shownLines == 500, then a burst pushes lines past BuildLog.maxLines.
+        let running2 = BuildRecord(ref: "default/default/run-2", name: "burst", status: "Running", createdAt: Date())
+        let log2 = BuildLog()
+        for i in 0..<500 {
+            log2.add(String(format: "burst-%05d", i))
+        }
+        buildStore.setRecordForTesting(running2, log: log2)
+        pane.select(name: "run-2")
+        pane.detailVC.reload()
+
+        let midBefore = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(midBefore.count == 500)
+        #expect(midBefore.first == "burst-00000")
+        #expect(midBefore.last == "burst-00499")
+
+        for i in 500..<(BuildLog.maxLines + 100) {
+            log2.add(String(format: "burst-%05d", i))
+        }
+        pane.detailVC.reload()
+        let midAfter = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log2.truncated)
+        #expect(log2.trimGeneration == 100)
+        #expect(midAfter.count == BuildLog.maxLines + 1)
+        #expect(midAfter.first == notice)
+        #expect(midAfter.filter { $0 == notice }.count == 1)
+        #expect(midAfter.dropFirst().first == "burst-00100")
+        #expect(midAfter.last == "burst-10099")
+
+        // 3. BuildLog.set(_:truncated:) with < maxLines and truncated == true advances trimGeneration and keeps notice at top.
+        let done = BuildRecord(ref: "default/default/done-1", name: "done", status: "Completed", createdAt: Date())
+        let log3 = BuildLog()
+        log3.set("tail-a\ntail-b\n", truncated: true)
+        buildStore.setRecordForTesting(done, log: log3)
+        pane.select(name: "done-1")
+        pane.detailVC.reload()
+        pane.detailVC.reload()
+        let doneLines = pane.detailVC.renderedLogText.split(separator: "\n").map(String.init)
+        #expect(log3.trimGeneration == 1)
+        #expect(doneLines == [notice, "tail-a", "tail-b"])
+    }
 }

@@ -123,6 +123,7 @@ final class BuildLog {
     /// Every line, as `docker build --progress plain` prints them.
     private(set) var lines: [String] = []
     private(set) var truncated = false
+    private(set) var trimGeneration = 0
     private(set) var finished = false
     private(set) var error: String?
     fileprivate var process: Process?
@@ -145,17 +146,18 @@ final class BuildLog {
         for l in splitter.feed(data) { add(String(decoding: l, as: UTF8.self)) }
     }
 
-    fileprivate func add(_ line: String) {
+    func add(_ line: String) {
         let clean = stripANSI(line)
         lines.append(clean)
         if lines.count > Self.maxLines {
             lines.removeFirst(lines.count - Self.maxLines)
             truncated = true
+            trimGeneration += 1
         }
         parser.feed(line: clean)
     }
 
-    fileprivate func finish(_ error: String?) {
+    func finish(_ error: String?) {
         if let rest = splitter.flush() { add(String(decoding: rest, as: UTF8.self)) }
         finished = true
         self.error = error
@@ -164,7 +166,8 @@ final class BuildLog {
         process = nil
     }
 
-    fileprivate func set(_ text: String, truncated: Bool = false) {
+    func set(_ text: String, truncated: Bool = false) {
+        if !lines.isEmpty || truncated { trimGeneration += 1 }
         lines = []
         parser = BuildProgressParser()
         self.truncated = truncated
@@ -239,6 +242,13 @@ final class BuildStore {
     var running: [BuildRecord] { records.filter(\.isRunning) }
 
     func record(_ id: String) -> BuildRecord? { records.first { $0.id == id } }
+
+    func setRecordForTesting(_ record: BuildRecord, log: BuildLog) {
+        records = [record]
+        loaded = true
+        logs[record.id] = log
+        changed()
+    }
 
     func follow(_ socket: String?) {
         guard socket != self.socket else { return }

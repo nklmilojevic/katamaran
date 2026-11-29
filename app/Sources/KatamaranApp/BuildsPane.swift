@@ -480,6 +480,7 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
     private var shownLines = 0
     private var shownLog: BuildLog?
     private var shownTruncatedNotice = false
+    private var shownTrimGeneration = 0
     private var signature = ""
     private var liveCard: RunningCard?
     private var dockerfile: URL?
@@ -493,6 +494,9 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
             self.id = id
             self.signature = ""
             self.shownLog = nil
+            self.shownLines = 0
+            self.shownTruncatedNotice = false
+            self.shownTrimGeneration = 0
             self.filter.stringValue = ""
             self.logText.filter = ""
             self.reload()
@@ -741,13 +745,20 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
         pane.onChange()
     }
 
+    var renderedLogText: String {
+        logText.flushNow()
+        return logText.renderedText
+    }
+
     private func reloadLogs() {
         guard let id, let log = pane.builds.log(id) else { return }
-        if log !== shownLog || log.lines.count < shownLines {
+        if log !== shownLog || log.lines.count < shownLines || log.trimGeneration != shownTrimGeneration
+            || (log.truncated && !shownTruncatedNotice && shownLines > 0) {
             logText.clear()
             shownLog = log
             shownLines = 0
             shownTruncatedNotice = false
+            shownTrimGeneration = log.trimGeneration
         }
         if !shownTruncatedNotice && log.truncated {
             shownTruncatedNotice = true
