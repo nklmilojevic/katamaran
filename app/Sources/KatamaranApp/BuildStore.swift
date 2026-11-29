@@ -119,6 +119,7 @@ struct BuildxCLI: Sendable {
 final class BuildLog {
     static let maxLines = 10_000
 
+    let maxLines: Int
     private(set) var parser = BuildProgressParser()
     /// Every line, as `docker build --progress plain` prints them.
     private(set) var lines: [String] = []
@@ -131,6 +132,10 @@ final class BuildLog {
     fileprivate var completion: StreamCompletion?
     fileprivate var cancelled = false
     private var splitter = LineSplitter()
+
+    init(maxLines: Int = BuildLog.maxLines) {
+        self.maxLines = max(1, maxLines)
+    }
 
     fileprivate func cancel() {
         cancelled = true
@@ -149,8 +154,8 @@ final class BuildLog {
     func add(_ line: String) {
         let clean = stripANSI(line)
         lines.append(clean)
-        if lines.count > Self.maxLines {
-            lines.removeFirst(lines.count - Self.maxLines)
+        if lines.count > maxLines {
+            lines.removeFirst(lines.count - maxLines)
             truncated = true
             trimGeneration += 1
         }

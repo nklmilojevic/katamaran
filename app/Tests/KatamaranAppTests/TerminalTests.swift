@@ -201,45 +201,56 @@ private final class Collector: @unchecked Sendable {
     #expect(message.contains("kat-test-no-such.sock"))
 }
 
-@MainActor
 @Test func execAttachDoesNotDeadlockOnKeepAliveStartError() async throws {
+    let clock = ContinuousClock()
+    let callbackQueue = DispatchQueue(label: "katamaran.test.exec-keepalive")
     let (path, fd) = try TestSocket.bindUnix(prefix: "kat-exec-ka")
-    let release = DispatchSemaphore(value: 0)
+    let (closeStream, closeCont) = AsyncStream<(peerClosed: Bool, elapsed: Duration)>.makeStream()
     defer {
-        release.signal()
+        closeCont.finish()
         close(fd)
         unlink(path)
     }
     Thread {
         for _ in 0..<2 {
-            let c = TestSocket.acceptClient(fd)
+            let c = TestSocket.acceptClient(fd, timeout: 5)
             if c < 0 { break }
             Thread {
+                defer { close(c) }
                 let req = TestSocket.readHTTPRequest(c)
                 if req.hasPrefix("POST /containers/") {
                     TestSocket.writeAll(c, "HTTP/1.1 201 Created\r\nContent-Length: 13\r\n\r\n{\"Id\":\"e999\"}")
-                    close(c)
                 } else {
                     let body = #"{"message":"container is not running"}"#
                     TestSocket.writeAll(c, "HTTP/1.1 409 Conflict\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
                     // Hold connection open (keep-alive) to verify ExecAttach stops at Content-Length.
-                    _ = release.wait(timeout: .now() + 5)
-                    close(c)
+                    closeCont.yield(TestSocket.waitForPeerClose(c, timeout: 5))
+                    closeCont.finish()
                 }
             }.start()
         }
     }.start()
 
-    let t0 = Date()
-    let attach = ExecAttach(socketPath: path, container: "web", cols: 80, rows: 24)
+    let t0 = clock.now
+    let attach = ExecAttach(
+        socketPath: path,
+        container: "web",
+        cols: 80,
+        rows: 24,
+        callbackQueue: callbackQueue
+    )
     let ended = AsyncStream<ExecAttach.End> { cont in
         attach.onEnd = { cont.yield($0); cont.finish() }
     }
     attach.start()
     var end: ExecAttach.End?
     for await e in ended { end = e }
-    #expect(end == .failed("container is not running"))
-    #expect(Date().timeIntervalSince(t0) < 3.5)
+    let elapsed = t0.duration(to: clock.now)
+    try #require(end == .failed("container is not running"))
+    let peer = try #require(await closeStream.first(where: { _ in true }))
+    #expect(peer.peerClosed)
+    #expect(peer.elapsed < .seconds(1.5))
+    #expect(elapsed < .seconds(1.5))
 }
 
 @MainActor
@@ -407,7 +418,7 @@ private final class Collector: @unchecked Sendable {
                 let req = TestSocket.readHTTPRequest(c)
                 if req.hasPrefix("POST /containers/") {
                     TestSocket.writeAll(c, "HTTP/1.1 201 Created\r\nContent-Length: 12\r\n\r\n{\"Id\":\"pre\"}")
-                } else if req.hasPrefix("POST /exec/pre/start") {
+                } else if req.hasPrefix("POST /exec/pre/start") && req.contains("Upgrade: tcp") {
                     startCount.withLock { $0 += 1 }
                     while !allow101.current {
                         Thread.sleep(forTimeInterval: 0.01)
@@ -457,8 +468,12 @@ private final class Collector: @unchecked Sendable {
     #expect(ct.view.inputEnabled)
     releaseStream.signal()
     releaseStream.signal()
-    ct.close(wait: true)
-    attach.close(wait: true)
+    let closeGroup = DispatchGroup()
+    ct.close(group: closeGroup)
+    attach.close(group: closeGroup)
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        closeGroup.notify(queue: .main) { cont.resume() }
+    }
     #expect(pre101Bytes.current.isEmpty)
 }
 
@@ -484,7 +499,7 @@ private final class Collector: @unchecked Sendable {
                 paths.withLock { $0.append(line) }
                 if line.hasPrefix("POST /containers/") {
                     TestSocket.writeAll(c, "HTTP/1.1 201 Created\r\nContent-Length: 14\r\n\r\n{\"Id\":\"id:12\"}")
-                } else if line.contains("/start") {
+                } else if line.contains("/start") && req.contains("Upgrade: tcp") {
                     TestSocket.writeAll(c, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
                     _ = releaseStream.wait(timeout: .now() + 5)
                 } else {
@@ -509,7 +524,11 @@ private final class Collector: @unchecked Sendable {
 
     // Schedule a debounced resize and immediately close before the 80ms debounce fires.
     attach.resize(cols: 120, rows: 40)
-    attach.close(wait: true)
+    let closeGroup = DispatchGroup()
+    attach.close(group: closeGroup)
+    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+        closeGroup.notify(queue: .main) { cont.resume() }
+    }
     try await Task.sleep(for: .milliseconds(160))
 
     let recorded = paths.current

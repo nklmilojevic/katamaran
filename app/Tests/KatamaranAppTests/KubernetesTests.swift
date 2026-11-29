@@ -282,49 +282,61 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     }
 }
 
-@Test @MainActor func k8sLogStreamHandlesContentLengthKeepAliveAndServiceName() async throws {
-    func serveKeepAlive(_ response: String) throws -> (String, DispatchSemaphore) {
-        let (path, fd) = try TestSocket.bindUnix(prefix: "kat-k8s", backlog: 1)
-        let release = DispatchSemaphore(value: 0)
-        Thread {
-            let c = TestSocket.acceptClient(fd)
-            if c >= 0 {
-                _ = TestSocket.readHTTPRequest(c)
-                TestSocket.writeAll(c, response)
-                _ = release.wait(timeout: .now() + 5)
-                close(c)
-            }
-            close(fd)
-            unlink(path)
-        }.start()
-        return (path, release)
-    }
+@Test func k8sLogStreamHandlesContentLengthKeepAliveAndServiceName() async throws {
+    let clock = ContinuousClock()
+    let callbackQueue = DispatchQueue(label: "katamaran.test.k8s-keepalive")
 
     // Completed pod logs returned with Content-Length on a keep-alive socket finish promptly.
     let body = "line1\nline2"
-    let (p1, rel1) = try serveKeepAlive("HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
-    defer { rel1.signal() }
-    let t0 = Date()
-    let s1 = DockerStream(socketPath: p1, path: "/log", host: K8sClient.host, service: "Kubernetes")
-    var collected = Data()
-    let err1: Error? = await withCheckedContinuation { cont in
-        s1.onData = { collected.append($0) }
-        s1.onEnd = { cont.resume(returning: $0) }
+    let (p1, close1) = try TestSocket.serveKeepAlive(
+        prefix: "kat-k8s",
+        response: "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+    )
+    let t0 = clock.now
+    let s1 = DockerStream(
+        socketPath: p1,
+        path: "/log",
+        host: K8sClient.host,
+        service: "Kubernetes",
+        callbackQueue: callbackQueue
+    )
+    let (collected, err1): (Data, Error?) = await withCheckedContinuation { cont in
+        var data = Data()
+        s1.onData = { data.append($0) }
+        s1.onEnd = { cont.resume(returning: (data, $0)) }
         s1.start()
     }
-    #expect(err1 == nil)
-    #expect(String(decoding: collected, as: UTF8.self) == body)
-    #expect(Date().timeIntervalSince(t0) < 3.5)
+    let elapsed1 = t0.duration(to: clock.now)
+    try #require(err1 == nil)
+    try #require(String(decoding: collected, as: UTF8.self) == body)
+    let peer1 = try #require(await close1.first(where: { _ in true }))
+    #expect(peer1.peerClosed)
+    #expect(peer1.elapsed < .seconds(1.5))
+    #expect(elapsed1 < .seconds(1.5))
 
     // Non-JSON error from Kubernetes stream attributes the error to Kubernetes, not Docker.
-    let (p2, rel2) = try serveKeepAlive("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-    defer { rel2.signal() }
-    let s2 = DockerStream(socketPath: p2, path: "/log", host: K8sClient.host, service: "Kubernetes")
+    let (p2, close2) = try TestSocket.serveKeepAlive(
+        prefix: "kat-k8s",
+        response: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+    )
+    let t1 = clock.now
+    let s2 = DockerStream(
+        socketPath: p2,
+        path: "/log",
+        host: K8sClient.host,
+        service: "Kubernetes",
+        callbackQueue: callbackQueue
+    )
     let msg2: String? = await withCheckedContinuation { cont in
         s2.onEnd = { cont.resume(returning: $0?.localizedDescription) }
         s2.start()
     }
-    #expect(msg2 == "Kubernetes answered HTTP 502")
+    let elapsed2 = t1.duration(to: clock.now)
+    try #require(msg2 == "Kubernetes answered HTTP 502")
+    let peer2 = try #require(await close2.first(where: { _ in true }))
+    #expect(peer2.peerClosed)
+    #expect(peer2.elapsed < .seconds(1.5))
+    #expect(elapsed2 < .seconds(1.5))
 }
 
 private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {

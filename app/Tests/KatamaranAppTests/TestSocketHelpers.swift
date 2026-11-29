@@ -131,4 +131,94 @@ enum TestSocket {
             return true
         }
     }
+
+    static func acceptClient(_ fd: Int32, timeout: TimeInterval) -> Int32 {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(timeout))
+        while true {
+            let remaining = clock.now.duration(to: deadline)
+            if remaining <= .zero { return -1 }
+            let remSeconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+            let timeoutMs = Int32(max(1, min(Double(Int32.max), (remSeconds * 1000).rounded(.up))))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, timeoutMs)
+            if rc < 0 {
+                if errno == EINTR { continue }
+                return -1
+            }
+            if rc == 0 { continue }
+            if (pfd.revents & Int16(POLLNVAL | POLLERR)) != 0 { return -1 }
+            return acceptClient(fd)
+        }
+    }
+
+    /// Holds `fd` open (HTTP/1.1 keep-alive) without closing from the server side,
+    /// returning once the peer closes its end or `timeout` elapses.
+    static func waitForPeerClose(_ fd: Int32, timeout: TimeInterval) -> (peerClosed: Bool, elapsed: Duration) {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let deadline = start.advanced(by: .seconds(timeout))
+        var buf = [UInt8](repeating: 0, count: 64)
+
+        while true {
+            let remaining = clock.now.duration(to: deadline)
+            if remaining <= .zero {
+                return (false, start.duration(to: clock.now))
+            }
+            let remSeconds = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+            let timeoutMs = Int32(max(1, min(Double(Int32.max), (remSeconds * 1000).rounded(.up))))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let rc = Darwin.poll(&pfd, 1, timeoutMs)
+            if rc < 0 {
+                if errno == EINTR { continue }
+                return (false, start.duration(to: clock.now))
+            }
+            if rc == 0 {
+                continue
+            }
+            if (pfd.revents & Int16(POLLNVAL)) != 0 {
+                return (false, start.duration(to: clock.now))
+            }
+            let n = Darwin.recv(fd, &buf, buf.count, MSG_DONTWAIT)
+            if n == 0 {
+                return (true, start.duration(to: clock.now))
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    if (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
+                        return (true, start.duration(to: clock.now))
+                    }
+                    continue
+                }
+                return (true, start.duration(to: clock.now))
+            }
+        }
+    }
+
+    /// Serves a single HTTP/1.1 keep-alive response on a fresh Unix socket and reports
+    /// whether and how quickly the client closed the connection before `holdTimeout`.
+    static func serveKeepAlive(
+        prefix: String,
+        response: String,
+        holdTimeout: TimeInterval = 5
+    ) throws -> (path: String, peerClose: AsyncStream<(peerClosed: Bool, elapsed: Duration)>) {
+        let (path, fd) = try bindUnix(prefix: prefix, backlog: 1)
+        let (stream, cont) = AsyncStream<(peerClosed: Bool, elapsed: Duration)>.makeStream()
+        Thread {
+            defer {
+                close(fd)
+                unlink(path)
+                cont.finish()
+            }
+            let c = acceptClient(fd, timeout: holdTimeout)
+            guard c >= 0 else { return }
+            defer { close(c) }
+            _ = readHTTPRequest(c)
+            writeAll(c, response)
+            // Keep the socket open without closing (HTTP/1.1 keep-alive) until the peer closes or holdTimeout expires.
+            cont.yield(waitForPeerClose(c, timeout: holdTimeout))
+        }.start()
+        return (path, stream)
+    }
 }

@@ -81,7 +81,7 @@ enum ExecAPI {
 }
 
 /// One exec session: create, attach, stream, resize. Output arrives on the reader thread;
-/// `onEnd` on the main queue, once.
+/// `onStart` and `onEnd` on `callbackQueue` (default `.main`), once.
 final class ExecAttach: @unchecked Sendable {
     enum End: Equatable {
         /// The shell exited (code when Docker knows it).
@@ -91,6 +91,7 @@ final class ExecAttach: @unchecked Sendable {
 
     private let socketPath: String
     private let container: String
+    private let callbackQueue: DispatchQueue
     private let lock = NSLock()
     private var socket: UnixSocket?
     private var streamReady = false
@@ -105,13 +106,14 @@ final class ExecAttach: @unchecked Sendable {
 
     /// Called on the reader thread with each piece of output.
     var onOutput: (Data) -> Void = { _ in }
-    /// Called on the main queue once the shell runs.
+    /// Called on `callbackQueue` once the shell runs.
     var onStart: () -> Void = {}
     var onEnd: (End) -> Void = { _ in }
 
-    init(socketPath: String, container: String, cols: Int, rows: Int) {
+    init(socketPath: String, container: String, cols: Int, rows: Int, callbackQueue: DispatchQueue = .main) {
         self.socketPath = socketPath
         self.container = container
+        self.callbackQueue = callbackQueue
         size = (max(1, cols), max(1, rows))
     }
 
@@ -347,7 +349,7 @@ final class ExecAttach: @unchecked Sendable {
             streamReady = true
             lock.unlock()
 
-            DispatchQueue.main.async { [self] in if !isClosed { onStart() } }
+            callbackQueue.async { [self] in if !isClosed { onStart() } }
             // The size may have changed while starting.
             sendResize()
             if !upgraded.rest.isEmpty && !isClosed { onOutput(upgraded.rest) }
@@ -361,7 +363,7 @@ final class ExecAttach: @unchecked Sendable {
             end = isClosed ? .exited(nil) : .failed(error.localizedDescription)
         }
         let result = end
-        DispatchQueue.main.async { [self] in onEnd(result) }
+        callbackQueue.async { [self] in onEnd(result) }
     }
 
     private func exitCode(_ encodedID: String) -> Int? {

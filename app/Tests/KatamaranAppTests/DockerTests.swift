@@ -489,51 +489,48 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     }
 }
 
-@Test @MainActor func streamsDoNotDeadlockOnKeepAliveErrors() async throws {
-    func serveKeepAlive(_ response: String) throws -> (String, DispatchSemaphore) {
-        let (path, fd) = try TestSocket.bindUnix(prefix: "kat-ka", backlog: 1)
-        let release = DispatchSemaphore(value: 0)
-        Thread {
-            let c = TestSocket.acceptClient(fd)
-            if c >= 0 {
-                _ = TestSocket.readHTTPRequest(c)
-                TestSocket.writeAll(c, response)
-                // Keep the socket open without closing (HTTP/1.1 keep-alive)!
-                _ = release.wait(timeout: .now() + 5)
-                close(c)
-            }
-            close(fd)
-            unlink(path)
-        }.start()
-        return (path, release)
-    }
+@Test func streamsDoNotDeadlockOnKeepAliveErrors() async throws {
+    let clock = ContinuousClock()
+    let callbackQueue = DispatchQueue(label: "katamaran.test.docker-keepalive")
 
     // Content-Length error on keep-alive connection.
     let body = #"{"message":"keep-alive error"}"#
-    let (p1, rel1) = try serveKeepAlive("HTTP/1.1 404 Not Found\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
-    defer { rel1.signal() }
-    let t0 = Date()
-    let stream1 = DockerStream(socketPath: p1, path: "/events")
+    let (p1, close1) = try TestSocket.serveKeepAlive(
+        prefix: "kat-ka",
+        response: "HTTP/1.1 404 Not Found\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+    )
+    let t0 = clock.now
+    let stream1 = DockerStream(socketPath: p1, path: "/events", callbackQueue: callbackQueue)
     let msg1: String? = await withCheckedContinuation { cont in
         stream1.onEnd = { err in cont.resume(returning: err?.localizedDescription) }
         stream1.start()
     }
-    #expect(msg1 == "keep-alive error")
-    #expect(Date().timeIntervalSince(t0) < 3.5)
+    let elapsed1 = t0.duration(to: clock.now)
+    try #require(msg1 == "keep-alive error")
+    let peer1 = try #require(await close1.first(where: { _ in true }))
+    #expect(peer1.peerClosed)
+    #expect(peer1.elapsed < .seconds(1.5))
+    #expect(elapsed1 < .seconds(1.5))
 
     // Chunked error on keep-alive connection.
     let chunkedBody = #"{"message":"chunked keep-alive"}"#
     let hexLen = String(chunkedBody.utf8.count, radix: 16)
-    let (p2, rel2) = try serveKeepAlive("HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n\(hexLen)\r\n\(chunkedBody)\r\n0\r\n\r\n")
-    defer { rel2.signal() }
-    let t1 = Date()
-    let stream2 = DockerStream(socketPath: p2, path: "/events")
+    let (p2, close2) = try TestSocket.serveKeepAlive(
+        prefix: "kat-ka",
+        response: "HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n\(hexLen)\r\n\(chunkedBody)\r\n0\r\n\r\n"
+    )
+    let t1 = clock.now
+    let stream2 = DockerStream(socketPath: p2, path: "/events", callbackQueue: callbackQueue)
     let msg2: String? = await withCheckedContinuation { cont in
         stream2.onEnd = { err in cont.resume(returning: err?.localizedDescription) }
         stream2.start()
     }
-    #expect(msg2 == "chunked keep-alive")
-    #expect(Date().timeIntervalSince(t1) < 3.5)
+    let elapsed2 = t1.duration(to: clock.now)
+    try #require(msg2 == "chunked keep-alive")
+    let peer2 = try #require(await close2.first(where: { _ in true }))
+    #expect(peer2.peerClosed)
+    #expect(peer2.elapsed < .seconds(1.5))
+    #expect(elapsed2 < .seconds(1.5))
 }
 
 @Test func removeImagePercentEncodesWithAndWithoutForce() throws {
@@ -717,7 +714,7 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(throws: SocketError.self) { _ = try client.removeVolume("") }
 }
 
-@Test @MainActor func httpUnixClientEnforcesFramingEOFAndHeaderCaps() async throws {
+@Test func httpUnixClientEnforcesFramingEOFAndHeaderCaps() async throws {
     // 1. Truncated Content-Length and missing final chunked CRLF throw SocketError.
     #expect(throws: SocketError.self) {
         _ = try DockerClient.parse(Data("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi".utf8))

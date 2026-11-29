@@ -440,24 +440,32 @@ enum HTTPUnixClient {
 }
 
 /// A long-lived response (events, logs, stats), read on its own thread. The
-/// body arrives on the main queue in pieces, de-chunked; `onEnd` is called
-/// once, with the error unless the stream was cancelled.
+/// body arrives on `callbackQueue` (default `.main`) in pieces, de-chunked;
+/// `onEnd` is called once, with the error unless the stream was cancelled.
 final class DockerStream: @unchecked Sendable {
     private let socketPath: String
     private let path: String
     private let host: String
     private let service: String
+    private let callbackQueue: DispatchQueue
     private let lock = NSLock()
     private var socket: UnixSocket?
     private var cancelled = false
     var onData: (Data) -> Void = { _ in }
     var onEnd: (Error?) -> Void = { _ in }
 
-    init(socketPath: String, path: String, host: String = "docker", service: String = "Docker") {
+    init(
+        socketPath: String,
+        path: String,
+        host: String = "docker",
+        service: String = "Docker",
+        callbackQueue: DispatchQueue = .main
+    ) {
         self.socketPath = socketPath
         self.path = path
         self.host = host
         self.service = service
+        self.callbackQueue = callbackQueue
     }
 
     func start() {
@@ -480,7 +488,7 @@ final class DockerStream: @unchecked Sendable {
 
     private func deliver(_ data: Data) {
         guard !data.isEmpty else { return }
-        DispatchQueue.main.async { [self] in if !isCancelled { onData(data) } }
+        callbackQueue.async { [self] in if !isCancelled { onData(data) } }
     }
 
     private func run() {
@@ -544,6 +552,6 @@ final class DockerStream: @unchecked Sendable {
             failure = error
         }
         let err = failure
-        DispatchQueue.main.async { [self] in onEnd(isCancelled ? nil : err) }
+        callbackQueue.async { [self] in onEnd(isCancelled ? nil : err) }
     }
 }
