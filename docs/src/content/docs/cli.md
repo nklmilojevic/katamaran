@@ -53,7 +53,7 @@ Run a paused VM again and resync the guest clock to the Mac's.
 kat resume
 ```
 
-Resuming a running VM does nothing.
+It also thaws a VM that `pause_on_sleep` froze for a sleep, in case the wake notice from macOS never arrived. Resuming a running VM does nothing.
 
 ### `kat status`
 

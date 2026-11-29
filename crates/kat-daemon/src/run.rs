@@ -1221,10 +1221,14 @@ fn serve_session_with(
                 let _ = tx.send(Ok(()));
             }
             Ok(Input::Control(Control::Resume(tx))) => {
-                if !manual_paused {
+                // Thaw any pause, not only `kat pause`: if macOS never sends
+                // the wake after a `pause_on_sleep` freeze, `kat resume` is
+                // the way out.
+                if !manual_paused && !paused {
                     let _ = tx.send(Ok(()));
                     continue;
                 }
+                let was_sleep_pause = !manual_paused;
                 if paused {
                     if let Err(e) = pause_fn(vm_pid as i32, false) {
                         let _ = tx.send(Err(format!("resume: {e}")));
@@ -1237,7 +1241,11 @@ fn serve_session_with(
                 watchdog.set_paused(false);
                 clock.set_paused(false);
                 clock.resync("resume");
-                println!("katamaran: VM resumed");
+                if was_sleep_pause {
+                    println!("katamaran: VM resumed (it was paused for sleep)");
+                } else {
+                    println!("katamaran: VM resumed");
+                }
                 let _ = tx.send(Ok(()));
             }
             Ok(Input::Guest(_, Some(Msg::TrimDone { bytes, error }))) => {
@@ -2942,6 +2950,104 @@ mod tests {
         assert_eq!(
             pause_calls,
             vec![(vm_pid as i32, true), (vm_pid as i32, false)]
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn resume_thaws_a_sleep_pause_whose_wake_never_came() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+        let _spawn_guard = SPAWN_PORT_LOCK.write().unwrap_or_else(|e| e.into_inner());
+
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let control = lifecycle::Control::new(&host).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let vm_pid = child.id();
+
+        let watcher = crate::fswatch::Watcher::start(vec![], control.clone());
+        let clock = ClockSync::start(control.clone()).unwrap();
+        let watchdog = Watchdog::start(control.clone()).unwrap();
+        let budget = crate::autofwd::RelayBudget::with_limits(8, 4);
+        let mut auto_forwards =
+            AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
+                crate::autofwd::Upstream::AutoForward(PathBuf::from("/nonexistent")),
+                &[Ipv4Addr::LOCALHOST],
+                crate::autofwd::ConnLimit::Shared(4),
+                None,
+                budget,
+            ));
+
+        let (tx, rx) = mpsc::channel();
+        let tx_driver = tx.clone();
+        let driver = thread::spawn(move || {
+            // After `ready_at`, so the sleep notice counts.
+            thread::sleep(Duration::from_millis(20));
+            let send = |c: Control| tx_driver.send(Input::Control(c)).unwrap();
+            let power = |event| {
+                let (a, ar) = mpsc::channel();
+                send(Control::Power(PowerNotice::new(event, Some(a))));
+                ar.recv_timeout(Duration::from_secs(2)).unwrap();
+            };
+            // `pause_on_sleep` freezes the VM; macOS never sends the wake.
+            power(PowerEvent::WillSleep);
+            let (r, rr) = mpsc::channel();
+            send(Control::Resume(r));
+            let resumed = rr.recv_timeout(Duration::from_secs(2)).unwrap();
+            // A late wake after all is harmless.
+            power(PowerEvent::Woke);
+            send(Control::Shutdown);
+            resumed
+        });
+
+        let mut pause_calls = Vec::new();
+        let end = serve_session_with(
+            1,
+            vm_pid,
+            Instant::now(),
+            true,
+            &mut child,
+            control,
+            watcher,
+            clock,
+            watchdog,
+            &rx,
+            &tx,
+            None,
+            &mut auto_forwards,
+            None,
+            Path::new("/nonexistent/docker.sock"),
+            Path::new("/nonexistent/console.log"),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            |pid, paused| {
+                pause_calls.push((pid, paused));
+                Ok(Duration::ZERO)
+            },
+            &mut |_| {},
+        );
+
+        assert!(matches!(end, End::Stopped));
+        assert_eq!(driver.join().unwrap(), Ok(()));
+        // Frozen by the sleep, thawed by `kat resume` (not a no-op), then the
+        // late wake's resume, which libkrun ignores on a running VM.
+        assert_eq!(
+            pause_calls,
+            vec![
+                (vm_pid as i32, true),
+                (vm_pid as i32, false),
+                (vm_pid as i32, false)
+            ]
         );
         let _ = child.kill();
         let _ = child.wait();
