@@ -82,6 +82,26 @@ fetch_text() {
 REPO="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
 log "Configuring $REPO"
 
+log "GitHub Actions release environment (v* tags only)"
+gh api -X PUT "repos/$REPO/environments/release" \
+    -F 'deployment_branch_policy[protected_branches]=false' \
+    -F 'deployment_branch_policy[custom_branch_policies]=true' >/dev/null
+existing_policies="$(gh api "repos/$REPO/environments/release/deployment-branch-policies" \
+    -q '.branch_policies[]? | "\(.id):\(.name):\(.type)"')"
+has_v_tag=0
+while IFS=: read -r pid pname ptype; do
+    [[ -n "$pid" ]] || continue
+    if [[ "$pname" == "v*" && "$ptype" == "tag" ]]; then
+        has_v_tag=1
+    else
+        gh api -X DELETE "repos/$REPO/environments/release/deployment-branch-policies/$pid" >/dev/null
+    fi
+done <<< "$existing_policies"
+if [[ "$has_v_tag" -eq 0 ]]; then
+    gh api -X POST "repos/$REPO/environments/release/deployment-branch-policies" \
+        -f name="v*" -f type="tag" >/dev/null
+fi
+
 log "Developer ID certificate"
 CERT="$WORK/certificate"
 fetch_file "$CERT_REF" "$CERT"
@@ -95,27 +115,27 @@ fi
 "$HERE/ci-keychain.sh" delete "$WORK/check.keychain-db"
 [[ -n "$IDENTITY" ]] || die "the certificate holds no Developer ID Application identity with its private key"
 log "Certificate OK: $IDENTITY"
-base64 < "$CERT" | gh secret set MACOS_CERTIFICATE_P12 --repo "$REPO"
-gh secret set MACOS_CERTIFICATE_PASSWORD --repo "$REPO" < "$CERT.pass"
+base64 < "$CERT" | gh secret set MACOS_CERTIFICATE_P12 --env release --repo "$REPO"
+gh secret set MACOS_CERTIFICATE_PASSWORD --env release --repo "$REPO" < "$CERT.pass"
 
 log "Notarization API key"
 NOTARY="$WORK/notary"
 fetch_file "$NOTARY_REF" "$NOTARY"
 grep -q "BEGIN PRIVATE KEY" "$NOTARY" || die "the notary key is not an App Store Connect .p8 key"
-base64 < "$NOTARY" | gh secret set NOTARY_API_KEY_P8 --repo "$REPO"
-fetch_text "$NOTARY_ID_REF" | gh secret set NOTARY_API_KEY_ID --repo "$REPO"
-fetch_text "$NOTARY_ISSUER_REF" | gh secret set NOTARY_API_KEY_ISSUER_ID --repo "$REPO"
+base64 < "$NOTARY" | gh secret set NOTARY_API_KEY_P8 --env release --repo "$REPO"
+fetch_text "$NOTARY_ID_REF" | gh secret set NOTARY_API_KEY_ID --env release --repo "$REPO"
+fetch_text "$NOTARY_ISSUER_REF" | gh secret set NOTARY_API_KEY_ISSUER_ID --env release --repo "$REPO"
 
 log "Sparkle update signing key"
 (cd "$ROOT/app" && swift package resolve >/dev/null)
-GENERATE_KEYS="$(find "$ROOT/app/.build/artifacts" -path '*/bin/generate_keys' -type f | head -n1)"
+GENERATE_KEYS="$(find "$ROOT/app/.build/artifacts" -path '*/bin/generate_keys' -type f -print -quit)"
 [[ -x "$GENERATE_KEYS" ]] || die "generate_keys not found under app/.build/artifacts"
 "$GENERATE_KEYS" --account katamaran >/dev/null
 PUBLIC="$("$GENERATE_KEYS" --account katamaran -p)"
 [[ -n "$PUBLIC" ]] || die "generate_keys printed no public key"
 gh variable set SPARKLE_PUBLIC_KEY --repo "$REPO" --body "$PUBLIC"
 "$GENERATE_KEYS" --account katamaran -x "$WORK/sparkle" >/dev/null
-gh secret set SPARKLE_PRIVATE_KEY --repo "$REPO" < "$WORK/sparkle"
+gh secret set SPARKLE_PRIVATE_KEY --env release --repo "$REPO" < "$WORK/sparkle"
 
 log "GitHub Pages (docs and appcast), deployed by pages.yml"
 if gh api -X POST "repos/$REPO/pages" -f build_type=workflow >/dev/null 2>&1 \

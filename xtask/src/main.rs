@@ -75,6 +75,7 @@ fn main() -> anyhow::Result<()> {
         }
         Task::Gvproxy => gvproxy::build(&root),
         Task::App => {
+            require_current_kernel(&root)?;
             initramfs(&root)?;
             host(&root)?;
             require_guest_images(&root)?;
@@ -82,6 +83,7 @@ fn main() -> anyhow::Result<()> {
         }
         Task::AppSmoke => app::smoke(&root),
         Task::Dmg => {
+            require_current_kernel(&root)?;
             initramfs(&root)?;
             host(&root)?;
             require_guest_images(&root)?;
@@ -122,6 +124,7 @@ fn main() -> anyhow::Result<()> {
                 .env("KATAMARAN_GUEST_DIR", root.join("guest/out"))
                 .args([
                     "test",
+                    "--locked",
                     "--release",
                     "--package",
                     "kat-daemon",
@@ -177,6 +180,7 @@ fn main() -> anyhow::Result<()> {
 fn initramfs(root: &Path) -> anyhow::Result<()> {
     run(Command::new(cargo()).args([
         "build",
+        "--locked",
         "--package",
         "kat-init",
         "--profile",
@@ -500,6 +504,7 @@ fn host(root: &Path) -> anyhow::Result<()> {
     gvproxy::build(root)?;
     run(Command::new(cargo()).args([
         "build",
+        "--locked",
         "--release",
         "--package",
         "kat-vmm",
@@ -650,6 +655,91 @@ mod tests {
         // Replace Image without updating Image.stamp.
         std::fs::write(&image, b"replaced release kernel bytes").unwrap();
         let err = verify_kernel_artifacts(&image, &stamp, &input).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            err.to_string().contains("cargo xtask kernel"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn kernel_build_sh_stamp_outputs_valid_sha256() {
+        let root = super::workspace_root();
+        let out = std::process::Command::new("bash")
+            .arg(root.join("guest/kernel/build.sh"))
+            .arg("stamp")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "guest/kernel/build.sh stamp failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let digest = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            super::is_sha256_hex(digest.trim()),
+            "expected 64 lowercase hex chars, got {digest:?}"
+        );
+    }
+
+    #[test]
+    fn require_current_kernel_accepts_matching_stamp_and_rejects_stale_or_missing() {
+        let repo_root = super::workspace_root();
+        let dir = std::env::temp_dir().join(format!("xtask-req-kernel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kdir = dir.join("guest/kernel");
+        let pdir = kdir.join("patches");
+        let outdir = dir.join("guest/out");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::create_dir_all(&outdir).unwrap();
+        std::fs::copy(
+            repo_root.join("guest/kernel/build.sh"),
+            kdir.join("build.sh"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo_root.join("guest/kernel/katamaran.config"),
+            kdir.join("katamaran.config"),
+        )
+        .unwrap();
+        for entry in std::fs::read_dir(repo_root.join("guest/kernel/patches")).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "patch") {
+                std::fs::copy(&path, pdir.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+
+        let stamp_out = std::process::Command::new("bash")
+            .arg(kdir.join("build.sh"))
+            .arg("stamp")
+            .output()
+            .unwrap();
+        assert!(stamp_out.status.success());
+        let input_sha = String::from_utf8(stamp_out.stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let image_path = outdir.join("Image");
+        let stamp_path = outdir.join("Image.stamp");
+        std::fs::write(&image_path, b"dummy kernel image").unwrap();
+        let image_sha = sha256_file(&image_path).unwrap();
+
+        // Missing stamp fails
+        assert!(super::require_current_kernel(&dir).is_err());
+
+        // Matching stamp succeeds
+        std::fs::write(
+            &stamp_path,
+            format!("input={input_sha}\nimage={image_sha}\n"),
+        )
+        .unwrap();
+        super::require_current_kernel(&dir).unwrap();
+
+        // Mutating katamaran.config invalidates the stamp
+        std::fs::write(kdir.join("katamaran.config"), "# changed\n").unwrap();
+        let err = super::require_current_kernel(&dir).unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             err.to_string().contains("cargo xtask kernel"),

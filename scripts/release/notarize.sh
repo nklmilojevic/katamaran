@@ -44,7 +44,7 @@ STATUS="$(result status)"
 ID="$(result id)"
 [[ "$ID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] || ID=""
 # The wait timed out while Apple was still processing: keep waiting for the same submission.
-if [[ -z "$STATUS" && -n "$ID" ]]; then
+if [[ ( -z "$STATUS" || "$STATUS" == "In Progress" ) && -n "$ID" ]]; then
     echo "==> still in progress after 30m, waiting for $ID"
     xcrun notarytool wait "$ID" "${AUTH[@]}" --timeout 45m \
         --output-format plist > "$WORK/result.plist" || true

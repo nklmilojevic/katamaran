@@ -16,6 +16,9 @@ use anyhow::{Context, bail};
 const MODULE: &str = "github.com/containers/gvisor-tap-vsock";
 /// Tag v0.9.0 is commit 6dbb5d4fa0033356c72a201346f8350594229868 (2026-10-07).
 const VERSION: &str = "v0.9.0";
+const ZIP_SHA256: &str = "254f94916a2d035a0b9f68e82bd35675cb6a103f67f1803a84c259634ed85493";
+const ZIPHASH: &str = "h1:wu/FkG0i0ThG1FiloQOx45W99EnZBGn0YXwZ1OD/Kw4=";
+const GO_SUM_SHA256: &str = "bd5edfd1c1f688f790f4507fd079d223f074b0babfceb81e2bfe7bac65187a03";
 
 pub fn build(root: &Path) -> anyhow::Result<()> {
     let bin_dir = root.join("target/release");
@@ -32,13 +35,29 @@ pub fn build(root: &Path) -> anyhow::Result<()> {
     }
     std::fs::create_dir_all(&bin_dir)?;
     let go = root.join("target/go");
+    let pristine = go.join("mod").join(format!("{MODULE}@{VERSION}"));
     let go_env = |cmd: &mut Command| {
         cmd.env("GOMODCACHE", go.join("mod"))
             .env("GOCACHE", go.join("cache"))
             .env("GOFLAGS", "-modcacherw")
             .env("GOTOOLCHAIN", "local")
-            .env("CGO_ENABLED", "1");
+            .env("CGO_ENABLED", "1")
+            .env("GOSUMDB", "sum.golang.org")
+            .env("GONOSUMDB", "")
+            .env("GONOPROXY", "")
+            .env("GOPRIVATE", "");
     };
+
+    let zip_cached = go
+        .join("mod/cache/download")
+        .join(MODULE)
+        .join("@v")
+        .join(format!("{VERSION}.zip"));
+    if (pristine.exists() || zip_cached.exists())
+        && verify_downloaded_module(&go, &pristine).is_err()
+    {
+        clean_module_cache(&go, &pristine)?;
+    }
 
     let mut download = Command::new("go");
     download
@@ -46,13 +65,16 @@ pub fn build(root: &Path) -> anyhow::Result<()> {
         .arg(format!("{MODULE}@{VERSION}"));
     go_env(&mut download);
     super::run(&mut download).context("download gvproxy (needs the Go toolchain)")?;
+    if let Err(err) = verify_downloaded_module(&go, &pristine) {
+        let _ = clean_module_cache(&go, &pristine);
+        return Err(err);
+    }
 
     // A fresh copy of the pristine module, patched.
     let src = root.join("target/gvproxy-src");
     if src.exists() {
         std::fs::remove_dir_all(&src)?;
     }
-    let pristine = go.join("mod").join(format!("{MODULE}@{VERSION}"));
     super::run(Command::new("cp").arg("-R").arg(&pristine).arg(&src))?;
     super::run(Command::new("chmod").args(["-R", "u+w"]).arg(&src))?;
     // Inside this checkout, `git apply` would find our repository and
@@ -97,6 +119,14 @@ pub fn build(root: &Path) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(lib.with_extension("h"));
 
     let out = Command::new(&bin).arg("-version").output()?;
+    if !out.status.success() {
+        bail!(
+            "{} -version failed ({}): {}",
+            bin.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
     let reported = String::from_utf8_lossy(&out.stdout);
     if !reported.contains(&version) {
         bail!(
@@ -104,13 +134,105 @@ pub fn build(root: &Path) -> anyhow::Result<()> {
             bin.display()
         );
     }
-    std::fs::write(&stamp, format!("{version}\n"))?;
+    let stamp_tmp = bin_dir.join(format!("gvproxy.version.tmp.{}", std::process::id()));
+    std::fs::write(&stamp_tmp, format!("{version}\n"))?;
+    std::fs::rename(&stamp_tmp, &stamp)?;
     println!(
         "built {} and {} ({})",
         bin.display(),
         lib.display(),
         reported.trim()
     );
+    Ok(())
+}
+
+fn make_writable_recursive(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            return;
+        }
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        let needed = if ft.is_dir() { 0o700 } else { 0o200 };
+        if mode & needed != needed {
+            perms.set_mode(mode | needed);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+        if ft.is_dir()
+            && let Ok(entries) = std::fs::read_dir(path)
+        {
+            for entry in entries.flatten() {
+                make_writable_recursive(&entry.path());
+            }
+        }
+    }
+}
+
+fn clean_module_cache(go_dir: &Path, pristine: &Path) -> anyhow::Result<()> {
+    if pristine.exists() {
+        make_writable_recursive(pristine);
+        std::fs::remove_dir_all(pristine)
+            .with_context(|| format!("remove stale {}", pristine.display()))?;
+    }
+    let dl_dir = go_dir.join("mod/cache/download").join(MODULE).join("@v");
+    for ext in ["zip", "ziphash", "info", "mod"] {
+        let p = dl_dir.join(format!("{VERSION}.{ext}"));
+        if p.exists() {
+            make_writable_recursive(&p);
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    Ok(())
+}
+
+fn verify_downloaded_module(go_dir: &Path, pristine: &Path) -> anyhow::Result<()> {
+    verify_module_against(go_dir, pristine, ZIP_SHA256, ZIPHASH, GO_SUM_SHA256)
+}
+
+fn verify_module_against(
+    go_dir: &Path,
+    pristine: &Path,
+    expected_zip_sha256: &str,
+    expected_ziphash: &str,
+    expected_go_sum_sha256: &str,
+) -> anyhow::Result<()> {
+    if !pristine.join("go.mod").is_file() {
+        bail!("missing extracted go.mod in {}", pristine.display());
+    }
+    let dl_dir = go_dir.join("mod/cache/download").join(MODULE).join("@v");
+    let zip_path = dl_dir.join(format!("{VERSION}.zip"));
+    let zip_sha = crate::sha256_file(&zip_path)?;
+    if zip_sha != expected_zip_sha256 {
+        bail!(
+            "{} SHA-256 mismatch: got {zip_sha}, expected {expected_zip_sha256}",
+            zip_path.display()
+        );
+    }
+    let ziphash_path = dl_dir.join(format!("{VERSION}.ziphash"));
+    let ziphash = std::fs::read_to_string(&ziphash_path)
+        .with_context(|| format!("read {}", ziphash_path.display()))?;
+    if ziphash.trim() != expected_ziphash {
+        bail!(
+            "{} mismatch: got {:?}, expected {:?}",
+            ziphash_path.display(),
+            ziphash.trim(),
+            expected_ziphash
+        );
+    }
+    let go_sum_path = pristine.join("go.sum");
+    let go_sum_sha = crate::sha256_file(&go_sum_path)?;
+    if go_sum_sha != expected_go_sum_sha256 {
+        bail!(
+            "{} SHA-256 mismatch: got {go_sum_sha}, expected {expected_go_sum_sha256}",
+            go_sum_path.display()
+        );
+    }
     Ok(())
 }
 
@@ -168,5 +290,92 @@ mod tests {
     fn the_repository_patches_exist() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vendor/patches/gvproxy");
         assert!(!patches(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pinned_constants_are_well_formed() {
+        assert!(crate::is_sha256_hex(ZIP_SHA256));
+        assert!(crate::is_sha256_hex(GO_SUM_SHA256));
+        assert!(ZIPHASH.starts_with("h1:"));
+    }
+
+    fn setup_fake_module_cache(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let go_dir =
+            std::env::temp_dir().join(format!("xtask-gvp-mod-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&go_dir);
+        let dl_dir = go_dir.join("mod/cache/download").join(MODULE).join("@v");
+        let pristine = go_dir.join("mod").join(format!("{MODULE}@{VERSION}"));
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        std::fs::create_dir_all(&pristine).unwrap();
+
+        std::fs::write(pristine.join("go.mod"), "module example\n").unwrap();
+        std::fs::write(pristine.join("go.sum"), b"fake go.sum").unwrap();
+        std::fs::write(dl_dir.join(format!("{VERSION}.zip")), b"fake zip").unwrap();
+        std::fs::write(dl_dir.join(format!("{VERSION}.ziphash")), ZIPHASH).unwrap();
+        (go_dir, dl_dir, pristine)
+    }
+
+    #[test]
+    fn verify_module_accepts_matching_artifacts_and_rejects_mismatches() {
+        let (go_dir, dl_dir, pristine) = setup_fake_module_cache("check");
+        let zip_sha = crate::sha256_file(&dl_dir.join(format!("{VERSION}.zip"))).unwrap();
+        let go_sum_sha = crate::sha256_file(&pristine.join("go.sum")).unwrap();
+
+        verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap();
+
+        // Corrupt zip
+        std::fs::write(dl_dir.join(format!("{VERSION}.zip")), b"tampered zip").unwrap();
+        let err =
+            verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
+
+        // Restore zip, corrupt ziphash
+        std::fs::write(dl_dir.join(format!("{VERSION}.zip")), b"fake zip").unwrap();
+        std::fs::write(dl_dir.join(format!("{VERSION}.ziphash")), "h1:bad").unwrap();
+        let err =
+            verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap_err();
+        assert!(err.to_string().contains("ziphash"), "{err}");
+
+        // Restore ziphash, corrupt go.sum
+        std::fs::write(dl_dir.join(format!("{VERSION}.ziphash")), ZIPHASH).unwrap();
+        std::fs::write(pristine.join("go.sum"), b"tampered go.sum").unwrap();
+        let err =
+            verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap_err();
+        assert!(err.to_string().contains("go.sum"), "{err}");
+
+        // Verify real verify_downloaded_module rejects mismatched fake artifacts too
+        assert!(verify_downloaded_module(&go_dir, &pristine).is_err());
+
+        // Missing go.mod is rejected
+        std::fs::remove_file(pristine.join("go.mod")).unwrap();
+        let err =
+            verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap_err();
+        assert!(err.to_string().contains("go.mod"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&go_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_module_cache_removes_read_only_pristine_entries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (go_dir, dl_dir, pristine) = setup_fake_module_cache("readonly");
+        let sub = pristine.join("pkg");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ro_file = sub.join("file.go");
+        std::fs::write(&ro_file, b"package pkg\n").unwrap();
+
+        let zip_path = dl_dir.join(format!("{VERSION}.zip"));
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&pristine, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&zip_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        clean_module_cache(&go_dir, &pristine).unwrap();
+        assert!(!pristine.exists());
+        assert!(!zip_path.exists());
+
+        let _ = std::fs::remove_dir_all(&go_dir);
     }
 }

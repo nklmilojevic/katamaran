@@ -37,17 +37,23 @@ if ! [[ "$KATAMARAN_FEED_URL" =~ ^https://[^/]+/[^/] && "${KATAMARAN_FEED_URL#ht
     die "KATAMARAN_FEED_URL is not a valid https URL: $KATAMARAN_FEED_URL"
 fi
 
-VERSION="${KATAMARAN_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n1)}"
+VERSION="${KATAMARAN_VERSION:-}"
+VERSION="${VERSION#"${VERSION%%[![:space:]]*}"}"
+VERSION="${VERSION%"${VERSION##*[![:space:]]}"}"
+if [[ -z "$VERSION" ]]; then
+    VERSION="$(sed -n '/^version = "/{s/^version = "\(.*\)"/\1/p;q;}' "$ROOT/Cargo.toml")"
+fi
 [[ -n "$VERSION" ]] || die "could not determine version from Cargo.toml"
+export KATAMARAN_VERSION="$VERSION"
 
 cd "$ROOT"
 
-for f in guest/out/Image guest/out/rootfs.erofs guest/out/data.img; do
+for f in guest/out/Image guest/out/Image.stamp guest/out/rootfs.erofs guest/out/data.img; do
     [[ -f "$f" ]] || die "$f is missing; build the guest images first"
 done
 
 log "Building signed Katamaran.app ($VERSION, build $KATAMARAN_BUILD_NUMBER)"
-cargo xtask app
+cargo --locked xtask app
 
 APP="$ROOT/target/Katamaran.app"
 MACOS="$APP/Contents/MacOS"
@@ -69,13 +75,36 @@ codesign -d --entitlements - "$MACOS/katamaran-vm" 2>&1 \
     | grep -q 'com.apple.security.hypervisor' \
     || die "com.apple.security.hypervisor entitlement missing on katamaran-vm"
 
-for binary in "$MACOS/KatamaranApp" "$MACOS/katamaran" "$MACOS/katamaran-vm" \
-    "$MACOS/gvproxy" "$MACOS/libgvproxy.dylib"; do
+check_binary_libs() {
+    local binary="$1"
+    local self_id bad_libs
     lipo "$binary" -verify_arch arm64 || die "$binary is not arm64"
-    if otool -L "$binary" | grep -q '/nix/store/'; then
-        die "$(basename "$binary") links libraries from /nix/store; build with /usr/bin first on PATH"
+    self_id="$(otool -D "$binary" | awk 'NR == 2 { print }')"
+    bad_libs="$(otool -L "$binary" | awk -v self_id="$self_id" '
+        NR > 1 {
+            sub(/^[[:space:]]+/, "");
+            sub(/ \(compatibility version .*$/, "");
+            if (NR == 2 && self_id != "" && $0 == self_id &&
+                $0 !~ /^\/nix\/store\// && $0 !~ /^\/opt\/homebrew\// && $0 !~ /^\/usr\/local\//) {
+                next;
+            }
+            if ($0 ~ /^\/nix\/store\// || $0 ~ /^\/opt\/homebrew\// || $0 ~ /^\/usr\/local\// ||
+                ($0 !~ /^\/System\/Library\// && $0 !~ /^\/usr\/lib\// && $0 !~ /^@/)) {
+                print;
+            }
+        }')"
+    if [[ -n "$bad_libs" ]]; then
+        die "$(basename "$binary") links non-system libraries: $bad_libs"
     fi
+}
+
+for binary in "$MACOS"/*; do
+    [[ -f "$binary" ]] || continue
+    check_binary_libs "$binary"
 done
+while IFS= read -r -d '' dylib; do
+    check_binary_libs "$dylib"
+done < <(find "$APP/Contents" -type f -name '*.dylib' ! -path "$MACOS/*" -print0)
 
 log "Notarizing and stapling Katamaran.app"
 "$HERE/notarize.sh" "$APP"
@@ -89,10 +118,32 @@ ZIP_NAME="Katamaran-$VERSION.zip"
 log "Creating Sparkle update archive ($ZIP_NAME)"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$DIST/$ZIP_NAME"
 
-SIGN_UPDATE="$(find "$ROOT/app/.build/artifacts" -path '*/bin/sign_update' -type f | head -n1)"
+SIGN_UPDATE="$(find "$ROOT/app/.build/artifacts" -path '*/bin/sign_update' -type f -print -quit)"
 [[ -x "$SIGN_UPDATE" ]] || die "sign_update not found under app/.build/artifacts"
 SIGNATURE="$("$SIGN_UPDATE" --ed-key-file "$SPARKLE_KEY_FILE" -p "$DIST/$ZIP_NAME")"
 [[ -n "$SIGNATURE" ]] || die "sign_update produced no signature"
+PLIST_PUBKEY="$(/usr/libexec/PlistBuddy -c 'Print SUPublicEDKey' "$APP/Contents/Info.plist" 2>/dev/null || true)"
+[[ "$PLIST_PUBKEY" == "$KATAMARAN_SPARKLE_PUBLIC_KEY" ]] \
+    || die "Info.plist SUPublicEDKey does not match KATAMARAN_SPARKLE_PUBLIC_KEY"
+SPARKLE_PUBKEY="$PLIST_PUBKEY" SPARKLE_SIG="$SIGNATURE" SPARKLE_ZIP="$DIST/$ZIP_NAME" swift -e '
+import CryptoKit
+import Foundation
+let env = ProcessInfo.processInfo.environment
+guard let pubB64 = env["SPARKLE_PUBKEY"],
+      let sigB64 = env["SPARKLE_SIG"],
+      let zipPath = env["SPARKLE_ZIP"],
+      let pubData = Data(base64Encoded: pubB64),
+      let sigData = Data(base64Encoded: sigB64) else {
+    fputs("error: invalid base64 Sparkle public key or signature\n", stderr)
+    exit(1)
+}
+let pubKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubData)
+let zipData = try Data(contentsOf: URL(fileURLWithPath: zipPath), options: .mappedIfSafe)
+guard pubKey.isValidSignature(sigData, for: zipData) else {
+    fputs("error: Sparkle Ed25519 signature verification failed against Info.plist SUPublicEDKey\n", stderr)
+    exit(1)
+}
+' || die "Sparkle signature verification failed"
 LENGTH="$(stat -f %z "$DIST/$ZIP_NAME")"
 MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
 
@@ -121,7 +172,7 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
 EOF
 
 log "Creating signed and notarized DMG"
-WORK="$(mktemp -d "$DIST/dmg.XXXXXX")"
+WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/stage"
 ditto "$APP" "$WORK/stage/Katamaran.app"
@@ -138,6 +189,6 @@ spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG
 hdiutil verify "$DMG"
 
 cp "$DMG" "$DIST/Katamaran.dmg"
-(cd "$DIST" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
+(cd "$DIST" && shasum -a 256 -- "$DMG_NAME" > "$DMG_NAME.sha256")
 cat "$DIST/$DMG_NAME.sha256"
 log "Done: $(ls "$DIST" | tr '\n' ' ')"

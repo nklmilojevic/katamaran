@@ -106,15 +106,25 @@ mkdir -p "$OUT"
 IN_DIR=$HERE
 IMAGE_STAMP=""
 STAGE_DIR=""
+TOOLCHAIN_CONTAINER=""
+cleanup_host() {
+	if [[ -n $TOOLCHAIN_CONTAINER ]]; then
+		"${DOCKER[@]}" rm -f "$TOOLCHAIN_CONTAINER" >/dev/null 2>&1 || true
+	fi
+	if [[ -n $STAGE_DIR ]]; then
+		rm -rf "$STAGE_DIR"
+	fi
+}
+trap cleanup_host EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if [[ $MODE == build ]]; then
 	# Stage a private snapshot of build inputs inside $OUT (which is always on a
 	# Docker-shareable host path and gitignored), hash it, and mount that exact
 	# snapshot at /in:ro so concurrent edits in the working tree cannot cause a
 	# build to stamp different bytes than it compiled.
 	STAGE_DIR=$(mktemp -d "$OUT/.kbuild-in.XXXXXX")
-	trap 'rm -rf "$STAGE_DIR"' EXIT
-	trap 'exit 130' INT
-	trap 'exit 143' TERM
 	mkdir -p "$STAGE_DIR/patches"
 	cp -p "$HERE/build.sh" "$HERE/katamaran.config" "$STAGE_DIR/"
 	(
@@ -134,20 +144,23 @@ fi
 
 ensure_toolchain() {
 	"${DOCKER[@]}" image inspect "$TOOL_IMAGE" >/dev/null 2>&1 && return
-	local name=katamaran-kbuild-toolchain-$$
+	TOOLCHAIN_CONTAINER=katamaran-kbuild-toolchain-$$
 	echo ">> creating $TOOL_IMAGE"
-	"${DOCKER[@]}" run --name "$name" "$BASE_IMAGE" sh -euc "
+	"${DOCKER[@]}" rm -f "$TOOLCHAIN_CONTAINER" >/dev/null 2>&1 || true
+	"${DOCKER[@]}" run --name "$TOOLCHAIN_CONTAINER" "$BASE_IMAGE" sh -euc "
 		export DEBIAN_FRONTEND=noninteractive
 		apt-get update -qq
 		apt-get install -y -qq --no-install-recommends $PACKAGES >/dev/null
 		rm -rf /var/lib/apt/lists/*"
-	"${DOCKER[@]}" commit "$name" "$TOOL_IMAGE" >/dev/null
-	"${DOCKER[@]}" rm "$name" >/dev/null
+	"${DOCKER[@]}" commit "$TOOLCHAIN_CONTAINER" "$TOOL_IMAGE" >/dev/null
+	"${DOCKER[@]}" rm -f "$TOOLCHAIN_CONTAINER" >/dev/null
+	TOOLCHAIN_CONTAINER=""
 }
 
 # Runs inside the container. Serializes /work access, prepares /work/src/linux (cached), then does $MODE.
 INNER=$(cat <<'EOF'
 set -euo pipefail
+export LC_ALL=C
 cd /work
 
 # Serialize build, shell, and clean on a volume-local lock outside src/ and build/
@@ -169,7 +182,7 @@ fi
 tarball=cache/linux-$KVER.tar.xz
 if [ ! -f "$tarball" ] || ! echo "$KSHA256  $tarball" | sha256sum -c --status; then
 	echo ">> downloading linux-$KVER"
-	curl -fsSL --retry 3 -o "$tarball.part" "$KURL"
+	curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --globoff --retry 3 -o "$tarball.part" -- "$KURL"
 	echo "$KSHA256  $tarball.part" | sha256sum -c --quiet
 	mv "$tarball.part" "$tarball"
 fi
@@ -245,14 +258,22 @@ echo ">> building Image ($(nproc) jobs)"
 ccache -z >/dev/null
 start=$(date +%s)
 "${MAKE[@]}" -s Image
-echo ">> built in $(( $(date +%s) - start ))s; ccache: $(ccache -s | grep -iE 'hits:' | head -1 | tr -s ' ')"
-install -m 0644 "$obj/arch/arm64/boot/Image" /out/Image
-install -m 0644 "$obj/.config" /out/kernel.config
+ccache_stats=$(ccache -s)
+hits_line=$(grep -im1 'hits:' <<<"$ccache_stats" | tr -s ' ' || true)
+echo ">> built in $(( $(date +%s) - start ))s; ccache: $hits_line"
+img="$obj/arch/arm64/boot/Image"
+[ -s "$img" ] || { echo "built kernel Image is missing or empty: $img" >&2; exit 1; }
+magic=$(dd if="$img" bs=1 skip=56 count=4 2>/dev/null | od -An -tx1 | tr -d ' \n')
+[ "$magic" = "41524d64" ] || { echo "unexpected arm64 Image magic at offset 56: $magic (expected 41524d64)" >&2; exit 1; }
+install -m 0644 "$img" /out/Image.tmp
+mv -f /out/Image.tmp /out/Image
+install -m 0644 "$obj/.config" /out/kernel.config.tmp
+mv -f /out/kernel.config.tmp /out/kernel.config
 echo ">> $(cat "$obj/include/config/kernel.release"): Image $(stat -c %s /out/Image) bytes"
 
 checker=cache/check-config-$MOBY_COMMIT.sh
 if [ ! -f "$checker" ] || ! echo "$CHECK_CONFIG_SHA256  $checker" | sha256sum -c --status; then
-	curl -fsSL --retry 3 -o "$checker.part" \
+	curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --globoff --retry 3 -o "$checker.part" -- \
 		"https://raw.githubusercontent.com/moby/moby/$MOBY_COMMIT/contrib/check-config.sh"
 	echo "$CHECK_CONFIG_SHA256  $checker.part" | sha256sum -c --quiet
 	mv "$checker.part" "$checker"
@@ -262,7 +283,8 @@ fi
 # of the forwarding sysctls, which dockerd itself turns on at startup; the container is started with
 # the same values (see the docker run below), so that section reports what the guest will see once
 # dockerd runs. The script's exit code is not used; the gate is the lines checked below.
-NO_COLOR=1 sh "$checker" /out/kernel.config > /out/check-config.txt 2>&1 || true
+NO_COLOR=1 sh "$checker" /out/kernel.config > /out/check-config.txt.tmp 2>&1 || true
+mv -f /out/check-config.txt.tmp /out/check-config.txt
 # Gate: every CONFIG_* line in "Generally Necessary", plus the overlay storage driver.
 bad=$(awk '/^Generally Necessary:/{g=1} /^Optional Features:/{g=0} g && /CONFIG_/ && !/: enabled/' \
 	/out/check-config.txt)

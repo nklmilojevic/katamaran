@@ -22,6 +22,7 @@ pub fn build_term(root: &Path) -> anyhow::Result<()> {
         Command::new(crate::cargo())
             .args([
                 "build",
+                "--locked",
                 "--release",
                 "--package",
                 "kat-term",
@@ -39,6 +40,7 @@ pub fn build(root: &Path) -> anyhow::Result<PathBuf> {
 /// Build the bundle at `bundle` (`cargo xtask dmg` uses target/dist, so a
 /// running target/Katamaran.app is left alone).
 pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
+    crate::require_current_kernel(root)?;
     let package = root.join("app");
     build_term(root)?;
     crate::run(
@@ -109,13 +111,10 @@ pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
     )?;
     let ver = version(root)?;
     let build_number = non_empty_env("KATAMARAN_BUILD_NUMBER").unwrap_or_else(|| ver.clone());
-    let sparkle = match (
+    let sparkle = sparkle_config(
         non_empty_env("KATAMARAN_FEED_URL"),
         non_empty_env("KATAMARAN_SPARKLE_PUBLIC_KEY"),
-    ) {
-        (Some(feed), Some(key)) => Some((feed, key)),
-        _ => None,
-    };
+    )?;
     fs::write(
         bundle.join("Contents/Info.plist"),
         info_plist_full(
@@ -263,7 +262,36 @@ fn sign_dmg(path: &Path) -> anyhow::Result<()> {
     )
 }
 
+fn sparkle_config(
+    feed_url: Option<String>,
+    public_key: Option<String>,
+) -> anyhow::Result<Option<(String, String)>> {
+    let feed = feed_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let key = public_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match (feed, key) {
+        (Some(feed), Some(key)) => Ok(Some((feed, key))),
+        (None, None) => Ok(None),
+        (Some(_), None) => {
+            bail!("KATAMARAN_FEED_URL is set without KATAMARAN_SPARKLE_PUBLIC_KEY")
+        }
+        (None, Some(_)) => {
+            bail!("KATAMARAN_SPARKLE_PUBLIC_KEY is set without KATAMARAN_FEED_URL")
+        }
+    }
+}
+
 fn version(root: &Path) -> anyhow::Result<String> {
+    resolve_version(root, non_empty_env("KATAMARAN_VERSION").as_deref())
+}
+
+fn resolve_version(root: &Path, override_ver: Option<&str>) -> anyhow::Result<String> {
+    if let Some(ver) = override_ver.map(str::trim).filter(|v| !v.is_empty()) {
+        return Ok(ver.to_string());
+    }
     let toml = fs::read_to_string(root.join("Cargo.toml"))?;
     toml.lines()
         .find_map(|l| l.strip_prefix("version = \""))
@@ -518,5 +546,68 @@ mod tests {
         assert!(plist.contains("<key>SUEnableAutomaticChecks</key>\n\t<true/>"));
         assert!(plist.contains("<key>SUScheduledCheckInterval</key>\n\t<integer>86400</integer>"));
         assert!(plist.contains("<key>SUAllowsAutomaticUpdates</key>\n\t<false/>"));
+    }
+
+    #[test]
+    fn version_prefers_non_empty_override() {
+        let dir = std::env::temp_dir().join(format!("xtask-ver-ovr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let got = super::resolve_version(&dir, Some("  9.9.9-rc1  ")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, "9.9.9-rc1");
+    }
+
+    #[test]
+    fn version_falls_back_to_cargo_toml_when_override_empty_or_none() {
+        let dir = std::env::temp_dir().join(format!("xtask-ver-fb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.11.1\"\n",
+        )
+        .unwrap();
+        assert_eq!(super::resolve_version(&dir, None).unwrap(), "0.11.1");
+        assert_eq!(super::resolve_version(&dir, Some("   ")).unwrap(), "0.11.1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_errors_when_cargo_toml_missing_version() {
+        let dir = std::env::temp_dir().join(format!("xtask-ver-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[workspace.package]\n").unwrap();
+        let err = super::resolve_version(&dir, None).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.to_string().contains("Cargo.toml"), "{err}");
+    }
+
+    #[test]
+    fn sparkle_config_rejects_half_configured_env() {
+        assert_eq!(super::sparkle_config(None, None).unwrap(), None);
+        assert_eq!(
+            super::sparkle_config(Some("  ".into()), Some("".into())).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::sparkle_config(
+                Some(" https://example.com/appcast.xml ".into()),
+                Some(" pubkey== ".into())
+            )
+            .unwrap(),
+            Some(("https://example.com/appcast.xml".into(), "pubkey==".into()))
+        );
+        let err1 = super::sparkle_config(Some("https://example.com/appcast.xml".into()), None)
+            .unwrap_err();
+        assert!(
+            err1.to_string().contains("KATAMARAN_SPARKLE_PUBLIC_KEY"),
+            "{err1}"
+        );
+        let err2 = super::sparkle_config(None, Some("pubkey==".into())).unwrap_err();
+        assert!(err2.to_string().contains("KATAMARAN_FEED_URL"), "{err2}");
     }
 }

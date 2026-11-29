@@ -79,7 +79,7 @@ run() {
 build() {
     run rootfs "$ALPINE_IMAGE" sh -s <<'EOF'
 set -eu
-apk add -q --no-progress erofs-utils
+apk add -q --no-progress erofs-utils curl
 
 R=/work/rootfs
 mkdir -p "$R/etc/apk"
@@ -93,8 +93,12 @@ echo "$QEMU_SHA256  $R/usr/bin/qemu-x86_64" | sha256sum -c -s || { echo "qemu-x8
 mkdir -p /out/cache
 tgz=/out/cache/docker-$DOCKER_VERSION.tgz
 if ! echo "$DOCKER_SHA256  $tgz" | sha256sum -c -s 2>/dev/null; then
-    wget -q -O "$tgz.part" "$DOCKER_URL"
-    mv "$tgz.part" "$tgz"
+    part=$(mktemp "/out/cache/.docker-$DOCKER_VERSION.XXXXXX")
+    trap 'rm -f "$part"' EXIT
+    curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --globoff --retry 3 -o "$part" -- "$DOCKER_URL"
+    echo "$DOCKER_SHA256  $part" | sha256sum -c -s || { echo "downloaded docker tarball sha256 mismatch" >&2; exit 1; }
+    mv -f "$part" "$tgz"
+    trap - EXIT
 fi
 echo "$DOCKER_SHA256  $tgz" | sha256sum -c -s || { echo "docker tarball sha256 mismatch" >&2; exit 1; }
 mkdir -p /work/docker
@@ -155,12 +159,14 @@ chmod 1777 "$R/tmp"
 # apk.log carries the install wall-clock time; dropping it keeps the image byte-reproducible.
 rm -rf "$R/var/cache/apk"/* "$R/lib/apk/db/lock" "$R/var/log/apk.log"
 
-apk --root "$R" info -v 2>/dev/null | sort > /out/rootfs.packages.txt
-printf 'docker-static-%s (%s)\n' "$DOCKER_VERSION" "$DOCKER_BINS" >> /out/rootfs.packages.txt
+apk --root "$R" info -v 2>/dev/null | sort > /out/rootfs.packages.txt.tmp
+printf 'docker-static-%s (%s)\n' "$DOCKER_VERSION" "$DOCKER_BINS" >> /out/rootfs.packages.txt.tmp
 
+rm -f /out/rootfs.erofs.tmp
 mkfs.erofs --quiet -zlz4hc,level=12 -Eztailpacking -T"$SOURCE_DATE_EPOCH" -U"$EROFS_UUID" -L"$EROFS_LABEL" \
     /out/rootfs.erofs.tmp "$R"
-mv /out/rootfs.erofs.tmp /out/rootfs.erofs
+mv -f /out/rootfs.erofs.tmp /out/rootfs.erofs
+mv -f /out/rootfs.packages.txt.tmp /out/rootfs.packages.txt
 EOF
 }
 
@@ -168,35 +174,48 @@ verify() {
     run rootfs-verify "$ALPINE_IMAGE" sh -s <<'EOF'
 set -eu
 apk add -q --no-progress erofs-utils
+test -s /out/rootfs.packages.txt || { echo "missing /out/rootfs.packages.txt" >&2; exit 1; }
 fsck.erofs /out/rootfs.erofs >/dev/null
 X=/work/x; mkdir -p /work
 fsck.erofs --preserve --extract="$X" /out/rootfs.erofs >/dev/null
 for d in proc sys dev run tmp var/lib/docker var/lib/containerd var/lib/katamaran mnt/initramfs; do
     test -d "$X/$d" || { echo "missing mountpoint /$d" >&2; exit 1; }
 done
-for f in etc/hostname etc/hosts etc/resolv.conf etc/docker/daemon.json etc/containerd/config.toml; do
+[ "$(stat -c '%a' "$X/tmp")" = "1777" ] || { echo "/tmp permissions are not 1777" >&2; exit 1; }
+for f in etc/hostname etc/hosts etc/resolv.conf etc/docker/daemon.json etc/containerd/config.toml etc/ssl/certs/ca-certificates.crt; do
     test -f "$X/$f" || { echo "missing /$f" >&2; exit 1; }
 done
+echo "$QEMU_SHA256  $X/usr/bin/qemu-x86_64" | sha256sum -c -s || { echo "qemu-x86_64 sha256 mismatch" >&2; exit 1; }
+for b in $DOCKER_BINS; do
+    test -x "$X/usr/bin/$b" || { echo "missing docker binary: $b" >&2; exit 1; }
+done
+test -x "$X/usr/bin/pigz" || { echo "missing pigz binary" >&2; exit 1; }
 # no /proc in the chroot: drop the getCPUVariant noise, keep stdout
 c() { chroot "$X" "$@" 2>/dev/null; }
+c1() { out=$(chroot "$X" "$@" 2>/dev/null); printf '%s\n' "$out" | awk 'NR == 1 { print }'; }
 c dockerd --version
 c containerd --version
-c runc --version | head -1
+c1 runc --version
 c iptables --version
 c ip6tables --version
 c nft --version
 c sqlite3 --version
-c qemu-x86_64 --version | head -1
+c btrfs --version
+c ip -V
+c1 xz --version
+c mount --version
+c umount --version
+c1 qemu-x86_64 --version
 c lxc-start --version
-c dnsmasq --version | head -1
-c tar --version | head -1
+c1 dnsmasq --version
+c1 tar --version
 c dockerd --validate --config-file /etc/docker/daemon.json
 echo "daemon.json OK"
 c containerd --config /etc/containerd/config.toml config dump >/dev/null && echo "containerd config OK"
 grep -v '^disabled_plugins' "$X/etc/containerd/config.toml" > "$X/tmp/containerd-cri.toml"
 c containerd --config /tmp/containerd-cri.toml config dump >/dev/null && echo "containerd CRI config OK"
 rm -f "$X/tmp/containerd-cri.toml"
-c sh -c 'echo "busybox sh OK: $(busybox | head -1)"'
+echo "busybox sh OK: $(c1 busybox)"
 EOF
 }
 
@@ -236,7 +255,7 @@ mount -t tmpfs tmpfs $R/tmp
 echo "rootfs: $(findmnt -no FSTYPE /m/ro) under overlay; data: $(findmnt -no FSTYPE,OPTIONS $R/var/lib/docker)"
 
 cp /etc/resolv.conf $R/etc/resolv.conf
-tar -xzf /out/cache/docker-*.tgz -C /work docker/docker
+tar -xzf "/out/cache/docker-$DOCKER_VERSION.tgz" -C /work docker/docker
 install -m 0755 /work/docker/docker $R/usr/local/bin/docker
 if [ -n "$DRIVER" ]; then
     jq --arg d "$DRIVER" '."storage-driver" = $d' $R/etc/docker/daemon.json > /work/d.json

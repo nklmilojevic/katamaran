@@ -23,17 +23,42 @@ esac
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 umask 077
-openssl rand -base64 32 > "$WORK/lock"
-printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$WORK/certificate.p12"
+LOCK_PW="$(openssl rand -hex 32)"
+P12_PATH="$WORK/certificate.p12"
+printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$P12_PATH"
 
-security create-keychain -p "$(cat "$WORK/lock")" "$KEYCHAIN" >&2
-security set-keychain-settings -lut 21600 "$KEYCHAIN" >&2
-security unlock-keychain -p "$(cat "$WORK/lock")" "$KEYCHAIN" >&2
+LOCK_PW="$LOCK_PW" P12_PATH="$P12_PATH" KEYCHAIN="$KEYCHAIN" python3 - <<'EOF'
+import os
+import subprocess
+import sys
+
+
+def esc(val, name):
+    if any(ch in val for ch in ("\r", "\n", "\0")):
+        print(f"error: {name} contains invalid control character", file=sys.stderr)
+        sys.exit(1)
+    return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+lock = esc(os.environ["LOCK_PW"], "lock password")
+cert_pw = esc(os.environ.get("MACOS_CERTIFICATE_PASSWORD", ""), "MACOS_CERTIFICATE_PASSWORD")
+p12 = esc(os.environ["P12_PATH"], "P12_PATH")
+keychain = esc(os.environ["KEYCHAIN"], "KEYCHAIN")
+
 # Only codesign may use the key (-A would let any program on the runner).
-security import "$WORK/certificate.p12" -P "${MACOS_CERTIFICATE_PASSWORD:-}" -T /usr/bin/codesign -t cert -f pkcs12 \
-    -k "$KEYCHAIN" >&2
-security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(cat "$WORK/lock")" \
-    "$KEYCHAIN" >/dev/null
+# Run each command in its own `security -i` invocation because interactive mode
+# returns only the exit status of the final command in a multi-command batch.
+for cmd in [
+    f"create-keychain -p {lock} {keychain}",
+    f"set-keychain-settings -lut 21600 {keychain}",
+    f"unlock-keychain -p {lock} {keychain}",
+    f"import {p12} -P {cert_pw} -T /usr/bin/codesign -t cert -f pkcs12 -k {keychain}",
+    f"set-key-partition-list -S apple-tool:,apple:,codesign: -s -k {lock} {keychain}",
+]:
+    res = subprocess.run(["security", "-i"], input=cmd + "\n", text=True, stdout=sys.stderr)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+EOF
 # Searched first, before the login keychain.
 existing=()
 while IFS= read -r line; do
@@ -49,5 +74,5 @@ else
     security list-keychains -d user -s "$KEYCHAIN"
 fi
 
-security find-identity -v -p codesigning "$KEYCHAIN" \
-    | grep -o '"Developer ID Application: [^"]*"' | head -n1 | tr -d '"'
+IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN")"
+sed -n '/"Developer ID Application: [^"]*"/{s/.*"\(Developer ID Application: [^"]*\)".*/\1/p;q;}' <<<"$IDENTITIES"
