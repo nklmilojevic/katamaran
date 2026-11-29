@@ -11,7 +11,7 @@ final class ContainerTerminal: NSView {
     }
 
     let containerID: String
-    let term = KatTerminal(cols: 80, rows: 24)
+    let term: KatTerminal
     let view: TerminalView
     private(set) var state = State.connecting
     private var attach: ExecAttach?
@@ -22,8 +22,10 @@ final class ContainerTerminal: NSView {
     /// Called when the shell is up (automation hooks).
     var onRunning: () -> Void = {}
 
-    init(containerID: String, socket: @escaping () -> String?) {
+    init?(containerID: String, socket: @escaping () -> String?) {
+        guard let term = KatTerminal(cols: 80, rows: 24) else { return nil }
         self.containerID = containerID
+        self.term = term
         self.socket = socket
         view = TerminalView(term: term)
         super.init(frame: .zero)
@@ -283,20 +285,27 @@ final class EmbeddedTerminalTabView: NSView, ContainerTabView {
             return
         }
         var t = terminals[c.Id]
+        var initFailed = false
         if t == nil, c.running, active, window != nil {
-            let new = ContainerTerminal(containerID: c.Id) { [store] in store.socket }
-            new.onRunning = { [weak self, weak new] in if let new { self?.automate(new) } }
-            terminals[c.Id] = new
-            t = new
-            host.addSubview(new)
-            pin(new, to: host)
-            layoutSubtreeIfNeeded()
-            new.start()
+            if let new = ContainerTerminal(containerID: c.Id, socket: { [store] in store.socket }) {
+                new.onRunning = { [weak self, weak new] in if let new { self?.automate(new) } }
+                terminals[c.Id] = new
+                t = new
+                host.addSubview(new)
+                pin(new, to: host)
+                layoutSubtreeIfNeeded()
+                new.start()
+            } else {
+                initFailed = true
+            }
         }
         showTerminal(t)
         title.stringValue = "Shell in \(c.name)"
         if t == nil {
-            if c.running {
+            if initFailed {
+                empty.show(symbol: "exclamationmark.triangle", title: "Terminal Unavailable",
+                           message: "Could not initialize the terminal engine.")
+            } else if c.running {
                 empty.show(symbol: "apple.terminal", title: "Shell in \(c.name)", busy: true)
             } else {
                 empty.show(symbol: "apple.terminal", title: "Not Running",

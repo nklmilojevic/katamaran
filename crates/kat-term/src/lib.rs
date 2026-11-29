@@ -28,12 +28,16 @@ pub struct KatBytes {
 }
 
 impl KatBytes {
+    const fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null_mut(),
+            len: 0,
+        }
+    }
+
     fn from(v: Vec<u8>) -> Self {
         if v.is_empty() {
-            return Self {
-                ptr: std::ptr::null_mut(),
-                len: 0,
-            };
+            return Self::empty();
         }
         let b = v.into_boxed_slice();
         let len = b.len();
@@ -42,6 +46,10 @@ impl KatBytes {
             len,
         }
     }
+}
+
+pub(crate) fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
 }
 
 #[repr(C)]
@@ -91,7 +99,7 @@ unsafe fn term<'a>(t: *const KatTerm) -> Option<&'a KatTerm> {
 /// # Safety
 /// `ptr` must be valid for `len` bytes (or `len` zero).
 unsafe fn slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         &[]
     } else {
         unsafe { std::slice::from_raw_parts(ptr, len) }
@@ -108,55 +116,67 @@ unsafe fn str_arg<'a>(s: *const c_char) -> &'a str {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kat_term_new(cols: u16, rows: u16, scrollback: u32) -> *mut KatTerm {
-    match Term::new(cols, rows, scrollback as usize) {
-        Some(term) => Box::into_raw(Box::new(KatTerm(Mutex::new(term)))),
-        None => std::ptr::null_mut(),
-    }
+    ffi_guard(std::ptr::null_mut(), || {
+        match Term::new(cols, rows, scrollback as usize) {
+            Some(term) => Box::into_raw(Box::new(KatTerm(Mutex::new(term)))),
+            None => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// # Safety
 /// `t` must come from `kat_term_new` and not be used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_free(t: *mut KatTerm) {
-    if !t.is_null() {
-        drop(unsafe { Box::from_raw(t) });
-    }
+    ffi_guard((), || {
+        if !t.is_null() {
+            drop(unsafe { Box::from_raw(t) });
+        }
+    });
 }
 
 /// # Safety
 /// `b` must come from this library, once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_bytes_free(b: KatBytes) {
-    if !b.ptr.is_null() {
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(b.ptr, b.len)) });
-    }
+    ffi_guard((), || {
+        if !b.ptr.is_null() && b.len > 0 && b.len <= isize::MAX as usize {
+            drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(b.ptr, b.len)) });
+        }
+    });
 }
 
 /// # Safety
 /// `t` from `kat_term_new`; `bytes` valid for `len`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_feed(t: *const KatTerm, bytes: *const u8, len: usize) {
-    if let Some(t) = unsafe { term(t) } {
-        t.lock().feed(unsafe { slice(bytes, len) });
-    }
+    ffi_guard((), || {
+        if let Some(t) = unsafe { term(t) } {
+            t.lock().feed(unsafe { slice(bytes, len) });
+        }
+    });
 }
 
 /// # Safety
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_take_replies(t: *const KatTerm) -> KatBytes {
-    KatBytes::from(
-        unsafe { term(t) }
-            .map(|t| t.lock().take_replies())
-            .unwrap_or_default(),
-    )
+    ffi_guard(KatBytes::empty(), || {
+        KatBytes::from(
+            unsafe { term(t) }
+                .map(|t| t.lock().take_replies())
+                .unwrap_or_default(),
+        )
+    })
 }
 
 /// # Safety
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_take_bell(t: *const KatTerm) -> bool {
-    unsafe { term(t) }.is_some_and(|t| t.lock().take_bell())
+    ffi_guard(false, || {
+        unsafe { term(t) }.is_some_and(|t| t.lock().take_bell())
+    })
 }
 
 /// The title the program set (UTF-8, empty for none); `changed` (may be NULL) tells whether
@@ -166,14 +186,19 @@ pub unsafe extern "C" fn kat_term_take_bell(t: *const KatTerm) -> bool {
 /// `t` from `kat_term_new`; `changed` NULL or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_title(t: *const KatTerm, changed: *mut bool) -> KatBytes {
-    let Some(t) = (unsafe { term(t) }) else {
-        return KatBytes::from(Vec::new());
-    };
-    let (title, did) = t.lock().title();
-    if let Some(c) = unsafe { changed.as_mut() } {
-        *c = did;
-    }
-    KatBytes::from(title.into_bytes())
+    ffi_guard(KatBytes::empty(), || {
+        if !changed.is_null() {
+            unsafe { changed.write(false) };
+        }
+        let Some(t) = (unsafe { term(t) }) else {
+            return KatBytes::empty();
+        };
+        let (title, did) = t.lock().title();
+        if !changed.is_null() {
+            unsafe { changed.write(did) };
+        }
+        KatBytes::from(title.into_bytes())
+    })
 }
 
 /// # Safety
@@ -186,18 +211,22 @@ pub unsafe extern "C" fn kat_term_resize(
     cell_width: u32,
     cell_height: u32,
 ) {
-    if let Some(t) = unsafe { term(t) } {
-        t.lock().resize(cols, rows, cell_width, cell_height);
-    }
+    ffi_guard((), || {
+        if let Some(t) = unsafe { term(t) } {
+            t.lock().resize(cols, rows, cell_width, cell_height);
+        }
+    });
 }
 
 /// # Safety
 /// `t` from `kat_term_new`; `theme` valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_set_theme(t: *const KatTerm, theme: *const Theme) {
-    if let (Some(t), Some(theme)) = (unsafe { term(t) }, unsafe { theme.as_ref() }) {
-        t.lock().set_theme(*theme);
-    }
+    ffi_guard((), || {
+        if let (Some(t), Some(theme)) = (unsafe { term(t) }, unsafe { theme.as_ref() }) {
+            t.lock().set_theme(*theme);
+        }
+    });
 }
 
 /// Brings the grid up to date. Returns false when nothing changed since `info->generation`
@@ -213,31 +242,40 @@ pub unsafe extern "C" fn kat_term_snapshot(
     cells: *mut Cell,
     cap: usize,
 ) -> bool {
-    let (Some(t), Some(info)) = (unsafe { term(t) }, unsafe { info.as_mut() }) else {
-        return false;
-    };
-    let mut term = t.lock();
-    term.snapshot();
-    let current = *term.info();
-    if current.generation == info.generation
-        && current.cols == info.cols
-        && current.rows == info.rows
-    {
-        return false;
-    }
-    let prev_gen = info.generation;
-    *info = current;
-    let src = term.cells();
-    if !cells.is_null() && cap >= src.len() {
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), cells, src.len()) };
-    } else {
-        info.generation = if prev_gen == current.generation {
-            0
-        } else {
-            prev_gen
+    ffi_guard(false, || {
+        if info.is_null() {
+            return false;
+        }
+        let Some(t) = (unsafe { term(t) }) else {
+            return false;
         };
-    }
-    true
+        let prev_gen = unsafe { std::ptr::addr_of!((*info).generation).read() };
+        let mut term = t.lock();
+        term.snapshot();
+        let current = *term.info();
+        if prev_gen != 0 && current.generation == prev_gen {
+            let prev_cols = unsafe { std::ptr::addr_of!((*info).cols).read() };
+            let prev_rows = unsafe { std::ptr::addr_of!((*info).rows).read() };
+            if current.cols == prev_cols && current.rows == prev_rows {
+                return false;
+            }
+        }
+        let mut out = current;
+        let src = term.cells();
+        if !cells.is_null() && cap >= src.len() {
+            if !src.is_empty() {
+                unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), cells, src.len()) };
+            }
+        } else {
+            out.generation = if prev_gen == current.generation {
+                0
+            } else {
+                prev_gen
+            };
+        }
+        unsafe { info.write(out) };
+        true
+    })
 }
 
 /// Grapheme clusters (base character plus combining ones) of the last snapshot. Copies up to
@@ -251,34 +289,36 @@ pub unsafe extern "C" fn kat_term_clusters(
     out: *mut KatCluster,
     max: usize,
 ) -> usize {
-    let Some(t) = (unsafe { term(t) }) else {
-        return 0;
-    };
-    let term = t.lock();
-    let mut n = 0;
-    for (row, col, text) in term.clusters() {
-        if n < max && !out.is_null() {
-            let mut c = KatCluster {
-                row,
-                col,
-                len: 0,
-                text: [0; 59],
-            };
-            let mut len = 0;
-            for ch in text.chars() {
-                let w = ch.len_utf8();
-                if len + w > c.text.len() {
-                    break;
+    ffi_guard(0, || {
+        let Some(t) = (unsafe { term(t) }) else {
+            return 0;
+        };
+        let term = t.lock();
+        let mut n = 0;
+        for (row, col, text) in term.clusters() {
+            if n < max && !out.is_null() {
+                let mut c = KatCluster {
+                    row,
+                    col,
+                    len: 0,
+                    text: [0; 59],
+                };
+                let mut len = 0;
+                for ch in text.chars() {
+                    let w = ch.len_utf8();
+                    if len + w > c.text.len() {
+                        break;
+                    }
+                    ch.encode_utf8(&mut c.text[len..]);
+                    len += w;
                 }
-                ch.encode_utf8(&mut c.text[len..]);
-                len += w;
+                c.len = len as u8;
+                unsafe { out.add(n).write(c) };
             }
-            c.len = len as u8;
-            unsafe { out.add(n).write(c) };
+            n += 1;
         }
-        n += 1;
-    }
-    n
+        n
+    })
 }
 
 /// Bytes for the program for a key, in the terminal's current modes.
@@ -287,14 +327,16 @@ pub unsafe extern "C" fn kat_term_clusters(
 /// `t` from `kat_term_new`; `ev` valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_key(t: *const KatTerm, ev: *const KatKeyEvent) -> KatBytes {
-    let (Some(t), Some(ev)) = (unsafe { term(t) }, unsafe { ev.as_ref() }) else {
-        return KatBytes::from(Vec::new());
-    };
-    let text = unsafe { str_arg(ev.text) };
-    match term::key_event(ev.kind, ev.code, ev.mods, ev.action, text, ev.base_layout) {
-        Some(k) => KatBytes::from(t.lock().key(&k)),
-        None => KatBytes::from(Vec::new()),
-    }
+    ffi_guard(KatBytes::empty(), || {
+        let (Some(t), Some(ev)) = (unsafe { term(t) }, unsafe { ev.as_ref() }) else {
+            return KatBytes::empty();
+        };
+        let text = unsafe { str_arg(ev.text) };
+        match term::key_event(ev.kind, ev.code, ev.mods, ev.action, text, ev.base_layout) {
+            Some(k) => KatBytes::from(t.lock().key(&k)),
+            None => KatBytes::empty(),
+        }
+    })
 }
 
 /// Pasted text as the program should get it (bracketed when it asked).
@@ -303,10 +345,12 @@ pub unsafe extern "C" fn kat_term_key(t: *const KatTerm, ev: *const KatKeyEvent)
 /// `t` from `kat_term_new`; `text` NUL-terminated UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_paste(t: *const KatTerm, text: *const c_char) -> KatBytes {
-    let Some(t) = (unsafe { term(t) }) else {
-        return KatBytes::from(Vec::new());
-    };
-    KatBytes::from(t.lock().paste(unsafe { str_arg(text) }))
+    ffi_guard(KatBytes::empty(), || {
+        let Some(t) = (unsafe { term(t) }) else {
+            return KatBytes::empty();
+        };
+        KatBytes::from(t.lock().paste(unsafe { str_arg(text) }))
+    })
 }
 
 /// Focus in / out report, empty unless the program asked for them.
@@ -315,11 +359,13 @@ pub unsafe extern "C" fn kat_term_paste(t: *const KatTerm, text: *const c_char) 
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_focus(t: *const KatTerm, focused: bool) -> KatBytes {
-    KatBytes::from(
-        unsafe { term(t) }
-            .map(|t| t.lock().focus(focused))
-            .unwrap_or_default(),
-    )
+    ffi_guard(KatBytes::empty(), || {
+        KatBytes::from(
+            unsafe { term(t) }
+                .map(|t| t.lock().focus(focused))
+                .unwrap_or_default(),
+        )
+    })
 }
 
 /// A mouse event: reported to the program (`KAT_MOUSE_REPORTED`, bytes in `out`) or used for
@@ -333,37 +379,42 @@ pub unsafe extern "C" fn kat_term_mouse(
     ev: *const KatMouseEvent,
     out: *mut KatBytes,
 ) -> u8 {
-    let (Some(t), Some(e)) = (unsafe { term(t) }, unsafe { ev.as_ref() }) else {
-        return MouseOutcome::None as u8;
-    };
-    use keys::{MouseButton as B, MouseKind as K};
-    let ev = keys::MouseEvent {
-        kind: match e.kind {
-            0 => K::Press,
-            1 => K::Release,
-            _ => K::Move,
-        },
-        button: match e.button {
-            0 => B::Left,
-            1 => B::Middle,
-            2 => B::Right,
-            3 => B::Back,
-            4 => B::Forward,
-            _ => B::None,
-        },
-        col: e.col,
-        row: e.row,
-        right_half: e.right_half,
-        mods: e.mods,
-        clicks: e.clicks,
-        x: e.x,
-        y: e.y,
-    };
-    let (outcome, bytes) = t.lock().mouse(&ev);
-    if let Some(o) = unsafe { out.as_mut() } {
-        *o = KatBytes::from(bytes);
-    }
-    outcome as u8
+    ffi_guard(MouseOutcome::None as u8, || {
+        if !out.is_null() {
+            unsafe { out.write(KatBytes::empty()) };
+        }
+        let (Some(t), Some(e)) = (unsafe { term(t) }, unsafe { ev.as_ref() }) else {
+            return MouseOutcome::None as u8;
+        };
+        use keys::{MouseButton as B, MouseKind as K};
+        let ev = keys::MouseEvent {
+            kind: match e.kind {
+                0 => K::Press,
+                1 => K::Release,
+                _ => K::Move,
+            },
+            button: match e.button {
+                0 => B::Left,
+                1 => B::Middle,
+                2 => B::Right,
+                3 => B::Back,
+                4 => B::Forward,
+                _ => B::None,
+            },
+            col: e.col,
+            row: e.row,
+            right_half: e.right_half,
+            mods: e.mods,
+            clicks: e.clicks,
+            x: e.x,
+            y: e.y,
+        };
+        let (outcome, bytes) = t.lock().mouse(&ev);
+        if !out.is_null() {
+            unsafe { out.write(KatBytes::from(bytes)) };
+        }
+        outcome as u8
+    })
 }
 
 /// The wheel, in whole lines (positive: towards older output). Returns bytes when the program
@@ -379,11 +430,13 @@ pub unsafe extern "C" fn kat_term_wheel(
     row: u16,
     mods: u8,
 ) -> KatBytes {
-    KatBytes::from(
-        unsafe { term(t) }
-            .map(|t| t.lock().wheel(lines, col, row, mods))
-            .unwrap_or_default(),
-    )
+    ffi_guard(KatBytes::empty(), || {
+        KatBytes::from(
+            unsafe { term(t) }
+                .map(|t| t.lock().wheel(lines, col, row, mods))
+                .unwrap_or_default(),
+        )
+    })
 }
 
 /// Scroll the viewport: `KAT_SCROLL_LINES` / `KAT_SCROLL_PAGES` by `n` (positive: older),
@@ -393,48 +446,58 @@ pub unsafe extern "C" fn kat_term_wheel(
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_scroll(t: *const KatTerm, kind: u8, n: i32) {
-    if let Some(t) = unsafe { term(t) } {
-        t.lock().scroll(match kind {
-            0 => Scroll::Lines(n),
-            1 => Scroll::Pages(n),
-            2 => Scroll::Top,
-            _ => Scroll::Bottom,
-        });
-    }
+    ffi_guard((), || {
+        if let Some(t) = unsafe { term(t) } {
+            t.lock().scroll(match kind {
+                0 => Scroll::Lines(n),
+                1 => Scroll::Pages(n),
+                2 => Scroll::Top,
+                _ => Scroll::Bottom,
+            });
+        }
+    });
 }
 
 /// # Safety
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_selection_text(t: *const KatTerm) -> KatBytes {
-    KatBytes::from(
-        unsafe { term(t) }
-            .map(|t| t.lock().selection_text().into_bytes())
-            .unwrap_or_default(),
-    )
+    ffi_guard(KatBytes::empty(), || {
+        KatBytes::from(
+            unsafe { term(t) }
+                .map(|t| t.lock().selection_text().into_bytes())
+                .unwrap_or_default(),
+        )
+    })
 }
 
 /// # Safety
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_has_selection(t: *const KatTerm) -> bool {
-    unsafe { term(t) }.is_some_and(|t| t.lock().has_selection())
+    ffi_guard(false, || {
+        unsafe { term(t) }.is_some_and(|t| t.lock().has_selection())
+    })
 }
 
 /// # Safety
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_select_all(t: *const KatTerm) {
-    if let Some(t) = unsafe { term(t) } {
-        t.lock().select_all();
-    }
+    ffi_guard((), || {
+        if let Some(t) = unsafe { term(t) } {
+            t.lock().select_all();
+        }
+    });
 }
 
 /// # Safety
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_clear_selection(t: *const KatTerm) -> bool {
-    unsafe { term(t) }.is_some_and(|t| t.lock().clear_selection())
+    ffi_guard(false, || {
+        unsafe { term(t) }.is_some_and(|t| t.lock().clear_selection())
+    })
 }
 
 /// The active screen as plain text.
@@ -443,11 +506,13 @@ pub unsafe extern "C" fn kat_term_clear_selection(t: *const KatTerm) -> bool {
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_screen_text(t: *const KatTerm) -> KatBytes {
-    KatBytes::from(
-        unsafe { term(t) }
-            .map(|t| t.lock().screen_text().into_bytes())
-            .unwrap_or_default(),
-    )
+    ffi_guard(KatBytes::empty(), || {
+        KatBytes::from(
+            unsafe { term(t) }
+                .map(|t| t.lock().screen_text().into_bytes())
+                .unwrap_or_default(),
+        )
+    })
 }
 
 /// Clears screen, scrollback and modes (a new session in the same view).
@@ -456,9 +521,11 @@ pub unsafe extern "C" fn kat_term_screen_text(t: *const KatTerm) -> KatBytes {
 /// `t` from `kat_term_new`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kat_term_reset(t: *const KatTerm) {
-    if let Some(t) = unsafe { term(t) } {
-        t.lock().reset();
-    }
+    ffi_guard((), || {
+        if let Some(t) = unsafe { term(t) } {
+            t.lock().reset();
+        }
+    });
 }
 
 #[cfg(test)]

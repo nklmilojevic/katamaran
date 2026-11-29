@@ -421,8 +421,8 @@ private final class Collector: @unchecked Sendable {
 
 // MARK: The engine through Swift
 
-@Test func gridSnapshotReadsTheEngine() {
-    let term = KatTerminal(cols: 12, rows: 3)
+@Test func gridSnapshotReadsTheEngine() throws {
+    let term = try #require(KatTerminal(cols: 12, rows: 3))
     term.resize(cols: 12, rows: 3, cellWidth: 8, cellHeight: 16)
     term.setTheme(.light)
     term.feed(Data("ab\u{1B}[31mc\u{1B}[0m\r\ne\u{301}🚀".utf8))
@@ -444,16 +444,30 @@ private final class Collector: @unchecked Sendable {
     #expect(snap.cell(col: 1, row: 0)?.ch == UInt32(Character("b").unicodeScalars.first!.value))
 }
 
-@Test func keysAndPasteComeBackEncoded() {
-    let term = KatTerminal(cols: 10, rows: 2)
+@Test func keysAndPasteComeBackEncoded() throws {
+    let term = try #require(KatTerminal(cols: 10, rows: 2))
     #expect(term.key(kind: KeyKind.named, code: UInt32(KAT_KEY_UP), mods: 0, action: KeyActionCode.press,
                      text: nil, baseLayout: 0) == Data("\u{1B}[A".utf8))
     #expect(term.key(kind: KeyKind.text, code: 0x63, mods: KeyMods.ctrl, action: KeyActionCode.press,
                      text: nil, baseLayout: 0) == Data([3]))
+    #expect(KAT_MOD_NUM_LOCK == 128)
     term.feed(Data("\u{1B}[?2004h".utf8))
     #expect(term.paste("x\ny") == Data("\u{1B}[200~x\ny\u{1B}[201~".utf8))
     term.feed(Data("\u{1B}[5n".utf8))
     #expect(term.takeReplies() == Data("\u{1B}[0n".utf8))
+}
+
+@Test func hugeDimensionsAndNegativeScrollbackClampSafely() throws {
+    let term = try #require(KatTerminal(cols: Int.max, rows: Int.max, scrollback: -1))
+    let snap = GridSnapshot()
+    #expect(snap.update(term.handle))
+    #expect(snap.cols <= 1024)
+    #expect(snap.rows <= 1024)
+
+    let largeScrollback = try #require(KatTerminal(cols: 80, rows: 24, scrollback: Int.max))
+    let snap2 = GridSnapshot()
+    #expect(snap2.update(largeScrollback.handle))
+    #expect((snap2.cols, snap2.rows) == (80, 24))
 }
 
 @Test func themeFollowsAppearance() {

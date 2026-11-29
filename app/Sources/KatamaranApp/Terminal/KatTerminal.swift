@@ -6,8 +6,12 @@ import CKatTerm
 final class KatTerminal: @unchecked Sendable {
     let handle: OpaquePointer
 
-    init(cols: Int, rows: Int, scrollback: Int = 10_000) {
-        handle = kat_term_new(UInt16(clamping: cols), UInt16(clamping: rows), UInt32(scrollback))
+    init?(cols: Int, rows: Int, scrollback: Int = 10_000) {
+        guard let h = kat_term_new(UInt16(clamping: cols), UInt16(clamping: rows),
+                                   UInt32(clamping: scrollback)) else {
+            return nil
+        }
+        handle = h
     }
 
     deinit { kat_term_free(handle) }

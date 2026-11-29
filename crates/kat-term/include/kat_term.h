@@ -157,6 +157,7 @@ enum {
     KAT_MOD_CTRL = 4,
     KAT_MOD_SUPER = 8,
     KAT_MOD_CAPS_LOCK = 64,
+    KAT_MOD_NUM_LOCK = 128,
 };
 
 enum {

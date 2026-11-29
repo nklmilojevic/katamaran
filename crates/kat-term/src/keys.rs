@@ -202,25 +202,37 @@ impl Encoders {
             Key::Named(k) => (named_key(k), 0),
         };
         let m = ghostty_mods(ev.mods);
+        // Strip C0/DEL/C1 control characters and macOS PUA function-key codepoints before
+        // computing consumed_mods so Ctrl+Shift+<char> does not misclassify control text as a
+        // shifted character and disallowed codepoints never reach ghostty_key_event_set_utf8.
+        let clean_text = if ev.text.chars().any(is_disallowed_key_char) {
+            ""
+        } else {
+            ev.text.as_str()
+        };
         // Shift is used up producing a shifted character ("A", "!"); the encoder reports it
         // only where the protocol wants it.
         let consumed = match ev.key {
             Key::Char(c)
                 if ev.mods & mods::SHIFT != 0
-                    && !ev.text.is_empty()
-                    && ev.text != c.to_string() =>
+                    && !clean_text.is_empty()
+                    && clean_text != c.to_string() =>
             {
                 ffi::MODS_SHIFT
             }
             _ => 0,
         };
         // The key's text as the encoder wants it: the character itself where the app sends
-        // none or a control character (Ctrl combinations).
+        // none or disallowed control/PUA characters (Ctrl combinations, etc.).
         let text = match ev.key {
-            Key::Char(c) if ev.text.is_empty() || ev.text.chars().all(char::is_control) => {
-                c.to_string()
+            Key::Char(c) if clean_text.is_empty() => {
+                if is_disallowed_key_char(c) {
+                    String::new()
+                } else {
+                    c.to_string()
+                }
             }
-            _ => ev.text.clone(),
+            _ => clean_text.to_owned(),
         };
         let action = match ev.action {
             KeyAction::Press => ffi::KeyAction::PRESS,
@@ -237,6 +249,7 @@ impl Encoders {
                 (&alt as *const ffi::OptionAsAlt::Type).cast(),
             );
             let ev_ = self.key_event;
+            let _clear_utf8 = ClearKeyEventUtf8(ev_);
             ffi::ghostty_key_event_set_action(ev_, action);
             ffi::ghostty_key_event_set_key(ev_, key);
             ffi::ghostty_key_event_set_mods(ev_, m);
@@ -245,7 +258,11 @@ impl Encoders {
             ffi::ghostty_key_event_set_utf8(
                 ev_,
                 ffi::String {
-                    ptr: text.as_ptr(),
+                    ptr: if text.is_empty() {
+                        ptr::null()
+                    } else {
+                        text.as_ptr()
+                    },
                     len: text.len(),
                 },
             );
@@ -303,7 +320,7 @@ impl Encoders {
         grid: Grid,
     ) -> Option<Vec<u8>> {
         let lines = lines.clamp(-1024, 1024);
-        if lines == 0 {
+        if lines == 0 || m & mods::SHIFT != 0 {
             return None;
         }
         let tracking = [9, 1000, 1002, 1003]
@@ -530,6 +547,26 @@ fn named_key(k: u32) -> ffi::Key::Type {
     }
 }
 
+struct ClearKeyEventUtf8(ffi::KeyEvent);
+
+impl Drop for ClearKeyEventUtf8 {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::ghostty_key_event_set_utf8(
+                self.0,
+                ffi::String {
+                    ptr: ptr::null(),
+                    len: 0,
+                },
+            );
+        }
+    }
+}
+
+fn is_disallowed_key_char(c: char) -> bool {
+    c.is_control() || ('\u{F700}'..='\u{F8FF}').contains(&c)
+}
+
 /// Whether a key event types input (as opposed to a lone modifier or a release).
 pub fn types_input(ev: &KeyEvent) -> bool {
     ev.action != KeyAction::Release
@@ -548,4 +585,53 @@ pub fn types_input(ev: &KeyEvent) -> bool {
                     | named::NUM_LOCK
             )
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_event_utf8_pointer_cleared_after_encode() {
+        let mut vt = Vt::new(10, 4, 100).expect("vt");
+        let mut enc = Encoders::new().expect("encoders");
+
+        // Record what libghostty-vt returns for an unset/cleared UTF-8 slice.
+        let unset = unsafe { ffi::ghostty_key_event_get_utf8(enc.key_event) };
+        assert_eq!(unset.len, 0);
+
+        let ev = KeyEvent {
+            key: Key::Char('a'),
+            mods: mods::SHIFT,
+            action: KeyAction::Press,
+            text: "A".to_owned(),
+            base_layout: None,
+        };
+        let encoded = enc.key(&vt, &ev);
+        assert_eq!(encoded, b"A");
+
+        let after = unsafe { ffi::ghostty_key_event_get_utf8(enc.key_event) };
+        assert_eq!(after.len, 0, "non-zero len left in key_event");
+        assert_eq!(
+            after.ptr, unset.ptr,
+            "key_event UTF-8 pointer was not reset to cleared state"
+        );
+
+        // Verify Encoders::wheel also bypasses mouse reporting on alt-screen with Shift.
+        vt.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1007h");
+        let grid = Grid {
+            cols: 10,
+            rows: 4,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        assert!(enc.wheel(&vt, 1, (0, 0), 0, grid).is_some());
+        assert!(enc.wheel(&vt, 1, (0, 0), mods::SHIFT, grid).is_none());
+    }
+
+    #[test]
+    fn num_lock_modifier_mapped() {
+        assert_eq!(mods::NUM_LOCK, 128);
+        assert_eq!(ghostty_mods(mods::NUM_LOCK), ffi::MODS_NUM_LOCK);
+    }
 }

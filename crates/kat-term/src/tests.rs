@@ -433,3 +433,195 @@ fn huge_geometry_and_wheel_lines_do_not_overflow() {
     let arrows = take(unsafe { kat_term_wheel(t.0, i32::MAX, 0, 0, 0) });
     assert_eq!(arrows.len(), 1024 * 3);
 }
+
+#[test]
+fn ctrl_shift_char_with_c0_or_pua_text_preserves_shift() {
+    let t = T::new(20, 4);
+    t.feed("\x1b[>1u");
+
+    // C0 control text ("\x03") must be stripped before consumed_mods is computed,
+    // preserving SHIFT so Ctrl+Shift+c encodes CSI 99;6u rather than CSI 99;5u.
+    assert_eq!(
+        t.key(0, 'c' as u32, keys::mods::CTRL | keys::mods::SHIFT, "\x03"),
+        b"\x1b[99;6u"
+    );
+    // macOS PUA function-key text must also be stripped.
+    assert_eq!(
+        t.key(
+            0,
+            'c' as u32,
+            keys::mods::CTRL | keys::mods::SHIFT,
+            "\u{F700}"
+        ),
+        b"\x1b[99;6u"
+    );
+    // Mixed printable + control text must be stripped.
+    assert_eq!(
+        t.key(0, 'c' as u32, keys::mods::CTRL | keys::mods::SHIFT, "a\x03"),
+        b"\x1b[99;6u"
+    );
+    // Named keys with PUA text must ignore the PUA text.
+    assert_eq!(
+        t.key(1, keys::named::UP, 0, "\u{F700}"),
+        t.key(1, keys::named::UP, 0, "")
+    );
+    // Shift+a with "A" still consumes Shift and sends "A".
+    assert_eq!(t.key(0, 'a' as u32, keys::mods::SHIFT, "A"), b"A");
+}
+
+#[test]
+fn pty_replies_capped_at_64k_without_splitting_sequences() {
+    let t = T::new(20, 4);
+    let query = "\x1b[>q".repeat(4000);
+    t.feed(&query);
+    let replies = take(unsafe { kat_term_take_replies(t.0) });
+    assert!(!replies.is_empty());
+    assert!(replies.len() <= vt::MAX_PTY_REPLY_BYTES);
+    assert!(
+        replies.ends_with(b"\x1b\\"),
+        "reply must not be split mid-DCS sequence"
+    );
+
+    // After draining, subsequent queries succeed normally.
+    t.feed("\x1b[6n");
+    assert_eq!(take(unsafe { kat_term_take_replies(t.0) }), b"\x1b[1;1R");
+}
+
+#[test]
+fn snapshot_handles_uninitialized_bool_fields() {
+    let t = T::new(10, 2);
+    t.feed("ok");
+
+    let mut uninit = std::mem::MaybeUninit::<GridInfo>::uninit();
+    unsafe {
+        std::ptr::write_bytes(uninit.as_mut_ptr(), 0xAA, 1);
+        std::ptr::addr_of_mut!((*uninit.as_mut_ptr()).generation).write(0);
+    }
+
+    let mut cells = vec![Cell::default(); 20];
+    assert!(unsafe {
+        kat_term_snapshot(t.0, uninit.as_mut_ptr(), cells.as_mut_ptr(), cells.len())
+    });
+    let info = unsafe { uninit.assume_init() };
+    assert_eq!((info.cols, info.rows), (10, 2));
+    assert_ne!(info.generation, 0);
+    // Verify the bool fields hold valid 0/1 byte representations in memory.
+    let blinking_byte = unsafe { std::ptr::addr_of!(info.cursor_blinking).cast::<u8>().read() };
+    let wide_byte = unsafe { std::ptr::addr_of!(info.cursor_wide).cast::<u8>().read() };
+    assert!(blinking_byte <= 1);
+    assert!(wide_byte <= 1);
+}
+
+#[test]
+fn null_and_oversized_slice_guards_and_out_param_zero_init() {
+    let mut changed = true;
+    assert!(take(unsafe { kat_term_title(std::ptr::null(), &mut changed) }).is_empty());
+    assert!(!changed);
+
+    let mut out = KatBytes {
+        ptr: std::ptr::without_provenance_mut(1),
+        len: 99,
+    };
+    let r = unsafe { kat_term_mouse(std::ptr::null(), std::ptr::null(), &mut out) };
+    assert_eq!(r, MouseOutcome::None as u8);
+    assert!(out.ptr.is_null());
+    assert_eq!(out.len, 0);
+
+    // Oversized slice and invalid kat_bytes_free inputs must be ignored safely.
+    let t = T::new(10, 2);
+    let sample = b"abc";
+    unsafe {
+        kat_term_feed(t.0, sample.as_ptr(), usize::MAX);
+        kat_bytes_free(KatBytes {
+            ptr: std::ptr::without_provenance_mut(1),
+            len: 0,
+        });
+        kat_bytes_free(KatBytes {
+            ptr: std::ptr::without_provenance_mut(1),
+            len: usize::MAX,
+        });
+        assert!(!kat_term_snapshot(
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0
+        ));
+        assert!(!kat_term_snapshot(
+            t.0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0
+        ));
+    }
+    assert_eq!(t.row(0), "");
+}
+
+#[test]
+fn dimensions_and_scrollback_clamped() {
+    let t = T(kat_term_new(u16::MAX, u16::MAX, u32::MAX));
+    assert!(!t.0.is_null());
+    let mut info = GridInfo::default();
+    assert!(unsafe { kat_term_snapshot(t.0, &mut info, std::ptr::null_mut(), 0) });
+    assert_eq!((info.cols, info.rows), (vt::MAX_COLS, vt::MAX_ROWS));
+
+    unsafe { kat_term_resize(t.0, u16::MAX, u16::MAX, 0, 0) };
+    let mut info2 = GridInfo::default();
+    assert!(unsafe { kat_term_snapshot(t.0, &mut info2, std::ptr::null_mut(), 0) });
+    assert_eq!((info2.cols, info2.rows), (vt::MAX_COLS, vt::MAX_ROWS));
+
+    let small = T(kat_term_new(0, 0, 0));
+    assert!(!small.0.is_null());
+    let mut small_info = GridInfo::default();
+    assert!(unsafe { kat_term_snapshot(small.0, &mut small_info, std::ptr::null_mut(), 0) });
+    assert_eq!((small_info.cols, small_info.rows), (1, 1));
+}
+
+#[test]
+fn shift_wheel_bypasses_mouse_and_alt_scroll_on_alt_screen() {
+    let t = T::new(10, 4);
+    t.feed("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1007h");
+    assert!(!take(unsafe { kat_term_wheel(t.0, 1, 0, 0, 0) }).is_empty());
+    assert!(take(unsafe { kat_term_wheel(t.0, 1, 0, 0, keys::mods::SHIFT) }).is_empty());
+
+    // Without mouse tracking, alt-scroll alone still encodes arrows without Shift and
+    // bypasses with Shift.
+    t.feed("\x1b[?1000l");
+    assert_eq!(take(unsafe { kat_term_wheel(t.0, 1, 0, 0, 0) }), b"\x1b[A");
+    assert!(take(unsafe { kat_term_wheel(t.0, 1, 0, 0, keys::mods::SHIFT) }).is_empty());
+}
+
+#[test]
+fn reset_and_esc_c_clear_pty_bell_and_mark_title_changed() {
+    let t = T::new(10, 2);
+    t.feed("\x1b]2;old\x07");
+    let mut changed = false;
+    assert_eq!(take(unsafe { kat_term_title(t.0, &mut changed) }), b"old");
+    assert!(changed);
+    assert_eq!(take(unsafe { kat_term_title(t.0, &mut changed) }), b"old");
+    assert!(!changed);
+
+    // Host reset clears pending PTY replies and bell, and marks title changed.
+    t.feed("\x1b[6n\x07");
+    unsafe { kat_term_reset(t.0) };
+    assert!(take(unsafe { kat_term_take_replies(t.0) }).is_empty());
+    assert!(!unsafe { kat_term_take_bell(t.0) });
+    assert!(take(unsafe { kat_term_title(t.0, &mut changed) }).is_empty());
+    assert!(changed);
+
+    // In-band ESC c (RIS) also clears pending PTY replies and bell, and marks title changed.
+    t.feed("\x1b]2;another\x07");
+    let _ = take(unsafe { kat_term_title(t.0, &mut changed) });
+    let _ = take(unsafe { kat_term_title(t.0, &mut changed) });
+    assert!(!changed);
+    t.feed("\x1b[6n\x07\x1bc");
+    assert!(take(unsafe { kat_term_take_replies(t.0) }).is_empty());
+    assert!(!unsafe { kat_term_take_bell(t.0) });
+    assert!(take(unsafe { kat_term_title(t.0, &mut changed) }).is_empty());
+    assert!(changed);
+}
+
+#[test]
+fn ffi_guard_catches_panics() {
+    assert_eq!(ffi_guard(42, || panic!("boom")), 42);
+    assert_eq!(ffi_guard(42, || 7), 7);
+}

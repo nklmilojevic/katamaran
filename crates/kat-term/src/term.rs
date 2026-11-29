@@ -186,7 +186,7 @@ pub struct Term {
 
 impl Term {
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Option<Self> {
-        let (cols, rows) = (cols.max(1), rows.max(1));
+        let (cols, rows) = (cols.clamp(1, vt::MAX_COLS), rows.clamp(1, vt::MAX_ROWS));
         let mut t = Self {
             vt: Vt::new(cols, rows, scrollback)?,
             render: Render::new()?,
@@ -202,7 +202,9 @@ impl Term {
             clusters: Vec::new(),
             info: GridInfo::default(),
         };
-        t.vt.resize(cols, rows, 1, 1);
+        if !t.vt.resize(cols, rows, 1, 1) {
+            return None;
+        }
         t.apply_theme();
         Some(t)
     }
@@ -227,14 +229,15 @@ impl Term {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, cell_width: u32, cell_height: u32) {
-        let (cols, rows) = (cols.max(1), rows.max(1));
-        self.cols = cols;
-        self.rows = rows;
-        self.cell_width = cell_width.max(1);
-        self.cell_height = cell_height.max(1);
-        self.vt
-            .resize(cols, rows, self.cell_width, self.cell_height);
-        self.stale = true;
+        let (cols, rows) = (cols.clamp(1, vt::MAX_COLS), rows.clamp(1, vt::MAX_ROWS));
+        let (cw, ch) = (cell_width.max(1), cell_height.max(1));
+        if self.vt.resize(cols, rows, cw, ch) {
+            self.cols = cols;
+            self.rows = rows;
+            self.cell_width = cw;
+            self.cell_height = ch;
+            self.stale = true;
+        }
     }
 
     pub fn size(&self) -> (u16, u16) {
@@ -294,10 +297,10 @@ impl Term {
     pub fn snapshot(&mut self) -> bool {
         let dirty = self.render.update(&self.vt);
         let (cols, rows) = (self.cols as usize, self.rows as usize);
-        let full =
-            self.stale || dirty == ffi::RenderStateDirty::FULL || self.cells.len() != cols * rows;
+        let total = cols.checked_mul(rows).unwrap_or(0);
+        let full = self.stale || dirty == ffi::RenderStateDirty::FULL || self.cells.len() != total;
         if full {
-            self.cells = vec![Cell::default(); cols * rows];
+            self.cells = vec![Cell::default(); total];
             self.clusters = vec![Vec::new(); rows];
         }
         let colors = self.render.colors();
@@ -380,7 +383,7 @@ impl Term {
             generation: self.info.generation,
         };
         if changed || info != self.info {
-            info.generation = self.info.generation + 1;
+            info.generation = self.info.generation.wrapping_add(1);
             self.info = info;
             return true;
         }
@@ -502,8 +505,8 @@ impl Term {
     /// when it takes the wheel (mouse reporting, or arrows on the alternate screen);
     /// otherwise scrolls the scrollback.
     pub fn wheel(&mut self, lines: i32, col: u16, row: u16, m: u8) -> Vec<u8> {
-        let grabbed = self.modes() & tm::MOUSE_ANY != 0 && m & mods::SHIFT == 0;
-        if (grabbed || self.vt.is_alt_screen())
+        if m & mods::SHIFT == 0
+            && (self.modes() & tm::MOUSE_ANY != 0 || self.vt.is_alt_screen())
             && let Some(b) = self.enc.wheel(&self.vt, lines, (col, row), m, self.grid())
         {
             return b;
@@ -613,6 +616,10 @@ impl Term {
     pub fn reset(&mut self) {
         self.vt.reset();
         self.vt.scroll_bottom();
+        let fx = self.vt.effects();
+        fx.pty.clear();
+        fx.bell = false;
+        fx.title_changed = true;
         self.selecting = None;
         self.stale = true;
     }
