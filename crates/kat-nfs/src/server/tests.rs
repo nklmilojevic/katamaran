@@ -2,6 +2,7 @@
 //! Docker's volumes plus one fake container root.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use super::*;
 use crate::layout::FixedContainers;
@@ -826,7 +827,8 @@ fn spotlight_markers_look_up_and_read_empty() {
         // A file, not a directory.
         assert_eq!(t.lookup(&fh, "x"), Err(NOTDIR));
         assert_eq!(t.list(&fh, 32768, true).err(), Some(NOTDIR));
-        assert_eq!(t.lookup(&fh, "..").unwrap().0, root);
+        assert_eq!(t.lookup(&fh, "."), Err(NOTDIR));
+        assert_eq!(t.lookup(&fh, ".."), Err(NOTDIR));
         assert_eq!(t.mnt(&format!("/{name}")), Err(NOTDIR));
     }
     // Only at the root.
@@ -1042,10 +1044,422 @@ fn readdir_returns_stale_when_dir_evicted_mid_listing() {
     let dir_id = t.s.node(&d).unwrap();
     // Simulate `dir_id` being evicted from `nodes` while holding an open fd.
     let real_fd = t.s.real(dir_id).unwrap().loc.dir().unwrap();
-    t.s.nodes.lock().unwrap().forget(dir_id);
-    assert_eq!(t.s.entry(dir_id, Some(&real_fd), b"a", CRED), Err(STALE));
+    t.s.lock_nodes().forget(dir_id);
     assert_eq!(
-        t.s.entry(dir_id, Some(&real_fd), b"missing", CRED),
+        t.s.entry(dir_id, Some(&real_fd), b"a", CRED)
+            .map(|o| o.map(|(id, _, attr)| (id, attr))),
+        Err(STALE)
+    );
+    assert_eq!(
+        t.s.entry(dir_id, Some(&real_fd), b"missing", CRED)
+            .map(|o| o.map(|(id, _, attr)| (id, attr))),
         Ok(None)
     );
+}
+
+#[test]
+fn create_unchecked_rejects_fifo_and_dir_and_preserves_existing_attrs() {
+    let mut t = T::new("unchecked-special");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+
+    // FIFO inside volume must return EXIST without opening.
+    let fifo_path = fsops::cname(t.data().join("myfifo").to_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o644) }, 0);
+    let res = t.nfs(8, |w| {
+        w.opaque(&v1).opaque(b"myfifo").u32(0);
+        sattr(w, Some(0o644), None);
+    });
+    assert_eq!(T::new_reply(&res), Err(EXIST));
+
+    // Directory must return ISDIR.
+    t.mkdir(&v1, "mydir").unwrap();
+    let res = t.nfs(8, |w| {
+        w.opaque(&v1).opaque(b"mydir").u32(0);
+        sattr(w, Some(0o644), None);
+    });
+    assert_eq!(T::new_reply(&res), Err(ISDIR));
+
+    // Existing regular file: UNCHECKED truncates to size=0 but ignores mode/atime/mtime.
+    let f = t.create(&v1, "reg", 0o640).unwrap();
+    t.write(&f, 0, b"hello").unwrap();
+    assert_eq!(
+        t.setattr(&f, |w| {
+            w.bool(false).bool(false).bool(false).bool(false);
+            w.u32(2).u32(1000).u32(1).u32(2).u32(2000).u32(2);
+            w.bool(false);
+        }),
+        OK
+    );
+    let before = t.getattr(&f).unwrap();
+    // Without size, mode/atime/mtime are completely ignored.
+    let res = t.nfs(8, |w| {
+        w.opaque(&v1).opaque(b"reg").u32(0);
+        w.bool(true).u32(0o777);
+        w.bool(false).bool(false).bool(false);
+        w.u32(2).u32(9999).u32(3).u32(2).u32(8888).u32(4);
+    });
+    assert_eq!(T::new_reply(&res).unwrap(), f);
+    let mid = t.getattr(&f).unwrap();
+    assert_eq!(
+        (mid.size, mid.mode, mid.atime, mid.mtime),
+        (before.size, before.mode, before.atime, before.mtime)
+    );
+
+    // With size=0, file is truncated while mode and requested times are ignored.
+    let res = t.nfs(8, |w| {
+        w.opaque(&v1).opaque(b"reg").u32(0);
+        w.bool(true).u32(0o777); // mode should be ignored
+        w.bool(false).bool(false);
+        w.bool(true).u64(0); // size=0 should be applied
+        w.u32(2).u32(9999).u32(3).u32(2).u32(8888).u32(4); // times should be ignored
+    });
+    assert_eq!(T::new_reply(&res).unwrap(), f);
+    let after = t.getattr(&f).unwrap();
+    assert_eq!(after.size, 0);
+    assert_eq!(after.mode, before.mode);
+    assert_eq!(after.atime, before.atime);
+    assert_ne!(after.mtime, (8888, 4));
+}
+
+#[test]
+fn invalid_sattr_nsec_and_fbig_leave_no_partial_mutations_or_orphans() {
+    let mut t = T::new("sattr-inval");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+    let f = t.create(&v1, "f", 0o640).unwrap();
+    t.write(&f, 0, b"keep-me").unwrap();
+
+    // SETATTR with tv_nsec >= 1e9 fails INVAL without truncating or chmodding.
+    let s = t.setattr(&f, |w| {
+        sattr(w, Some(0o600), Some(0));
+        // Overwrite sattr tail? Easier to write full sattr directly:
+        w.buf.truncate(f.len() + 4);
+        w.bool(true).u32(0o600);
+        w.bool(false).bool(false);
+        w.bool(true).u64(0);
+        w.u32(2).u32(100).u32(1_000_000_000).u32(0);
+        w.bool(false);
+    });
+    assert_eq!(s, INVAL);
+    let a = t.getattr(&f).unwrap();
+    assert_eq!((a.mode, a.size), (0o640, 7));
+
+    // CREATE (Unchecked & Guarded), MKDIR, SYMLINK with bad tv_nsec leave no entry on disk.
+    for how in [0u32, 1] {
+        let name = format!("bad-time-{how}");
+        let res = t.nfs(8, |w| {
+            w.opaque(&v1).opaque(name.as_bytes()).u32(how);
+            w.bool(true).u32(0o644).bool(false).bool(false).bool(false);
+            w.u32(2).u32(100).u32(1_000_000_000).u32(0);
+        });
+        assert_eq!(T::new_reply(&res), Err(INVAL));
+        assert!(!t.data().join(&name).exists());
+
+        let fname = format!("bad-size-{how}");
+        let res = t.nfs(8, |w| {
+            w.opaque(&v1).opaque(fname.as_bytes()).u32(how);
+            sattr(w, Some(0o644), Some(i64::MAX as u64 + 1));
+        });
+        assert_eq!(T::new_reply(&res), Err(FBIG));
+        assert!(!t.data().join(&fname).exists());
+    }
+
+    let res = t.nfs(9, |w| {
+        w.opaque(&v1).opaque(b"bad-dir");
+        w.bool(true).u32(0o755).bool(false).bool(false).bool(false);
+        w.u32(0).u32(2).u32(100).u32(1_000_000_000);
+    });
+    assert_eq!(T::new_reply(&res), Err(INVAL));
+    assert!(!t.data().join("bad-dir").exists());
+
+    let res = t.nfs(10, |w| {
+        w.opaque(&v1).opaque(b"bad-sym");
+        w.bool(false).bool(false).bool(false).bool(false);
+        w.u32(2).u32(100).u32(1_000_000_000).u32(0);
+        w.opaque(b"target");
+    });
+    assert_eq!(T::new_reply(&res), Err(INVAL));
+    assert!(!t.data().join("bad-sym").exists());
+}
+
+#[test]
+fn mkdir_and_symlink_apply_atime_and_mtime() {
+    let mut t = T::new("mkdir-sym-times");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+
+    let res = t.nfs(9, |w| {
+        w.opaque(&v1).opaque(b"d");
+        w.bool(true).u32(0o755).bool(false).bool(false).bool(false);
+        w.u32(2).u32(1234).u32(567).u32(2).u32(5678).u32(910);
+    });
+    let d = T::new_reply(&res).unwrap();
+    let da = t.getattr(&d).unwrap();
+    assert_eq!((da.atime, da.mtime), ((1234, 567), (5678, 910)));
+
+    let res = t.nfs(10, |w| {
+        w.opaque(&v1).opaque(b"l");
+        w.bool(false).bool(false).bool(false).bool(false);
+        w.u32(2).u32(1111).u32(222).u32(2).u32(3333).u32(444);
+        w.opaque(b"d");
+    });
+    let l = T::new_reply(&res).unwrap();
+    let la = t.getattr(&l).unwrap();
+    assert_eq!((la.atime, la.mtime), ((1111, 222), (3333, 444)));
+}
+
+#[test]
+fn lookup_dot_and_dotdot_validate_dir_and_liveness() {
+    let mut t = T::new("lookup-dots");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+    let f = t.create(&v1, "f", 0o644).unwrap();
+    let l = t.symlink(&v1, "l", "f").unwrap();
+    let d = t.mkdir(&v1, "d").unwrap();
+
+    assert_eq!(t.lookup(&f, "."), Err(NOTDIR));
+    assert_eq!(t.lookup(&f, ".."), Err(NOTDIR));
+    assert_eq!(t.lookup(&l, "."), Err(NOTDIR));
+    assert_eq!(t.lookup(&l, ".."), Err(NOTDIR));
+    assert_eq!(t.lookup(&d, ".").unwrap().0, d);
+    assert_eq!(t.lookup(&d, "..").unwrap().0, v1);
+
+    // Unlink `d` behind the server's back -> STALE for `.` and `..`.
+    std::fs::remove_dir(t.data().join("d")).unwrap();
+    assert_eq!(t.lookup(&d, "."), Err(STALE));
+    assert_eq!(t.lookup(&d, ".."), Err(STALE));
+
+    // Remove anchor `v1` -> STALE for `.` and `..`.
+    std::fs::remove_dir_all(t.dir.join("volumes/v1")).unwrap();
+    assert_eq!(t.lookup(&v1, "."), Err(STALE));
+    assert_eq!(t.lookup(&v1, ".."), Err(STALE));
+}
+
+#[test]
+fn write_fbig_and_read_post_fstat_and_bounds() {
+    let mut t = T::new("rw-bounds");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+    let f = t.create(&v1, "f", 0o644).unwrap();
+    t.write(&f, 0, b"abc").unwrap();
+
+    // All offsets > i64::MAX (including 0-byte writes) or wrapping end -> FBIG.
+    assert_eq!(t.write(&f, i64::MAX as u64 + 1, b""), Err(FBIG));
+    assert_eq!(t.write(&f, i64::MAX as u64 + 1, b"x"), Err(FBIG));
+    assert_eq!(t.write(&f, i64::MAX as u64, b"x"), Err(FBIG));
+    assert_eq!(t.write(&f, u64::MAX - 2, b"12345"), Err(FBIG));
+
+    // Read above i64::MAX returns empty + eof cleanly without overflow.
+    assert_eq!(
+        t.read(&f, i64::MAX as u64 + 1, 16).unwrap(),
+        (Vec::new(), true)
+    );
+    assert_eq!(t.read(&f, 0, 16).unwrap(), (b"abc".to_vec(), true));
+}
+
+#[test]
+fn readdir_evicts_on_eof_and_stale() {
+    let mut t = T::new("readdir-evict");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+    for i in 0..30 {
+        t.create(&v1, &format!("file-{i:02}"), 0o644).unwrap();
+    }
+
+    // Single-page listing leaves `s.listings` empty.
+    assert_eq!(t.list(&v1, 32768, false).unwrap().len(), 32);
+    assert!(t.s.listings.lock().unwrap().is_empty());
+
+    // Multi-page listing populates cache on page 1, then evicts on final eof page.
+    let res = t.nfs(16, |w| {
+        w.opaque(&v1).u64(0).fixed(&[0; 8]).u32(512);
+    });
+    let mut r = Reader::new(&res);
+    assert_eq!(r.u32(), Ok(OK));
+    get_post_op(&mut r);
+    let verf: [u8; 8] = r.fixed(8).unwrap().try_into().unwrap();
+    let mut cookie = 0u64;
+    while r.bool().unwrap() {
+        r.u64().unwrap();
+        r.opaque(255).unwrap();
+        cookie = r.u64().unwrap();
+    }
+    assert!(!r.bool().unwrap(), "first page must not be eof");
+    assert_eq!(t.s.listings.lock().unwrap().len(), 1);
+
+    // Finish paging with large max -> eof=true -> removes listing.
+    let res2 = t.nfs(16, |w| {
+        w.opaque(&v1).u64(cookie).fixed(&verf).u32(32768);
+    });
+    let mut r2 = Reader::new(&res2);
+    assert_eq!(r2.u32(), Ok(OK));
+    get_post_op(&mut r2);
+    let _ = r2.fixed(8).unwrap();
+    while r2.bool().unwrap() {
+        r2.u64().unwrap();
+        r2.opaque(255).unwrap();
+        r2.u64().unwrap();
+    }
+    assert!(r2.bool().unwrap(), "second page must be eof");
+    assert!(t.s.listings.lock().unwrap().is_empty());
+
+    // Reusing the evicted verifier now returns BAD_COOKIE.
+    let res3 = t.nfs(16, |w| {
+        w.opaque(&v1).u64(cookie).fixed(&verf).u32(32768);
+    });
+    let mut r3 = Reader::new(&res3);
+    assert_eq!(r3.u32(), Ok(BAD_COOKIE));
+}
+
+#[test]
+fn hard_links_survive_unlinking_sibling_and_recreated_volume_retires_old_handles() {
+    let mut t = T::new("hardlinks-retire");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+    let a = t.create(&v1, "a", 0o644).unwrap();
+    t.write(&a, 0, b"payload").unwrap();
+    t.link(&a, &v1, "b").unwrap();
+    let (b, _) = t.lookup(&v1, "b").unwrap();
+    assert_ne!(a, b);
+
+    t.remove(&v1, "b", false).unwrap();
+    assert_eq!(t.getattr(&b), Err(STALE));
+    assert_eq!(t.read(&a, 0, 16).unwrap(), (b"payload".to_vec(), true));
+
+    // Recreate volume v1 with a new _data directory inode.
+    std::fs::remove_dir_all(t.dir.join("volumes/v1")).unwrap();
+    std::fs::create_dir_all(t.dir.join("volumes/v1/_data")).unwrap();
+    let v1_new = t.path("docker/volumes/v1").unwrap();
+    assert_ne!(v1, v1_new);
+    assert_eq!(t.getattr(&v1), Err(STALE));
+    assert_eq!(t.getattr(&a), Err(STALE));
+    assert_eq!(t.lookup(&v1_new, ".").unwrap().0, v1_new);
+}
+
+#[test]
+fn readdir_ttl_and_entry_budget_evict_stale_listings() {
+    let mut t = T::new("readdir-ttl");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+    for i in 0..20 {
+        t.create(&v1, &format!("f-{i:02}"), 0o644).unwrap();
+    }
+    let res = t.nfs(16, |w| {
+        w.opaque(&v1).u64(0).fixed(&[0; 8]).u32(256);
+    });
+    let mut r = Reader::new(&res);
+    assert_eq!(r.u32(), Ok(OK));
+    get_post_op(&mut r);
+    let verf: [u8; 8] = r.fixed(8).unwrap().try_into().unwrap();
+    let mut cookie = 0u64;
+    while r.bool().unwrap() {
+        r.u64().unwrap();
+        r.opaque(255).unwrap();
+        cookie = r.u64().unwrap();
+    }
+    assert!(!r.bool().unwrap());
+
+    // Expire listing past LISTING_TTL -> next page returns BAD_COOKIE.
+    {
+        let mut listings = t.s.listings.lock().unwrap();
+        for l in listings.values_mut() {
+            l.at = Instant::now() - readdir::LISTING_TTL - std::time::Duration::from_secs(1);
+        }
+    }
+    let res2 = t.nfs(16, |w| {
+        w.opaque(&v1).u64(cookie).fixed(&verf).u32(32768);
+    });
+    let mut r2 = Reader::new(&res2);
+    assert_eq!(r2.u32(), Ok(BAD_COOKIE));
+    assert!(t.s.listings.lock().unwrap().is_empty());
+
+    // Entry budget cap evicts older listings when MAX_LISTING_ENTRIES is exceeded.
+    let dir_id = t.s.node(&v1).unwrap();
+    let big_names: std::sync::Arc<[Vec<u8>]> =
+        std::sync::Arc::from(vec![b"x".to_vec(); readdir::MAX_LISTING_ENTRIES]);
+    t.s.listings.lock().unwrap().insert(
+        (dir_id, 111),
+        Listing {
+            names: big_names,
+            at: Instant::now() - std::time::Duration::from_secs(10),
+        },
+    );
+    let res3 = t.nfs(16, |w| {
+        w.opaque(&v1).u64(0).fixed(&[0; 8]).u32(256);
+    });
+    assert_eq!(Reader::new(&res3).u32(), Ok(OK));
+    let listings = t.s.listings.lock().unwrap();
+    assert!(!listings.contains_key(&(dir_id, 111)));
+    assert_eq!(listings.len(), 1);
+}
+
+#[test]
+fn create_setup_failure_unlinks_new_file() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let mut t = T::new("create-cleanup");
+    let v1 = t.path("docker/volumes/v1").unwrap();
+    // Requesting uid=0 when unprivileged triggers EPERM during fchown setup,
+    // which must unlink the newly created file instead of leaving an orphan.
+    let res = t.nfs(8, |w| {
+        w.opaque(&v1).opaque(b"orphan").u32(1);
+        w.bool(true).u32(0o644);
+        w.bool(true).u32(0); // uid = 0 -> stored(0, 501) = 0 -> EPERM
+        w.bool(false).bool(false);
+        w.u32(0).u32(0);
+    });
+    assert_eq!(T::new_reply(&res), Err(PERM));
+    assert!(!t.data().join("orphan").exists());
+}
+
+#[test]
+fn container_bind_mount_of_volume_keeps_distinct_handle_and_dotdot() {
+    use std::sync::{Arc, Mutex};
+    struct DynamicContainer(Mutex<Option<(String, PathBuf)>>);
+    impl crate::layout::Containers for DynamicContainer {
+        fn list_names(&self) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|_| vec!["web".into()])
+                .unwrap_or_default()
+        }
+        fn open(&self, name: &str) -> Option<AnchorTarget> {
+            if name != "web" {
+                return None;
+            }
+            let guard = self.0.lock().unwrap();
+            let (tag, path) = guard.as_ref()?;
+            let fd = fsops::open_root_dir(path).ok()?;
+            Some(AnchorTarget {
+                fd: Arc::new(fd),
+                pidfd: None,
+                instance_tag: Some(tag.clone()),
+            })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("kat-nfs-srv-bind-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("volumes/v1/_data")).unwrap();
+    std::fs::write(dir.join("volumes/v1/_data/hello"), b"world").unwrap();
+    std::fs::create_dir_all(dir.join("c_root")).unwrap();
+    // Same inode as v1/_data via hard link or sub-test? On POSIX dirs can't hard-link,
+    // so point container root's `data` test or share the directory itself as container root.
+    let s = Server::new(Layout {
+        volumes: dir.join("volumes"),
+        containers: Box::new(DynamicContainer(Mutex::new(Some((
+            "cid-1".into(),
+            dir.join("volumes/v1/_data"),
+        ))))),
+        machines: dir.join("machines"),
+    });
+    let mut t = T { s, dir, xid: 0 };
+    let v1 = t.path("docker/volumes/v1").unwrap();
+    let web = t.path("docker/containers/web").unwrap();
+    assert_ne!(v1, web);
+    let vols = t.path("docker/volumes").unwrap();
+    let cs = t.path("docker/containers").unwrap();
+    assert_eq!(t.lookup(&v1, "..").unwrap().0, vols);
+    assert_eq!(t.lookup(&web, "..").unwrap().0, cs);
+    let (f_v, _) = t.lookup(&v1, "hello").unwrap();
+    let (f_w, _) = t.lookup(&web, "hello").unwrap();
+    assert_ne!(f_v, f_w);
+    assert_eq!(t.lookup(&f_w, ".."), Err(NOTDIR));
+    assert_eq!(t.read(&f_w, 0, 16).unwrap(), (b"world".to_vec(), true));
 }

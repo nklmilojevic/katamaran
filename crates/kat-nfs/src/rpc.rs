@@ -9,6 +9,8 @@ use crate::xdr::{Garbage, Reader, Writer};
 pub const MAX_RECORD: usize = (2 << 20) + 4096;
 /// Bound on consecutive zero-length non-final fragments in one record.
 const MAX_EMPTY_FRAGMENTS: usize = 16;
+/// Bound on total fragments in one record.
+const MAX_FRAGMENTS: usize = 1024;
 
 const LAST_FRAGMENT: u32 = 1 << 31;
 const CALL: u32 = 0;
@@ -30,23 +32,39 @@ pub const GARBAGE_ARGS: u32 = 4;
 /// Read one record (all its fragments) into `buf`, reusing its space.
 /// `Ok(None)` on EOF at a record boundary.
 pub fn read_record<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<Option<()>> {
-    let mut filled = 0;
-    let mut empty_frags = 0;
+    let mut filled = 0usize;
+    let mut empty_frags = 0usize;
+    let mut frags = 0usize;
     loop {
         let mut h = [0u8; 4];
-        match r.read_exact(&mut h) {
-            Ok(()) => {}
-            Err(e)
-                if e.kind() == io::ErrorKind::UnexpectedEof && filled == 0 && empty_frags == 0 =>
-            {
-                buf.clear();
-                return Ok(None);
+        let mut read = 0usize;
+        while read < 4 {
+            match r.read(&mut h[read..]) {
+                Ok(0) if read == 0 && frags == 0 => {
+                    buf.clear();
+                    return Ok(None);
+                }
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated RPC record header",
+                    ));
+                }
+                Ok(n) => read += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        }
+        frags += 1;
+        if frags > MAX_FRAGMENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many RPC fragments",
+            ));
         }
         let h = u32::from_be_bytes(h);
         let len = (h & !LAST_FRAGMENT) as usize;
-        if filled + len > MAX_RECORD {
+        if len > MAX_RECORD - filled {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("RPC record over {MAX_RECORD} bytes"),
@@ -324,5 +342,41 @@ mod tests {
         w.u32(42);
         let (xid, stat, mut r) = parse_reply(&w.buf[4..]).unwrap();
         assert_eq!((xid, stat, r.u32()), (77, SUCCESS, Ok(42)));
+    }
+
+    #[test]
+    fn rejects_truncated_headers_and_excessive_fragments() {
+        let mut buf = Vec::new();
+        assert!(read_record(&mut [].as_slice(), &mut buf).unwrap().is_none());
+        for mut truncated in [[1u8].as_slice(), &[1, 2], &[1, 2, 3]] {
+            let err = read_record(&mut truncated, &mut buf).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        }
+
+        // > MAX_FRAGMENTS alternating 1-byte non-empty fragments must be rejected.
+        let mut too_many = Vec::new();
+        for _ in 0..MAX_FRAGMENTS {
+            too_many.extend_from_slice(&1u32.to_be_bytes());
+            too_many.push(b'x');
+        }
+        too_many.extend_from_slice(&(1u32 | LAST_FRAGMENT).to_be_bytes());
+        too_many.push(b'y');
+        let err = read_record(&mut too_many.as_slice(), &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Exactly MAX_FRAGMENTS succeeds.
+        let mut ok_many = Vec::new();
+        for _ in 0..(MAX_FRAGMENTS - 1) {
+            ok_many.extend_from_slice(&1u32.to_be_bytes());
+            ok_many.push(b'x');
+        }
+        ok_many.extend_from_slice(&(1u32 | LAST_FRAGMENT).to_be_bytes());
+        ok_many.push(b'y');
+        assert!(
+            read_record(&mut ok_many.as_slice(), &mut buf)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(buf.len(), MAX_FRAGMENTS);
     }
 }

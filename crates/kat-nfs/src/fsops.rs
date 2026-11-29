@@ -19,6 +19,9 @@ const WALK: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | 
 #[cfg(not(target_os = "linux"))]
 const WALK: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
+pub const TYPE_DIR: u32 = libc::S_IFDIR as u32;
+pub const TYPE_REG: u32 = libc::S_IFREG as u32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stat {
     pub dev: u64,
@@ -112,13 +115,133 @@ fn cpath(p: &Path) -> io::Result<CString> {
     cname(p.as_os_str().as_bytes())
 }
 
-/// Open an anchor's directory. Unlike everything below it, the path may
-/// contain symlinks: `/proc/<pid>/root` is one.
-pub fn open_anchor(base: &Path) -> io::Result<OwnedFd> {
+/// Open a trusted static root directory (e.g. `layout.volumes`,
+/// `layout.machines`, or `/`). Never pass untrusted or dynamic paths here.
+pub fn open_root_dir(base: &Path) -> io::Result<OwnedFd> {
     let p = cpath(base)?;
     let flags = WALK & !libc::O_NOFOLLOW;
     let fd = check(unsafe { libc::open(p.as_ptr(), flags) })?;
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Open `root` and walk each path component with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+pub fn walk_components(root: &Path, parts: &[&[u8]]) -> io::Result<OwnedFd> {
+    let mut dir = open_root_dir(root)?;
+    for part in parts {
+        dir = walk(&dir, part)?;
+    }
+    Ok(dir)
+}
+
+/// Verify that `/proc/<pid>/cgroup` belongs to `container_id`.
+pub fn cgroup_matches_container(cgroup: &str, container_id: &str) -> bool {
+    if container_id.is_empty() || !container_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    cgroup.lines().any(|line| {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(_), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        path.split('/').any(|seg| {
+            seg == container_id
+                || seg
+                    .strip_prefix("docker-")
+                    .and_then(|s| s.strip_suffix(".scope"))
+                    == Some(container_id)
+                || seg
+                    .strip_prefix("cri-containerd-")
+                    .and_then(|s| s.strip_suffix(".scope"))
+                    == Some(container_id)
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
+    if pid <= 1 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let fd = check(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) } as libc::c_int)?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+pub fn pidfd_is_alive(pidfd: &OwnedFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        return rc == 0;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pidfd_is_alive(_pidfd: &OwnedFd) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn verify_container_proc(pid: i32, host_ns: (u64, u64), container_id: &str) -> io::Result<()> {
+    let ns = stat_path(Path::new(&format!("/proc/{pid}/ns/mnt")))?.ident();
+    if ns == host_ns {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    if !cgroup_matches_container(&cg, container_id) {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_proc_root(pid: i32) -> io::Result<OwnedFd> {
+    // `/proc/<pid>/root` is a magic procfs symlink, so O_NOFOLLOW cannot be used here;
+    // `open_container_root` pins `pidfd` and verifies namespace + cgroup before and after.
+    let p = cpath(Path::new(&format!("/proc/{pid}/root")))?;
+    let flags = WALK & !libc::O_NOFOLLOW;
+    let fd = check(unsafe { libc::open(p.as_ptr(), flags) })?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Pin a running container's rootfs via `pidfd_open`, verifying mount
+/// namespace isolation and cgroup ownership both before and after opening
+/// `/proc/<pid>/root`.
+#[cfg(target_os = "linux")]
+pub fn open_container_root(pid: i32, container_id: &str) -> io::Result<(OwnedFd, OwnedFd)> {
+    if container_id.is_empty() || !container_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let pidfd = pidfd_open(pid)?;
+    let host_ns = stat_path(Path::new("/proc/1/ns/mnt"))?.ident();
+    verify_container_proc(pid, host_ns, container_id)?;
+    let root_fd = open_proc_root(pid)?;
+    if !pidfd_is_alive(&pidfd) {
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    verify_container_proc(pid, host_ns, container_id)?;
+    let host_root = stat_path(Path::new("/"))?.ident();
+    if fstat(&root_fd)?.ident() == host_root {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok((root_fd, pidfd))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_container_root(_pid: i32, _container_id: &str) -> io::Result<(OwnedFd, OwnedFd)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "container root pinning is linux-only",
+    ))
 }
 
 /// Step into a subdirectory without following a symlink.
@@ -346,6 +469,12 @@ pub fn ftruncate(fd: &OwnedFd, size: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn checked_off(off: u64, done: usize) -> io::Result<libc::off_t> {
+    off.checked_add(done as u64)
+        .and_then(|o| libc::off_t::try_from(o).ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))
+}
+
 /// Append up to `count` bytes read at `off` to `buf`, without zeroing the
 /// space first; short only at end of file. On error `buf` is unchanged.
 pub fn pread_append(fd: &OwnedFd, buf: &mut Vec<u8>, count: usize, off: u64) -> io::Result<usize> {
@@ -353,6 +482,7 @@ pub fn pread_append(fd: &OwnedFd, buf: &mut Vec<u8>, count: usize, off: u64) -> 
     let base = buf.len();
     let mut done = 0;
     while done < count {
+        let cur_off = checked_off(off, done)?;
         // SAFETY: the kernel writes at most `count - done` bytes into the
         // reserved, unused tail of `buf`; only what it wrote becomes part of
         // `buf` below.
@@ -361,7 +491,7 @@ pub fn pread_append(fd: &OwnedFd, buf: &mut Vec<u8>, count: usize, off: u64) -> 
                 fd.as_raw_fd(),
                 buf.as_mut_ptr().add(base + done).cast(),
                 count - done,
-                (off + done as u64) as libc::off_t,
+                cur_off,
             )
         };
         if n < 0 {
@@ -382,14 +512,16 @@ pub fn pread_append(fd: &OwnedFd, buf: &mut Vec<u8>, count: usize, off: u64) -> 
 }
 
 pub fn pwrite_all(fd: &OwnedFd, data: &[u8], off: u64) -> io::Result<()> {
+    checked_off(off, data.len())?;
     let mut done = 0;
     while done < data.len() {
+        let cur_off = checked_off(off, done)?;
         let n = unsafe {
             libc::pwrite(
                 fd.as_raw_fd(),
                 data[done..].as_ptr().cast(),
                 data.len() - done,
-                (off + done as u64) as libc::off_t,
+                cur_off,
             )
         };
         if n < 0 {
@@ -515,7 +647,7 @@ mod tests {
         let d = tmp("walk");
         std::fs::create_dir(d.join("real")).unwrap();
         std::os::unix::fs::symlink("/", d.join("link")).unwrap();
-        let root = open_anchor(&d).unwrap();
+        let root = open_root_dir(&d).unwrap();
         assert!(walk(&root, b"real").is_ok());
         assert!(walk(&root, b"link").is_err());
         assert!(openat(&root, b"link", libc::O_RDONLY, 0).is_err());
@@ -524,9 +656,54 @@ mod tests {
     }
 
     #[test]
+    fn walk_components_rejects_intermediate_symlinks() {
+        let d = tmp("walk-comp");
+        std::fs::create_dir_all(d.join("real/_data")).unwrap();
+        let outside = tmp("walk-comp-out");
+        std::fs::create_dir_all(outside.join("_data")).unwrap();
+        std::os::unix::fs::symlink(&outside, d.join("evil")).unwrap();
+        std::fs::create_dir(d.join("leaf")).unwrap();
+        std::os::unix::fs::symlink(&outside, d.join("leaf/_data")).unwrap();
+
+        assert!(walk_components(&d, &[b"real", b"_data"]).is_ok());
+        assert!(walk_components(&d, &[b"evil", b"_data"]).is_err());
+        assert!(walk_components(&d, &[b"leaf", b"_data"]).is_err());
+        assert!(walk_components(&d, &[b"..", b"_data"]).is_err());
+
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn cgroup_matches_container_id() {
+        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(cgroup_matches_container(&format!("0::/docker/{id}\n"), id));
+        assert!(cgroup_matches_container(
+            &format!("0::/system.slice/docker-{id}.scope\n"),
+            id
+        ));
+        assert!(cgroup_matches_container(
+            &format!("0::/system.slice/cri-containerd-{id}.scope\n"),
+            id
+        ));
+        assert!(cgroup_matches_container(
+            &format!("12:pids:/docker/{id}/init.scope\n"),
+            id
+        ));
+        // Reject prefix/substring collisions, host root, empty, and non-hex IDs.
+        assert!(!cgroup_matches_container(
+            &format!("0::/docker/{id}dead\n"),
+            id
+        ));
+        assert!(!cgroup_matches_container("0::/\n", id));
+        assert!(!cgroup_matches_container("0::/docker/abc\n", ""));
+        assert!(!cgroup_matches_container("0::/docker/xyz\n", "xyz"));
+    }
+
+    #[test]
     fn lists_reads_writes_and_renames() {
         let d = tmp("ops");
-        let root = open_anchor(&d).unwrap();
+        let root = open_root_dir(&d).unwrap();
         mkdirat(&root, b"sub", 0o755).unwrap();
         let f = openat(&root, b"f", libc::O_CREAT | libc::O_RDWR, 0o644).unwrap();
         pwrite_all(&f, b"hello world", 0).unwrap();
@@ -565,7 +742,7 @@ mod tests {
     #[test]
     fn at_ops_reject_paths_and_dot_entries() {
         let d = tmp("comp");
-        let root = open_anchor(&d).unwrap();
+        let root = open_root_dir(&d).unwrap();
         for bad in [
             b"".as_slice(),
             b".",
@@ -605,6 +782,25 @@ mod tests {
         let f = openat(&root, b"f", libc::O_CREAT | libc::O_RDWR, 0o644).unwrap();
         assert_eq!(
             ftruncate(&f, u64::MAX).unwrap_err().raw_os_error(),
+            Some(libc::EFBIG)
+        );
+        assert_eq!(
+            pwrite_all(&f, b"", i64::MAX as u64 + 1)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EFBIG)
+        );
+        assert_eq!(
+            pwrite_all(&f, b"abc", u64::MAX - 1)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EFBIG)
+        );
+        let mut buf = Vec::new();
+        assert_eq!(
+            pread_append(&f, &mut buf, 4, u64::MAX - 1)
+                .unwrap_err()
+                .raw_os_error(),
             Some(libc::EFBIG)
         );
         std::fs::remove_dir_all(&d).unwrap();

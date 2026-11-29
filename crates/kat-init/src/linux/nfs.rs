@@ -29,6 +29,7 @@ const LISTEN_FD: i32 = 3;
 const LOG: &str = "/var/log/nfsd.log";
 const MAX_CONNS: usize = 64;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 
 struct NfsState {
     stopping: bool,
@@ -193,7 +194,13 @@ pub fn main() -> ! {
             }
             Err(e) => {
                 eprintln!("nfsd: accept: {e}");
-                std::process::exit(1);
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EOPNOTSUPP)
+                ) {
+                    std::process::exit(1);
+                }
+                thread::sleep(ACCEPT_ERR_BACKOFF);
             }
         }
     }
