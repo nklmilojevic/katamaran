@@ -497,10 +497,16 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     let body = #"{"message":"keep-alive error"}"#
     let (p1, close1) = try TestSocket.serveKeepAlive(
         prefix: "kat-ka",
-        response: "HTTP/1.1 404 Not Found\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+        response: "HTTP/1.1 404 Not Found\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)",
+        holdTimeout: 6
     )
     let t0 = clock.now
-    let stream1 = DockerStream(socketPath: p1, path: "/events", callbackQueue: callbackQueue)
+    let stream1 = DockerStream(
+        socketPath: p1,
+        path: "/events",
+        callbackQueue: callbackQueue,
+        errorBodyTimeout: 5
+    )
     let msg1: String? = await withCheckedContinuation { cont in
         stream1.onEnd = { err in cont.resume(returning: err?.localizedDescription) }
         stream1.start()
@@ -509,18 +515,24 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     try #require(msg1 == "keep-alive error")
     let peer1 = try #require(await close1.first(where: { _ in true }))
     #expect(peer1.peerClosed)
-    #expect(peer1.elapsed < .seconds(1.5))
-    #expect(elapsed1 < .seconds(1.5))
+    #expect(peer1.elapsed < .seconds(3.5))
+    #expect(elapsed1 < .seconds(3.5))
 
     // Chunked error on keep-alive connection.
     let chunkedBody = #"{"message":"chunked keep-alive"}"#
     let hexLen = String(chunkedBody.utf8.count, radix: 16)
     let (p2, close2) = try TestSocket.serveKeepAlive(
         prefix: "kat-ka",
-        response: "HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n\(hexLen)\r\n\(chunkedBody)\r\n0\r\n\r\n"
+        response: "HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n\(hexLen)\r\n\(chunkedBody)\r\n0\r\n\r\n",
+        holdTimeout: 6
     )
     let t1 = clock.now
-    let stream2 = DockerStream(socketPath: p2, path: "/events", callbackQueue: callbackQueue)
+    let stream2 = DockerStream(
+        socketPath: p2,
+        path: "/events",
+        callbackQueue: callbackQueue,
+        errorBodyTimeout: 5
+    )
     let msg2: String? = await withCheckedContinuation { cont in
         stream2.onEnd = { err in cont.resume(returning: err?.localizedDescription) }
         stream2.start()
@@ -529,8 +541,8 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     try #require(msg2 == "chunked keep-alive")
     let peer2 = try #require(await close2.first(where: { _ in true }))
     #expect(peer2.peerClosed)
-    #expect(peer2.elapsed < .seconds(1.5))
-    #expect(elapsed2 < .seconds(1.5))
+    #expect(peer2.elapsed < .seconds(3.5))
+    #expect(elapsed2 < .seconds(3.5))
 }
 
 @Test func testSocketInheritsNoSigPipeWhenPeerClosesBeforeAccept() throws {

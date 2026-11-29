@@ -311,13 +311,14 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     try #require(String(decoding: collected, as: UTF8.self) == body)
     let peer1 = try #require(await close1.first(where: { _ in true }))
     #expect(peer1.peerClosed)
-    #expect(peer1.elapsed < .seconds(1.5))
-    #expect(elapsed1 < .seconds(1.5))
+    #expect(peer1.elapsed < .seconds(3.5))
+    #expect(elapsed1 < .seconds(3.5))
 
     // Non-JSON error from Kubernetes stream attributes the error to Kubernetes, not Docker.
     let (p2, close2) = try TestSocket.serveKeepAlive(
         prefix: "kat-k8s",
-        response: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+        response: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+        holdTimeout: 6
     )
     let t1 = clock.now
     let s2 = DockerStream(
@@ -325,7 +326,8 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
         path: "/log",
         host: K8sClient.host,
         service: "Kubernetes",
-        callbackQueue: callbackQueue
+        callbackQueue: callbackQueue,
+        errorBodyTimeout: 5
     )
     let msg2: String? = await withCheckedContinuation { cont in
         s2.onEnd = { cont.resume(returning: $0?.localizedDescription) }
@@ -335,8 +337,8 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     try #require(msg2 == "Kubernetes answered HTTP 502")
     let peer2 = try #require(await close2.first(where: { _ in true }))
     #expect(peer2.peerClosed)
-    #expect(peer2.elapsed < .seconds(1.5))
-    #expect(elapsed2 < .seconds(1.5))
+    #expect(peer2.elapsed < .seconds(3.5))
+    #expect(elapsed2 < .seconds(3.5))
 }
 
 private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {

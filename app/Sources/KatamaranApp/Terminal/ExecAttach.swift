@@ -92,6 +92,7 @@ final class ExecAttach: @unchecked Sendable {
     private let socketPath: String
     private let container: String
     private let callbackQueue: DispatchQueue
+    private let errorBodyTimeout: TimeInterval
     private let lock = NSLock()
     private var socket: UnixSocket?
     private var streamReady = false
@@ -110,10 +111,18 @@ final class ExecAttach: @unchecked Sendable {
     var onStart: () -> Void = {}
     var onEnd: (End) -> Void = { _ in }
 
-    init(socketPath: String, container: String, cols: Int, rows: Int, callbackQueue: DispatchQueue = .main) {
+    init(
+        socketPath: String,
+        container: String,
+        cols: Int,
+        rows: Int,
+        callbackQueue: DispatchQueue = .main,
+        errorBodyTimeout: TimeInterval = 2
+    ) {
         self.socketPath = socketPath
         self.container = container
         self.callbackQueue = callbackQueue
+        self.errorBodyTimeout = errorBodyTimeout
         size = (max(1, cols), max(1, rows))
     }
 
@@ -339,7 +348,12 @@ final class ExecAttach: @unchecked Sendable {
             guard let upgraded, upgraded.head.code == 101 || upgraded.head.code == 200 else {
                 let head = upgraded?.head
                 let rest = head.map {
-                    DockerClient.readErrorBody(from: sock, head: $0, initial: upgraded?.rest ?? Data())
+                    DockerClient.readErrorBody(
+                        from: sock,
+                        head: $0,
+                        initial: upgraded?.rest ?? Data(),
+                        timeout: errorBodyTimeout
+                    )
                 } ?? (upgraded?.rest ?? Data())
                 throw DockerClient.failure(head?.code ?? 0, rest)
             }

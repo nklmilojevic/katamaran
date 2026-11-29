@@ -5,7 +5,9 @@ use std::sync::PoisonError;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use super::{ChildTarget, PgrpTarget, Reaper, is_unreaped_pidfd, last_errno};
+use super::{
+    ChildTarget, ChildWaitState, PgrpTarget, Reaper, last_errno, pid_wait_state, pidfd_wait_state,
+};
 use crate::linux::sys;
 
 /// Specification for [`Reaper::spawn_unlocked`], which spawns a child directly
@@ -193,6 +195,48 @@ pub(super) fn prepare_exec_tables(
         argv,
         envp,
     })
+}
+
+fn child_dead_before_gate(target: &ChildTarget) -> bool {
+    match target {
+        ChildTarget::Exited => true,
+        ChildTarget::PidFd(fd) => pidfd_wait_state(fd) != ChildWaitState::Alive,
+        ChildTarget::Pid { pid, .. } => pid_wait_state(*pid) != ChildWaitState::Alive,
+    }
+}
+
+fn decode_child_errno(err_buf: [u8; 4], cwd_display: &str) -> io::Error {
+    let raw = i32::from_ne_bytes(err_buf);
+    if raw & CHILD_ERR_CHDIR != 0 {
+        let e = io::Error::from_raw_os_error(raw & !CHILD_ERR_CHDIR);
+        io::Error::new(e.kind(), format!("workdir {cwd_display:?}: {e}"))
+    } else {
+        io::Error::from_raw_os_error(raw)
+    }
+}
+
+pub(super) fn drain_err_pipe_nonblocking(err_r: &OwnedFd) -> ([u8; 4], usize) {
+    let mut err_buf = [0u8; 4];
+    let mut err_off = 0usize;
+    while err_off < err_buf.len() {
+        let rc = unsafe {
+            libc::read(
+                err_r.as_raw_fd(),
+                err_buf[err_off..].as_mut_ptr().cast(),
+                err_buf.len() - err_off,
+            )
+        };
+        if rc > 0 {
+            err_off += rc as usize;
+        } else if rc == 0 {
+            break;
+        } else if last_errno() == libc::EINTR {
+            continue;
+        } else {
+            break;
+        }
+    }
+    (err_buf, err_off)
 }
 
 impl Reaper {
@@ -411,7 +455,7 @@ impl Reaper {
             let mut table = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
             match clone_pidfd {
                 Some(fd) => {
-                    if is_unreaped_pidfd(&fd) {
+                    if pidfd_wait_state(&fd) != ChildWaitState::Reaped {
                         let (token, rx) = table.register(pid);
                         (ChildTarget::PidFd(fd), PgrpTarget { pid, token }, rx)
                     } else {
@@ -420,7 +464,7 @@ impl Reaper {
                     }
                 }
                 None => match sys::pidfd_open(pid) {
-                    Ok(fd) if is_unreaped_pidfd(&fd) => {
+                    Ok(fd) if pidfd_wait_state(&fd) != ChildWaitState::Reaped => {
                         let (token, rx) = table.register(pid);
                         (ChildTarget::PidFd(fd), PgrpTarget { pid, token }, rx)
                     }
@@ -429,6 +473,10 @@ impl Reaper {
                         (ChildTarget::Exited, PgrpTarget { pid, token: 0 }, rx)
                     }
                     Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+                        let (_tx, rx) = mpsc::channel();
+                        (ChildTarget::Exited, PgrpTarget { pid, token: 0 }, rx)
+                    }
+                    Err(_) if pid_wait_state(pid) == ChildWaitState::Reaped => {
                         let (_tx, rx) = mpsc::channel();
                         (ChildTarget::Exited, PgrpTarget { pid, token: 0 }, rx)
                     }
@@ -443,6 +491,23 @@ impl Reaper {
                 },
             }
         };
+
+        // Do not rely on `write(go_w)` returning EPIPE if the child died before
+        // gate release: a concurrent `fork()`/`clone3()` in another thread can
+        // transiently hold `go_r`/`err_w` open in the sibling child.
+        if child_dead_before_gate(&target) {
+            drop(go_w);
+            let (err_buf, err_off) = drain_err_pipe_nonblocking(&err_r);
+            drop(err_r);
+            self.finish_failed_unlocked_child(pgrp, &target, &rx);
+            if err_off == 4 {
+                return Err(decode_child_errno(err_buf, &cwd_display));
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "child terminated before gate release",
+            ));
+        }
 
         let go_byte = [1u8];
         let mut gate_err = None;
@@ -554,6 +619,7 @@ impl Reaper {
                     format!("failed to release child registration gate: {e}"),
                 ));
             }
+            debug_assert!(!matches!(target, ChildTarget::Exited));
             if cancel_fd_closed(cancel_fd) {
                 self.signal_target(&target, libc::SIGKILL);
                 let _ = self.signal_pgrp_target(pgrp, libc::SIGKILL);
@@ -568,16 +634,7 @@ impl Reaper {
 
         self.finish_failed_unlocked_child(pgrp, &target, &rx);
         if err_off == 4 {
-            let raw = i32::from_ne_bytes(err_buf);
-            if raw & CHILD_ERR_CHDIR != 0 {
-                let e = io::Error::from_raw_os_error(raw & !CHILD_ERR_CHDIR);
-                Err(io::Error::new(
-                    e.kind(),
-                    format!("workdir {cwd_display:?}: {e}"),
-                ))
-            } else {
-                Err(io::Error::from_raw_os_error(raw))
-            }
+            Err(decode_child_errno(err_buf, &cwd_display))
         } else {
             Err(io::Error::other("child terminated before completing exec"))
         }

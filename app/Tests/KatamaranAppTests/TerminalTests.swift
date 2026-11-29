@@ -224,7 +224,7 @@ private final class Collector: @unchecked Sendable {
                     let body = #"{"message":"container is not running"}"#
                     TestSocket.writeAll(c, "HTTP/1.1 409 Conflict\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
                     // Hold connection open (keep-alive) to verify ExecAttach stops at Content-Length.
-                    closeCont.yield(TestSocket.waitForPeerClose(c, timeout: 5))
+                    closeCont.yield(TestSocket.waitForPeerClose(c, timeout: 6))
                     closeCont.finish()
                 }
             }.start()
@@ -237,7 +237,8 @@ private final class Collector: @unchecked Sendable {
         container: "web",
         cols: 80,
         rows: 24,
-        callbackQueue: callbackQueue
+        callbackQueue: callbackQueue,
+        errorBodyTimeout: 5
     )
     let ended = AsyncStream<ExecAttach.End> { cont in
         attach.onEnd = { cont.yield($0); cont.finish() }
@@ -249,8 +250,8 @@ private final class Collector: @unchecked Sendable {
     try #require(end == .failed("container is not running"))
     let peer = try #require(await closeStream.first(where: { _ in true }))
     #expect(peer.peerClosed)
-    #expect(peer.elapsed < .seconds(1.5))
-    #expect(elapsed < .seconds(1.5))
+    #expect(peer.elapsed < .seconds(3.5))
+    #expect(elapsed < .seconds(3.5))
 }
 
 @MainActor

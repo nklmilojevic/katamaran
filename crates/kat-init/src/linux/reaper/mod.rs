@@ -94,26 +94,51 @@ fn last_errno() -> libc::c_int {
         .unwrap_or(libc::EIO)
 }
 
-fn is_unreaped_pidfd(pidfd: &OwnedFd) -> bool {
-    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChildWaitState {
+    Alive,
+    Zombie,
+    Reaped,
+}
+
+fn waitid_state(idtype: libc::idtype_t, id: libc::id_t) -> ChildWaitState {
     loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let rc = unsafe {
             libc::waitid(
-                libc::P_PIDFD,
-                pidfd.as_raw_fd() as libc::id_t,
+                idtype,
+                id,
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             )
         };
         if rc == 0 {
-            return true;
+            return if unsafe { info.si_pid() } > 0 {
+                ChildWaitState::Zombie
+            } else {
+                ChildWaitState::Alive
+            };
         }
         let e = last_errno();
         if e == libc::EINTR {
             continue;
         }
-        return !matches!(e, libc::ECHILD | libc::ESRCH);
+        if matches!(e, libc::ECHILD | libc::ESRCH) {
+            return ChildWaitState::Reaped;
+        }
+        return ChildWaitState::Alive;
     }
+}
+
+pub(super) fn pidfd_wait_state(pidfd: &OwnedFd) -> ChildWaitState {
+    waitid_state(libc::P_PIDFD, pidfd.as_raw_fd() as libc::id_t)
+}
+
+pub(super) fn pid_wait_state(pid: libc::pid_t) -> ChildWaitState {
+    if pid <= 0 {
+        return ChildWaitState::Reaped;
+    }
+    waitid_state(libc::P_PID, pid as libc::id_t)
 }
 
 impl Reaper {

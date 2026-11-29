@@ -448,6 +448,7 @@ final class DockerStream: @unchecked Sendable {
     private let host: String
     private let service: String
     private let callbackQueue: DispatchQueue
+    private let errorBodyTimeout: TimeInterval
     private let lock = NSLock()
     private var socket: UnixSocket?
     private var cancelled = false
@@ -459,13 +460,15 @@ final class DockerStream: @unchecked Sendable {
         path: String,
         host: String = "docker",
         service: String = "Docker",
-        callbackQueue: DispatchQueue = .main
+        callbackQueue: DispatchQueue = .main,
+        errorBodyTimeout: TimeInterval = 2
     ) {
         self.socketPath = socketPath
         self.path = path
         self.host = host
         self.service = service
         self.callbackQueue = callbackQueue
+        self.errorBodyTimeout = errorBodyTimeout
     }
 
     func start() {
@@ -506,7 +509,12 @@ final class DockerStream: @unchecked Sendable {
 
             let (parsed, body) = try HTTPUnixClient.readResponseHead(from: sock, deadline: handshakeDeadline)
             guard parsed.code == 200 else {
-                let rest = DockerClient.readErrorBody(from: sock, head: parsed, initial: body)
+                let rest = DockerClient.readErrorBody(
+                    from: sock,
+                    head: parsed,
+                    initial: body,
+                    timeout: errorBodyTimeout
+                )
                 throw DockerClient.failure(parsed.code, rest, service: service)
             }
             // Streaming phase: a quiet container or event stream can pause indefinitely.

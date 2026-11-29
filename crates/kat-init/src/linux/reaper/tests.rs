@@ -8,7 +8,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::spawn_unlocked::{EXEC_NAME_MAX, EXEC_PATH_MAX, prepare_exec_tables};
+use super::spawn_unlocked::{
+    EXEC_NAME_MAX, EXEC_PATH_MAX, drain_err_pipe_nonblocking, prepare_exec_tables,
+};
 use super::*;
 
 #[test]
@@ -198,6 +200,160 @@ fn spawn_unlocked_fails_when_child_dies_before_gate_release() {
         Err(e) => e,
     };
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+}
+
+#[test]
+fn wait_state_distinguishes_alive_zombie_and_reaped_and_err_drain_is_nonblocking() {
+    let (r, w) = sys::pipe().unwrap();
+    sys::set_nonblocking(&r).unwrap();
+    // Simulate a sibling holding err_w open: drain must return immediately without blocking.
+    let (_, off) = drain_err_pipe_nonblocking(&r);
+    assert_eq!(off, 0);
+    let bytes = libc::ENOENT.to_ne_bytes();
+    assert_eq!(
+        unsafe { libc::write(w.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) },
+        4
+    );
+    let (buf, off) = drain_err_pipe_nonblocking(&r);
+    assert_eq!(off, 4);
+    assert_eq!(i32::from_ne_bytes(buf), libc::ENOENT);
+    drop(w);
+    drop(r);
+
+    let mut child = Command::new("/bin/sleep").arg("10").spawn().unwrap();
+    let pid = child.id() as libc::pid_t;
+    let pidfd = sys::pidfd_open(pid).ok();
+    assert_eq!(pid_wait_state(pid), ChildWaitState::Alive);
+    if let Some(ref fd) = pidfd {
+        assert_eq!(pidfd_wait_state(fd), ChildWaitState::Alive);
+    }
+
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && pid_wait_state(pid) == ChildWaitState::Alive {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(pid_wait_state(pid), ChildWaitState::Zombie);
+    if let Some(ref fd) = pidfd {
+        assert_eq!(pidfd_wait_state(fd), ChildWaitState::Zombie);
+    }
+
+    let _ = child.wait().unwrap();
+    assert_eq!(pid_wait_state(pid), ChildWaitState::Reaped);
+    if let Some(ref fd) = pidfd {
+        assert_eq!(pidfd_wait_state(fd), ChildWaitState::Reaped);
+    }
+}
+
+#[test]
+fn spawn_unlocked_pre_gate_death_fails_cleanly_under_concurrent_fork_racers() {
+    use std::sync::Arc;
+
+    let reaper = Reaper::shared_for_tests();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut racers = Vec::new();
+    for _ in 0..4 {
+        let stop = stop.clone();
+        racers.push(thread::spawn(move || {
+            let req = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000,
+            };
+            while !stop.load(Ordering::Relaxed) {
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    unsafe {
+                        libc::nanosleep(&req, std::ptr::null_mut());
+                        libc::_exit(0);
+                    }
+                } else if pid > 0 {
+                    let mut st = 0;
+                    unsafe {
+                        while libc::waitpid(pid, &mut st, 0) < 0 {
+                            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }));
+    }
+
+    for iter in 0..40 {
+        let reap_in_hook = iter % 2 == 0;
+        let spec = UnlockedSpawnSpec {
+            program: "/bin/true".into(),
+            args: vec![],
+            env: vec![("PATH".into(), DEFAULT_PATH.into())],
+            stdin: open_devnull_fd(),
+            stdout: open_devnull_fd(),
+            stderr: open_devnull_fd(),
+            cwd: c"/".into(),
+            cgroup_procs_fd: None,
+            pty: false,
+            cancel_fd: None,
+        };
+        let (pid_tx, pid_rx) = mpsc::channel();
+        let err = match reaper.spawn_unlocked_inner(
+            spec,
+            Some(Box::new(move |pid| {
+                let _ = pid_tx.send(pid);
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                if reap_in_hook {
+                    let mut st = 0;
+                    unsafe {
+                        while libc::waitpid(pid, &mut st, 0) < 0 {
+                            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline {
+                        if unsafe { libc::kill(pid, 0) } < 0
+                            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                        {
+                            break;
+                        }
+                        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                            && stat
+                                .rsplit_once(") ")
+                                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            })),
+        ) {
+            Ok(_) => panic!(
+                "pre-gate child death must fail even with concurrent fork() racers (iter={iter}, reap_in_hook={reap_in_hook})"
+            ),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+        let observed_pid = pid_rx.recv().unwrap();
+        assert!(
+            !reaper
+                .watched
+                .lock()
+                .unwrap()
+                .children
+                .contains_key(&observed_pid)
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    for r in racers {
+        r.join().unwrap();
+    }
 }
 
 #[test]
