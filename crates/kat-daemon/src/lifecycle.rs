@@ -2,11 +2,13 @@
 //! for a hung guest, pausing across sleep, and restarting a VM process that
 //! died.
 
-use std::io;
+use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,19 +21,328 @@ use crate::vm::unix_now_ns;
 /// the worst case, see kat-init `shutdown.rs`) before killing the VM.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(45);
 
+const CONTROL_QUEUE_FRAMES: usize = 256;
+const CONTROL_QUEUE_BYTES: usize = 4 << 20;
+const CONTROL_WRITE_SLICE: Duration = Duration::from_millis(250);
+const CONTROL_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct QueuedFrame {
+    bytes: Vec<u8>,
+    shutdown_seq: Option<u64>,
+}
+
+#[derive(Default)]
+struct QueueState {
+    queue: VecDeque<QueuedFrame>,
+    queued_bytes: usize,
+    paused: bool,
+    closed: bool,
+    draining: bool,
+    shutting_down: bool,
+    writer_exited: bool,
+    shutdown_seq: u64,
+    shutdown_flushed_seq: u64,
+}
+
+impl QueueState {
+    fn has_capacity(&self, bytes: usize) -> bool {
+        self.queue.is_empty()
+            || (self.queue.len() < CONTROL_QUEUE_FRAMES
+                && self.queued_bytes.saturating_add(bytes) <= CONTROL_QUEUE_BYTES)
+    }
+
+    fn push(&mut self, frame: QueuedFrame) {
+        self.queued_bytes = self.queued_bytes.saturating_add(frame.bytes.len());
+        self.queue.push_back(frame);
+    }
+
+    fn pop(&mut self) -> Option<QueuedFrame> {
+        let frame = self.queue.pop_front()?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(frame.bytes.len());
+        Some(frame)
+    }
+
+    fn clear_queue(&mut self) {
+        self.queue.clear();
+        self.queued_bytes = 0;
+    }
+}
+
+struct ControlShared {
+    sock: UnixStream,
+    state: Mutex<QueueState>,
+    cvar: Condvar,
+}
+
+struct ControlHandle {
+    shared: Arc<ControlShared>,
+    writer: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl Drop for ControlHandle {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.draining = true;
+            self.shared.cvar.notify_all();
+        }
+        let handle = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
+}
+
 /// The host side of the control channel, shared by the threads that write
-/// to it. Each message is written whole under the lock.
+/// to it. Frames are serialized by a single background writer thread so no
+/// caller ever holds a mutex across blocking socket I/O and shutdown can
+/// abort stalled writes without toggling `O_NONBLOCK` on the shared socket.
 #[derive(Clone)]
-pub struct Control(Arc<Mutex<UnixStream>>);
+pub struct Control {
+    handle: Arc<ControlHandle>,
+}
 
 impl Control {
     pub fn new(conn: &UnixStream) -> io::Result<Control> {
-        Ok(Control(Arc::new(Mutex::new(conn.try_clone()?))))
+        let sock = conn.try_clone()?;
+        let mut writer_sock = conn.try_clone()?;
+        if let Err(e) = writer_sock.set_write_timeout(Some(CONTROL_WRITE_SLICE))
+            && e.raw_os_error() != Some(libc::EINVAL)
+        {
+            return Err(e);
+        }
+        let shared = Arc::new(ControlShared {
+            sock,
+            state: Mutex::new(QueueState::default()),
+            cvar: Condvar::new(),
+        });
+        let w_shared = shared.clone();
+        let writer_thread = thread::Builder::new()
+            .name("control-writer".into())
+            .spawn(move || writer_loop(&w_shared, &mut writer_sock))?;
+        Ok(Control {
+            handle: Arc::new(ControlHandle {
+                shared,
+                writer: Mutex::new(Some(writer_thread)),
+            }),
+        })
     }
 
     pub fn send(&self, msg: &Msg) -> io::Result<()> {
-        kat_proto::write_msg(&mut *self.0.lock().unwrap(), msg)
+        let frame = encode_msg(msg)?;
+        let bytes = frame.len();
+        let deadline = Instant::now() + CONTROL_SEND_TIMEOUT;
+        let shared = &self.handle.shared;
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.closed || st.draining || st.shutting_down || st.writer_exited {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "control channel closed",
+                ));
+            }
+            if st.has_capacity(bytes) {
+                st.push(QueuedFrame {
+                    bytes: frame,
+                    shutdown_seq: None,
+                });
+                shared.cvar.notify_all();
+                return Ok(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "control send queue full",
+                ));
+            }
+            st = shared
+                .cvar
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
+
+    pub fn try_send(&self, msg: &Msg) -> io::Result<()> {
+        let frame = encode_msg(msg)?;
+        let bytes = frame.len();
+        let shared = &self.handle.shared;
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed || st.draining || st.shutting_down || st.writer_exited {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "control channel closed",
+            ));
+        }
+        if !st.has_capacity(bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "control send queue full",
+            ));
+        }
+        st.push(QueuedFrame {
+            bytes: frame,
+            shutdown_seq: None,
+        });
+        shared.cvar.notify_all();
+        Ok(())
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let shared = &self.handle.shared;
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.paused = paused;
+        shared.cvar.notify_all();
+    }
+
+    pub fn send_shutdown(&self, timeout: Duration) -> io::Result<()> {
+        let frame = encode_msg(&Msg::Shutdown)?;
+        let deadline = Instant::now() + timeout;
+        let shared = &self.handle.shared;
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed || st.draining || st.writer_exited {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "control channel closed",
+            ));
+        }
+        st.shutting_down = true;
+        st.paused = false;
+        st.clear_queue();
+        st.shutdown_seq += 1;
+        let seq = st.shutdown_seq;
+        st.push(QueuedFrame {
+            bytes: frame,
+            shutdown_seq: Some(seq),
+        });
+        shared.cvar.notify_all();
+
+        while st.shutdown_flushed_seq < seq {
+            if st.closed || st.writer_exited {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "control channel closed before shutdown flushed",
+                ));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(st);
+                self.close();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out sending shutdown to guest",
+                ));
+            }
+            st = shared
+                .cvar
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        let shared = &self.handle.shared;
+        {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            st.shutting_down = true;
+            st.clear_queue();
+            shared.cvar.notify_all();
+        }
+        let _ = shared.sock.shutdown(Shutdown::Both);
+    }
+}
+
+fn encode_msg(msg: &Msg) -> io::Result<Vec<u8>> {
+    let frame = msg.encode();
+    let len = frame.len().saturating_sub(4);
+    if len > kat_proto::MAX_FRAME {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("control frame too large ({len} > {})", kat_proto::MAX_FRAME),
+        ));
+    }
+    Ok(frame)
+}
+
+fn writer_loop(shared: &ControlShared, sock: &mut UnixStream) {
+    'outer: loop {
+        let frame = {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if st.closed {
+                    break 'outer;
+                }
+                if st.paused && !st.draining && !st.shutting_down {
+                    st = shared.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                if let Some(frame) = st.pop() {
+                    shared.cvar.notify_all();
+                    break frame;
+                }
+                if st.draining {
+                    break 'outer;
+                }
+                st = shared.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+
+        let mut written = 0;
+        while written < frame.bytes.len() {
+            {
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                while st.paused && !st.closed && !st.draining && !st.shutting_down {
+                    st = shared.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if st.closed {
+                    break 'outer;
+                }
+            }
+            match sock.write(&frame.bytes[written..]) {
+                Ok(0) => {
+                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.closed = true;
+                    break 'outer;
+                }
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.closed || st.draining {
+                        st.closed = true;
+                        break 'outer;
+                    }
+                }
+                Err(_) => {
+                    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.closed = true;
+                    break 'outer;
+                }
+            }
+        }
+
+        if let Some(seq) = frame.shutdown_seq {
+            let _ = sock.flush();
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown_flushed_seq = st.shutdown_flushed_seq.max(seq);
+            shared.cvar.notify_all();
+        }
+    }
+
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.writer_exited = true;
+    st.closed = true;
+    st.clear_queue();
+    shared.cvar.notify_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -201,14 +512,21 @@ impl Watchdog {
                         return;
                     }
                     if paused.load(Ordering::SeqCst) {
-                        detector.lock().unwrap().reset(Instant::now());
+                        detector
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reset(Instant::now());
                         continue;
                     }
                     seq += 1;
                     if control.send(&Msg::Ping { seq }).is_err() {
                         return;
                     }
-                    if let Some(silent) = detector.lock().unwrap().check(Instant::now()) {
+                    if let Some(silent) = detector
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .check(Instant::now())
+                    {
                         eprintln!("katamaran: guest not responding for {} s", silent.as_secs());
                     }
                 }
@@ -217,7 +535,12 @@ impl Watchdog {
     }
 
     pub fn pong(&self) {
-        if let Some(silent) = self.detector.lock().unwrap().answered(Instant::now()) {
+        if let Some(silent) = self
+            .detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .answered(Instant::now())
+        {
             println!(
                 "katamaran: guest responding again after {} s",
                 silent.as_secs()
@@ -227,7 +550,10 @@ impl Watchdog {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
-        self.detector.lock().unwrap().reset(Instant::now());
+        self.detector
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset(Instant::now());
     }
 
     pub fn stop(&self) {
@@ -247,13 +573,19 @@ impl Drop for Watchdog {
 /// Freeze or thaw the VM's vCPUs (handled in `kat_vmm::vmctl`). Returns
 /// how long the signal took to deliver.
 pub fn set_vm_paused(pid: i32, paused: bool) -> io::Result<Duration> {
+    if pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid VM pid {pid}"),
+        ));
+    }
     let t = Instant::now();
     let sig = if paused {
         kat_vmm::vmctl::PAUSE_SIGNAL
     } else {
         kat_vmm::vmctl::RESUME_SIGNAL
     };
-    if pid <= 0 || unsafe { libc::kill(pid, sig) } != 0 {
+    if unsafe { libc::kill(pid, sig) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(t.elapsed())
@@ -288,7 +620,7 @@ impl Restarts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const S: u64 = 1_000_000_000;
@@ -378,5 +710,203 @@ mod tests {
         }
         drop((a, c));
         assert_eq!(reader.join().unwrap(), 800);
+    }
+
+    #[test]
+    fn set_vm_paused_rejects_nonpositive_pid_without_stale_errno() {
+        for stale_errno in [0, libc::ENOENT, libc::EPERM] {
+            unsafe {
+                *libc::__error() = stale_errno;
+            }
+            let err0 = set_vm_paused(0, true).unwrap_err();
+            assert_eq!(err0.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err0.raw_os_error(), None);
+
+            unsafe {
+                *libc::__error() = stale_errno;
+            }
+            let err_neg = set_vm_paused(-42, false).unwrap_err();
+            assert_eq!(err_neg.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(err_neg.raw_os_error(), None);
+        }
+    }
+
+    pub(crate) fn saturate_send_buffer(sock: &UnixStream) {
+        sock.set_nonblocking(true).unwrap();
+        for chunk_size in [4096usize, 64, 1] {
+            let junk = vec![0u8; chunk_size];
+            loop {
+                match (&*sock).write(&junk) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("saturate_send_buffer write failed: {e}"),
+                }
+            }
+        }
+        sock.set_nonblocking(false).unwrap();
+    }
+
+    pub(crate) fn saturate_control_queue(c: &Control) -> Msg {
+        let make_event = |len: usize| {
+            Msg::FsEvents(vec![kat_proto::FsEvent {
+                id: 1,
+                ino: 1,
+                op: kat_proto::FsOp::Modify,
+                cookie: 0,
+                dir: false,
+                name: "a".repeat(len),
+            }])
+        };
+
+        // Pause the writer while filling so `"control-writer"` cannot pop frames
+        // mid-fill. Put one 16 KiB head frame (larger than the kernel socket
+        // buffer) first, then fill `CONTROL_QUEUE_BYTES` (4 MiB) down to <14 B
+        // free and return a 512 KiB `blocked_msg`: even after unpausing,
+        // `"control-writer"` can pop at most the 16 KiB head frame before hitting
+        // the saturated kernel socket, so `blocked_msg` (512 KiB) can never fit.
+        c.set_paused(true);
+        let head_event = make_event(16 * 1024);
+        c.try_send(&head_event).unwrap();
+
+        let blocked_msg = make_event(512 * 1024);
+        for (msg, max_tries) in [
+            (blocked_msg.clone(), 16usize),
+            (make_event(16 * 1024), 64),
+            (make_event(1024), 64),
+        ] {
+            for _ in 0..max_tries {
+                match c.try_send(&msg) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected try_send error: {e}"),
+                }
+            }
+        }
+
+        let mut saw_would_block = false;
+        for _ in 0..256 {
+            match c.try_send(&Msg::StatsRequest) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    saw_would_block = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected try_send error: {e}"),
+            }
+        }
+        assert!(
+            saw_would_block,
+            "expected bounded queue to return WouldBlock"
+        );
+        let stats_err = c.try_send(&Msg::StatsRequest).unwrap_err();
+        assert_eq!(stats_err.kind(), io::ErrorKind::WouldBlock);
+        let blocked_err = c.try_send(&blocked_msg).unwrap_err();
+        assert_eq!(blocked_err.kind(), io::ErrorKind::WouldBlock);
+        c.set_paused(false);
+        blocked_msg
+    }
+
+    #[test]
+    fn control_send_and_shutdown_do_not_deadlock_when_peer_stops_reading() {
+        use std::os::fd::AsRawFd;
+
+        let (a, _unread_peer) = UnixStream::pair().unwrap();
+        saturate_send_buffer(&a);
+        let c = Control::new(&a).unwrap();
+
+        // `Control` must never toggle `O_NONBLOCK` on the shared open file
+        // description used by `run.rs`'s blocking reader thread.
+        let flags = unsafe { libc::fcntl(a.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(flags & libc::O_NONBLOCK, 0);
+
+        let blocked_msg = saturate_control_queue(&c);
+
+        let c_blocked = c.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let blocked_sender = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            c_blocked.send(&blocked_msg)
+        });
+        entered_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let t = Instant::now();
+        let err = c.send_shutdown(Duration::from_millis(120)).unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::BrokenPipe
+            ),
+            "unexpected send_shutdown error: {err}"
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "send_shutdown took too long: {:?}",
+            t.elapsed()
+        );
+
+        let sender_err = blocked_sender.join().unwrap().unwrap_err();
+        assert_eq!(sender_err.kind(), io::ErrorKind::BrokenPipe);
+
+        let drop_start = Instant::now();
+        drop(c);
+        drop(a);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "Control drop hung: {:?}",
+            drop_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn control_recovers_from_transient_pause_without_corrupting_frames() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let c = Control::new(&a).unwrap();
+
+        let big_payload = Msg::FsEvents(vec![kat_proto::FsEvent {
+            id: 1,
+            ino: 1,
+            op: kat_proto::FsOp::Modify,
+            cookie: 0,
+            dir: false,
+            name: "x".repeat(16 * 1024),
+        }]);
+
+        // 1. Pause Control while peer is not draining; queue absorbs frames,
+        //    and writer pauses cleanly without partial writes or spinning.
+        c.set_paused(true);
+        for seq in 0..10u64 {
+            c.send(&Msg::Ping { seq }).unwrap();
+        }
+        c.set_paused(false);
+
+        // 2. Now send enough large frames to saturate the kernel send buffer
+        //    while the peer waits longer than `CONTROL_WRITE_SLICE` (250 ms)
+        //    so the writer hits SO_SNDTIMEO mid-burst and must retry without
+        //    corrupting frame boundaries.
+        for _ in 0..8 {
+            c.send(&big_payload).unwrap();
+        }
+        thread::sleep(Duration::from_millis(350));
+        let reader = thread::spawn(move || {
+            let mut pings = Vec::new();
+            let mut big_count = 0;
+            while let Some(msg) = kat_proto::read_msg(&mut b).unwrap() {
+                match msg {
+                    Msg::Ping { seq } => pings.push(seq),
+                    Msg::FsEvents(_) => big_count += 1,
+                    other => panic!("unexpected msg: {other:?}"),
+                }
+            }
+            (big_count, pings)
+        });
+        c.send(&Msg::Ping { seq: 777 }).unwrap();
+        drop((a, c));
+
+        let (big_count, pings) = reader.join().unwrap();
+        assert_eq!(big_count, 8);
+        let expected: Vec<u64> = (0..10).chain(std::iter::once(777)).collect();
+        assert_eq!(pings, expected);
     }
 }

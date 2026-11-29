@@ -133,6 +133,32 @@ pub enum Event {
     },
 }
 
+/// Metadata for a host sleep/wake notification forwarded into [`run_vm`].
+#[derive(Debug)]
+pub struct PowerNotice {
+    pub event: PowerEvent,
+    pub ack: Option<Sender<()>>,
+    pub queued_at: Instant,
+    pub expired: Arc<AtomicBool>,
+}
+
+impl PowerNotice {
+    pub fn new(event: PowerEvent, ack: Option<Sender<()>>) -> Self {
+        Self {
+            event,
+            ack,
+            queued_at: Instant::now(),
+            expired: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn acknowledge(self) {
+        if let Some(ack) = self.ack {
+            let _ = ack.send(());
+        }
+    }
+}
+
 /// Requests to a running [`run_vm`].
 #[derive(Debug)]
 pub enum Control {
@@ -141,7 +167,7 @@ pub enum Control {
     Stats,
     /// The Mac is going to sleep or woke up. The sender, if any, is told
     /// once the VM is ready for it (paused before sleep, when configured).
-    Power(PowerEvent, Option<Sender<()>>),
+    Power(PowerNotice),
 }
 
 enum Input {
@@ -471,11 +497,24 @@ enum End {
 /// How long a sleep notification waits for the VM before letting the Mac
 /// sleep anyway.
 const POWER_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const FAILED_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+const CRASH_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct ExpireOnDrop(Arc<AtomicBool>);
+
+impl Drop for ExpireOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 /// Hand a sleep or wake to `control` and wait until the VM handled it.
 pub fn forward_power(control: &Sender<Control>, event: PowerEvent) {
     let (ack, done) = mpsc::channel();
-    if control.send(Control::Power(event, Some(ack))).is_ok() {
+    let notice = PowerNotice::new(event, Some(ack));
+    let _expire = ExpireOnDrop(notice.expired.clone());
+    if control.send(Control::Power(notice)).is_ok() {
         let _ = done.recv_timeout(POWER_ACK_TIMEOUT);
     }
 }
@@ -512,9 +551,13 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
             }
         });
     }
-    if let Err(e) = power::watch(move |event| forward_power(&tx, event)) {
-        eprintln!("katamaran: no sleep/wake notifications: {e:#}");
-    }
+    let _power = match power::watch(move |event| forward_power(&tx, event)) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            eprintln!("katamaran: no sleep/wake notifications: {e:#}");
+            None
+        }
+    };
     let relay_budget = crate::autofwd::RelayBudget::from_process_limits();
     run_vm(&args, relay_budget, rx, &mut |_| {})
 }
@@ -592,9 +635,7 @@ fn wait_for_stop(rx: &Receiver<Input>, delay: Duration) -> bool {
     loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Input::Control(Control::Shutdown)) => return true,
-            Ok(Input::Control(Control::Power(_, Some(ack)))) => {
-                let _ = ack.send(());
-            }
+            Ok(Input::Control(Control::Power(notice))) => notice.acknowledge(),
             Ok(_) => {}
             Err(_) => return false,
         }
@@ -885,19 +926,103 @@ fn session(
             let _ = cap_tx.send(Input::ListenerCapacityAvailable(id));
         })
     };
+    let end = serve_session_with(
+        id,
+        vm_pid,
+        running.t_spawn,
+        args.pause_on_sleep,
+        &mut running.child,
+        control,
+        watcher,
+        clock,
+        watchdog,
+        rx,
+        tx,
+        forwarder.as_ref(),
+        &mut auto_forwards,
+        files.as_ref(),
+        &docker_sock,
+        &console_log,
+        SHUTDOWN_WRITE_TIMEOUT,
+        lifecycle::SHUTDOWN_TIMEOUT,
+        FAILED_SHUTDOWN_WAIT,
+        CRASH_WAIT_TIMEOUT,
+        lifecycle::set_vm_paused,
+        on_event,
+    );
+    if !matches!(running.child.try_wait(), Ok(Some(_))) {
+        let _ = running.child.kill();
+        let _ = running.child.wait();
+    }
+    if let Some((dir, port_file)) = files.as_ref() {
+        match nfs::finish_shutdown_cleanup(dir, port_file, Duration::from_secs(2)) {
+            Ok(true) => println!("katamaran: unmounted late NFS mount {}", dir.display()),
+            Ok(false) => {}
+            Err(e) => eprintln!("katamaran: {e:#}"),
+        }
+    }
+    let _ = fs::remove_file(&pid_file);
+    Ok(end)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_session_with(
+    id: u64,
+    vm_pid: u32,
+    t_spawn: Instant,
+    pause_on_sleep: bool,
+    child: &mut std::process::Child,
+    control: lifecycle::Control,
+    watcher: crate::fswatch::Watcher,
+    clock: ClockSync,
+    watchdog: Watchdog,
+    rx: &Receiver<Input>,
+    tx: &Sender<Input>,
+    forwarder: Option<&net::Forwarder>,
+    auto_forwards: &mut AutoForwardTracker,
+    files: Option<&(PathBuf, PathBuf)>,
+    docker_sock: &Path,
+    console_log: &Path,
+    shutdown_write_timeout: Duration,
+    shutdown_wait_timeout: Duration,
+    failed_shutdown_wait_timeout: Duration,
+    crash_wait_timeout: Duration,
+    mut pause_fn: impl FnMut(i32, bool) -> std::io::Result<Duration>,
+    on_event: &mut dyn FnMut(Event),
+) -> End {
     let mut mounted = false;
     let mut paused = false;
     let mount_cancel = Arc::new(AtomicBool::new(false));
     let mut mount_task: Option<thread::JoinHandle<()>> = None;
     let mut poller = SessionPoller::new();
-    let end = loop {
-        let input = match poller.next(rx, auto_forwards.next_retry_at(), Instant::now()) {
-            SessionPoll::Input(msg) => Ok(msg),
-            SessionPoll::RetryDue => {
-                auto_forwards.retry_due(Instant::now(), on_event);
-                continue;
+
+    // Discard any `WillSleep` queued before this VM entered its session loop,
+    // acknowledging it immediately while keeping `Shutdown` and other inputs
+    // in arrival order.
+    let ready_at = Instant::now();
+    let mut pending_inputs = std::collections::VecDeque::new();
+    while let Ok(item) = rx.try_recv() {
+        match item {
+            Input::Control(Control::Power(notice)) if notice.event == PowerEvent::WillSleep => {
+                eprintln!("katamaran: ignoring pre-boot sleep notification");
+                notice.acknowledge();
             }
-            SessionPoll::Disconnected => Err(()),
+            other => pending_inputs.push_back(other),
+        }
+    }
+
+    loop {
+        let input = if let Some(msg) = pending_inputs.pop_front() {
+            Ok(msg)
+        } else {
+            match poller.next(rx, auto_forwards.next_retry_at(), Instant::now()) {
+                SessionPoll::Input(msg) => Ok(msg),
+                SessionPoll::RetryDue => {
+                    auto_forwards.retry_due(Instant::now(), on_event);
+                    continue;
+                }
+                SessionPoll::Disconnected => Err(()),
+            }
         };
         match input {
             // From an earlier session's reader or worker.
@@ -907,10 +1032,7 @@ fn session(
             | Ok(Input::ListenerCapacityAvailable(from))
                 if from != id => {}
             Ok(Input::Guest(_, Some(Msg::ServiceReady { name, .. }))) => {
-                println!(
-                    "katamaran: {name} ready after {}",
-                    ms(running.t_spawn.elapsed())
-                );
+                println!("katamaran: {name} ready after {}", ms(t_spawn.elapsed()));
                 // dockerd restarted by the guest is ready again, but the
                 // mount is still there.
                 let docker = name == "docker" && !mounted;
@@ -919,7 +1041,7 @@ fn session(
                     mounted = true;
                     println!("  export DOCKER_HOST=unix://{}", docker_sock.display());
                     if mount_task.is_none()
-                        && let Some((dir, port_file)) = files.clone()
+                        && let Some((dir, port_file)) = files.cloned()
                     {
                         let tx = tx.clone();
                         let cancel = mount_cancel.clone();
@@ -940,7 +1062,7 @@ fn session(
                     // Online discard loses what it had queued when the VM
                     // died; a trim gives that space back.
                     if id > 1 {
-                        let _ = control.send(&Msg::Trim);
+                        let _ = control.try_send(&Msg::Trim);
                     }
                 }
             }
@@ -964,12 +1086,12 @@ fn session(
                 on_event(Event::ServiceFailed(name, error));
             }
             Ok(Input::Guest(_, Some(Msg::PortAdd { proto, port }))) => {
-                if let Some(f) = &forwarder {
+                if let Some(f) = forwarder {
                     let _ = f.send(PortChange::Add(proto, port));
                 }
             }
             Ok(Input::Guest(_, Some(Msg::PortRemove { proto, port }))) => {
-                if let Some(f) = &forwarder {
+                if let Some(f) = forwarder {
                     let seq = auto_forwards.next_remove_seq();
                     if f.send(PortChange::Remove(proto, port, seq)).is_ok() {
                         auto_forwards.published_removing(proto, port, seq);
@@ -1037,21 +1159,37 @@ fn session(
                 }
             }
             Ok(Input::Control(Control::Stats)) => {
-                if let Err(e) = control.send(&Msg::StatsRequest) {
+                if let Err(e) = control.try_send(&Msg::StatsRequest)
+                    && e.kind() != std::io::ErrorKind::WouldBlock
+                {
                     eprintln!("katamaran: stats request: {e}");
                 }
             }
-            Ok(Input::Control(Control::Power(event, ack))) => {
-                let sleeping = event == PowerEvent::WillSleep;
+            Ok(Input::Control(Control::Power(notice))) => {
+                let sleeping = notice.event == PowerEvent::WillSleep;
+                if sleeping
+                    && (notice.queued_at < ready_at || notice.expired.load(Ordering::Acquire))
+                {
+                    eprintln!("katamaran: ignoring stale sleep notification");
+                    notice.acknowledge();
+                    continue;
+                }
+                if !sleeping && notice.queued_at < ready_at && !paused {
+                    notice.acknowledge();
+                    continue;
+                }
                 if sleeping {
                     println!("katamaran: the Mac is going to sleep");
                 } else {
                     println!("katamaran: the Mac woke up");
                 }
                 // Before the ack: the Mac sleeps once it has it.
-                if args.pause_on_sleep {
-                    match lifecycle::set_vm_paused(vm_pid as i32, sleeping) {
-                        Ok(_) => paused = sleeping,
+                if pause_on_sleep {
+                    match pause_fn(vm_pid as i32, sleeping) {
+                        Ok(_) => {
+                            paused = sleeping;
+                            control.set_paused(sleeping);
+                        }
                         Err(e) => eprintln!("katamaran: pause={sleeping}: {e}"),
                     }
                 }
@@ -1059,66 +1197,74 @@ fn session(
                 if !sleeping {
                     clock.resync("wake");
                 }
-                if let Some(ack) = ack {
-                    let _ = ack.send(());
-                }
+                notice.acknowledge();
             }
             Ok(Input::Control(Control::Shutdown)) | Err(_) => {
-                watcher.stop();
-                watchdog.stop();
                 println!("katamaran: shutting down");
-                if paused && let Err(e) = lifecycle::set_vm_paused(vm_pid as i32, false) {
-                    eprintln!("katamaran: resume before shutdown: {e}");
+                if paused {
+                    if let Err(e) = pause_fn(vm_pid as i32, false) {
+                        eprintln!("katamaran: resume before shutdown: {e}");
+                    }
+                    control.set_paused(false);
                 }
+                watchdog.stop();
                 mount_cancel.store(true, Ordering::Release);
                 if let Some(h) = mount_task.take() {
                     let _ = h.join();
                 }
-                unmount(files.as_ref(), false);
+                unmount(files, false);
                 // A stop must never turn into a restart, so failures here
                 // are reported, not returned.
                 let t = Instant::now();
-                let _ = control.send(&Msg::Shutdown);
-                match vm::wait_with_timeout(&mut running.child, lifecycle::SHUTDOWN_TIMEOUT) {
+                let shutdown_sent = match control.send_shutdown(shutdown_write_timeout) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("katamaran: send shutdown: {e}");
+                        control.close();
+                        false
+                    }
+                };
+                watcher.stop();
+                let wait_budget = if shutdown_sent {
+                    shutdown_wait_timeout
+                } else {
+                    failed_shutdown_wait_timeout
+                };
+                match vm::wait_with_timeout(child, wait_budget) {
                     Ok(status) => {
                         println!("katamaran: VM stopped in {} ({status})", ms(t.elapsed()))
                     }
                     Err(e) => eprintln!("katamaran: {e:#}; killed it"),
                 }
-                break End::Stopped;
+                control.close();
+                return End::Stopped;
             }
             Ok(Input::Guest(_, Some(other))) => {
                 eprintln!("katamaran: unexpected message {other:?}")
             }
             Ok(Input::Guest(_, None)) => {
+                if paused {
+                    if let Err(e) = pause_fn(vm_pid as i32, false) {
+                        eprintln!("katamaran: resume after guest exit: {e}");
+                    }
+                    control.set_paused(false);
+                }
+                control.close();
                 watcher.stop();
                 watchdog.stop();
                 mount_cancel.store(true, Ordering::Release);
                 if let Some(h) = mount_task.take() {
                     let _ = h.join();
                 }
-                unmount(files.as_ref(), true);
+                unmount(files, true);
                 // The disk must be closed before a new VM opens it.
-                let status = vm::wait_with_timeout(&mut running.child, Duration::from_secs(10))
+                let status = vm::wait_with_timeout(child, crash_wait_timeout)
                     .map_or_else(|e| format!("{e:#}"), |s| s.to_string());
-                vm::print_tail("guest console", &console_log);
-                break End::Crashed(format!("the VM exited ({status})"));
+                vm::print_tail("guest console", console_log);
+                return End::Crashed(format!("the VM exited ({status})"));
             }
         }
-    };
-    if !matches!(running.child.try_wait(), Ok(Some(_))) {
-        let _ = running.child.kill();
-        let _ = running.child.wait();
     }
-    if let Some((dir, port_file)) = files.as_ref() {
-        match nfs::finish_shutdown_cleanup(dir, port_file, Duration::from_secs(2)) {
-            Ok(true) => println!("katamaran: unmounted late NFS mount {}", dir.display()),
-            Ok(false) => {}
-            Err(e) => eprintln!("katamaran: {e:#}"),
-        }
-    }
-    let _ = fs::remove_file(&pid_file);
-    Ok(end)
 }
 
 /// Unmount the guest's files before the guest goes away, so nothing on the
@@ -2118,5 +2264,358 @@ mod tests {
             guest_cmdline_extra(&explicit_500, false),
             "kat.nofile=1048576 kat.k8s=1 kat.autoforward=0 kat.disk_gib=500"
         );
+    }
+
+    #[test]
+    fn shutdown_resumes_paused_vm_closes_stalled_control_and_kills_hung_child() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        let (host, _unread_guest) = UnixStream::pair().unwrap();
+        lifecycle::tests::saturate_send_buffer(&host);
+        let control = lifecycle::Control::new(&host).unwrap();
+
+        // Saturate Control's bounded queue against an unread, pre-saturated
+        // socket so `send` blocks deterministically until shutdown/close.
+        let blocked_msg = lifecycle::tests::saturate_control_queue(&control);
+        let c_blocked = control.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let blocked_sender = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            c_blocked.send(&blocked_msg)
+        });
+        entered_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let vm_pid = child.id();
+
+        let watcher = crate::fswatch::Watcher::start(vec![], control.clone());
+        let clock = ClockSync::start(control.clone()).unwrap();
+        let watchdog = Watchdog::start(control.clone()).unwrap();
+        let budget = crate::autofwd::RelayBudget::with_limits(8, 4);
+        let mut auto_forwards =
+            AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
+                crate::autofwd::Upstream::AutoForward(PathBuf::from("/nonexistent")),
+                &[Ipv4Addr::LOCALHOST],
+                crate::autofwd::ConnLimit::Shared(4),
+                None,
+                budget,
+            ));
+
+        let (tx, rx) = mpsc::channel();
+        let (sleep_ack_tx, sleep_ack_rx) = mpsc::channel();
+        let tx_driver = tx.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            tx_driver
+                .send(Input::Control(Control::Power(PowerNotice::new(
+                    PowerEvent::WillSleep,
+                    Some(sleep_ack_tx),
+                ))))
+                .unwrap();
+            sleep_ack_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            // Stats while the control queue is full must not stall the loop.
+            tx_driver.send(Input::Control(Control::Stats)).unwrap();
+            tx_driver.send(Input::Control(Control::Shutdown)).unwrap();
+        });
+
+        let mut pause_calls = Vec::new();
+        let start = Instant::now();
+        let end = serve_session_with(
+            1,
+            vm_pid,
+            Instant::now(),
+            true,
+            &mut child,
+            control,
+            watcher,
+            clock,
+            watchdog,
+            &rx,
+            &tx,
+            None,
+            &mut auto_forwards,
+            None,
+            Path::new("/nonexistent/docker.sock"),
+            Path::new("/nonexistent/console.log"),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            |pid, paused| {
+                pause_calls.push((pid, paused));
+                Ok(Duration::ZERO)
+            },
+            &mut |_| {},
+        );
+        let elapsed = start.elapsed();
+
+        assert!(matches!(end, End::Stopped));
+        assert_eq!(
+            pause_calls,
+            vec![(vm_pid as i32, true), (vm_pid as i32, false)]
+        );
+        let sender_err = blocked_sender.join().unwrap().unwrap_err();
+        assert_eq!(sender_err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "hung child must be killed and reaped"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn guest_eof_resumes_paused_vm_closes_stalled_control_and_kills_hung_child() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicUsize;
+
+        static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+        let watch_dir = std::env::temp_dir().join(format!(
+            "kat-guest-eof-{}-{}",
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&watch_dir);
+        fs::create_dir_all(&watch_dir).unwrap();
+
+        let (host, _unread_guest) = UnixStream::pair().unwrap();
+        lifecycle::tests::saturate_send_buffer(&host);
+        let control = lifecycle::Control::new(&host).unwrap();
+
+        let blocked_msg = lifecycle::tests::saturate_control_queue(&control);
+        let c_blocked = control.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let blocked_sender = thread::spawn(move || {
+            let _ = entered_tx.send(());
+            c_blocked.send(&blocked_msg)
+        });
+        entered_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let vm_pid = child.id();
+
+        let watcher = crate::fswatch::Watcher::start(
+            vec![("/work".into(), watch_dir.clone())],
+            control.clone(),
+        );
+        let clock = ClockSync::start(control.clone()).unwrap();
+        let watchdog = Watchdog::start(control.clone()).unwrap();
+        let budget = crate::autofwd::RelayBudget::with_limits(8, 4);
+        let mut auto_forwards =
+            AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
+                crate::autofwd::Upstream::AutoForward(PathBuf::from("/nonexistent")),
+                &[Ipv4Addr::LOCALHOST],
+                crate::autofwd::ConnLimit::Shared(4),
+                None,
+                budget,
+            ));
+
+        let (tx, rx) = mpsc::channel();
+        let (sleep_ack_tx, sleep_ack_rx) = mpsc::channel();
+        let tx_driver = tx.clone();
+        let watch_file = watch_dir.join("trigger.txt");
+        thread::spawn(move || {
+            tx_driver
+                .send(Input::Guest(
+                    1,
+                    Some(Msg::FsWatch {
+                        id: 1,
+                        dir: true,
+                        path: "/work".into(),
+                    }),
+                ))
+                .unwrap();
+            let _ = fs::write(&watch_file, b"change");
+            // Wait past fswatch's RESCAN_DELAY (30ms) so Watcher emits FsEvents
+            // and blocks on the saturated Control channel before guest EOF.
+            thread::sleep(Duration::from_millis(60));
+            tx_driver
+                .send(Input::Control(Control::Power(PowerNotice::new(
+                    PowerEvent::WillSleep,
+                    Some(sleep_ack_tx),
+                ))))
+                .unwrap();
+            sleep_ack_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            tx_driver.send(Input::Guest(1, None)).unwrap();
+        });
+
+        let mut pause_calls = Vec::new();
+        let start = Instant::now();
+        let end = serve_session_with(
+            1,
+            vm_pid,
+            Instant::now(),
+            true,
+            &mut child,
+            control,
+            watcher,
+            clock,
+            watchdog,
+            &rx,
+            &tx,
+            None,
+            &mut auto_forwards,
+            None,
+            Path::new("/nonexistent/docker.sock"),
+            Path::new("/nonexistent/console.log"),
+            Duration::from_millis(80),
+            Duration::from_millis(80),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            |pid, paused| {
+                pause_calls.push((pid, paused));
+                Ok(Duration::ZERO)
+            },
+            &mut |_| {},
+        );
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(end, End::Crashed(ref msg) if msg.contains("the VM exited")),
+            "expected End::Crashed"
+        );
+        assert_eq!(
+            pause_calls,
+            vec![(vm_pid as i32, true), (vm_pid as i32, false)]
+        );
+        let sender_err = blocked_sender.join().unwrap().unwrap_err();
+        assert_eq!(sender_err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "hung child must be killed and reaped"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "guest EOF cleanup took too long: {elapsed:?}"
+        );
+
+        let _ = fs::remove_dir_all(&watch_dir);
+    }
+
+    #[test]
+    fn stale_will_sleep_queued_during_boot_does_not_pause_fresh_vm() {
+        use std::net::Ipv4Addr;
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let control = lifecycle::Control::new(&host).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let vm_pid = child.id();
+
+        let watcher = crate::fswatch::Watcher::start(vec![], control.clone());
+        let clock = ClockSync::start(control.clone()).unwrap();
+        let watchdog = Watchdog::start(control.clone()).unwrap();
+        let budget = crate::autofwd::RelayBudget::with_limits(8, 4);
+        let mut auto_forwards =
+            AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
+                crate::autofwd::Upstream::AutoForward(PathBuf::from("/nonexistent")),
+                &[Ipv4Addr::LOCALHOST],
+                crate::autofwd::ConnLimit::Shared(4),
+                None,
+                budget,
+            ));
+
+        let (tx, rx) = mpsc::channel();
+
+        // 1. Pre-boot WillSleep already in `rx` before entering the loop.
+        let (pre_ack_tx, pre_ack_rx) = mpsc::channel();
+        tx.send(Input::Control(Control::Power(PowerNotice::new(
+            PowerEvent::WillSleep,
+            Some(pre_ack_tx),
+        ))))
+        .unwrap();
+
+        // 2. Expired WillSleep arriving later in-loop (e.g. after forward_power timed out).
+        let (exp_ack_tx, exp_ack_rx) = mpsc::channel();
+        let expired_notice = PowerNotice::new(PowerEvent::WillSleep, Some(exp_ack_tx));
+        expired_notice.expired.store(true, Ordering::Release);
+
+        // Ensure `ready_at` is strictly later than `pre_ack`'s `queued_at`.
+        thread::sleep(Duration::from_millis(5));
+
+        let tx_later = tx.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            tx_later
+                .send(Input::Control(Control::Power(expired_notice)))
+                .unwrap();
+            let (live_ack_tx, _live_ack_rx) = mpsc::channel();
+            tx_later
+                .send(Input::Control(Control::Power(PowerNotice::new(
+                    PowerEvent::WillSleep,
+                    Some(live_ack_tx),
+                ))))
+                .unwrap();
+            tx_later.send(Input::Control(Control::Shutdown)).unwrap();
+        });
+
+        let mut pause_calls = Vec::new();
+        let end = serve_session_with(
+            1,
+            vm_pid,
+            Instant::now(),
+            true,
+            &mut child,
+            control,
+            watcher,
+            clock,
+            watchdog,
+            &rx,
+            &tx,
+            None,
+            &mut auto_forwards,
+            None,
+            Path::new("/nonexistent/docker.sock"),
+            Path::new("/nonexistent/console.log"),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            |pid, paused| {
+                pause_calls.push((pid, paused));
+                Ok(Duration::ZERO)
+            },
+            &mut |_| {},
+        );
+
+        assert!(matches!(end, End::Stopped));
+        // Both stale WillSleep notices were acknowledged, but ONLY the fresh
+        // post-ready WillSleep paused (and Shutdown resumed) the VM.
+        assert!(pre_ack_rx.recv_timeout(Duration::from_millis(50)).is_ok());
+        assert!(exp_ack_rx.recv_timeout(Duration::from_millis(50)).is_ok());
+        assert_eq!(
+            pause_calls,
+            vec![(vm_pid as i32, true), (vm_pid as i32, false)]
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

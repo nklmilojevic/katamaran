@@ -142,12 +142,16 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
             }
         });
     }
-    {
+    let _power = {
         let d = d.clone();
-        if let Err(e) = power::watch(move |event| d.power(event)) {
-            dlog!("no sleep/wake notifications: {e:#}");
+        match power::watch(move |event| d.power(event)) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                dlog!("no sleep/wake notifications: {e:#}");
+                None
+            }
         }
-    }
+    };
     {
         let d = d.clone();
         thread::spawn(move || d.sample_loop());
@@ -623,7 +627,18 @@ impl Daemon {
     /// The Mac is going to sleep or woke up: tell the running VM and wait
     /// until it handled it, so a pause happens before the Mac sleeps.
     fn power(&self, event: PowerEvent) {
-        let control = self.lock().control.clone();
+        let control = {
+            let g = self.lock();
+            if g.state == VmState::Stopping {
+                dlog!("power: {event:?} ignored (VM stopping)");
+                return;
+            }
+            if event == PowerEvent::WillSleep && g.run.as_ref().and_then(|r| r.vm_pid).is_none() {
+                dlog!("power: {event:?} ignored (VM not booted yet)");
+                return;
+            }
+            g.control.clone()
+        };
         dlog!("power: {event:?}");
         if let Some(c) = control {
             run::forward_power(&c, event);
@@ -635,6 +650,14 @@ impl Daemon {
         self.lock().exiting = true;
         if let Err(e) = self.stop(true) {
             dlog!("stop: {e}");
+            let pid = self.lock().run.as_ref().and_then(|r| r.vm_pid);
+            if let Some(pid) = pid
+                && let Ok(pid) = i32::try_from(pid)
+                && pid > 0
+            {
+                dlog!("force-killing VM process {pid} after stop failure");
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
         }
         let _ = fs::remove_file(&sock);
         dlog!("daemon exiting");
@@ -5036,6 +5059,92 @@ mod tests {
         assert!(!crate::cli::summary(&d.status()).contains("pending"));
 
         d.stop(true).unwrap();
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn boot_time_will_sleep_does_not_freeze_freshly_started_vm() {
+        let home = temp("boot-will-sleep");
+        let data_dir = home.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let img = data_dir.join("data.img");
+        fs::File::create(&img)
+            .unwrap()
+            .set_len(64u64 << 30)
+            .unwrap();
+
+        let d = Daemon::new(home.clone());
+        let (tx_chan, rx_chan) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        d.start_with(
+            |cfg| Ok(test_run_args(cfg, &img)),
+            move |daemon, generation, _args, rx, disk_lock| {
+                tx_chan.send((daemon, generation, rx, disk_lock)).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let (daemon, generation, rx, disk_lock) = rx_chan.recv().unwrap();
+
+        // 1. While VmState::Starting and vm_pid == None, WillSleep must be
+        //    ignored immediately without waiting for POWER_ACK_TIMEOUT or
+        //    queueing into `rx`.
+        let t = Instant::now();
+        d.power(PowerEvent::WillSleep);
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "pre-boot WillSleep blocked for {:?}",
+            t.elapsed()
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "pre-boot WillSleep must not be queued"
+        );
+
+        // 2. Once Booted sets vm_pid, WillSleep IS forwarded.
+        drop(disk_lock);
+        daemon.on_event(
+            generation,
+            Event::Booted {
+                kernel_release: "6.18".into(),
+                vm_pid: 4242,
+                took: Duration::from_millis(10),
+            },
+        );
+        daemon.on_event(generation, Event::ServiceReady("docker".into()));
+        assert!(rx.try_recv().is_err());
+
+        let d_live = d.clone();
+        let live_power = thread::spawn(move || d_live.power(PowerEvent::WillSleep));
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            Control::Power(notice) => {
+                assert_eq!(notice.event, PowerEvent::WillSleep);
+                notice.acknowledge();
+            }
+            other => panic!("expected Control::Power, got {other:?}"),
+        }
+        live_power.join().unwrap();
+
+        // 3. While VmState::Stopping, WillSleep is ignored immediately.
+        d.stop(false).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Control::Shutdown
+        ));
+        let t_stop = Instant::now();
+        d.power(PowerEvent::WillSleep);
+        assert!(
+            t_stop.elapsed() < Duration::from_millis(500),
+            "stopping WillSleep blocked for {:?}",
+            t_stop.elapsed()
+        );
+        assert!(rx.try_recv().is_err());
+
+        daemon.on_exit(generation, Ok(()));
+        let _ = done_tx.send(());
+        done_rx.recv().unwrap();
         fs::remove_dir_all(&home).unwrap();
     }
 }

@@ -266,12 +266,34 @@ fn handshake_io(
     Ok(hello)
 }
 
+const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
 impl RunningVm {
     /// Ask the guest to power off and wait for the VM process to exit.
     pub fn shutdown(&mut self, timeout: Duration) -> anyhow::Result<(ExitStatus, Duration)> {
         let t = Instant::now();
-        write_msg(&mut self.conn, &Msg::Shutdown)?;
-        let status = wait_with_timeout(&mut self.child, timeout)?;
+        let deadline = t + timeout;
+        let write_budget = timeout.min(SHUTDOWN_WRITE_TIMEOUT);
+        let write_deadline = t + write_budget;
+        let write_res = {
+            let mut ds = DeadlineStream::new(
+                &mut self.conn,
+                write_deadline,
+                format!(
+                    "sending shutdown to guest timed out after {}s",
+                    write_budget.as_secs()
+                ),
+            );
+            write_msg(&mut ds, &Msg::Shutdown)
+        };
+        if write_res.is_err() {
+            let _ = self.conn.shutdown(std::net::Shutdown::Both);
+        }
+        let status = wait_with_timeout(
+            &mut self.child,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        write_res.context("send shutdown to guest")?;
         Ok((status, t.elapsed()))
     }
 }
@@ -427,5 +449,57 @@ mod tests {
         assert_eq!(host.read_timeout().unwrap(), None);
         assert_eq!(host.write_timeout().unwrap(), None);
         peer.join().unwrap();
+    }
+
+    #[test]
+    fn running_vm_shutdown_times_out_write_and_kills_hung_child() {
+        let (host, _unread_guest) = UnixStream::pair().unwrap();
+        // Saturate the host socket's send buffer so `Msg::Shutdown` blocks.
+        host.set_nonblocking(true).unwrap();
+        let buf = [0u8; 4096];
+        loop {
+            match (&host).write(&buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected write error saturating buffer: {e}"),
+            }
+        }
+        host.set_nonblocking(false).unwrap();
+
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let mut vm = RunningVm {
+            child,
+            conn: host,
+            hello: Hello {
+                protocol: PROTOCOL_VERSION,
+                kernel_release: "6.18".into(),
+                mem_total_kib: 1024,
+                init_start_ns: 1,
+                ready_ns: 2,
+            },
+            t_spawn: Instant::now(),
+            t_hello: Duration::from_millis(10),
+        };
+
+        let start = Instant::now();
+        let err = vm.shutdown(Duration::from_millis(150)).unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shutdown hung for {elapsed:?}: {err:#}"
+        );
+        assert!(
+            vm.child.try_wait().unwrap().is_some(),
+            "hung child process was not killed and reaped"
+        );
     }
 }
