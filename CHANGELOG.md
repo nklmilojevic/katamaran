@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.12.2 - 2026-12-05
+
+This release fixes a bug that left files behind when you delete a large directory in a shared folder.
+
+### Fixes
+
+- Fix `rm -rf` on a large directory in a `/Users` bind mount. Before, the command sometimes left about 15 files and failed with `Directory not empty`. Now it removes all files.
+
 ## v0.12.1 - 2026-11-29
 
 This release makes Kubernetes views update faster with less background work. It also gives you a way to unfreeze a VM that stays paused after sleep.

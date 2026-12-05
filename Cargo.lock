@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "kat-daemon"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "kat-init"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "kat-nfs",
  "kat-proto",
@@ -1106,7 +1106,7 @@ dependencies = [
 
 [[package]]
 name = "kat-nfs"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "libc",
  "serde_json",
@@ -1114,18 +1114,18 @@ dependencies = [
 
 [[package]]
 name = "kat-proto"
-version = "0.12.1"
+version = "0.12.2"
 
 [[package]]
 name = "kat-term"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "ghostty-vt-rs-sys",
 ]
 
 [[package]]
 name = "kat-vmm"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -2777,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "anyhow",
  "clap",
