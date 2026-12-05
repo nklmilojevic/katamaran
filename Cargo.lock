@@ -1077,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "kat-daemon"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "kat-init"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "kat-nfs",
  "kat-proto",
@@ -1118,14 +1118,14 @@ version = "0.0.0"
 
 [[package]]
 name = "kat-term"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "ghostty-vt-rs-sys",
 ]
 
 [[package]]
 name = "kat-vmm"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -2777,7 +2777,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "anyhow",
  "clap",

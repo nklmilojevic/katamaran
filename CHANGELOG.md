@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.12.3 - 2026-12-05
+
+This release fixes the guest image build. The guest image now includes a newer QEMU version.
+
+### Fixes
+
+- The guest image build works again. The build now uses `qemu-x86_64` 11.0.5-r0 because Alpine removed the earlier version, and the `v0.12.2` release build failed because of this.
+
 ## v0.12.2 - 2026-12-05
 
 This release fixes a bug that left files behind when you delete a large directory in a shared folder.
