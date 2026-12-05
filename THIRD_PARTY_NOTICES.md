@@ -22,7 +22,7 @@ Those licenses continue to apply to those parts.
 | libghostty-vt (Ghostty terminal engine), through ghostty-vt-rs-sys 0.3.0 | 0.3.0 | MIT | in the Katamaran app |
 | Alpine Linux packages | 3.24.4 (see `guest/rootfs/build.sh`) | each package's license (GPL-2.0, MIT, BSD and others) | the guest system image |
 | Docker Engine, containerd, runc, docker-proxy | 29.10.0 static binaries | Apache-2.0 | the guest system image |
-| QEMU user mode (qemu-x86_64) | 11.0.3 (Alpine package) | GPL-2.0 | the guest system image |
+| QEMU user mode (qemu-x86_64) | 11.0.5 (Alpine package) | GPL-2.0 | the guest system image |
 | LXC | Alpine package | LGPL-2.1 | the guest system image |
 | Rust crates | see `Cargo.lock` | each crate's license (mostly MIT or Apache-2.0) | in the katamaran binaries |
 

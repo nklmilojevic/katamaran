@@ -537,18 +537,26 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c5, httpJSON(body: list3))
         close(c5)
 
-        // 6. Watch #3 stays open cleanly
+        // 6. Watch #3 stays open cleanly; emit whitespace keepalive chunks so
+        // the short readTimeout exercised by Watch #2 cannot fire on Watch #3
+        // while the test finishes its assertions under load.
         let c6 = TestSocket.acceptClient(fd, timeout: 5)
         guard c6 >= 0 else { return }
         defer { close(c6) }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c6))) }
         TestSocket.writeAll(c6, chunkedHead)
-        _ = stop.wait(timeout: .now() + 5)
+        let keepalive = httpChunk("\n")
+        let keepaliveDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while ContinuousClock.now < keepaliveDeadline,
+              stop.wait(timeout: .now() + .milliseconds(80)) == .timedOut
+        {
+            if !TestSocket.writeAll(c6, keepalive) { break }
+        }
     }.start()
     defer { stop.signal() }
 
     var cfg = fastWatchConfig()
-    cfg.readTimeout = 0.2
+    cfg.readTimeout = 0.35
     let store = K8sStore(config: cfg)
     store.follow(k8sRunningStatus(proxySocket: path))
     store.interest = [.pods]
