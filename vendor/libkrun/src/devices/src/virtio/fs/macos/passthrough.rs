@@ -86,36 +86,8 @@ impl<'a> OpenCacheGuard<'a> {
     }
 
     fn record_stamp(&mut self, new_stamp: syncopen::OpenStamp) -> bool {
-        let mut st = self.state.lock().unwrap();
-        let can_keep = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
-        if can_keep {
-            match st.in_flight_stamp {
-                None => st.in_flight_stamp = Some(new_stamp),
-                Some(prev) if prev == new_stamp => {}
-                Some(_) => {
-                    st.mixed = true;
-                    st.in_flight_stamp = None;
-                    st.stamp = None;
-                    st.inval_active = true;
-                    return false;
-                }
-            }
-            true
-        } else {
-            st.stamp = None;
-            st.inval_active = true;
-            if !st.mixed {
-                match st.in_flight_stamp {
-                    None => st.in_flight_stamp = Some(new_stamp),
-                    Some(prev) if prev == new_stamp => {}
-                    Some(_) => {
-                        st.mixed = true;
-                        st.in_flight_stamp = None;
-                    }
-                }
-            }
-            false
-        }
+        self.record_stamp_with(new_stamp, |matched| matched.then_some(()))
+            .is_some()
     }
 
     fn record_dir_stamp<F>(
@@ -126,10 +98,21 @@ impl<'a> OpenCacheGuard<'a> {
     where
         F: FnOnce(bool) -> Option<Arc<DirSnapshot>>,
     {
+        self.record_stamp_with(new_stamp, lookup_snapshot)
+    }
+
+    fn record_stamp_with<T, F>(
+        &mut self,
+        new_stamp: syncopen::OpenStamp,
+        lookup: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(bool) -> Option<T>,
+    {
         let mut st = self.state.lock().unwrap();
         let stamp_matches = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
-        let snapshot = lookup_snapshot(stamp_matches);
-        if stamp_matches && let Some(snapshot) = snapshot {
+        let value = lookup(stamp_matches);
+        if stamp_matches && let Some(value) = value {
             match st.in_flight_stamp {
                 None => st.in_flight_stamp = Some(new_stamp),
                 Some(prev) if prev == new_stamp => {}
@@ -141,7 +124,7 @@ impl<'a> OpenCacheGuard<'a> {
                     return None;
                 }
             }
-            Some(snapshot)
+            Some(value)
         } else {
             st.stamp = None;
             st.inval_active = true;

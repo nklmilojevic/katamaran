@@ -16,7 +16,7 @@ handle, and invalidate cached directory snapshots on guest-side directory
 mutations, forgets, and destroy.
 
 diff --git a/src/devices/src/virtio/fs/macos/passthrough.rs b/src/devices/src/virtio/fs/macos/passthrough.rs
-index 38629ec..237dee8 100644
+index 38629ec..f017652 100644
 --- a/src/devices/src/virtio/fs/macos/passthrough.rs
 +++ b/src/devices/src/virtio/fs/macos/passthrough.rs
 @@ -2,7 +2,7 @@
@@ -41,10 +41,14 @@ index 38629ec..237dee8 100644
  type Inode = u64;
  type Handle = u64;
  
-@@ -112,6 +118,47 @@ impl<'a> OpenCacheGuard<'a> {
-         }
+@@ -80,9 +86,33 @@ impl<'a> OpenCacheGuard<'a> {
      }
  
+     fn record_stamp(&mut self, new_stamp: syncopen::OpenStamp) -> bool {
++        self.record_stamp_with(new_stamp, |matched| matched.then_some(()))
++            .is_some()
++    }
++
 +    fn record_dir_stamp<F>(
 +        &mut self,
 +        new_stamp: syncopen::OpenStamp,
@@ -53,43 +57,49 @@ index 38629ec..237dee8 100644
 +    where
 +        F: FnOnce(bool) -> Option<Arc<DirSnapshot>>,
 +    {
-+        let mut st = self.state.lock().unwrap();
-+        let stamp_matches = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
-+        let snapshot = lookup_snapshot(stamp_matches);
-+        if stamp_matches && let Some(snapshot) = snapshot {
-+            match st.in_flight_stamp {
-+                None => st.in_flight_stamp = Some(new_stamp),
-+                Some(prev) if prev == new_stamp => {}
-+                Some(_) => {
-+                    st.mixed = true;
-+                    st.in_flight_stamp = None;
-+                    st.stamp = None;
-+                    st.inval_active = true;
-+                    return None;
-+                }
-+            }
-+            Some(snapshot)
-+        } else {
-+            st.stamp = None;
-+            st.inval_active = true;
-+            if !st.mixed {
-+                match st.in_flight_stamp {
-+                    None => st.in_flight_stamp = Some(new_stamp),
-+                    Some(prev) if prev == new_stamp => {}
-+                    Some(_) => {
-+                        st.mixed = true;
-+                        st.in_flight_stamp = None;
-+                    }
-+                }
-+            }
-+            None
-+        }
++        self.record_stamp_with(new_stamp, lookup_snapshot)
 +    }
 +
-     fn clear_stamp(&mut self) {
++    fn record_stamp_with<T, F>(
++        &mut self,
++        new_stamp: syncopen::OpenStamp,
++        lookup: F,
++    ) -> Option<T>
++    where
++        F: FnOnce(bool) -> Option<T>,
++    {
          let mut st = self.state.lock().unwrap();
-         st.stamp = None;
-@@ -378,58 +425,321 @@ struct CachedDirEntry {
+-        let can_keep = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
+-        if can_keep {
++        let stamp_matches = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
++        let value = lookup(stamp_matches);
++        if stamp_matches && let Some(value) = value {
+             match st.in_flight_stamp {
+                 None => st.in_flight_stamp = Some(new_stamp),
+                 Some(prev) if prev == new_stamp => {}
+@@ -91,10 +121,10 @@ impl<'a> OpenCacheGuard<'a> {
+                     st.in_flight_stamp = None;
+                     st.stamp = None;
+                     st.inval_active = true;
+-                    return false;
++                    return None;
+                 }
+             }
+-            true
++            Some(value)
+         } else {
+             st.stamp = None;
+             st.inval_active = true;
+@@ -108,7 +138,7 @@ impl<'a> OpenCacheGuard<'a> {
+                     }
+                 }
+             }
+-            false
++            None
+         }
+     }
+ 
+@@ -378,58 +408,321 @@ struct CachedDirEntry {
      no_xattrs: bool,
  }
  
@@ -375,8 +385,9 @@ index 38629ec..237dee8 100644
 +                .saturating_add(names.len()),
 +            DirEntries::Snapshot(snap) => snap.byte_size(),
 +        }
-+    }
-+
+     }
+ 
+-    fn get_entry<'a>(&'a self, offset: u64) -> Option<(DirEntry<'a>, &'a CachedDirEntry)> {
 +    fn to_snapshot(&self) -> Option<Arc<DirSnapshot>> {
 +        match &self.data {
 +            DirEntries::Empty => None,
@@ -397,9 +408,8 @@ index 38629ec..237dee8 100644
 +                }))
 +            }
 +        }
-     }
- 
--    fn get_entry<'a>(&'a self, offset: u64) -> Option<(DirEntry<'a>, &'a CachedDirEntry)> {
++    }
++
 +    fn get_entry<'a>(
 +        &'a self,
 +        offset: u64,
@@ -448,7 +458,7 @@ index 38629ec..237dee8 100644
      }
  
      // Reads the whole directory from its start. getattrlistbulk cannot seek, so the stream keeps
-@@ -445,67 +755,24 @@ impl DirStream {
+@@ -445,67 +738,24 @@ impl DirStream {
              unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
          }
          self.rewound = false;
@@ -533,7 +543,7 @@ index 38629ec..237dee8 100644
      }
  }
  
-@@ -515,17 +782,33 @@ struct HandleData {
+@@ -515,17 +765,33 @@ struct HandleData {
      tracker: Arc<OpenTracker>,
      file: Arc<RwLock<File>>,
      dirstream: Mutex<DirStream>,
@@ -568,7 +578,7 @@ index 38629ec..237dee8 100644
          }
      }
  
-@@ -1084,6 +1367,7 @@ pub struct PassthroughFs {
+@@ -1084,6 +1350,7 @@ pub struct PassthroughFs {
      dev_apfs: RwLock<HashMap<i32, bool>>,
      open_tracker: Arc<OpenTracker>,
      pins: Arc<PinPool>,
@@ -576,7 +586,7 @@ index 38629ec..237dee8 100644
      cfg: Config,
  }
  
-@@ -1122,10 +1406,30 @@ impl PassthroughFs {
+@@ -1122,10 +1389,30 @@ impl PassthroughFs {
              dev_apfs: RwLock::new(HashMap::new()),
              open_tracker: OpenTracker::new(),
              pins: PinPool::new(),
@@ -607,7 +617,7 @@ index 38629ec..237dee8 100644
      fn is_apfs(&self, dev: i32, fd: RawFd) -> bool {
          if dev != 0 && self.apfs_dev.load(Ordering::Relaxed) == dev {
              return true;
-@@ -1502,7 +1806,7 @@ impl PassthroughFs {
+@@ -1502,7 +1789,7 @@ impl PassthroughFs {
          mut add_entry: F,
      ) -> io::Result<()>
      where
@@ -616,7 +626,7 @@ index 38629ec..237dee8 100644
      {
          if size == 0 {
              return Ok(());
-@@ -1515,35 +1819,73 @@ impl PassthroughFs {
+@@ -1515,35 +1802,73 @@ impl PassthroughFs {
          // We use offset == 0 as an indicator of this being either a fresh directory
          // stream or a stream that has been rewound. If that's the case, make sure
          // the cache will be refreshed.
@@ -706,7 +716,7 @@ index 38629ec..237dee8 100644
                  Ok(size) => {
                      if size == 0 {
                          break;
-@@ -1699,33 +2041,49 @@ impl PassthroughFs {
+@@ -1699,33 +2024,49 @@ impl PassthroughFs {
              syncopen::clear_stamp();
          }
  
@@ -765,7 +775,7 @@ index 38629ec..237dee8 100644
          let base = if directory {
              OpenOptions::CACHE_DIR
          } else {
-@@ -1738,7 +2096,10 @@ impl PassthroughFs {
+@@ -1738,7 +2079,10 @@ impl PassthroughFs {
                  let mut st = MaybeUninit::<libc::stat>::uninit();
                  if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
                      guard.clear_stamp();
@@ -777,7 +787,7 @@ index 38629ec..237dee8 100644
                  }
                  let st = unsafe { st.assume_init_ref() };
                  if !directory && st.st_nlink > 1 {
-@@ -1747,10 +2108,27 @@ impl PassthroughFs {
+@@ -1747,10 +2091,27 @@ impl PassthroughFs {
                  syncopen::OpenStamp::from_stat(st)
              }
          };
@@ -808,7 +818,7 @@ index 38629ec..237dee8 100644
          }
      }
  
-@@ -1911,48 +2289,30 @@ impl PassthroughFs {
+@@ -1911,48 +2272,30 @@ impl PassthroughFs {
  
          if !self.open_tracker.may_have_open_target(parent, is_dir) {
              // Fast path: no open handle can refer to this target, so skip keep_if_open (fstatat).
@@ -877,7 +887,7 @@ index 38629ec..237dee8 100644
                  Ok(())
              } else {
                  Err(linux_error(io::Error::last_os_error()))
-@@ -1973,6 +2333,7 @@ impl PassthroughFs {
+@@ -1973,6 +2316,7 @@ impl PassthroughFs {
          drop(dir);
  
          if res == 0 {
@@ -885,7 +895,7 @@ index 38629ec..237dee8 100644
              if let Some(unlinked_fd) = unlinked_fd {
                  match self.store_unlinked_fd(&ctx, unlinked_fd) {
                      // The tracked inode took ownership of the fd.
-@@ -2375,6 +2736,7 @@ impl FileSystem for PassthroughFs {
+@@ -2375,6 +2719,7 @@ impl FileSystem for PassthroughFs {
  
      fn destroy(&self) {
          self.handles.clear();
@@ -893,7 +903,7 @@ index 38629ec..237dee8 100644
          self.inodes.write().unwrap().clear();
          self.cfg.guest_cache.reset_hardlinked();
          self.cfg.guest_cache.note_dir_change();
-@@ -2477,6 +2839,9 @@ impl FileSystem for PassthroughFs {
+@@ -2477,6 +2822,9 @@ impl FileSystem for PassthroughFs {
          };
          if let Some(data) = evicted {
              let is_dir = u32::from(data.kind) == libc::S_IFDIR as u32;
@@ -903,7 +913,7 @@ index 38629ec..237dee8 100644
              finish_forget(data, &self.cfg.guest_cache);
              if is_dir {
                  self.cfg.guest_cache.note_dir_change();
-@@ -2506,6 +2871,7 @@ impl FileSystem for PassthroughFs {
+@@ -2506,6 +2854,7 @@ impl FileSystem for PassthroughFs {
          for data in evicted {
              evicted_ids.push(data.inode);
              if u32::from(data.kind) == libc::S_IFDIR as u32 {
@@ -911,7 +921,7 @@ index 38629ec..237dee8 100644
                  dir_evicted = true;
              }
              finish_forget(data, &self.cfg.guest_cache);
-@@ -2556,6 +2922,7 @@ impl FileSystem for PassthroughFs {
+@@ -2556,6 +2905,7 @@ impl FileSystem for PassthroughFs {
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
          if res == 0 {
@@ -919,7 +929,7 @@ index 38629ec..237dee8 100644
              let ihandle = InodeHandle::Path(c_path);
              // Set security context
              if let Some(secctx) = extensions.secctx {
-@@ -2619,10 +2986,10 @@ impl FileSystem for PassthroughFs {
+@@ -2619,10 +2969,10 @@ impl FileSystem for PassthroughFs {
              .get(&inode)
              .cloned()
              .ok_or_else(ebadf)?;
@@ -933,7 +943,7 @@ index 38629ec..237dee8 100644
                  None => self.lookup(ctx, inode, name),
              });
              let entry = match looked_up {
-@@ -2716,6 +3083,7 @@ impl FileSystem for PassthroughFs {
+@@ -2716,6 +3066,7 @@ impl FileSystem for PassthroughFs {
          };
  
          let file = self.create_file(&parent_data, name, flags, host_mode)?;
@@ -941,7 +951,7 @@ index 38629ec..237dee8 100644
          let fd = file.as_raw_fd();
          let ihandle = InodeHandle::Fd(fd);
  
-@@ -3069,6 +3437,10 @@ impl FileSystem for PassthroughFs {
+@@ -3069,6 +3420,10 @@ impl FileSystem for PassthroughFs {
  
          let res = unsafe { libc::renamex_np(old_cpath.as_ptr(), new_cpath.as_ptr(), mflags) };
          if res == 0 {
@@ -952,7 +962,7 @@ index 38629ec..237dee8 100644
              // If the rename overwrote a tracked inode, hand its preserved fd to
              // the inode store so later ops resolve by fd, not the vanished path.
              // `store_unlinked_fd` takes ownership only when that inode is
-@@ -3140,7 +3512,7 @@ impl FileSystem for PassthroughFs {
+@@ -3140,7 +3495,7 @@ impl FileSystem for PassthroughFs {
          extensions: Extensions,
      ) -> io::Result<Entry> {
          validate_entry_name(name)?;
@@ -961,7 +971,7 @@ index 38629ec..237dee8 100644
              PermissionSemantics::LinuxComplete => {
                  self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
              }
-@@ -3148,7 +3520,11 @@ impl FileSystem for PassthroughFs {
+@@ -3148,7 +3503,11 @@ impl FileSystem for PassthroughFs {
              | PermissionSemantics::LinuxSimplifiedFixedOwner => {
                  self.mknod_simplified(ctx, parent, name, mode, rdev, umask, extensions)
              }
@@ -973,7 +983,7 @@ index 38629ec..237dee8 100644
      }
  
      fn link(
-@@ -3168,6 +3544,7 @@ impl FileSystem for PassthroughFs {
+@@ -3168,6 +3527,7 @@ impl FileSystem for PassthroughFs {
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
          if res == 0 {
@@ -981,7 +991,7 @@ index 38629ec..237dee8 100644
              if let Ok(node) = self.node(inode) {
                  node.mark_hardlinked(&self.cfg.guest_cache);
              }
-@@ -3191,6 +3568,7 @@ impl FileSystem for PassthroughFs {
+@@ -3191,6 +3551,7 @@ impl FileSystem for PassthroughFs {
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::symlink(linkname.as_ptr(), c_path.as_ptr()) };
          if res == 0 {
@@ -989,7 +999,7 @@ index 38629ec..237dee8 100644
              let ihandle = InodeHandle::Path(c_path);
  
              // Set security context
-@@ -5129,7 +5507,7 @@ mod tests {
+@@ -5129,7 +5490,7 @@ mod tests {
      #[test]
      fn auto_policy_caches_unchanged_directories() {
          let share = Share::with_file_and_policy("a", CachePolicy::Auto);
@@ -998,7 +1008,7 @@ index 38629ec..237dee8 100644
              let (h, opts) = share
                  .fs
                  .opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32)
-@@ -5140,18 +5518,210 @@ mod tests {
+@@ -5140,18 +5501,210 @@ mod tests {
                  .unwrap();
              opts
          };
