@@ -3,7 +3,9 @@ name = "kat-nfs"
 description = "katamaran NFSv3 server: the guest's files on the Mac"
 edition.workspace = true
 license.workspace = true
-version.workspace = true
+# Internal unpublished crate depended on by the excluded `fuzz/` workspace; keep
+# a static version so root release bumps do not drift `fuzz/Cargo.lock`.
+version = "0.0.0"
 publish.workspace = true
 
 [dependencies]
