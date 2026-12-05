@@ -39,7 +39,7 @@ diff -ruN a/fs/fuse/Makefile b/fs/fuse/Makefile
 diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
 --- a/fs/fuse/kat_notify.c	1970-01-01 00:00:00.000000000 +0000
 +++ b/fs/fuse/kat_notify.c	2026-11-29 04:00:48.833222374 +0000
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,600 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * katamaran: file changes made on the host, raised as fsnotify events in the
@@ -281,7 +281,8 @@ diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
 +/* An entry was added or removed: the directory's attributes and listing. */
 +static void kat_dir_changed(struct inode *dir)
 +{
-+	kat_inval(dir, true);
++	/* Match fuse_dir_changed(): keep dir->i_mapping for active readers. */
++	kat_inval(dir, false);
 +	inode_maybe_inc_iversion(dir, false);
 +}
 +

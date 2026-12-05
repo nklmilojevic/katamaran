@@ -389,6 +389,25 @@ fn mac_changes_reach_containers_without_watches() {
         "the volume over a share directory was detached"
     );
 
+    // Regression test for #96: creating 5,000 files, listing them (populating
+    // FOPEN_CACHE_DIR), and immediately running rm -rf must delete the whole tree
+    // even as host FSEvents invalidations arrive mid-readdir.
+    let tree = d.p("rm-repro");
+    for round in 0..3 {
+        let out = c.sh(&format!(
+            "mkdir -p {p} && cd {p} && i=0; \
+             while [ $i -lt 5000 ]; do d=$((i / 100)); [ -d $d ] || mkdir $d; \
+             printf '%4096s' x > $d/f$i; i=$((i + 1)); done; \
+             ls -R {p} | wc -l; rm -rf {p}",
+            p = d.s("rm-repro")
+        ));
+        assert_eq!(out.trim(), "5151", "round {round}: unexpected ls -R count");
+        assert!(
+            !tree.exists(),
+            "round {round}: rm -rf left files behind on host"
+        );
+    }
+
     drop(c);
     let _ = vm.docker().args(["volume", "rm", "fscache-vol"]).output();
     vm.stop();
