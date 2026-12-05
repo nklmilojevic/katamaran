@@ -1273,7 +1273,14 @@ fn accept_unix_until_stop(
                 let _ = conn.set_nonblocking(false);
                 return Some(conn);
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Err(_) => return None,
         }
     }
@@ -1462,12 +1469,14 @@ impl Drop for FakeGvproxy {
 }
 
 fn tcp_echo(addr: Ipv4Addr, port: u16, msg: &str) -> String {
-    let mut s = TcpStream::connect((addr, port)).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut s = TcpStream::connect((addr, port))
+        .unwrap_or_else(|e| panic!("tcp_echo connect {addr}:{port} ({msg}): {e:?}"));
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     s.write_all(msg.as_bytes()).unwrap();
     s.shutdown(std::net::Shutdown::Write).unwrap();
     let mut out = String::new();
-    s.read_to_string(&mut out).unwrap();
+    s.read_to_string(&mut out)
+        .unwrap_or_else(|e| panic!("tcp_echo read {addr}:{port} ({msg}): {e:?}"));
     out
 }
 
