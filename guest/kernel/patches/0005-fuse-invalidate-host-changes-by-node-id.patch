@@ -155,7 +155,7 @@ diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
  }
  
  /* An entry was added or removed: the directory's attributes and listing. */
-@@ -391,11 +403,121 @@
+@@ -392,11 +404,121 @@
  	return !memchr(name, '/', len) && !memchr(name, '\0', len);
  }
  
@@ -277,7 +277,7 @@ diff -ruN a/fs/fuse/kat_notify.c b/fs/fuse/kat_notify.c
  	if (ev->id == 0 || ev->id > INT_MAX)
  		return;
  	if (ev->name_len && !kat_valid_name(ev->name, ev->name_len))
-@@ -571,6 +693,7 @@
+@@ -572,6 +694,7 @@
  	list_for_each_entry_safe(w, wnext, &kat_adds, pending)
  		list_del_init(&w->pending);
  	spin_unlock(&kat_lock);

@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -46,6 +46,12 @@ const MACOS_XATTR_PREFIX: &[u8] = b"com.apple.";
 
 const UID_MAX: u32 = u32::MAX - 1;
 
+// Total and per-directory byte caps for retained directory snapshots that back
+// FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE handles if the guest's readdir page cache is
+// evicted mid-stream.
+const DIR_SNAPSHOT_MAX_BYTES: usize = 8 * 1024 * 1024;
+const DIR_SNAPSHOT_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
 type Inode = u64;
 type Handle = u64;
 
@@ -80,9 +86,33 @@ impl<'a> OpenCacheGuard<'a> {
     }
 
     fn record_stamp(&mut self, new_stamp: syncopen::OpenStamp) -> bool {
+        self.record_stamp_with(new_stamp, |matched| matched.then_some(()))
+            .is_some()
+    }
+
+    fn record_dir_stamp<F>(
+        &mut self,
+        new_stamp: syncopen::OpenStamp,
+        lookup_snapshot: F,
+    ) -> Option<Arc<DirSnapshot>>
+    where
+        F: FnOnce(bool) -> Option<Arc<DirSnapshot>>,
+    {
+        self.record_stamp_with(new_stamp, lookup_snapshot)
+    }
+
+    fn record_stamp_with<T, F>(
+        &mut self,
+        new_stamp: syncopen::OpenStamp,
+        lookup: F,
+    ) -> Option<T>
+    where
+        F: FnOnce(bool) -> Option<T>,
+    {
         let mut st = self.state.lock().unwrap();
-        let can_keep = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
-        if can_keep {
+        let stamp_matches = !st.inval_active && !st.mixed && st.stamp == Some(new_stamp);
+        let value = lookup(stamp_matches);
+        if stamp_matches && let Some(value) = value {
             match st.in_flight_stamp {
                 None => st.in_flight_stamp = Some(new_stamp),
                 Some(prev) if prev == new_stamp => {}
@@ -91,10 +121,10 @@ impl<'a> OpenCacheGuard<'a> {
                     st.in_flight_stamp = None;
                     st.stamp = None;
                     st.inval_active = true;
-                    return false;
+                    return None;
                 }
             }
-            true
+            Some(value)
         } else {
             st.stamp = None;
             st.inval_active = true;
@@ -108,7 +138,7 @@ impl<'a> OpenCacheGuard<'a> {
                     }
                 }
             }
-            false
+            None
         }
     }
 
@@ -378,58 +408,321 @@ struct CachedDirEntry {
     no_xattrs: bool,
 }
 
-struct DirStream {
-    entries: Vec<CachedDirEntry>,
+struct SnapshotEntry {
+    ino: bindings::ino64_t,
+    name_start: u32,
+    name_len: u32,
+    type_: u8,
+}
+
+struct DirSnapshot {
+    entries: Vec<SnapshotEntry>,
     names: Vec<u8>,
-    ready: bool,
+}
+
+impl DirSnapshot {
+    fn byte_size(&self) -> usize {
+        self.entries
+            .len()
+            .saturating_mul(std::mem::size_of::<SnapshotEntry>())
+            .saturating_add(self.names.len())
+    }
+}
+
+struct CachedDirSnapshot {
+    stamp: syncopen::OpenStamp,
+    snapshot: Arc<DirSnapshot>,
+    bytes: usize,
+    seq: u64,
+}
+
+struct DirSnapshotCache {
+    entries: HashMap<Inode, CachedDirSnapshot>,
+    order: VecDeque<(Inode, u64)>,
+    next_seq: u64,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl DirSnapshotCache {
+    fn new() -> Self {
+        Self::with_limits(DIR_SNAPSHOT_MAX_BYTES, DIR_SNAPSHOT_MAX_ENTRY_BYTES)
+    }
+
+    fn with_limits(max_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            next_seq: 0,
+            total_bytes: 0,
+            max_bytes,
+            max_entry_bytes,
+        }
+    }
+
+    fn max_entry_bytes(&self) -> usize {
+        self.max_entry_bytes.min(self.max_bytes)
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn compact_order(&mut self) {
+        if self.order.len() > self.entries.len().saturating_mul(4).saturating_add(64) {
+            self.order
+                .retain(|(ino, seq)| self.entries.get(ino).is_some_and(|e| e.seq == *seq));
+        }
+    }
+
+    fn get(&mut self, inode: Inode, stamp: syncopen::OpenStamp) -> Option<Arc<DirSnapshot>> {
+        if self.entries.get(&inode)?.stamp != stamp {
+            self.remove(inode);
+            return None;
+        }
+        let seq = self.bump_seq();
+        let snap = {
+            let entry = self.entries.get_mut(&inode)?;
+            entry.seq = seq;
+            Arc::clone(&entry.snapshot)
+        };
+        self.order.push_back((inode, seq));
+        self.compact_order();
+        Some(snap)
+    }
+
+    fn insert(&mut self, inode: Inode, stamp: syncopen::OpenStamp, snapshot: Arc<DirSnapshot>) {
+        self.remove(inode);
+        let bytes = snapshot.byte_size();
+        if bytes > self.max_entry_bytes() {
+            return;
+        }
+        while self.total_bytes.saturating_add(bytes) > self.max_bytes {
+            let Some((ev_ino, ev_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&ev_ino).is_some_and(|e| e.seq == ev_seq)
+                && let Some(evicted) = self.entries.remove(&ev_ino)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        if self.total_bytes.saturating_add(bytes) > self.max_bytes {
+            return;
+        }
+        let seq = self.bump_seq();
+        self.entries.insert(
+            inode,
+            CachedDirSnapshot {
+                stamp,
+                snapshot,
+                bytes,
+                seq,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.order.push_back((inode, seq));
+        self.compact_order();
+    }
+
+    fn remove(&mut self, inode: Inode) {
+        if let Some(old) = self.entries.remove(&inode) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
+enum DirEntries {
+    Empty,
+    Fresh {
+        entries: Vec<CachedDirEntry>,
+        names: Vec<u8>,
+    },
+    Snapshot(Arc<DirSnapshot>),
+}
+
+struct DirStream {
+    data: DirEntries,
     rewound: bool,
+}
+
+fn push_dir_entry(
+    entries: &mut Vec<CachedDirEntry>,
+    names: &mut Vec<u8>,
+    name: &[u8],
+    ino: bindings::ino64_t,
+    type_: u8,
+    attr: Option<bindings::stat64>,
+    no_xattrs: bool,
+) {
+    let name_start = names.len() as u32;
+    names.extend_from_slice(name);
+    entries.push(CachedDirEntry {
+        ino,
+        name_start,
+        name_len: name.len() as u32,
+        type_,
+        attr,
+        no_xattrs,
+    });
+}
+
+fn fill_from_fd(
+    fd: RawFd,
+    entries: &mut Vec<CachedDirEntry>,
+    names: &mut Vec<u8>,
+) -> io::Result<()> {
+    // fdopendir() takes ownership of the fd, so we need to obtain a new one
+    // to be donated.
+    let newfd = unsafe { libc::dup(fd) };
+    if newfd < 0 {
+        return Err(linux_error(io::Error::last_os_error()));
+    }
+    let dir = unsafe { libc::fdopendir(newfd) };
+    if dir.is_null() {
+        let err = io::Error::last_os_error();
+        let _ = unsafe { libc::close(newfd) };
+        return Err(linux_error(err));
+    }
+
+    loop {
+        // To detect if error happened in readdir we should clear errno
+        // before the call and then verify it after
+        Errno::clear();
+        let dentry = unsafe { libc::readdir(dir) };
+        if dentry.is_null() {
+            let errno = Errno::last_raw();
+            if errno != 0 {
+                let err = io::Error::from_raw_os_error(errno);
+                let _ = unsafe { libc::closedir(dir) };
+                // Error happened in readdir, but we keep the entries we
+                // already read to handle the partial read.
+                return Err(linux_error(err));
+            }
+            break;
+        }
+        // SAFETY: dentry is not null.
+        let name = unsafe {
+            let name_len = usize::from((*dentry).d_namlen);
+            let name_ptr = (*dentry).d_name.as_ptr().cast();
+            let name = std::slice::from_raw_parts(name_ptr, name_len);
+
+            if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
+                continue;
+            }
+            name
+        };
+
+        // SAFETY: dentry is not null.
+        let ino = unsafe { (*dentry).d_ino };
+        // SAFETY: dentry is not null. The entry types use the same
+        // exact constants (`libc::DT_*`) on macOS, Linux, and FUSE.
+        let type_ = unsafe { (*dentry).d_type };
+
+        push_dir_entry(entries, names, name, ino, type_, None, false);
+    }
+
+    unsafe { libc::closedir(dir) };
+    Ok(())
 }
 
 impl DirStream {
     fn new() -> Self {
         Self {
-            entries: Vec::new(),
-            names: Vec::new(),
-            ready: false,
+            data: DirEntries::Empty,
             rewound: true,
         }
     }
 
-    fn push_entry(
-        &mut self,
-        name: &[u8],
-        ino: bindings::ino64_t,
-        type_: u8,
-        attr: Option<bindings::stat64>,
-        no_xattrs: bool,
-    ) {
-        let name_start = self.names.len() as u32;
-        self.names.extend_from_slice(name);
-        self.entries.push(CachedDirEntry {
-            ino,
-            name_start,
-            name_len: name.len() as u32,
-            type_,
-            attr,
-            no_xattrs,
-        });
+    fn from_snapshot(snapshot: Arc<DirSnapshot>) -> Self {
+        Self {
+            data: DirEntries::Snapshot(snapshot),
+            rewound: true,
+        }
     }
 
-    fn get_entry<'a>(&'a self, offset: u64) -> Option<(DirEntry<'a>, &'a CachedDirEntry)> {
+    fn is_ready(&self) -> bool {
+        !matches!(self.data, DirEntries::Empty)
+    }
+
+    fn clear(&mut self) {
+        self.data = DirEntries::Empty;
+    }
+
+    fn snapshot_bytes(&self) -> usize {
+        match &self.data {
+            DirEntries::Empty => 0,
+            DirEntries::Fresh { entries, names } => entries
+                .len()
+                .saturating_mul(std::mem::size_of::<SnapshotEntry>())
+                .saturating_add(names.len()),
+            DirEntries::Snapshot(snap) => snap.byte_size(),
+        }
+    }
+
+    fn to_snapshot(&self) -> Option<Arc<DirSnapshot>> {
+        match &self.data {
+            DirEntries::Empty => None,
+            DirEntries::Snapshot(snap) => Some(Arc::clone(snap)),
+            DirEntries::Fresh { entries, names } => {
+                let snap_entries = entries
+                    .iter()
+                    .map(|e| SnapshotEntry {
+                        ino: e.ino,
+                        name_start: e.name_start,
+                        name_len: e.name_len,
+                        type_: e.type_,
+                    })
+                    .collect();
+                Some(Arc::new(DirSnapshot {
+                    entries: snap_entries,
+                    names: names.clone(),
+                }))
+            }
+        }
+    }
+
+    fn get_entry<'a>(
+        &'a self,
+        offset: u64,
+    ) -> Option<(DirEntry<'a>, Option<(&'a bindings::stat64, bool)>)> {
         let idx = usize::try_from(offset).ok()?;
         let next_offset = offset.checked_add(1)?;
-        self.entries.get(idx).map(|e| {
-            let start = e.name_start as usize;
-            let end = start + e.name_len as usize;
-            let entry = DirEntry {
-                ino: e.ino,
-                // offset points to the next entry, not the current one
-                offset: next_offset,
-                type_: u32::from(e.type_),
-                name: &self.names[start..end],
-            };
-            (entry, e)
-        })
+        match &self.data {
+            DirEntries::Empty => None,
+            DirEntries::Fresh { entries, names } => entries.get(idx).map(|e| {
+                let start = e.name_start as usize;
+                let end = start + e.name_len as usize;
+                let entry = DirEntry {
+                    ino: e.ino,
+                    // offset points to the next entry, not the current one
+                    offset: next_offset,
+                    type_: u32::from(e.type_),
+                    name: &names[start..end],
+                };
+                (entry, e.attr.as_ref().map(|st| (st, e.no_xattrs)))
+            }),
+            DirEntries::Snapshot(snap) => snap.entries.get(idx).map(|e| {
+                let start = e.name_start as usize;
+                let end = start + e.name_len as usize;
+                let entry = DirEntry {
+                    ino: e.ino,
+                    // offset points to the next entry, not the current one
+                    offset: next_offset,
+                    type_: u32::from(e.type_),
+                    name: &snap.names[start..end],
+                };
+                (entry, None)
+            }),
+        }
     }
 
     // Reads the whole directory from its start. getattrlistbulk cannot seek, so the stream keeps
@@ -445,67 +738,24 @@ impl DirStream {
             unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
         }
         self.rewound = false;
-        if !use_bulk {
-            return self.fill_from_fd(fd);
+        let mut entries = Vec::new();
+        let mut names = Vec::new();
+        let res = if !use_bulk {
+            fill_from_fd(fd, &mut entries, &mut names)
+        } else {
+            attrlist::read_dir_with(
+                fd,
+                need_attr,
+                xattr_flags,
+                |name, ino, type_, attr, no_xattrs| {
+                    push_dir_entry(&mut entries, &mut names, name, ino, type_, attr, no_xattrs);
+                },
+            )
+        };
+        if res.is_ok() || !entries.is_empty() {
+            self.data = DirEntries::Fresh { entries, names };
         }
-        attrlist::read_dir_with(fd, need_attr, xattr_flags, |name, ino, type_, attr, no_xattrs| {
-            self.push_entry(name, ino, type_, attr, no_xattrs);
-        })
-    }
-
-    fn fill_from_fd(&mut self, fd: RawFd) -> io::Result<()> {
-        // fdopendir() takes ownership of the fd, so we need to obtain a new one
-        // to be donated.
-        let newfd = unsafe { libc::dup(fd) };
-        if newfd < 0 {
-            return Err(linux_error(io::Error::last_os_error()));
-        }
-        let dir = unsafe { libc::fdopendir(newfd) };
-        if dir.is_null() {
-            let err = io::Error::last_os_error();
-            let _ = unsafe { libc::close(newfd) };
-            return Err(linux_error(err));
-        }
-
-        loop {
-            // To detect if error happened in readdir we should clear errno
-            // before the call and then verify it after
-            Errno::clear();
-            let dentry = unsafe { libc::readdir(dir) };
-            if dentry.is_null() {
-                let errno = Errno::last_raw();
-                if errno != 0 {
-                    let err = io::Error::from_raw_os_error(errno);
-                    let _ = unsafe { libc::closedir(dir) };
-                    // Error happened in readdir, but we keep the entries we
-                    // already read to handle the partial read.
-                    return Err(linux_error(err));
-                }
-                break;
-            }
-            // SAFETY: dentry is not null.
-            let name = unsafe {
-                let name_len = usize::from((*dentry).d_namlen);
-                let name_ptr = (*dentry).d_name.as_ptr().cast();
-                let name = std::slice::from_raw_parts(name_ptr, name_len);
-
-                if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
-                    continue;
-                }
-                name
-            };
-
-            // SAFETY: dentry is not null.
-            let ino = unsafe { (*dentry).d_ino };
-            // SAFETY: dentry is not null. The entry types use the same
-            // exact constants (`libc::DT_*`) on macOS, Linux, and FUSE.
-            let type_ = unsafe { (*dentry).d_type };
-
-            self.push_entry(name, ino, type_, None, false);
-        }
-
-        unsafe { libc::closedir(dir) };
-        Ok(())
+        res
     }
 }
 
@@ -515,17 +765,33 @@ struct HandleData {
     tracker: Arc<OpenTracker>,
     file: Arc<RwLock<File>>,
     dirstream: Mutex<DirStream>,
+    open_stamp: Option<syncopen::OpenStamp>,
 }
 
 impl HandleData {
     fn new(node: Arc<InodeData>, tracker: Arc<OpenTracker>, file: Arc<RwLock<File>>) -> Self {
+        Self::new_dir(node, tracker, file, None, None)
+    }
+
+    fn new_dir(
+        node: Arc<InodeData>,
+        tracker: Arc<OpenTracker>,
+        file: Arc<RwLock<File>>,
+        open_stamp: Option<syncopen::OpenStamp>,
+        snapshot: Option<Arc<DirSnapshot>>,
+    ) -> Self {
         tracker.register(&node);
+        let dirstream = match snapshot {
+            Some(snap) => DirStream::from_snapshot(snap),
+            None => DirStream::new(),
+        };
         HandleData {
             inode: node.inode,
             node: RwLock::new(node),
             tracker,
             file,
-            dirstream: Mutex::new(DirStream::new()),
+            dirstream: Mutex::new(dirstream),
+            open_stamp,
         }
     }
 
@@ -1084,6 +1350,7 @@ pub struct PassthroughFs {
     dev_apfs: RwLock<HashMap<i32, bool>>,
     open_tracker: Arc<OpenTracker>,
     pins: Arc<PinPool>,
+    dir_snapshots: Mutex<DirSnapshotCache>,
     cfg: Config,
 }
 
@@ -1122,8 +1389,28 @@ impl PassthroughFs {
             dev_apfs: RwLock::new(HashMap::new()),
             open_tracker: OpenTracker::new(),
             pins: PinPool::new(),
+            dir_snapshots: Mutex::new(DirSnapshotCache::new()),
             cfg,
         })
+    }
+
+    fn invalidate_dir_node_cache(&self, node: &InodeData) {
+        let mut st = node.open_cache.lock().unwrap();
+        st.stamp = None;
+        if st.in_flight > 0 {
+            st.inval_active = true;
+            st.mixed = true;
+            st.in_flight_stamp = None;
+        }
+        self.dir_snapshots.lock().unwrap().remove(node.inode);
+    }
+
+    fn invalidate_dir_cache(&self, dir_inode: Inode) {
+        if let Ok(node) = self.node(dir_inode) {
+            self.invalidate_dir_node_cache(&node);
+        } else {
+            self.dir_snapshots.lock().unwrap().remove(dir_inode);
+        }
     }
 
     fn is_apfs(&self, dev: i32, fd: RawFd) -> bool {
@@ -1502,7 +1789,7 @@ impl PassthroughFs {
         mut add_entry: F,
     ) -> io::Result<()>
     where
-        F: FnMut(DirEntry, &CachedDirEntry) -> io::Result<usize>,
+        F: FnMut(DirEntry, Option<(&bindings::stat64, bool)>) -> io::Result<usize>,
     {
         if size == 0 {
             return Ok(());
@@ -1515,35 +1802,73 @@ impl PassthroughFs {
         // We use offset == 0 as an indicator of this being either a fresh directory
         // stream or a stream that has been rewound. If that's the case, make sure
         // the cache will be refreshed.
-        if offset == 0 && ds.ready {
-            ds.entries.clear();
-            ds.names.clear();
-            ds.ready = false;
+        if offset == 0 && ds.is_ready() {
+            ds.clear();
         }
 
-        if !ds.ready {
+        if !ds.is_ready() {
             // Fill the cache on first call
             let file_guard = data.file.write().unwrap();
             let fd = file_guard.as_raw_fd();
-            let use_bulk = self.bulk_readdir && self.is_apfs(data.node().dev, fd);
+            let node = data.node();
+            let use_bulk = self.bulk_readdir && self.is_apfs(node.dev, fd);
             let xattr_flags = need_attr && matches!(self.cfg.ownership(), Ownership::Xattr);
-            if let Err(e) = ds.fill(fd, use_bulk, need_attr, xattr_flags) {
-                if ds.entries.is_empty() {
-                    return Err(e);
+            let fill_ok = match ds.fill(fd, use_bulk, need_attr, xattr_flags) {
+                Ok(()) => true,
+                Err(e) => {
+                    if !ds.is_ready() {
+                        return Err(e);
+                    }
+                    // If we got some valid entries before error happened,
+                    // treat this partial read as success and just log
+                    // the error.
+                    warn!("virtio-fs: error in readdir {}: {:?}", inode, e);
+                    false
                 }
-                // If we got some valid entries before error happened,
-                // treat this partial read as success and just log
-                // the error.
-                warn!("virtio-fs: error in readdir {}: {:?}", inode, e);
+            };
+            let publish_stamp = if fill_ok
+                && self.cfg.cache_policy == CachePolicy::Auto
+                && data.open_stamp.is_some()
+            {
+                let mut st = MaybeUninit::<libc::stat>::uninit();
+                if unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0 {
+                    let post_stamp = syncopen::OpenStamp::from_stat(unsafe { st.assume_init_ref() });
+                    (Some(post_stamp) == data.open_stamp).then_some(post_stamp)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(file_guard);
+
+            if let Some(stamp) = publish_stamp {
+                let cache_state = node.open_cache.lock().unwrap();
+                if cache_state.in_flight == 0
+                    && !cache_state.inval_active
+                    && cache_state.stamp == Some(stamp)
+                {
+                    let mut snapshots = self.dir_snapshots.lock().unwrap();
+                    if ds.snapshot_bytes() <= snapshots.max_entry_bytes()
+                        && let Some(snap) = ds.to_snapshot()
+                    {
+                        snapshots.insert(inode, stamp, snap);
+                    }
+                }
+            } else if let Some(stale_stamp) = data.open_stamp {
+                let mut cache_state = node.open_cache.lock().unwrap();
+                if cache_state.stamp == Some(stale_stamp) {
+                    cache_state.stamp = None;
+                    self.dir_snapshots.lock().unwrap().remove(inode);
+                }
             }
-            ds.ready = true;
         }
 
-        while let Some((entry, cached)) = ds.get_entry(offset) {
+        while let Some((entry, cached_attr)) = ds.get_entry(offset) {
             offset += 1;
 
             let name = entry.name;
-            match add_entry(entry, cached) {
+            match add_entry(entry, cached_attr) {
                 Ok(size) => {
                     if size == 0 {
                         break;
@@ -1699,33 +2024,49 @@ impl PassthroughFs {
             syncopen::clear_stamp();
         }
 
-        let opts = match self.cfg.cache_policy {
-            CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
-            CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
-            CachePolicy::Always => OpenOptions::KEEP_CACHE,
+        let (opts, dir_stamp, dir_snapshot) = match self.cfg.cache_policy {
+            CachePolicy::Never if !directory => (OpenOptions::DIRECT_IO, None, None),
+            CachePolicy::Always if directory => (OpenOptions::CACHE_DIR, None, None),
+            CachePolicy::Always => (OpenOptions::KEEP_CACHE, None, None),
             CachePolicy::Auto => {
                 self.keep_cache_if_unchanged(&data, &file, directory, &mut open_guard)
             }
-            _ => OpenOptions::empty(),
+            _ => (OpenOptions::empty(), None, None),
         };
 
         open_guard.commit();
-        let handle = self
-            .handles
-            .insert(Arc::new(HandleData::new(data, self.open_tracker.clone(), file)));
+        let handle = self.handles.insert(Arc::new(if directory {
+            HandleData::new_dir(
+                data,
+                self.open_tracker.clone(),
+                file,
+                dir_stamp,
+                dir_snapshot,
+            )
+        } else {
+            HandleData::new(data, self.open_tracker.clone(), file)
+        }));
 
         Ok((Some(handle), opts))
     }
 
     /// KEEP_CACHE when the file or directory's stamp (`mtime`, `ctime`, `st_size`/`st_nlink`)
     /// matches its previous open and no concurrent invalidation is in flight.
+    ///
+    /// For directories, KEEP_CACHE is only returned when the matching `DirSnapshot` is still
+    /// cached so the new handle can serve uncached fallback `FUSE_READDIR(offset > 0)` requests
+    /// against the exact snapshot that populated the guest's directory page cache.
     fn keep_cache_if_unchanged(
         &self,
         data: &InodeData,
         file: &RwLock<File>,
         directory: bool,
         guard: &mut OpenCacheGuard<'_>,
-    ) -> OpenOptions {
+    ) -> (
+        OpenOptions,
+        Option<syncopen::OpenStamp>,
+        Option<Arc<DirSnapshot>>,
+    ) {
         let base = if directory {
             OpenOptions::CACHE_DIR
         } else {
@@ -1738,7 +2079,10 @@ impl PassthroughFs {
                 let mut st = MaybeUninit::<libc::stat>::uninit();
                 if unsafe { libc::fstat(fd, st.as_mut_ptr()) } < 0 {
                     guard.clear_stamp();
-                    return base;
+                    if directory {
+                        self.dir_snapshots.lock().unwrap().remove(data.inode);
+                    }
+                    return (base, None, None);
                 }
                 let st = unsafe { st.assume_init_ref() };
                 if !directory && st.st_nlink > 1 {
@@ -1747,10 +2091,27 @@ impl PassthroughFs {
                 syncopen::OpenStamp::from_stat(st)
             }
         };
-        if guard.record_stamp(stamp) {
-            base | OpenOptions::KEEP_CACHE
+        if !directory {
+            let opts = if guard.record_stamp(stamp) {
+                OpenOptions::KEEP_CACHE
+            } else {
+                OpenOptions::empty()
+            };
+            return (opts, None, None);
+        }
+        let snapshot = guard.record_dir_stamp(stamp, |stamp_matches| {
+            let mut snapshots = self.dir_snapshots.lock().unwrap();
+            if stamp_matches {
+                snapshots.get(data.inode, stamp)
+            } else {
+                snapshots.remove(data.inode);
+                None
+            }
+        });
+        if snapshot.is_some() {
+            (base | OpenOptions::KEEP_CACHE, Some(stamp), snapshot)
         } else {
-            base
+            (base, Some(stamp), None)
         }
     }
 
@@ -1911,48 +2272,30 @@ impl PassthroughFs {
 
         if !self.open_tracker.may_have_open_target(parent, is_dir) {
             // Fast path: no open handle can refer to this target, so skip keep_if_open (fstatat).
-            if let Some(pin) = parent_data.pin.as_ref().and_then(|s| self.pins.current(s)) {
-                let res = unsafe { libc::unlinkat(pin.fd(), name.as_ptr(), flags) };
-                return if res == 0 {
-                    Ok(())
-                } else {
-                    Err(linux_error(io::Error::last_os_error()))
-                };
-            }
-            if let Some(dir_file) = parent_data.active_dir_file() {
+            let res = if let Some(pin) = parent_data.pin.as_ref().and_then(|s| self.pins.current(s))
+            {
+                unsafe { libc::unlinkat(pin.fd(), name.as_ptr(), flags) }
+            } else if let Some(dir_file) = parent_data.active_dir_file() {
                 let guard = dir_file.read().unwrap();
-                let res = unsafe { libc::unlinkat(guard.as_raw_fd(), name.as_ptr(), flags) };
-                return if res == 0 {
-                    Ok(())
+                unsafe { libc::unlinkat(guard.as_raw_fd(), name.as_ptr(), flags) }
+            } else {
+                let unlinked_parent = parent_data.unlinked_fd.load(Ordering::Acquire);
+                if unlinked_parent >= 0 {
+                    unsafe { libc::unlinkat(unlinked_parent as RawFd, name.as_ptr(), flags) }
+                } else if let Some(pin) = self.parent_pin(&parent_data) {
+                    unsafe { libc::unlinkat(pin.fd(), name.as_ptr(), flags) }
                 } else {
-                    Err(linux_error(io::Error::last_os_error()))
-                };
-            }
-            let unlinked_parent = parent_data.unlinked_fd.load(Ordering::Acquire);
-            if unlinked_parent >= 0 {
-                let res = unsafe { libc::unlinkat(unlinked_parent as RawFd, name.as_ptr(), flags) };
-                return if res == 0 {
-                    Ok(())
-                } else {
-                    Err(linux_error(io::Error::last_os_error()))
-                };
-            }
-            if let Some(pin) = self.parent_pin(&parent_data) {
-                let res = unsafe { libc::unlinkat(pin.fd(), name.as_ptr(), flags) };
-                return if res == 0 {
-                    Ok(())
-                } else {
-                    Err(linux_error(io::Error::last_os_error()))
-                };
-            }
-            let res = with_vol_child_path(parent_data.dev, parent_data.ino, name, |c_path| unsafe {
-                if is_dir {
-                    libc::rmdir(c_path.as_ptr())
-                } else {
-                    libc::unlink(c_path.as_ptr())
+                    with_vol_child_path(parent_data.dev, parent_data.ino, name, |c_path| unsafe {
+                        if is_dir {
+                            libc::rmdir(c_path.as_ptr())
+                        } else {
+                            libc::unlink(c_path.as_ptr())
+                        }
+                    })?
                 }
-            })?;
+            };
             return if res == 0 {
+                self.invalidate_dir_node_cache(&parent_data);
                 Ok(())
             } else {
                 Err(linux_error(io::Error::last_os_error()))
@@ -1973,6 +2316,7 @@ impl PassthroughFs {
         drop(dir);
 
         if res == 0 {
+            self.invalidate_dir_node_cache(&parent_data);
             if let Some(unlinked_fd) = unlinked_fd {
                 match self.store_unlinked_fd(&ctx, unlinked_fd) {
                     // The tracked inode took ownership of the fd.
@@ -2375,6 +2719,7 @@ impl FileSystem for PassthroughFs {
 
     fn destroy(&self) {
         self.handles.clear();
+        self.dir_snapshots.lock().unwrap().clear();
         self.inodes.write().unwrap().clear();
         self.cfg.guest_cache.reset_hardlinked();
         self.cfg.guest_cache.note_dir_change();
@@ -2477,6 +2822,9 @@ impl FileSystem for PassthroughFs {
         };
         if let Some(data) = evicted {
             let is_dir = u32::from(data.kind) == libc::S_IFDIR as u32;
+            if is_dir {
+                self.dir_snapshots.lock().unwrap().remove(data.inode);
+            }
             finish_forget(data, &self.cfg.guest_cache);
             if is_dir {
                 self.cfg.guest_cache.note_dir_change();
@@ -2506,6 +2854,7 @@ impl FileSystem for PassthroughFs {
         for data in evicted {
             evicted_ids.push(data.inode);
             if u32::from(data.kind) == libc::S_IFDIR as u32 {
+                self.dir_snapshots.lock().unwrap().remove(data.inode);
                 dir_evicted = true;
             }
             finish_forget(data, &self.cfg.guest_cache);
@@ -2556,6 +2905,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
         if res == 0 {
+            self.invalidate_dir_cache(parent);
             let ihandle = InodeHandle::Path(c_path);
             // Set security context
             if let Some(secctx) = extensions.secctx {
@@ -2619,10 +2969,10 @@ impl FileSystem for PassthroughFs {
             .get(&inode)
             .cloned()
             .ok_or_else(ebadf)?;
-        self.do_readdir(inode, handle, size, offset, true, |dir_entry, cached| {
+        self.do_readdir(inode, handle, size, offset, true, |dir_entry, cached_attr| {
             // The directory stream keeps each name without a NUL, and without "." and "..".
-            let looked_up = with_c_name(dir_entry.name, |name| match cached.attr {
-                Some(st) => self.bulk_entry(&ctx, &parent_data, name, st, cached.no_xattrs),
+            let looked_up = with_c_name(dir_entry.name, |name| match cached_attr {
+                Some((&st, no_xattrs)) => self.bulk_entry(&ctx, &parent_data, name, st, no_xattrs),
                 None => self.lookup(ctx, inode, name),
             });
             let entry = match looked_up {
@@ -2716,6 +3066,7 @@ impl FileSystem for PassthroughFs {
         };
 
         let file = self.create_file(&parent_data, name, flags, host_mode)?;
+        self.invalidate_dir_node_cache(&parent_data);
         let fd = file.as_raw_fd();
         let ihandle = InodeHandle::Fd(fd);
 
@@ -3069,6 +3420,10 @@ impl FileSystem for PassthroughFs {
 
         let res = unsafe { libc::renamex_np(old_cpath.as_ptr(), new_cpath.as_ptr(), mflags) };
         if res == 0 {
+            self.invalidate_dir_cache(olddir);
+            if newdir != olddir {
+                self.invalidate_dir_cache(newdir);
+            }
             // If the rename overwrote a tracked inode, hand its preserved fd to
             // the inode store so later ops resolve by fd, not the vanished path.
             // `store_unlinked_fd` takes ownership only when that inode is
@@ -3140,7 +3495,7 @@ impl FileSystem for PassthroughFs {
         extensions: Extensions,
     ) -> io::Result<Entry> {
         validate_entry_name(name)?;
-        match self.cfg.semantics {
+        let res = match self.cfg.semantics {
             PermissionSemantics::LinuxComplete => {
                 self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
             }
@@ -3148,7 +3503,11 @@ impl FileSystem for PassthroughFs {
             | PermissionSemantics::LinuxSimplifiedFixedOwner => {
                 self.mknod_simplified(ctx, parent, name, mode, rdev, umask, extensions)
             }
+        };
+        if res.is_ok() {
+            self.invalidate_dir_cache(parent);
         }
+        res
     }
 
     fn link(
@@ -3168,6 +3527,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
         if res == 0 {
+            self.invalidate_dir_cache(newparent);
             if let Ok(node) = self.node(inode) {
                 node.mark_hardlinked(&self.cfg.guest_cache);
             }
@@ -3191,6 +3551,7 @@ impl FileSystem for PassthroughFs {
         // Safe because this doesn't modify any memory and we check the return value.
         let res = unsafe { libc::symlink(linkname.as_ptr(), c_path.as_ptr()) };
         if res == 0 {
+            self.invalidate_dir_cache(parent);
             let ihandle = InodeHandle::Path(c_path);
 
             // Set security context
@@ -5129,7 +5490,7 @@ mod tests {
     #[test]
     fn auto_policy_caches_unchanged_directories() {
         let share = Share::with_file_and_policy("a", CachePolicy::Auto);
-        let opendir = || {
+        let opendir_only = || {
             let (h, opts) = share
                 .fs
                 .opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32)
@@ -5140,18 +5501,210 @@ mod tests {
                 .unwrap();
             opts
         };
-        assert_eq!(opendir(), OpenOptions::CACHE_DIR, "first opendir");
+        let opendir_and_read = || {
+            let (h, opts) = share
+                .fs
+                .opendir(CTX, fuse::ROOT_ID, libc::O_RDONLY as u32)
+                .unwrap();
+            let h = h.unwrap();
+            share
+                .fs
+                .readdir(CTX, fuse::ROOT_ID, h, 4096, 0, |e| Ok(e.name.len() + 1))
+                .unwrap();
+            share.fs.releasedir(CTX, fuse::ROOT_ID, 0, h).unwrap();
+            opts
+        };
+        assert_eq!(opendir_only(), OpenOptions::CACHE_DIR, "first opendir");
         assert_eq!(
-            opendir(),
+            opendir_only(),
+            OpenOptions::CACHE_DIR,
+            "no KEEP_CACHE without a populated snapshot"
+        );
+        assert_eq!(
+            opendir_and_read(),
+            OpenOptions::CACHE_DIR,
+            "populate snapshot"
+        );
+        assert_eq!(
+            opendir_only(),
             OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
-            "unchanged directory"
+            "unchanged directory with snapshot"
         );
         fs::write(share.dir.join("b"), b"new").unwrap();
-        assert_eq!(opendir(), OpenOptions::CACHE_DIR, "after entry added");
         assert_eq!(
-            opendir(),
+            opendir_and_read(),
+            OpenOptions::CACHE_DIR,
+            "after entry added"
+        );
+        assert_eq!(
+            opendir_only(),
             OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE,
-            "unchanged again"
+            "unchanged again after refresh"
+        );
+    }
+
+    #[test]
+    fn keep_cache_dir_fallback_after_unlinks_serves_remaining_entries() {
+        for use_plus in [false, true] {
+            let dir = super::super::test_util::TempDir::new();
+            let sub_path = dir.0.join("sub");
+            fs::create_dir(&sub_path).unwrap();
+            for i in 0..100 {
+                fs::write(sub_path.join(format!("f{i}")), b"x").unwrap();
+            }
+
+            let cfg = Config {
+                root_dir: dir.0.to_str().unwrap().to_string(),
+                semantics: PermissionSemantics::LinuxSimplifiedFixedOwner,
+                fixed_owner: Some((0, 0)),
+                cache_policy: CachePolicy::Auto,
+                ..Default::default()
+            };
+            let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+            fs.init(FsOptions::empty()).unwrap();
+            let sub = lookup_in(&fs, fuse::ROOT_ID, "sub").unwrap().inode;
+
+            // Step 1 (`ls -R`): open + read to EOF populates guest cache & host snapshot.
+            let (ls_h, ls_opts) = fs.opendir(CTX, sub, libc::O_RDONLY as u32).unwrap();
+            assert_eq!(ls_opts, OpenOptions::CACHE_DIR);
+            let ls_h = ls_h.unwrap();
+            let mut listed = Vec::new();
+            loop {
+                let offset = listed.last().map_or(0, |(_, off)| *off);
+                let before = listed.len();
+                fs.readdirplus(CTX, sub, ls_h, 4096, offset, |d, _| {
+                    listed.push((String::from_utf8(d.name.to_vec()).unwrap(), d.offset));
+                    Ok(1)
+                })
+                .unwrap();
+                if listed.len() == before {
+                    break;
+                }
+            }
+            assert_eq!(listed.len(), 100);
+            fs.releasedir(CTX, sub, 0, ls_h).unwrap();
+
+            // Step 2 (`rm -rf`): opendir gets CACHE_DIR | KEEP_CACHE with the snapshot attached.
+            let (rm_h, rm_opts) = fs.opendir(CTX, sub, libc::O_RDONLY as u32).unwrap();
+            assert_eq!(rm_opts, OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE);
+            let rm_h = rm_h.unwrap();
+
+            // Simulate Linux FUSE serving the first 85 entries from dir->i_mapping without
+            // calling host readdir on rm_h, followed by rm unlinking those 85 files.
+            for (name, _) in &listed[..85] {
+                fs.unlink(CTX, sub, &CString::new(name.as_str()).unwrap())
+                    .unwrap();
+            }
+
+            // A concurrent opendir on the mutated dir must not get KEEP_CACHE, while rm_h
+            // retains its original 100-entry snapshot.
+            let (other_h, other_opts) = fs.opendir(CTX, sub, libc::O_RDONLY as u32).unwrap();
+            assert_eq!(other_opts, OpenOptions::CACHE_DIR);
+            fs.releasedir(CTX, sub, 0, other_h.unwrap()).unwrap();
+
+            // Step 3: Guest dir->i_mapping was invalidated mid-iteration, so Linux falls back to
+            // uncached FUSE_READDIR(rm_h, offset=85). It must still yield the remaining 15 files.
+            let resume_offset = listed[84].1;
+            assert_eq!(resume_offset, 85);
+            let mut remaining = Vec::new();
+            if use_plus {
+                fs.readdirplus(CTX, sub, rm_h, 4096, resume_offset, |d, e| {
+                    assert_ne!(e.inode, 0, "live remaining file should have attributes");
+                    remaining.push((String::from_utf8(d.name.to_vec()).unwrap(), d.offset));
+                    Ok(1)
+                })
+                .unwrap();
+            } else {
+                fs.readdir(CTX, sub, rm_h, 4096, resume_offset, |d| {
+                    remaining.push((String::from_utf8(d.name.to_vec()).unwrap(), d.offset));
+                    Ok(1)
+                })
+                .unwrap();
+            }
+            assert_eq!(remaining, listed[85..]);
+
+            // Unlink the remaining 15 files and confirm EOF + rmdir succeed cleanly.
+            for (name, _) in &remaining {
+                fs.unlink(CTX, sub, &CString::new(name.as_str()).unwrap())
+                    .unwrap();
+            }
+            let mut after_eof = 0usize;
+            fs.readdir(CTX, sub, rm_h, 4096, remaining.last().unwrap().1, |_| {
+                after_eof += 1;
+                Ok(1)
+            })
+            .unwrap();
+            assert_eq!(after_eof, 0);
+
+            // Rewinding rm_h (offset=0) refreshes from disk and sees an empty directory.
+            let mut after_rewind = 0usize;
+            fs.readdir(CTX, sub, rm_h, 4096, 0, |_| {
+                after_rewind += 1;
+                Ok(1)
+            })
+            .unwrap();
+            assert_eq!(after_rewind, 0);
+
+            fs.releasedir(CTX, sub, 0, rm_h).unwrap();
+            fs.rmdir(CTX, fuse::ROOT_ID, &CString::new("sub").unwrap())
+                .unwrap();
+            assert!(!sub_path.exists());
+        }
+    }
+
+    #[test]
+    fn dir_snapshot_cache_eviction_drops_keep_cache() {
+        let dir = super::super::test_util::TempDir::new();
+        fs::create_dir(dir.0.join("d1")).unwrap();
+        fs::create_dir(dir.0.join("d2")).unwrap();
+        for i in 0..10 {
+            fs::write(dir.0.join(format!("d1/file_{i}")), b"x").unwrap();
+            fs::write(dir.0.join(format!("d2/file_{i}")), b"x").unwrap();
+        }
+
+        let cfg = Config {
+            root_dir: dir.0.to_str().unwrap().to_string(),
+            semantics: PermissionSemantics::LinuxSimplifiedFixedOwner,
+            fixed_owner: Some((0, 0)),
+            cache_policy: CachePolicy::Auto,
+            ..Default::default()
+        };
+        let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
+        fs.init(FsOptions::empty()).unwrap();
+        // Fit one 10-entry directory snapshot (~300 bytes) but not two.
+        *fs.dir_snapshots.lock().unwrap() = DirSnapshotCache::with_limits(450, 450);
+
+        let d1 = lookup_in(&fs, fuse::ROOT_ID, "d1").unwrap().inode;
+        let d2 = lookup_in(&fs, fuse::ROOT_ID, "d2").unwrap().inode;
+        let open_and_read = |ino| {
+            let (h, opts) = fs.opendir(CTX, ino, libc::O_RDONLY as u32).unwrap();
+            let h = h.unwrap();
+            fs.readdir(CTX, ino, h, 4096, 0, |e| Ok(e.name.len() + 1))
+                .unwrap();
+            fs.releasedir(CTX, ino, 0, h).unwrap();
+            opts
+        };
+
+        assert_eq!(open_and_read(d1), OpenOptions::CACHE_DIR);
+        assert_eq!(
+            open_and_read(d1),
+            OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE
+        );
+        // Listing d2 evicts d1's snapshot from the bounded cache.
+        assert_eq!(open_and_read(d2), OpenOptions::CACHE_DIR);
+        assert_eq!(
+            open_and_read(d2),
+            OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE
+        );
+        // Because d1's snapshot was evicted, d1 must drop KEEP_CACHE until re-read.
+        assert_eq!(
+            open_and_read(d1),
+            OpenOptions::CACHE_DIR,
+            "evicted directory snapshot must not advertise KEEP_CACHE"
+        );
+        assert_eq!(
+            open_and_read(d1),
+            OpenOptions::CACHE_DIR | OpenOptions::KEEP_CACHE
         );
     }
 

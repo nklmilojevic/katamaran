@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "kat-nfs"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "libc",
  "serde_json",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "kat-proto"
-version = "0.12.0"
+version = "0.12.1"
 
 [[package]]
 name = "katamaran-fuzz"
