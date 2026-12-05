@@ -38,8 +38,8 @@ DOCKER_BINS="dockerd containerd containerd-shim-runc-v2 runc docker-init docker-
 # x86-64 user-mode emulator for amd64 images when Rosetta is not used (kat-init registers it with
 # binfmt_misc). Alpine's build is a static PIE, so the F flag works inside every container. Pinned
 # by package version and by the sha256 of the installed binary.
-QEMU_VERSION=11.0.3-r0
-QEMU_SHA256=2af820864493b720fcfed48561678a249b1f5df07cf4c77dc906a874a0b3ee6f
+QEMU_VERSION=11.0.5-r0
+QEMU_SHA256=e5aabd71db29663ac582b467f7639058fd29a4945058ab747c033d7dad99b334
 
 # 2026-11-16 00:00:00 UTC, the Docker ${DOCKER_VERSION} release date.
 SOURCE_DATE_EPOCH=1794787200
