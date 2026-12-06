@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.13.0 - 2026-12-06
+
+This release raises the default guest limits for inotify and memory maps. It also adds a `sysctls` setting, so you can set your own guest kernel parameters.
+
+### New features
+
+- Add a persistent `sysctls` setting. Set it with `kat config set sysctls="fs.inotify.max_user_instances=16384,vm.max_map_count=524288"` or in the `[sysctls]` table of `config.toml`. The guest applies your values at boot, so you can tune the guest kernel.
+
+### Fixes
+
+- Raise the guest boot defaults to `fs.inotify.max_user_instances = 8192`, `fs.inotify.max_user_watches = 1048576`, and `vm.max_map_count = 262144`. Tools that watch many files or use many memory maps now work without errors. A value that you set in `sysctls` replaces the default.
+
+### Other changes
+
+- Document the `sysctls` setting and the new boot defaults. The documents also say that nested `k3s` and `k3d` clusters need `--flannel-backend=host-gw`.
+
 ## v0.12.3 - 2026-12-05
 
 This release fixes the guest image build. The guest image now includes a newer QEMU version.

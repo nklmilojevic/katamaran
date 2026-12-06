@@ -7,7 +7,7 @@ exclude = ["vendor", "fuzz"]
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-or-later"
-version = "0.12.3"
+version = "0.13.0"
 publish = false
 
 [workspace.dependencies]
