@@ -201,6 +201,7 @@ Settings live in `~/.katamaran/config.toml` and take effect at the next VM start
 | `k8s_disable` | `[]` | Bundled `k3s` components to disable, e.g. `k8s_disable=traefik` (applies at the next Kubernetes start) |
 | `k8s_args` | `[]` | Extra arguments appended to `k3s server`, limited to settings that cannot conflict with how katamaran runs the cluster (see the Kubernetes docs; applies at the next Kubernetes start; or place a `k3s` config at `~/.katamaran/k3s-config.yaml`) |
 | `nofile` | `1048576` | Open-files limit (`ulimit -n`) set at guest boot; containerd, dockerd, and workloads inherit it unless they set their own |
+| `sysctls` | `{}` | Extra guest kernel sysctls applied at boot before services start, e.g. `kat config set sysctls="fs.inotify.max_user_instances=16384,vm.max_map_count=524288"` (guest defaults already raise `fs.inotify.max_user_instances` to `8192`, `fs.inotify.max_user_watches` to `1048576`, and `vm.max_map_count` to `262144`) |
 
 ### Browse Linux files in Finder
 

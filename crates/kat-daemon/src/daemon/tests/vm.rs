@@ -972,3 +972,95 @@ fn pause_and_resume_are_serialized_while_stop_unblocks_in_flight_reclaim() {
     daemon2.on_exit(gen2, Ok(()));
     fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn sysctls_config_rpc_triggers_restart_flows_to_cmdline_and_surfaces_guest_errors() {
+    let home = temp("sysctls-rpc");
+    let img = home.join("data/data.img");
+    fs::create_dir_all(img.parent().unwrap()).unwrap();
+    fs::write(&img, b"").unwrap();
+    let d = Daemon::new(home.clone());
+
+    let start_capturing_cmdline = || {
+        let (tx, rx) = mpsc::channel();
+        let img = img.clone();
+        d.start_with(
+            |cfg| Ok(test_run_args(cfg, &img)),
+            move |daemon, generation, args, ctrl_rx, disk_lock| {
+                let cmdline = args.cmdline.clone();
+                thread::spawn(move || {
+                    drop(disk_lock);
+                    daemon.on_event(generation, Event::ServiceReady("docker".into()));
+                    let _ = tx.send((generation, cmdline));
+                    let _ = ctrl_rx.recv();
+                    daemon.on_exit(generation, Ok(()));
+                });
+                Ok(())
+            },
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+
+    let (_gen1, cmdline1) = start_capturing_cmdline();
+    assert!(!cmdline1.contains("kat.sysctl="), "{cmdline1}");
+    assert!(!d.config_view().unwrap().restart_required);
+
+    // Updating sysctls saves config, exposes it top-level on ConfigView/Status,
+    // and marks restart_required while the VM is running.
+    let mut vals = BTreeMap::new();
+    vals.insert(
+        "sysctls".into(),
+        "fs.inotify.max_user_instances=16384,net.ipv4.ip_local_port_range=1024 65535".into(),
+    );
+    let view_val = d.handle(&Call::ConfigSet(vals)).unwrap();
+    assert_eq!(view_val["restart_required"], true);
+    assert_eq!(
+        view_val["sysctls"]["fs.inotify.max_user_instances"],
+        "16384"
+    );
+    assert_eq!(
+        view_val["sysctls"]["net.ipv4.ip_local_port_range"],
+        "1024 65535"
+    );
+    assert!(view_val["config"].get("sysctls").is_none());
+
+    let status_val = serde_json::to_value(d.status()).unwrap();
+    assert_eq!(
+        status_val["sysctls"]["fs.inotify.max_user_instances"],
+        "16384"
+    );
+    assert!(status_val["config"].get("sysctls").is_none());
+
+    // Restarting passes encoded kat.sysctl= tokens and clears restart_required.
+    d.stop(true).unwrap();
+    let (gen2, cmdline2) = start_capturing_cmdline();
+    assert!(
+        cmdline2.contains("kat.sysctl=fs.inotify.max_user_instances=16384"),
+        "{cmdline2}"
+    );
+    assert!(
+        cmdline2.contains("kat.sysctl=net.ipv4.ip_local_port_range=1024%2065535"),
+        "{cmdline2}"
+    );
+    assert!(!d.config_view().unwrap().restart_required);
+
+    // A non-fatal guest sysctl error surfaces in status without failing Docker.
+    d.on_event(
+        gen2,
+        Event::ServiceFailed(
+            "sysctl".into(),
+            "vm.bogus: No such file or directory".into(),
+        ),
+    );
+    let st = d.status();
+    assert_eq!(st.state, VmState::Running);
+    assert_eq!(st.docker.state, DockerState::Ready);
+    assert_eq!(
+        st.error.as_deref(),
+        Some("sysctl: vm.bogus: No such file or directory")
+    );
+
+    d.stop(true).unwrap();
+    fs::remove_dir_all(&home).unwrap();
+}

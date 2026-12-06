@@ -13,6 +13,7 @@ pub mod fscache;
 pub mod k3s_config;
 pub mod k8s;
 pub mod machine;
+pub mod sysctl;
 pub mod vm_exec;
 
 pub const PROTOCOL_VERSION: u32 = 5;

@@ -75,7 +75,7 @@ kat config set k8s_disable=traefik
 kat restart
 ```
 
-Keys: `cpus`, `memory_mib` (`memory=8G`), `disk_gib` (`disk=500G` or `disk=1T`, grow-only), `amd64` (`auto|rosetta|qemu|off`), `auto_forward`, `forward_addresses` (`127.0.0.1,172.16.1.200`; replaces the `127.0.0.1` default for TCP forwards; aliases must be on `lo0`, empty resets), `mount`, `mount_path`, `launch_at_login`, `pause_on_sleep`, `kubernetes`, `k8s_version` (`v1.31+` k3s release tag such as `v1.32.5+k3s1`, `default` or empty via `config set` / omit in `config.toml` for the pinned build; applies at the next Kubernetes start), `k8s_disable`, `k8s_args`, `nofile` (open-files limit for containers, default `1048576`).
+Keys: `cpus`, `memory_mib` (`memory=8G`), `disk_gib` (`disk=500G` or `disk=1T`, grow-only), `amd64` (`auto|rosetta|qemu|off`), `auto_forward`, `forward_addresses` (`127.0.0.1,172.16.1.200`; replaces the `127.0.0.1` default for TCP forwards; aliases must be on `lo0`, empty resets), `mount`, `mount_path`, `launch_at_login`, `pause_on_sleep`, `kubernetes`, `k8s_version` (`v1.31+` k3s release tag such as `v1.32.5+k3s1`, `default` or empty via `config set` / omit in `config.toml` for the pinned build; applies at the next Kubernetes start), `k8s_disable`, `k8s_args`, `nofile` (open-files limit for containers, default `1048576`), `sysctls` (guest kernel sysctls applied at boot before services start, e.g. `sysctls="fs.inotify.max_user_instances=16384,vm.max_map_count=524288"`, empty clears; guest defaults already raise `fs.inotify.max_user_instances=8192`, `fs.inotify.max_user_watches=1048576`, and `vm.max_map_count=262144`).
 
 ## Files in Finder
 

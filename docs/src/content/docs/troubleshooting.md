@@ -33,10 +33,12 @@ Unlike `kat shell` (which opens a Linux LXC machine), `kat vm shell` and `kat vm
 
 ```sh
 kat vm shell
-kat vm exec -- sysctl fs.nr_open
+kat vm exec -- sysctl fs.nr_open fs.inotify.max_user_instances fs.inotify.max_user_watches vm.max_map_count
 kat vm exec -- sh -c 'pid=$(pgrep -xo -P 1 containerd) || { echo "containerd is not running" >&2; exit 1; }; grep "open files" "/proc/$pid/limits"'
 kat vm exec -- tail -n 100 /var/log/containerd.log
 ```
+
+To persist guest kernel sysctl overrides across `kat restart`, configure [`sysctls`](/configuration/#settings-keys) with `kat config set sysctls="..."` (or `[sysctls]` in `~/.katamaran/config.toml`). If a configured sysctl fails to apply at boot (for example an unknown key or out-of-range value), `kat start` prints a warning, `kat status` shows the `sysctl:` error, and `kat logs --console` records the exact failure.
 
 `kat vm exec` does not allocate a PTY by default, so `stdout`, `stderr`, and exit codes behave cleanly in scripts. Pass `-t` to allocate a PTY for interactive tools such as `top`.
 

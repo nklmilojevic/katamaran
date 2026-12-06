@@ -303,6 +303,37 @@ impl Call {
                             }
                             parts.join(",")
                         }
+                        Value::Object(map) if k == "sysctls" => {
+                            if map.len() > kat_proto::sysctl::MAX_ENTRIES {
+                                return Err(RpcError::new(
+                                    INVALID_PARAMS,
+                                    format!(
+                                        "{k}: has {} entries (maximum {})",
+                                        map.len(),
+                                        kat_proto::sysctl::MAX_ENTRIES
+                                    ),
+                                ));
+                            }
+                            let mut parsed = BTreeMap::new();
+                            for (sk, sv) in map {
+                                let val = match sv {
+                                    Value::String(s) => s.trim().to_string(),
+                                    Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+                                    _ => {
+                                        return Err(RpcError::new(
+                                            INVALID_PARAMS,
+                                            format!("{k}.{sk}: expected a string or integer"),
+                                        ));
+                                    }
+                                };
+                                kat_proto::sysctl::validate_entry(sk, &val)
+                                    .map_err(|e| RpcError::new(INVALID_PARAMS, e))?;
+                                parsed.insert(sk.clone(), val);
+                            }
+                            kat_proto::sysctl::validate_map(&parsed)
+                                .map_err(|e| RpcError::new(INVALID_PARAMS, e))?;
+                            kat_proto::sysctl::format_cli(&parsed)
+                        }
                         _ => {
                             return Err(RpcError::new(
                                 INVALID_PARAMS,
@@ -445,6 +476,12 @@ pub struct ConfigView {
     /// Explicitly configured `disk_gib` target from `config.toml`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_target_gib: Option<u32>,
+    /// Guest kernel sysctls configured in `config.toml`, when non-empty.
+    /// Carried on the enclosing response rather than inside `config` so older
+    /// CLIs (whose `Config` uses `deny_unknown_fields`) still decode
+    /// `config.get` / `config.set` replies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sysctls: BTreeMap<String, String>,
     pub path: PathBuf,
     /// The running VM was started with different settings.
     pub restart_required: bool,
@@ -456,13 +493,16 @@ pub struct ConfigView {
 
 impl ConfigView {
     /// Reconstruct the full [`Config`], combining `config` with `disk_target_gib`
-    /// (falling back to `disk_gib` for replies from daemons without `disk_target_gib`).
+    /// (falling back to `disk_gib` for replies from daemons without `disk_target_gib`)
+    /// and `sysctls`.
     pub fn resolved_config(&self) -> Config {
         let explicit = self.disk_target_gib.or_else(|| {
             self.disk_gib
                 .filter(|&d| d != crate::config::DEFAULT_DISK_GIB)
         });
-        self.config.clone().into_config(explicit)
+        self.config
+            .clone()
+            .into_config(explicit, self.sysctls.clone())
     }
 }
 
@@ -500,6 +540,12 @@ pub struct Status {
     /// omitted default when the attached image is smaller than 64 GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_target_gib: Option<u32>,
+    /// Guest kernel sysctls configured in `config.toml`, when non-empty.
+    /// Carried on the enclosing response rather than inside `config` so older
+    /// CLIs (whose `Config` uses `deny_unknown_fields`) still decode `status`
+    /// replies.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sysctls: BTreeMap<String, String>,
     /// The running VM's settings and timings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm: Option<VmInfo>,
@@ -1032,6 +1078,7 @@ mod tests {
             config: WireConfig::default(),
             disk_gib: Some(crate::config::DEFAULT_DISK_GIB),
             disk_target_gib: None,
+            sysctls: BTreeMap::new(),
             vm: Some(VmInfo {
                 cpus: 4,
                 memory_mib: 4096,
@@ -1150,8 +1197,14 @@ mod tests {
         }
 
         for explicit_target in [None, Some(crate::config::DEFAULT_DISK_GIB), Some(500)] {
+            let mut sysctls = BTreeMap::new();
+            if explicit_target == Some(500) {
+                sysctls.insert("fs.inotify.max_user_instances".into(), "16384".into());
+                sysctls.insert("vm.max_map_count".into(), "524288".into());
+            }
             let cfg = Config {
                 disk_gib: explicit_target,
+                sysctls: sysctls.clone(),
                 ..Config::default()
             };
             let expected_legacy = PreDiskConfig {
@@ -1185,6 +1238,7 @@ mod tests {
                 config: WireConfig::from(&cfg),
                 disk_gib: Some(display_gib),
                 disk_target_gib: cfg.disk_gib,
+                sysctls: cfg.sysctls.clone(),
                 vm: Some(VmInfo {
                     cpus: cfg.cpus,
                     memory_mib: cfg.memory_mib,
@@ -1214,7 +1268,13 @@ mod tests {
             };
             let status_json = serde_json::to_value(&status).unwrap();
             assert!(status_json["config"].get("disk_gib").is_none());
+            assert!(status_json["config"].get("sysctls").is_none());
             assert_eq!(status_json["disk_gib"], display_gib);
+            if cfg.sysctls.is_empty() {
+                assert!(status_json.get("sysctls").is_none());
+            } else {
+                assert_eq!(status_json["sysctls"]["vm.max_map_count"], "524288");
+            }
             let old_status: PreDiskStatus = serde_json::from_value(status_json).unwrap();
             assert_eq!(old_status.state, VmState::Running);
             assert_eq!(old_status.versions.katamaran, "0.11.0");
@@ -1224,19 +1284,63 @@ mod tests {
                 config: WireConfig::from(&cfg),
                 disk_gib: Some(display_gib),
                 disk_target_gib: cfg.disk_gib,
+                sysctls: cfg.sysctls.clone(),
                 path: "/tmp/h/config.toml".into(),
                 restart_required: explicit_target == Some(500),
                 k8s_toggled: false,
             };
             let view_json = serde_json::to_value(&view).unwrap();
             assert!(view_json["config"].get("disk_gib").is_none());
+            assert!(view_json["config"].get("sysctls").is_none());
             assert_eq!(view_json["disk_gib"], display_gib);
             let old_view: PreDiskConfigView = serde_json::from_value(view_json).unwrap();
             assert_eq!(old_view.config, expected_legacy);
             assert_eq!(old_view.restart_required, view.restart_required);
             assert_eq!(view.resolved_config().disk_gib, explicit_target);
             assert_eq!(view.resolved_config().disk_gib(), display_gib);
+            assert_eq!(view.resolved_config().sysctls, cfg.sysctls);
         }
+    }
+
+    #[test]
+    fn config_set_accepts_sysctls_object_string_and_null() {
+        let r = req(
+            "config.set",
+            json!({
+                "values": {
+                    "sysctls": {
+                        "fs.inotify.max_user_instances": 16384,
+                        "net.ipv4.ip_local_reserved_ports": "8080,8443",
+                        "vm.max_map_count": "524288"
+                    }
+                }
+            }),
+        );
+        let Call::ConfigSet(vals) = Call::parse(&r).unwrap() else {
+            panic!("expected ConfigSet");
+        };
+        let parsed = kat_proto::sysctl::parse_cli(&vals["sysctls"]).unwrap();
+        assert_eq!(parsed["fs.inotify.max_user_instances"], "16384");
+        assert_eq!(parsed["net.ipv4.ip_local_reserved_ports"], "8080,8443");
+        assert_eq!(parsed["vm.max_map_count"], "524288");
+
+        let clear = req("config.set", json!({"values": {"sysctls": {}}}));
+        let Call::ConfigSet(vals) = Call::parse(&clear).unwrap() else {
+            panic!("expected ConfigSet");
+        };
+        assert_eq!(vals["sysctls"], "");
+
+        let bad_bool = req(
+            "config.set",
+            json!({"values": {"sysctls": {"vm.max_map_count": true}}}),
+        );
+        assert!(Call::parse(&bad_bool).is_err());
+
+        let bad_key = req(
+            "config.set",
+            json!({"values": {"sysctls": {"../etc/passwd": "1"}}}),
+        );
+        assert!(Call::parse(&bad_key).is_err());
     }
 
     #[test]

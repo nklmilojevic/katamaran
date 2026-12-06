@@ -181,6 +181,11 @@ pub fn fs_request_queues(cpus: u8) -> u32 {
 pub const BASE_CMDLINE: &str =
     "console=hvc0 rdinit=/init panic=-1 rcupdate.rcu_expedited=1 swiotlb=noforce quiet loglevel=4";
 
+/// Maximum kernel command-line length accepted by [`VmConfig::validate`],
+/// leaving headroom below aarch64's 2048-byte `CMDLINE_MAX_SIZE` /
+/// `COMMAND_LINE_SIZE` so libkrun cannot panic or truncate boot arguments.
+pub const MAX_CMDLINE_LEN: usize = 1536;
+
 impl Permissions {
     /// Extra virtiofs mount options the guest needs for this mode.
     pub fn guest_mount_options(self) -> Option<&'static str> {
@@ -219,6 +224,12 @@ impl VmConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.cpus >= 1, "cpus must be at least 1");
         anyhow::ensure!(self.memory_mib >= 256, "memory_mib must be at least 256");
+        let cmdline = self.cmdline();
+        anyhow::ensure!(
+            cmdline.len() <= MAX_CMDLINE_LEN,
+            "kernel command line length ({} bytes) exceeds maximum of {MAX_CMDLINE_LEN} bytes",
+            cmdline.len()
+        );
         for (what, p) in [("kernel", &self.kernel), ("initramfs", &self.initramfs)] {
             anyhow::ensure!(p.is_file(), "{what} not found at {}", p.display());
         }
@@ -679,6 +690,14 @@ mod tests {
         assert!(c.validate().is_err());
         c.cpus = 0;
         assert!(c.validate().unwrap_err().to_string().contains("cpus"));
+    }
+
+    #[test]
+    fn validate_rejects_oversized_cmdline() {
+        let mut c = cfg();
+        c.cmdline_extra = "a".repeat(MAX_CMDLINE_LEN);
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("kernel command line length"), "{err}");
     }
 
     #[test]
