@@ -23,12 +23,20 @@ fn temp(name: &str) -> PathBuf {
 }
 
 #[test]
-fn guest_cmdline_carries_nofile_and_kubernetes() {
+fn guest_cmdline_carries_nofile_kubernetes_and_sysctls() {
     let mut cfg = Config::default();
     assert_eq!(guest_cmdline(&cfg), "kat.nofile=1048576");
     cfg.nofile = 65536;
     cfg.kubernetes = true;
     assert_eq!(guest_cmdline(&cfg), "kat.nofile=65536 kat.k8s=1");
+    cfg.sysctls
+        .insert("fs.inotify.max_user_instances".into(), "16384".into());
+    cfg.sysctls
+        .insert("net.ipv4.ip_local_port_range".into(), "1024 65535".into());
+    assert_eq!(
+        guest_cmdline(&cfg),
+        "kat.nofile=65536 kat.k8s=1 kat.sysctl=fs.inotify.max_user_instances=16384 kat.sysctl=net.ipv4.ip_local_port_range=1024%2065535"
+    );
 }
 
 #[test]

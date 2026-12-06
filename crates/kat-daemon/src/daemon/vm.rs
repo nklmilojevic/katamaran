@@ -518,6 +518,13 @@ pub(super) fn guest_cmdline(cfg: &Config) -> String {
     if cfg.kubernetes {
         c.push_str(" kat.k8s=1");
     }
+    if !cfg.sysctls.is_empty() {
+        let encoded = kat_proto::sysctl::encode_cmdline(&cfg.sysctls);
+        if !encoded.is_empty() {
+            c.push(' ');
+            c.push_str(&encoded);
+        }
+    }
     c
 }
 

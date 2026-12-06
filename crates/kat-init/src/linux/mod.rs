@@ -411,6 +411,24 @@ fn raise_nofile(cmdline: &str) {
     }
 }
 
+/// Apply built-in guest sysctl defaults (inotify limits, `vm.max_map_count`)
+/// and any host-configured `kat.sysctl=` entries before services start.
+fn apply_sysctls(cmdline: &str, notifier: &Notifier) {
+    let outcome = crate::sysctl::apply_in(cmdline, Path::new("/proc/sys"));
+    for warning in &outcome.default_warnings {
+        log(&format!("sysctl default: {warning}"));
+    }
+    if !outcome.user_errors.is_empty() {
+        for err in &outcome.user_errors {
+            log(&format!("sysctl: {err}"));
+        }
+        notifier.send(&Msg::ServiceFailed {
+            name: "sysctl".into(),
+            error: outcome.user_errors.join("; "),
+        });
+    }
+}
+
 fn report_boot_errors(
     notifier: &Notifier,
     setup_error: Option<String>,
@@ -475,9 +493,11 @@ fn serve_inner(
 
     // Before any service starts, so containerd, dockerd, their shims and
     // every container inherit it.
-    raise_nofile(&std::fs::read_to_string("/proc/cmdline").unwrap_or_default());
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    raise_nofile(&cmdline);
     start_network(&notifier);
     memory::tune();
+    apply_sysctls(&cmdline, &notifier);
     memory::start();
 
     if system {

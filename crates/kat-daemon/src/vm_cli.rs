@@ -3952,6 +3952,7 @@ mod tests {
             config: Config::default().into(),
             disk_gib: None,
             disk_target_gib: None,
+            sysctls: std::collections::BTreeMap::new(),
             vm: None,
             usage: None,
             docker: DockerInfo {

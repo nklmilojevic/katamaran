@@ -1,6 +1,7 @@
 //! `<home>/config.toml`: the VM's resources and options. The daemon reads it
 //! at every VM start, so a change applies on the next start.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -73,6 +74,19 @@ pub struct Config {
     /// Extra arguments appended to `k3s server`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub k8s_args: Vec<String>,
+    /// Guest kernel sysctls (`key = "value"`) applied at boot before services
+    /// start, overriding built-in defaults when the same key is listed.
+    /// Omitted from `config.toml` when empty so older versions (which deny
+    /// unknown keys) still read a saved config.
+    ///
+    /// MUST stay the last field in `Config`: TOML tables must follow all scalar
+    /// and array fields so `toml::to_string` never hits `ValueAfterTable`.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_sysctls"
+    )]
+    pub sysctls: BTreeMap<String, String>,
 }
 
 impl Default for Config {
@@ -94,6 +108,7 @@ impl Default for Config {
             k8s_version: None,
             k8s_disable: Vec::new(),
             k8s_args: Vec::new(),
+            sysctls: BTreeMap::new(),
         }
     }
 }
@@ -179,8 +194,9 @@ impl From<Config> for WireConfig {
 }
 
 impl WireConfig {
-    /// Recombine this wire config with the enclosing response's `disk_gib`.
-    pub fn into_config(self, disk_gib: Option<u32>) -> Config {
+    /// Recombine this wire config with the enclosing response's additive fields
+    /// (`disk_gib` and `sysctls`).
+    pub fn into_config(self, disk_gib: Option<u32>, sysctls: BTreeMap<String, String>) -> Config {
         Config {
             cpus: self.cpus,
             memory_mib: self.memory_mib,
@@ -197,12 +213,13 @@ impl WireConfig {
             k8s_version: self.k8s_version,
             k8s_disable: self.k8s_disable,
             k8s_args: self.k8s_args,
+            sysctls,
         }
     }
 }
 
 /// The keys `config get` and `config set` accept.
-pub const KEYS: [&str; 15] = [
+pub const KEYS: [&str; 16] = [
     "cpus",
     "memory_mib",
     "disk_gib",
@@ -218,6 +235,7 @@ pub const KEYS: [&str; 15] = [
     "k8s_version",
     "k8s_disable",
     "k8s_args",
+    "sysctls",
 ];
 
 /// What Docker Desktop, OrbStack and Colima give containers.
@@ -401,6 +419,7 @@ impl Config {
             "k8s_version" => self.k8s_version.clone().unwrap_or_default(),
             "k8s_disable" => self.k8s_disable.join(","),
             "k8s_args" => format_k8s_args(&self.k8s_args),
+            "sysctls" => kat_proto::sysctl::format_cli(&self.sysctls),
             other => bail!("unknown key {other}; use one of {}", KEYS.join(", ")),
         })
     }
@@ -445,6 +464,9 @@ impl Config {
             }
             "k8s_disable" => next.k8s_disable = parse_k8s_disable(value)?,
             "k8s_args" => next.k8s_args = parse_k8s_args(value)?,
+            "sysctls" => {
+                next.sysctls = kat_proto::sysctl::parse_cli(value).map_err(anyhow::Error::msg)?;
+            }
             other => bail!("unknown key {other}; use one of {}", KEYS.join(", ")),
         }
         next.validate(host)?;
@@ -552,6 +574,7 @@ impl Config {
             validate_k8s_version(v)?;
         }
         validate_forward_addresses(&self.forward_addresses)?;
+        kat_proto::sysctl::validate_map(&self.sysctls).map_err(anyhow::Error::msg)?;
         // `k8s_disable` / `k8s_args` are deliberately not checked here: this
         // runs on every load, and a bad Kubernetes setting in a hand-edited
         // config.toml must fail only the Kubernetes start, not the VM.
@@ -805,6 +828,148 @@ fn format_k8s_args(args: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Deserialize `sysctls` from either a TOML table (supporting both quoted flat
+/// keys and unquoted dotted keys that TOML parses as nested tables, with string
+/// or integer leaf values) or a comma-separated `"k=v,k2=v2"` string.
+fn deserialize_sysctls<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
+
+    fn insert_leaf<E: de::Error>(
+        out: &mut BTreeMap<String, String>,
+        key: String,
+        value: String,
+    ) -> Result<(), E> {
+        if out.contains_key(&key) {
+            return Err(E::custom(format!("sysctls: duplicate key {key:?}")));
+        }
+        if out.len() >= kat_proto::sysctl::MAX_ENTRIES {
+            return Err(E::custom(format!(
+                "sysctls has more than {} entries",
+                kat_proto::sysctl::MAX_ENTRIES
+            )));
+        }
+        out.insert(key, value);
+        Ok(())
+    }
+
+    struct NodeSeed<'a> {
+        prefix: String,
+        depth: usize,
+        out: &'a mut BTreeMap<String, String>,
+    }
+
+    impl<'de> DeserializeSeed<'de> for NodeSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for NodeSeed<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sysctl string, integer, or nested table")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+            insert_leaf(self.out, self.prefix, v.to_string())
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<(), E> {
+            insert_leaf(self.out, self.prefix, v.to_string())
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<(), E> {
+            insert_leaf(self.out, self.prefix, v.to_string())
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            if self.depth >= kat_proto::sysctl::MAX_KEY_SEGMENTS {
+                return Err(de::Error::custom(format!(
+                    "sysctl key {:?} has too many segments (maximum {})",
+                    self.prefix,
+                    kat_proto::sysctl::MAX_KEY_SEGMENTS
+                )));
+            }
+            let mut had_entry = false;
+            while let Some(sub) = map.next_key::<String>()? {
+                had_entry = true;
+                if sub.is_empty() {
+                    return Err(de::Error::custom(format!(
+                        "sysctl key {:?} must not contain empty segments",
+                        self.prefix
+                    )));
+                }
+                let next_prefix = format!("{}.{sub}", self.prefix);
+                if next_prefix.len() > kat_proto::sysctl::MAX_KEY_LEN {
+                    return Err(de::Error::custom(format!(
+                        "sysctl key exceeds maximum length of {} bytes",
+                        kat_proto::sysctl::MAX_KEY_LEN
+                    )));
+                }
+                let next_depth = self.depth.saturating_add(sub.split('.').count());
+                map.next_value_seed(NodeSeed {
+                    prefix: next_prefix,
+                    depth: next_depth,
+                    out: self.out,
+                })?;
+            }
+            if !had_entry {
+                return Err(de::Error::custom(format!(
+                    "sysctl table {:?} must not be empty",
+                    self.prefix
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    struct RootVisitor<'a> {
+        out: &'a mut BTreeMap<String, String>,
+    }
+
+    impl<'de> Visitor<'de> for RootVisitor<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a [sysctls] table or comma-separated \"key=value\" string")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+            let parsed = kat_proto::sysctl::parse_cli(v).map_err(E::custom)?;
+            *self.out = parsed;
+            Ok(())
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key.is_empty() {
+                    return Err(de::Error::custom("sysctl key must not be empty"));
+                }
+                let depth = key.split('.').count();
+                map.next_value_seed(NodeSeed {
+                    prefix: key,
+                    depth,
+                    out: self.out,
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    deserializer.deserialize_any(RootVisitor { out: &mut out })?;
+    Ok(out)
 }
 
 /// Short-lived lock file serializing `config.toml` read-modify-write updates
@@ -1725,5 +1890,114 @@ mod tests {
             );
         }
         validate_k8s_version("v1.32.5-rc.1+k3s1").unwrap();
+    }
+
+    #[test]
+    fn sysctls_default_empty_omitted_and_require_restart() {
+        let mut cfg = Config::parse("").unwrap();
+        assert!(cfg.sysctls.is_empty());
+        assert_eq!(cfg.get("sysctls").unwrap(), "");
+        let default_toml = toml::to_string(&cfg).unwrap();
+        assert!(!default_toml.contains("sysctls"), "{default_toml}");
+
+        let started = cfg.clone();
+        cfg.set(
+            "sysctls",
+            "fs.inotify.max_user_instances=16384,vm.max_map_count=524288,net.ipv4.ip_local_port_range=1024 65535",
+            &HOST,
+        )
+        .unwrap();
+        assert!(started.needs_restart_for(&cfg));
+        assert_eq!(
+            cfg.get("sysctls").unwrap(),
+            "fs.inotify.max_user_instances=16384,net.ipv4.ip_local_port_range=1024 65535,vm.max_map_count=524288"
+        );
+
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(text.contains("[sysctls]"), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), cfg);
+
+        // Clearing restores default and omits [sysctls] from config.toml.
+        cfg.set("sysctls", "", &HOST).unwrap();
+        assert!(cfg.sysctls.is_empty());
+        assert!(!toml::to_string(&cfg).unwrap().contains("sysctls"));
+    }
+
+    #[test]
+    fn sysctls_toml_accepts_quoted_dotted_integers_and_string_forms() {
+        let quoted = Config::parse(
+            r#"
+[sysctls]
+"fs.inotify.max_user_instances" = "16384"
+"vm.max_map_count" = 524288
+"#,
+        )
+        .unwrap();
+        assert_eq!(quoted.sysctls["fs.inotify.max_user_instances"], "16384");
+        assert_eq!(quoted.sysctls["vm.max_map_count"], "524288");
+
+        // Unquoted dotted keys in TOML create nested tables, which are flattened back to dotted keys.
+        let unquoted = Config::parse(
+            r#"
+[sysctls]
+fs.inotify.max_user_instances = 16384
+vm.max_map_count = "524288"
+"#,
+        )
+        .unwrap();
+        assert_eq!(unquoted.sysctls, quoted.sysctls);
+
+        // Inline comma-separated string form also parses cleanly.
+        let inline_str = Config::parse(
+            r#"sysctls = "fs.inotify.max_user_instances=16384,vm.max_map_count=524288""#,
+        )
+        .unwrap();
+        assert_eq!(inline_str.sysctls, quoted.sysctls);
+
+        // Empty [sysctls] table is valid and leaves map empty.
+        assert!(Config::parse("[sysctls]\n").unwrap().sysctls.is_empty());
+
+        // Invalid TOML shapes are rejected.
+        for bad in [
+            "[sysctls]\n\"vm.max_map_count\" = true\n",
+            "[sysctls]\n\"vm.max_map_count\" = 1.5\n",
+            "[sysctls]\n\"vm.max_map_count\" = [1, 2]\n",
+            "[sysctls]\n\"vm.max_map_count\" = \"1\"\nvm.max_map_count = 2\n",
+            "[sysctls.vm]\n",
+            "[sysctls]\n\"../etc/passwd\" = \"1\"\n",
+            "[sysctls]\n\"fs/inotify/max_user_instances\" = 8192\n",
+            "[sysctls]\n\"vm.max_map_count\" = \"\"\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "expected failure for:\n{bad}");
+        }
+    }
+
+    #[test]
+    fn save_and_load_with_all_fields_non_default_avoids_value_after_table() {
+        let home = temp_home("all-fields");
+        let mut cfg = Config::default();
+        cfg.set("cpus", "2", &HOST).unwrap();
+        cfg.set("memory", "2G", &HOST).unwrap();
+        cfg.set("disk", "100G", &HOST).unwrap();
+        cfg.set("mount", "off", &HOST).unwrap();
+        cfg.set("mount_path", "/tmp/kat-all", &HOST).unwrap();
+        cfg.set("launch_at_login", "off", &HOST).unwrap();
+        cfg.set("pause_on_sleep", "on", &HOST).unwrap();
+        cfg.set("auto_forward", "off", &HOST).unwrap();
+        cfg.set("forward_addresses", "127.0.0.1,172.16.1.200", &HOST)
+            .unwrap();
+        cfg.set("amd64", "qemu", &HOST).unwrap();
+        cfg.set("kubernetes", "on", &HOST).unwrap();
+        cfg.set("nofile", "65536", &HOST).unwrap();
+        cfg.set("k8s_version", "v1.32.5+k3s1", &HOST).unwrap();
+        cfg.set("k8s_disable", "traefik", &HOST).unwrap();
+        cfg.set("k8s_args", "--debug", &HOST).unwrap();
+        cfg.set("sysctls", "vm.max_map_count=524288", &HOST)
+            .unwrap();
+
+        cfg.save(&home).unwrap();
+        let back = Config::load(&home).unwrap();
+        assert_eq!(back, cfg);
+        fs::remove_dir_all(&home).unwrap();
     }
 }

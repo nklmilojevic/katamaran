@@ -311,6 +311,121 @@ fn containers_inherit_the_configured_nofile_limit() {
     );
 }
 
+fn vm_sysctl(home: &Path, key: &str) -> String {
+    ok(
+        &cli(home, None, &["vm", "exec", "-n", "--", "sysctl", "-n", key]),
+        &format!("vm exec sysctl -n {key}"),
+    )
+    .trim()
+    .to_string()
+}
+
+#[test]
+#[ignore = "boots the system VM; run with `cargo xtask test-vm`"]
+fn guest_raises_default_inotify_limits_and_persists_configured_sysctls() {
+    let home = root().join(format!("target/tds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    ok(
+        &cli(
+            &home,
+            None,
+            &["config", "set", "cpus=2", "memory=2G", "mount=off"],
+        ),
+        "config set",
+    );
+    let _daemon = Daemon::spawn(&home);
+    ok(&cli(&home, None, &["start"]), "start");
+
+    // Built-in defaults raise inotify limits and vm.max_map_count at boot.
+    let instances: u64 = vm_sysctl(&home, "fs.inotify.max_user_instances")
+        .parse()
+        .expect("max_user_instances int");
+    let watches: u64 = vm_sysctl(&home, "fs.inotify.max_user_watches")
+        .parse()
+        .expect("max_user_watches int");
+    let map_count: u64 = vm_sysctl(&home, "vm.max_map_count")
+        .parse()
+        .expect("vm.max_map_count int");
+    assert!(instances >= 8192, "expected >= 8192, got {instances}");
+    assert!(watches >= 1_048_576, "expected >= 1048576, got {watches}");
+    assert!(map_count >= 262_144, "expected >= 262144, got {map_count}");
+
+    // Configured sysctls override defaults (including downward) and support
+    // space-separated values across restarts.
+    ok(
+        &cli(
+            &home,
+            None,
+            &[
+                "config",
+                "set",
+                "sysctls=fs.inotify.max_user_instances=4096,vm.max_map_count=524288,net.ipv4.ip_local_port_range=10000 60000",
+            ],
+        ),
+        "config set sysctls",
+    );
+    let got = ok(
+        &cli(&home, None, &["config", "get", "sysctls"]),
+        "config get sysctls",
+    );
+    assert_eq!(
+        got.trim(),
+        "fs.inotify.max_user_instances=4096,net.ipv4.ip_local_port_range=10000 60000,vm.max_map_count=524288"
+    );
+    ok(&cli(&home, None, &["restart"]), "restart with sysctls");
+    assert_eq!(vm_sysctl(&home, "fs.inotify.max_user_instances"), "4096");
+    let watches_after: u64 = vm_sysctl(&home, "fs.inotify.max_user_watches")
+        .parse()
+        .expect("max_user_watches int");
+    assert!(watches_after >= 1_048_576, "got {watches_after}");
+    assert_eq!(vm_sysctl(&home, "vm.max_map_count"), "524288");
+    let port_range = vm_sysctl(&home, "net.ipv4.ip_local_port_range");
+    assert_eq!(
+        port_range.split_whitespace().collect::<Vec<_>>(),
+        vec!["10000", "60000"]
+    );
+    assert!(status_json(&home).get("error").is_none());
+
+    // A nonexistent kernel sysctl surfaces a warning/status error while valid
+    // siblings still apply and Docker still comes up.
+    ok(
+        &cli(
+            &home,
+            None,
+            &[
+                "config",
+                "set",
+                "sysctls=vm.katamaran_nonexistent_test_knob=1,vm.max_map_count=300000",
+            ],
+        ),
+        "config set bad sysctl",
+    );
+    ok(&cli(&home, None, &["restart"]), "restart with bad sysctl");
+    assert_eq!(vm_sysctl(&home, "vm.max_map_count"), "300000");
+    let st = status_json(&home);
+    assert_eq!(st["docker"]["state"], "ready", "{st}");
+    let err = st["error"].as_str().unwrap_or_default();
+    assert!(
+        err.contains("sysctl:") && err.contains("vm.katamaran_nonexistent_test_knob"),
+        "expected sysctl error in status, got: {st}"
+    );
+
+    // Clearing sysctls removes [sysctls] from config.toml and restores defaults.
+    ok(
+        &cli(&home, None, &["config", "set", "sysctls="]),
+        "clear sysctls",
+    );
+    let saved = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(!saved.contains("sysctls"), "{saved}");
+    ok(&cli(&home, None, &["restart"]), "restart after clear");
+    let restored: u64 = vm_sysctl(&home, "fs.inotify.max_user_instances")
+        .parse()
+        .expect("max_user_instances int");
+    assert!(restored >= 8192, "expected >= 8192, got {restored}");
+    assert!(status_json(&home).get("error").is_none());
+}
+
 /// Undo `katamaran setup` whatever happens.
 struct Installed {
     home: PathBuf,

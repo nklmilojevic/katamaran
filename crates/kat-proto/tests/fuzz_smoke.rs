@@ -85,3 +85,37 @@ fn proto_fuzz_corpus_smoke() {
     }
     assert!(count > 0, "empty proto fuzz corpus");
 }
+
+#[test]
+fn sysctl_codecs_fuzz_smoke_never_panic() {
+    use kat_proto::sysctl;
+
+    let samples = [
+        "",
+        "kat.sysctl=",
+        "kat.sysctl==",
+        "kat.sysctl=a.b=%",
+        "kat.sysctl=a.b=%2",
+        "kat.sysctl=a.b=%GG",
+        "kat.sysctl=a.b=%00",
+        "kat.sysctl=a.b=%0A",
+        "kat.sysctl=a.b=%FF",
+        "kat.sysctl=../etc/passwd=1",
+        "kat.sysctl=a..b=1",
+        "kat.sysctl=fs.inotify.max_user_instances=8192",
+        "kat.sysctl=net.ipv4.ip_local_port_range=1024%2065535",
+        &format!("kat.sysctl=vm.x={}", "%20".repeat(300)),
+        &"kat.sysctl=vm.k=1 ".repeat(200),
+    ];
+    for s in &samples {
+        let parsed = sysctl::parse_cmdline(s);
+        for (k, v) in &parsed.entries {
+            sysctl::validate_entry(k, v).expect("parsed cmdline entry must be valid");
+        }
+        if let Ok(map) = sysctl::parse_cli(s) {
+            sysctl::validate_map(&map).expect("parsed CLI map must be valid");
+            let formatted = sysctl::format_cli(&map);
+            assert_eq!(sysctl::parse_cli(&formatted).unwrap(), map);
+        }
+    }
+}

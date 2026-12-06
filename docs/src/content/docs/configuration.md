@@ -21,14 +21,15 @@ kubernetes = false
 
 Edit settings with `kat config set` or the **Settings** window in the app, then run `kat restart` (changes to `launch_at_login` and `kubernetes` apply immediately; changes to `k8s_version`, `k8s_disable`, and `k8s_args` apply on the next Kubernetes start).
 
-Some settings, such as `nofile`, are not in the app's Settings window. Change them with the CLI or by editing `config.toml`:
+Some settings, such as `nofile` and `sysctls`, are not in the app's Settings window. Change them with the CLI or by editing `config.toml`:
 
 ```sh
 kat config set nofile=65536
+kat config set sysctls="fs.inotify.max_user_instances=16384,vm.max_map_count=524288"
 kat restart
 ```
 
-`nofile` is only written to `config.toml` when it differs from the default, and `disk_gib` is only written when explicitly set. Before downgrading to a katamaran version without `nofile` or `disk_gib`, remove any `nofile` or `disk_gib` line from `config.toml`, since older versions reject unknown keys (removing `disk_gib` leaves `~/.katamaran/data/data.img` intact).
+`nofile` is only written to `config.toml` when it differs from the default, `disk_gib` is only written when explicitly set, and `[sysctls]` is only written when non-empty. Before downgrading to a katamaran version without `nofile`, `disk_gib`, or `sysctls`, remove those lines/sections from `config.toml` (or clear `sysctls` with `kat config set sysctls=""`), since older versions reject unknown keys (removing `disk_gib` leaves `~/.katamaran/data/data.img` intact).
 
 ## Settings keys
 
@@ -49,6 +50,7 @@ kat restart
 | `k8s_disable` | string array | `[]` | Bundled `k3s` components to disable (for example `["traefik"]`, or `kat config set k8s_disable=traefik,servicelb`). Passed as `--disable=<name>` on `k3s` start. Omitted from `config.toml` when empty; before rolling back to an older katamaran release without this key, clear it with `kat config set k8s_disable=""` (or remove the `k8s_disable` line from `config.toml`), because older releases reject unknown keys and cannot start the VM until it is removed. |
 | `k8s_args` | string array | `[]` | Extra CLI arguments appended to `k3s server` (in `kat config set`, space-separated with shell-style quoting; empty string clears). Applies on `k3s` start. Omitted from `config.toml` when empty; before rolling back to an older katamaran release without this key, clear it with `kat config set k8s_args=""` (or remove the `k8s_args` line from `config.toml`), because older releases reject unknown keys and cannot start the VM until it is removed. |
 | `nofile` | integer | `1048576` | `1024` to `1073741824`. Open-files limit (`RLIMIT_NOFILE`, soft and hard) set at guest boot, like `LimitNOFILE` in Docker Desktop. containerd, dockerd, and containers and pods inherit it unless they set their own (for example `docker run --ulimit nofile=...`). |
+| `sysctls` | table (`[sysctls]`) | `{}` | Persistent guest kernel sysctls applied at boot before `containerd`, `dockerd`, `k3s`, or Linux machines start. At every boot, katamaran already raises `fs.inotify.max_user_instances` to at least `8192`, `fs.inotify.max_user_watches` to at least `1048576`, and `vm.max_map_count` to at least `262144` unless overridden here. Use dotted keys in `[sysctls]` (for example `"vm.max_map_count" = "524288"` or `vm.max_map_count = 524288`) or comma-separated `key=value` pairs with `kat config set sysctls="fs.inotify.max_user_instances=16384,net.ipv4.ip_local_port_range=1024 65535"` (escape literal commas in values as `\,`; pass `sysctls=""` to clear). Up to 32 entries (at most 1024 encoded bytes on the guest kernel command line). Omitted from `config.toml` when empty; before rolling back to an older katamaran release without this key, clear it with `kat config set sysctls=""` or remove the `[sysctls]` section from `config.toml`. |
 
 `memory_mib` is an upper ceiling, not a fixed allocation. macOS allocates pages on demand as the guest touches them, and katamaran returns freed 2 MiB / 64 KiB blocks back to macOS.
 

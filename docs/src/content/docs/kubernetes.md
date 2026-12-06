@@ -305,6 +305,10 @@ Before rolling back to an older katamaran release that predates `k8s_disable` an
 | API server | `https://127.0.0.1:6443` (or fallback port) |
 | Guest log file | `/var/log/k3s.log` |
 
+### Nested clusters (`k3d` / `kind`)
+
+Because the guest kernel keeps `CONFIG_VXLAN` disabled to minimize boot overhead, nested `k3s` clusters created in Docker with `k3d` should select the `host-gw` Flannel backend (for example `k3d cluster create dev --k3s-arg "--flannel-backend=host-gw@server:*"`). Guest inotify limits are raised at boot (`fs.inotify.max_user_instances=8192`, `fs.inotify.max_user_watches=1048576`) so running the built-in cluster alongside nested clusters does not exhaust `inotify` instances; raise them further if needed with [`sysctls`](/configuration/#settings-keys).
+
 ## Manage in the macOS app
 
 `Katamaran.app` includes **Pods** and **Services** views in the sidebar for inspecting workloads, following container logs, opening `LoadBalancer` and `NodePort` services in your browser, and managing cluster settings without needing `kubectl` installed on macOS. See [macOS app](/app/) for details, or [Command-line reference](/cli/#kubernetes-commands) for every `kat k8s` subcommand.
