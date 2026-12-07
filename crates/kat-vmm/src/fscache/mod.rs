@@ -107,7 +107,7 @@ const LATENCY: f64 = 0.01;
 /// following requests, so this covers listings that take that long.
 pub const RECHECK: Duration = Duration::from_secs(2);
 const IDLE_STOP: Duration = Duration::from_secs(5);
-/// `kFSEventStreamEventFlagItemIsHardlink`: a name now links an existing object.
+// EXTERNAL: `kFSEventStreamEventFlagItemIsHardlink`: a name now links an existing object.
 const ITEM_IS_HARDLINK: u32 = 0x10_0000;
 const ENTRY_FLAGS: u32 = flag::ITEM_REMOVED | flag::ITEM_RENAMED | ITEM_IS_HARDLINK;
 

@@ -1,6 +1,4 @@
-// EXTERNAL: A packed sparse disk image, so the app bundle carries the 64 GiB data-disk
-// template as the few MiB it really holds (codesign hashes every byte of a
-// bundled file, holes included).
+// EXTERNAL: macOS codesign hashes every logical byte of a bundled file, including sparse holes.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};

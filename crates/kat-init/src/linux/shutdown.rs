@@ -12,6 +12,7 @@ use super::nfs::Nfsd;
 use super::service::{DOCKER_SOCKET, DockerStack};
 use super::{DATA_MOUNTS, sys};
 
+const HOST_SHUTDOWN_DEADLINE_SECS: u64 = 45;
 const CONTAINER_STOP_SECS: u64 = 8;
 const CONTAINERS_TIMEOUT: Duration = Duration::from_secs(CONTAINER_STOP_SECS + 2);
 const MACHINES_BUDGET: Duration = Duration::from_secs(14);
@@ -19,6 +20,20 @@ const TRIM_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROCESSES_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_STOP_WORKERS: usize = 16;
 const MAX_DOCKER_LIST_BYTES: usize = 8 << 20;
+
+const _: () = {
+    let overlapping_k8s_or_machines =
+        if super::k8s::SHUTDOWN_K8S_BUDGET.as_secs() > MACHINES_BUDGET.as_secs() {
+            super::k8s::SHUTDOWN_K8S_BUDGET.as_secs()
+        } else {
+            MACHINES_BUDGET.as_secs()
+        };
+    let worst_case_secs = overlapping_k8s_or_machines
+        + CONTAINERS_TIMEOUT.as_secs()
+        + TRIM_IDLE_TIMEOUT.as_secs()
+        + PROCESSES_TIMEOUT.as_secs();
+    assert!(worst_case_secs < HOST_SHUTDOWN_DEADLINE_SECS);
+};
 
 pub fn run(stack: Option<&DockerStack>, nfs: Option<&Nfsd>, system: bool) {
     let t = Instant::now();
@@ -271,9 +286,7 @@ fn send_docker_request_on(
     Some(s)
 }
 
-// EXTERNAL: A request without a body over `socket_path`, strictly bounded by
-// `deadline` across both write and read I/O. HTTP/1.0 keeps the response
-// unchunked, so the body can be scanned as is.
+// EXTERNAL: RFC 9112 section 6.1 allows HTTP/1.0 responses to omit chunked transfer encoding.
 fn docker_request_on_until(
     socket_path: &Path,
     request_line: &str,
@@ -416,8 +429,7 @@ fn stop_processes(timeout: Duration) -> usize {
     left
 }
 
-// EXTERNAL: Live user-space processes other than PID 1. Kernel threads and zombies
-// have an empty command line.
+// EXTERNAL: Linux proc_pid_cmdline(5) leaves `/proc/<pid>/cmdline` empty for kernel threads and zombies.
 fn user_processes() -> usize {
     let Ok(dir) = fs::read_dir("/proc") else {
         return 0;

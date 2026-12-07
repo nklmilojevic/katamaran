@@ -41,8 +41,8 @@ pub struct Effects {
 /// A libghostty-vt terminal.
 pub struct Vt {
     raw: ffi::Terminal,
-    /// Heap-allocated raw pointer so libghostty-vt's userdata pointer does not alias a Rust `Box`
-    /// while C callbacks execute.
+    // SAFETY: Heap-allocated raw pointer so libghostty-vt's userdata pointer does not alias a Rust `Box`
+    // while C callbacks execute.
     effects: *mut Effects,
     gesture: ffi::SelectionGesture,
     press: ffi::SelectionGestureEvent,

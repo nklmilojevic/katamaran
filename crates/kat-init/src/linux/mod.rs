@@ -813,4 +813,19 @@ mod tests {
         assert!(!stale_cleanup.exists());
         assert!(!fallback.exists());
     }
+
+    #[test]
+    fn data_mounts_order_parents_before_children() {
+        for (i, (_, target)) in super::DATA_MOUNTS.iter().enumerate() {
+            let prefix = format!("{target}/");
+            for (j, (_, other)) in super::DATA_MOUNTS.iter().enumerate() {
+                if other.starts_with(&prefix) {
+                    assert!(
+                        i < j,
+                        "parent mount {target} must precede nested mount {other}"
+                    );
+                }
+            }
+        }
+    }
 }

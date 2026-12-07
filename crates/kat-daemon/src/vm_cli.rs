@@ -3569,11 +3569,7 @@ mod tests {
 
     static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    // EXTERNAL: Holds [`SIGNAL_TEST_LOCK`] and temporarily resets `SIGINT`/`SIGTERM` to
-    // `SIG_DFL` (and unblocks them on this thread) so signal tests work even
-    // when `cargo test` is launched from a non-interactive background shell
-    // (where POSIX sets `SIGINT` to `SIG_IGN`). Restores prior dispositions
-    // and mask on drop.
+    // EXTERNAL: POSIX non-interactive background shells set SIGINT to SIG_IGN.
     struct SignalTestGuard {
         saved: Vec<(libc::c_int, libc::sigaction)>,
         prev_mask: libc::sigset_t,

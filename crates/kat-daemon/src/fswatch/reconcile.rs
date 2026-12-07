@@ -320,9 +320,7 @@ impl State {
         out
     }
 
-    // EXTERNAL: An object renamed into a watched directory from a watched path this
-    // batch does not name (FSEvents' event for the source is still to come)
-    // is found by inode in the snapshots, and the source taken as changed.
+    // EXTERNAL: macOS FSEvents can deliver a rename destination event in an earlier batch than its source path.
     fn sources(&mut self, changes: &mut Vec<Change>, seen: &HashSet<(Option<PathBuf>, PathBuf)>) {
         let left: HashSet<u64> = changes
             .iter()

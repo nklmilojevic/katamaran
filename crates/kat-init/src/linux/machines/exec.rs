@@ -49,8 +49,11 @@ enum PollFrame {
     Eof,
 }
 
-// EXTERNAL: Incremental nonblocking frame decoder using per-call `MSG_DONTWAIT` so the
-// shared socket file description stays blocking for `ExecWriter` writes.
+fn forget_child(target: &Mutex<Option<ChildTarget>>) {
+    *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+// EXTERNAL: O_NONBLOCK is per open file description, so recv_nonblock passes MSG_DONTWAIT per call to keep the shared socket blocking for ExecWriter writes.
 #[derive(Default)]
 struct FrameReader {
     len_buf: [u8; 4],
@@ -392,7 +395,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
         Ok(p) => p,
         Err(e) => {
             signal_child(reaper, &target, libc::SIGKILL);
-            *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            forget_child(&target);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Err(e);
         }
@@ -410,7 +413,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
         Ok(h) => h,
         Err(e) => {
             signal_child(reaper, &target, libc::SIGKILL);
-            *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            forget_child(&target);
             drop(cancel_w);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Err(e);
@@ -427,7 +430,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
             Ok(h) => outputs.push(h),
             Err(e) => {
                 signal_child(reaper, &target, libc::SIGKILL);
-                *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                forget_child(&target);
                 w.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
                 drop(cancel_w);
                 let _ = stdin_thread.join();
@@ -438,7 +441,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
     }
 
     let status = exited.recv().unwrap_or(-1);
-    *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    forget_child(&target);
     drop(cancel_w);
     let _ = stdin_thread.join();
 

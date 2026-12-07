@@ -73,7 +73,6 @@ final class ContainerListViewController: NSViewController, NSOutlineViewDataSour
     private let outline = NSOutlineView()
     private let empty = EmptyStateView()
     private var roots: [ContainerNode] = []
-    // EXTERNAL: Nodes by key, reused so the outline keeps expansion and selection.
     private var nodes: [String: ContainerNode] = [:]
     private var collapsed: Set<String>
     private var reloading = false

@@ -27,7 +27,7 @@ pub mod flag {
         MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED | MOUNT | UNMOUNT;
 }
 
-/// `kFSEventStreamEventIdSinceNow`.
+// EXTERNAL: `kFSEventStreamEventIdSinceNow`.
 const SINCE_NOW: u64 = u64::MAX;
 
 /// One delivered event: path, flags.

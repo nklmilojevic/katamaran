@@ -99,7 +99,7 @@ pub fn wait_for_idle(timeout: Duration) -> bool {
     TRIM.wait_for_idle(timeout)
 }
 
-// EXTERNAL: Any mount of the data disk; FITRIM on btrfs covers the whole file system.
+// EXTERNAL: Linux btrfs FITRIM trims the entire filesystem from any mount point on the device.
 const DATA_MOUNT: &str = "/var/lib/docker";
 const FIRST: Duration = Duration::from_secs(5 * 60);
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);

@@ -132,7 +132,11 @@ fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
     } else {
         Vec::new()
     };
-    let is_public_lib = is_public_lib_file(rel);
+    let pub_lib_doc_lines = if lang == Lang::Rust && is_public_lib_file(rel) {
+        find_public_lib_doc_lines(src)
+    } else {
+        Vec::new()
+    };
     let mut violations = Vec::new();
     let mut active_line_block_end: Option<usize> = None;
 
@@ -158,7 +162,7 @@ fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
                     });
                     continue;
                 }
-                if is_public_lib {
+                if pub_lib_doc_lines.binary_search(&tok.line).is_ok() {
                     continue;
                 }
                 if tok.kind == CommentKind::OuterDoc
@@ -208,6 +212,100 @@ fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
 
 fn is_public_lib_file(rel: &str) -> bool {
     PUBLIC_LIB_PREFIXES.iter().any(|p| rel.starts_with(p))
+        && !rel.ends_with("/tests.rs")
+        && !rel.contains("/tests/")
+}
+
+fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut allowed = Vec::new();
+    let mut brace_depth: i32 = 0;
+    let mut test_mod_depth: Option<i32> = None;
+    let mut pending_test_mod = false;
+    let mut pub_member_container_depth: Option<i32> = None;
+    let mut pending_pub_container = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let lineno = idx + 1;
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("#[cfg(test)]") {
+            pending_test_mod = true;
+        }
+
+        let in_test = test_mod_depth.is_some();
+        if !in_test {
+            if trimmed.starts_with("//!") {
+                allowed.push(lineno);
+            } else if trimmed.starts_with("///") && !trimmed.starts_with("////") {
+                let inside_pub_enum_or_trait =
+                    pub_member_container_depth.is_some_and(|d| brace_depth >= d);
+                if inside_pub_enum_or_trait || next_item_is_public(&lines, idx) {
+                    allowed.push(lineno);
+                }
+            }
+        }
+
+        if !trimmed.starts_with("//") {
+            if !in_test
+                && (trimmed.starts_with("pub enum ")
+                    || trimmed.starts_with("pub trait ")
+                    || trimmed.starts_with("pub unsafe trait "))
+            {
+                pending_pub_container = true;
+            }
+            let opens = trimmed.matches('{').count() as i32;
+            let closes = trimmed.matches('}').count() as i32;
+            if pending_test_mod && opens > 0 {
+                test_mod_depth = Some(brace_depth + 1);
+                pending_test_mod = false;
+            } else if pending_test_mod && trimmed.ends_with(';') {
+                pending_test_mod = false;
+            }
+            if pending_pub_container && opens > 0 {
+                pub_member_container_depth = Some(brace_depth + 1);
+                pending_pub_container = false;
+            } else if pending_pub_container && trimmed.ends_with(';') {
+                pending_pub_container = false;
+            }
+            brace_depth += opens - closes;
+            if let Some(d) = test_mod_depth
+                && brace_depth < d
+            {
+                test_mod_depth = None;
+            }
+            if let Some(d) = pub_member_container_depth
+                && brace_depth < d
+            {
+                pub_member_container_depth = None;
+            }
+        }
+    }
+
+    allowed.sort_unstable();
+    allowed.dedup();
+    allowed
+}
+
+fn next_item_is_public(lines: &[&str], doc_idx: usize) -> bool {
+    let mut attr_brackets: i32 = 0;
+    for line in &lines[doc_idx + 1..] {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("///") || t.starts_with("//") {
+            continue;
+        }
+        if attr_brackets > 0 {
+            attr_brackets += t.matches('[').count() as i32;
+            attr_brackets -= t.matches(']').count() as i32;
+            continue;
+        }
+        if t.starts_with("#[") {
+            attr_brackets = t.matches('[').count() as i32 - t.matches(']').count() as i32;
+            continue;
+        }
+        return t.starts_with("pub ");
+    }
+    false
 }
 
 fn is_clap_crate(rel: &str) -> bool {
@@ -483,14 +581,13 @@ fn try_skip_rust_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
         return None;
     }
     if bytes[i + 1] == b'\\' {
-        let mut j = i + 2;
+        if i + 2 >= n || bytes[i + 2] == b'\n' {
+            return None;
+        }
+        let mut j = i + 3;
         while j < n && bytes[j] != b'\n' {
             if bytes[j] == b'\'' {
                 return Some(j + 1);
-            }
-            if bytes[j] == b'\\' && j + 1 < n {
-                j += 2;
-                continue;
             }
             j += 1;
         }
@@ -693,6 +790,57 @@ unsafe fn ok() {}
         let src = "// EXTERNAL:\n// SAFETY:   \n";
         let v = check_source("crates/kat-init/src/foo.rs", Lang::Rust, src);
         assert_eq!(v.len(), 2, "got: {v:#?}");
+    }
+
+    #[test]
+    fn rejects_private_docs_in_public_lib_crates() {
+        let src = r#"
+/// Public API doc.
+pub fn api() {}
+/// Private helper doc.
+fn helper() {}
+/// Crate-only doc.
+pub(crate) fn internal() {}
+pub enum Mode {
+    /// Public enum variant doc.
+    Fast,
+}
+#[cfg(test)]
+mod tests {
+    /// Test helper doc.
+    pub fn test_helper() {}
+}
+"#;
+        let v = check_source("crates/kat-proto/src/example.rs", Lang::Rust, src);
+        let lines: Vec<usize> = v.iter().map(|x| x.line).collect();
+        assert_eq!(lines, vec![4, 6, 14], "got: {v:#?}");
+
+        let tests_file = "/// Doc in tests.rs.\npub fn helper() {}\n";
+        let v = check_source(
+            "crates/kat-vmm/src/fscache/tests.rs",
+            Lang::Rust,
+            tests_file,
+        );
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+    }
+
+    #[test]
+    fn handles_escaped_quote_and_backslash_char_literals() {
+        let multiline =
+            "fn f() {\n    let a = '\\'';\n    let b = '\\\\';\n    let c = 1; // note\n}\n";
+        let v = check_source("crates/kat-daemon/src/c.rs", Lang::Rust, multiline);
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+        assert_eq!(v[0].line, 4);
+
+        let same_line_quote = "fn f() { let a = '\\''; // note\n}\n";
+        let v = check_source("crates/kat-daemon/src/c.rs", Lang::Rust, same_line_quote);
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+        assert_eq!(v[0].line, 1);
+
+        let same_line_slash = "fn f() { let b = '\\\\'; // note\n}\n";
+        let v = check_source("crates/kat-daemon/src/c.rs", Lang::Rust, same_line_slash);
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+        assert_eq!(v[0].line, 1);
     }
 
     #[test]

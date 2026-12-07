@@ -265,8 +265,7 @@ pub(super) fn target_nofile_for_limits(
     (want > rlim_cur).then_some(want)
 }
 
-// EXTERNAL: Raise `RLIMIT_NOFILE` soft limit once at daemon startup so forwarding has
-// enough descriptors beyond macOS `launchd`'s default 256.
+// EXTERNAL: macOS launchd starts daemons with a 256 soft RLIMIT_NOFILE.
 pub fn raise_nofile_limit() -> Option<u64> {
     let mut lim = libc::rlimit {
         rlim_cur: 0,

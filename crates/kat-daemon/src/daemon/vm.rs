@@ -1,6 +1,30 @@
 use super::status::{cpu_percent, ms, proc_usage};
 use super::*;
 
+struct StartupLocks<'a> {
+    _config_lock: std::sync::MutexGuard<'a, ()>,
+    _config_file_lock: File,
+    inner: std::sync::MutexGuard<'a, Inner>,
+}
+
+impl<'a> StartupLocks<'a> {
+    fn acquire(daemon: &'a Daemon) -> Result<Self, String> {
+        let config_lock = daemon.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let config_file_lock =
+            crate::config::lock_config(&daemon.home).map_err(|e| format!("{e:#}"))?;
+        let inner = daemon.lock();
+        Ok(Self {
+            _config_lock: config_lock,
+            _config_file_lock: config_file_lock,
+            inner,
+        })
+    }
+
+    fn lock_disk(&self, home: &std::path::Path) -> Result<File, String> {
+        crate::config::lock_disk(home).map_err(|e| format!("{e:#}"))
+    }
+}
+
 impl Daemon {
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         self.start_with(run_args, |d, generation, args, rx, disk_lock| {
@@ -25,21 +49,19 @@ impl Daemon {
         B: FnOnce(&Config) -> anyhow::Result<RunArgs>,
         S: FnOnce(Arc<Daemon>, u64, RunArgs, mpsc::Receiver<Control>, File) -> io::Result<()>,
     {
-        let _cfg_guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _cfg_file_lock =
-            crate::config::lock_config(&self.home).map_err(|e| format!("{e:#}"))?;
-        let mut g = self.lock();
-        if g.exiting {
+        let mut locks = StartupLocks::acquire(self)?;
+        if locks.inner.exiting {
             return Err("the daemon is shutting down".into());
         }
-        match g.state.on(Trigger::Start) {
+        match locks.inner.state.on(Trigger::Start) {
             Transition::Unchanged => return Ok(()),
             Transition::Invalid(m) => return Err(m),
             Transition::To(_) => {}
         }
         let cfg = Config::load(&self.home).map_err(|e| format!("{e:#}"))?;
         let args = build_args(&cfg).map_err(|e| format!("{e:#}"))?;
-        let disk_lock = crate::config::lock_disk(&self.home).map_err(|e| format!("{e:#}"))?;
+        let disk_lock = locks.lock_disk(&self.home)?;
+        let g = &mut locks.inner;
         let mount_path = if args.no_mount {
             None
         } else {
@@ -63,7 +85,7 @@ impl Daemon {
         g.samples.clear();
         let (tx, rx) = mpsc::channel();
         g.control = Some(tx);
-        self.set_state(&mut g, VmState::Starting);
+        self.set_state(g, VmState::Starting);
         dlog!(
             "starting the VM ({} CPUs, {} MiB, {} GiB disk)",
             cfg.cpus,
@@ -74,7 +96,7 @@ impl Daemon {
             g.control = None;
             g.run = None;
             g.error = prev_error;
-            self.set_state(&mut g, prev_state);
+            self.set_state(g, prev_state);
             return Err(e.to_string());
         }
         Ok(())

@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// Directories walked through only: no read access needed, no atime.
+// EXTERNAL: Linux open(2) O_PATH needs no read access on the directory and does not update atime.
 #[cfg(target_os = "linux")]
 const WALK: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 #[cfg(not(target_os = "linux"))]
@@ -481,6 +481,7 @@ pub fn pread_append(fd: &OwnedFd, buf: &mut Vec<u8>, count: usize, off: u64) -> 
     let mut done = 0;
     while done < count {
         let cur_off = checked_off(off, done)?;
+        // SAFETY: `buf.reserve(count)` guaranteed at least `count - done` spare bytes past `base + done`.
         let n = unsafe {
             libc::pread(
                 fd.as_raw_fd(),
@@ -501,6 +502,7 @@ pub fn pread_append(fd: &OwnedFd, buf: &mut Vec<u8>, count: usize, off: u64) -> 
         }
         done += n as usize;
     }
+    // SAFETY: `buf.reserve(count)` guaranteed capacity, and `done` bytes past `base` were initialized by `pread`.
     unsafe { buf.set_len(base + done) };
     Ok(done)
 }

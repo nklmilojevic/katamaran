@@ -89,10 +89,10 @@ fn normalize(yaml: &str, check_keys: bool) -> Result<String, String> {
     Ok(emit_json(&order, &values))
 }
 
-/// Apply k3s `readConfigFile` semantics to one file's entries: a plain key
-/// replaces the earlier value, `key+` appends via `toSlice` (a string becomes
-/// a one-item list, null contributes nothing) when the key already exists,
-/// and keys keep their first-seen order.
+// EXTERNAL: Apply k3s `readConfigFile` semantics to one file's entries: a plain key
+// replaces the earlier value, `key+` appends via `toSlice` (a string becomes
+// a one-item list, null contributes nothing) when the key already exists,
+// and keys keep their first-seen order.
 fn merge_like_k3s(entries: Vec<(String, Value)>) -> (Vec<String>, HashMap<String, Value>) {
     fn to_slice(v: Value) -> Vec<Option<String>> {
         match v {
@@ -480,11 +480,11 @@ fn parse_scalar(s: &str, no: usize, in_flow: bool) -> Result<(Option<String>, &s
     Ok((v, after))
 }
 
-/// Classify a plain scalar the way go-yaml v2.4.0 `resolve` would, returning
-/// `Ok(None)` for null, `Ok(Some(text))` when k3s ends up with exactly `text`,
-/// and `Err(())` when go-yaml would type it (bool, int, float, timestamp,
-/// merge) and k3s's `fmt.Sprint` could differ from what was written. The
-/// numeric checks are deliberately broader than go-yaml's parsers.
+// EXTERNAL: Classify a plain scalar the way go-yaml v2.4.0 `resolve` would, returning
+// `Ok(None)` for null, `Ok(Some(text))` when k3s ends up with exactly `text`,
+// and `Err(())` when go-yaml would type it (bool, int, float, timestamp,
+// merge) and k3s's `fmt.Sprint` could differ from what was written. The
+// numeric checks are deliberately broader than go-yaml's parsers.
 fn classify_plain(plain: &str) -> Result<Option<String>, ()> {
     match plain {
         "" | "~" | "null" | "Null" | "NULL" => return Ok(None),
@@ -524,8 +524,8 @@ fn classify_plain(plain: &str) -> Result<Option<String>, ()> {
     Ok(Some(plain.to_string()))
 }
 
-/// `-?(0|[1-9][0-9]*)`, short enough to fit an int64: go-yaml yields an int
-/// whose `fmt.Sprint` is the same text.
+// EXTERNAL: `-?(0|[1-9][0-9]*)`, short enough to fit an int64: go-yaml yields an int
+// whose `fmt.Sprint` is the same text.
 fn is_canonical_decimal(s: &str) -> bool {
     let d = s.strip_prefix('-').unwrap_or(s);
     !d.is_empty()
@@ -535,7 +535,7 @@ fn is_canonical_decimal(s: &str) -> bool {
         && s != "-0"
 }
 
-/// Superset of what Go `strconv.ParseInt/ParseUint(s, 0, 64)` accept.
+// EXTERNAL: Superset of what Go `strconv.ParseInt/ParseUint(s, 0, 64)` accept.
 fn looks_like_go_int(p: &str) -> bool {
     let p = p.strip_prefix(['+', '-']).unwrap_or(p);
     let digits = ["0x", "0X", "0o", "0O", "0b", "0B"]
@@ -545,7 +545,7 @@ fn looks_like_go_int(p: &str) -> bool {
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// go-yaml's `^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$`.
+// EXTERNAL: go-yaml's `^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$`.
 fn is_yaml_style_float(p: &str) -> bool {
     fn digits(s: &str) -> usize {
         s.bytes().take_while(u8::is_ascii_digit).count()
@@ -575,7 +575,7 @@ fn is_yaml_style_float(p: &str) -> bool {
     s.is_empty()
 }
 
-/// go-yaml's `parseTimestamp` requires four leading digits and a `-`.
+// EXTERNAL: go-yaml's `parseTimestamp` requires four leading digits and a `-`.
 fn is_timestamp_prefix(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() > 4 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-'
@@ -619,7 +619,7 @@ fn has_valid_percent_escapes(s: &str) -> bool {
     true
 }
 
-/// Mirrors Go's `net/url.shouldEscape(c, encodeHost)`.
+// EXTERNAL: Mirrors Go's `net/url.shouldEscape(c, encodeHost)`.
 fn go_should_escape_host(b: u8) -> bool {
     !(b.is_ascii_alphanumeric()
         || matches!(
@@ -678,8 +678,8 @@ fn is_valid_go_userinfo(s: &str) -> bool {
     })
 }
 
-/// Mirrors Go's `net/url.unescape(host, encodeHost)` on a registered hostname:
-/// percent escapes may only encode non-ASCII bytes (`>= 0x80`) or `%25`.
+// EXTERNAL: Mirrors Go's `net/url.unescape(host, encodeHost)` on a registered hostname:
+// percent escapes may only encode non-ASCII bytes (`>= 0x80`) or `%25`.
 fn is_valid_go_reg_name(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -729,7 +729,7 @@ fn is_valid_go_reg_name(s: &str) -> bool {
     true
 }
 
-/// Mirrors Go's `net/url.unescape(zone, encodeZone)` for IPv6 zone identifiers.
+// EXTERNAL: Mirrors Go's `net/url.unescape(zone, encodeZone)` for IPv6 zone identifiers.
 fn is_valid_go_zone(s: &str) -> bool {
     if s.is_empty() {
         return false;
@@ -760,9 +760,9 @@ fn is_valid_go_zone(s: &str) -> bool {
     true
 }
 
-/// Deliberately stricter than Go's `validOptionalPort` (which accepts an
-/// empty port and any digits): a port k3s could not dial would only fail
-/// later inside k3s, so require 1-65535 up front.
+// EXTERNAL: Deliberately stricter than Go's `validOptionalPort` (which accepts an
+// empty port and any digits): a port k3s could not dial would only fail
+// later inside k3s, so require 1-65535 up front.
 fn is_valid_port(port: &str) -> bool {
     !port.is_empty()
         && port.bytes().all(|b| b.is_ascii_digit())

@@ -737,11 +737,13 @@ impl<R: Read> JsonStreamScanner<R> {
         let mut escaped = false;
         while let Some(b) = self.next_byte()? {
             if raw.len() >= max_raw_bytes {
-                if escaped {
-                } else if b == b'"' {
-                    return Ok(BoundedString::TooLong);
-                } else if b == b'\\' && self.next_byte()?.is_none() {
-                    return Ok(BoundedString::Invalid);
+                if !escaped {
+                    if b == b'"' {
+                        return Ok(BoundedString::TooLong);
+                    }
+                    if b == b'\\' && self.next_byte()?.is_none() {
+                        return Ok(BoundedString::Invalid);
+                    }
                 }
                 return if self.skip_string_rest()? {
                     Ok(BoundedString::TooLong)

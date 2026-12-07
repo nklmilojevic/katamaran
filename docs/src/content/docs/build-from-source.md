@@ -109,6 +109,17 @@ Run the full VM integration test suite (boots real VMs; requires `docker` and `k
 cargo xtask test-vm
 ```
 
+## App automation flags
+
+The macOS app (`Katamaran.app/Contents/MacOS/Katamaran`) supports headless and automation flags used by `cargo xtask app-smoke` and screenshot scripts:
+
+- `--smoke-test`: exit `0` once the daemon answers `status` (or `1` after 20 s).
+- `--snapshot menu|settings|main <png>`: open that UI, capture it with `screencapture -l <window>`, and exit. Accepts `--appearance light|dark`, `--pane general|resources` (settings), and `--section <name>`, `--select <container or project>`, `--tab info|stats|logs|terminal|files` (main).
+- `--steps "<steps>"` with `--snapshot main <png>`: fake the daemon (serving Docker from `--fake-docker <socket>`), execute comma-separated steps 1 s apart, and capture the window at each `shot:<png>`. Supported steps: `section:<name>`, `docker:up|waiting|starting|stopping|stopped|none`, `select:<name>`, `list:<width>`, `sidebar`, `size:<w>x<h>`, `shot:<png>`.
+- `--background`: launch without opening the main window (used at login).
+- `--terminal-input <text>`: type into the first container shell once it starts (`\r`, `\n`, `\t`, and `\e` escapes are decoded).
+- `--terminal-latency <n>`: type `n` keys into the container terminal and print the time each key took to reach the screen.
+
 ## Repository layout
 
 | Path | Description |

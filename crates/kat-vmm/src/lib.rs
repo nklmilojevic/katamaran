@@ -312,15 +312,15 @@ pub mod run {
     use super::{Amd64, Permissions, VmConfig};
 
     const GUEST_CID: u64 = 3;
-    /// gvproxy sends frames up to its MTU (64 KiB) and never segments.
-    /// Offering the guest-receive offloads makes Linux post 64 KiB receive
-    /// buffers ("big packets") instead of 1.5 KiB ones, and lets gvproxy
-    /// in-process leave TCP and UDP checksums to the guest (NEEDS_CSUM).
-    /// For transmit only checksum offload (CSUM) is offered: the guest sends
-    /// whole frames (the MTU makes TSO pointless) with scatter-gather and
-    /// without computing checksums, which gVisor does not verify (its link
-    /// declares receive checksum offload) since nothing on the way can
-    /// corrupt a frame.
+    // EXTERNAL: gvproxy sends frames up to its MTU (64 KiB) and never segments.
+    // Offering the guest-receive offloads makes Linux post 64 KiB receive
+    // buffers ("big packets") instead of 1.5 KiB ones, and lets gvproxy
+    // in-process leave TCP and UDP checksums to the guest (NEEDS_CSUM).
+    // For transmit only checksum offload (CSUM) is offered: the guest sends
+    // whole frames (the MTU makes TSO pointless) with scatter-gather and
+    // without computing checksums, which gVisor does not verify (its link
+    // declares receive checksum offload) since nothing on the way can
+    // corrupt a frame.
     const NET_FEATURES: u32 = (1 << VIRTIO_NET_F_CSUM)
         | (1 << VIRTIO_NET_F_GUEST_CSUM)
         | (1 << VIRTIO_NET_F_GUEST_TSO4)

@@ -459,13 +459,13 @@ const ALLOWED_K3S_FLAGS: &[&str] = &[
     "agent-token-file",
 ];
 
-/// Embedded etcd, snapshot and token settings, also accepted (in `k8s_args`
-/// only when not in [`CREDENTIAL_K3S_FLAGS`]). External datastores
-/// (`datastore-endpoint` and its TLS flags) and experimental VPN (`vpn-auth*`)
-/// are intentionally excluded: Kine and k3s can log malformed DSNs or URLs
-/// with embedded credentials to `/var/log/k3s.log`, and Katamaran's reset and
-/// minor-version downgrade guard assume cluster state lives under the managed
-/// local data directory.
+// HOLD: Embedded etcd, snapshot and token settings, also accepted (in `k8s_args`
+// only when not in [`CREDENTIAL_K3S_FLAGS`]). External datastores
+// (`datastore-endpoint` and its TLS flags) and experimental VPN (`vpn-auth*`)
+// are intentionally excluded: Kine and k3s can log malformed DSNs or URLs
+// with embedded credentials to `/var/log/k3s.log`, and Katamaran's reset and
+// minor-version downgrade guard assume cluster state lives under the managed
+// local data directory.
 const DATASTORE_K3S_FLAGS: &[&str] = &[
     "cluster-init",
     "etcd-disable-snapshots",
@@ -643,15 +643,15 @@ const MANAGED_COMPONENT_ARGS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Component arguments that can carry inline credentials and are logged
-/// verbatim at info level by k3s (`daemonconfig.ArgString`), so they are
-/// rejected in both `k8s_args` and `k3s-config.yaml`.
+// EXTERNAL: Component arguments that can carry inline credentials and are logged
+// verbatim at info level by k3s (`daemonconfig.ArgString`), so they are
+// rejected in both `k8s_args` and `k3s-config.yaml`.
 const CREDENTIAL_COMPONENT_ARGS: &[(&str, &[&str])] =
     &[("kubelet-arg", &["manifest-url-header", "manifest-url"])];
 
-/// Settings whose value can carry credentials: accepted only in
-/// `k3s-config.yaml`. `k8s_args` end up on the k3s process command line,
-/// which `k3s --debug` also writes to its log.
+// HOLD: Settings whose value can carry credentials: accepted only in
+// `k3s-config.yaml`. `k8s_args` end up on the k3s process command line,
+// which `k3s --debug` also writes to its log.
 const CREDENTIAL_K3S_FLAGS: &[&str] = &[
     "token",
     "agent-token",
@@ -667,10 +667,10 @@ fn is_valid_port_str(port: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
-/// k3s logs `etcd-s3-endpoint` at info level (`s3.GetClient`) and passes it to
-/// `minio.New`, which expects `host` or `host:port` with no scheme, path or
-/// userinfo. Reject anything else with a fixed error so credentials placed here
-/// by mistake never reach `/var/log/k3s.log`.
+// HOLD: k3s logs `etcd-s3-endpoint` at info level (`s3.GetClient`) and passes it to
+// `minio.New`, which expects `host` or `host:port` with no scheme, path or
+// userinfo. Reject anything else with a fixed error so credentials placed here
+// by mistake never reach `/var/log/k3s.log`.
 fn is_valid_etcd_s3_endpoint(val: &str) -> bool {
     let val = val.trim();
     if val.is_empty() {
@@ -714,11 +714,11 @@ fn is_valid_etcd_s3_endpoint(val: &str) -> bool {
     port.is_none_or(is_valid_port_str)
 }
 
-/// The setting a component argument such as `root-dir=/x`, `--root_dir=/x`
-/// or `root-dir+=/x` addresses, normalized the way kubelet/kube-proxy
-/// (`_` == `-`), k3s (`+=`/`-=` suffixes and `configfilearg.ToString`
-/// whitespace trimming) and `urfave/cli/v2` (`StringSlice.Set` trimming when
-/// `KeepSpace` is false) read it.
+// EXTERNAL: The setting a component argument such as `root-dir=/x`, `--root_dir=/x`
+// or `root-dir+=/x` addresses, normalized the way kubelet/kube-proxy
+// (`_` == `-`), k3s (`+=`/`-=` suffixes and `configfilearg.ToString`
+// whitespace trimming) and `urfave/cli/v2` (`StringSlice.Set` trimming when
+// `KeepSpace` is false) read it.
 fn component_arg_key(value: &str) -> String {
     let setting = value.trim().trim_start_matches('-');
     let key = setting.split_once('=').map_or(setting, |(k, _)| k).trim();
@@ -816,8 +816,8 @@ fn check_k3s_setting(name: &str, values: &[&str], in_args: bool) -> Result<(), S
     Ok(())
 }
 
-/// Allowlisted k3s flags that are booleans (k3s `cli.BoolFlag`): they never
-/// consume the next argument as their value.
+// EXTERNAL: Allowlisted k3s flags that are booleans (k3s `cli.BoolFlag`): they never
+// consume the next argument as their value.
 const BOOL_K3S_FLAGS: &[&str] = &[
     "debug",
     "alsologtostderr",

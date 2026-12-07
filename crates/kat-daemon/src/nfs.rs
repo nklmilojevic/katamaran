@@ -126,6 +126,24 @@ pub fn mount_args(port: u16) -> Vec<u8> {
         NFS_MATTR_ATTRCACHE_ROOTDIR_MIN,
         NFS_MATTR_ATTRCACHE_ROOTDIR_MAX,
     ];
+    const NFS_VERS: u32 = 3;
+    const RSIZE: u32 = 1 << 20;
+    const WSIZE: u32 = 1 << 20;
+    const READDIR_SIZE: u32 = 64 << 10;
+    const READAHEAD: u32 = 16;
+    const ATTRCACHE_SECS: u32 = 1;
+    const ATTRCACHE_COUNT: usize = 4;
+    const REQUEST_TIMEOUT_SECS: u32 = 1;
+    const SOFT_RETRY_COUNT: u32 = 3;
+    const DEAD_TIMEOUT_SECS: u32 = 30;
+    const FS_LOCATIONS_COUNT: u32 = 1;
+    const FS_SERVERS_COUNT: u32 = 1;
+    const FS_ADDRESSES_COUNT: u32 = 1;
+    const FS_ROOT_PATH_COMPONENTS: u32 = 0;
+    const FS_MOUNT_PATH_COMPONENTS: u32 = 0;
+    const FS_LOCATIONS_MAIN_PATH_COMPONENTS: u32 = 0;
+    const ROOTDIR_ATTRCACHE_SECS: u32 = 1;
+
     let flags = bits::<1>(&[NFS_MFLAG_SOFT, NFS_MFLAG_INTR, NFS_MFLAG_NFC]);
     let mut x = Xdr::default();
     x.u32(NFS_ARGSVERSION_XDR);
@@ -137,33 +155,33 @@ pub fn mount_args(port: u16) -> Vec<u8> {
     x.u32(0);
     x.bitmap(&flags);
     x.bitmap(&flags);
-    x.u32(3);
-    x.u32(1 << 20);
-    x.u32(1 << 20);
-    x.u32(64 << 10);
-    x.u32(16);
-    for _ in 0..4 {
-        x.time(1);
+    x.u32(NFS_VERS);
+    x.u32(RSIZE);
+    x.u32(WSIZE);
+    x.u32(READDIR_SIZE);
+    x.u32(READAHEAD);
+    for _ in 0..ATTRCACHE_COUNT {
+        x.time(ATTRCACHE_SECS);
     }
     x.u32(NFS_LOCK_MODE_LOCAL);
     x.string("tcp");
     x.u32(port.into());
     x.u32(port.into());
-    x.time(1);
-    x.u32(3);
-    x.time(30);
-    x.u32(1);
-    x.u32(1);
+    x.time(REQUEST_TIMEOUT_SECS);
+    x.u32(SOFT_RETRY_COUNT);
+    x.time(DEAD_TIMEOUT_SECS);
+    x.u32(FS_LOCATIONS_COUNT);
+    x.u32(FS_SERVERS_COUNT);
     x.string(SERVER);
-    x.u32(1);
+    x.u32(FS_ADDRESSES_COUNT);
     x.string(ADDRESS);
-    x.u32(0);
-    x.u32(0);
-    x.u32(0);
+    x.u32(FS_ROOT_PATH_COMPONENTS);
+    x.u32(FS_MOUNT_PATH_COMPONENTS);
+    x.u32(FS_LOCATIONS_MAIN_PATH_COMPONENTS);
     x.u32(MNT_FLAGS as u32);
     x.string(&source());
-    x.time(1);
-    x.time(1);
+    x.time(ROOTDIR_ATTRCACHE_SECS);
+    x.time(ROOTDIR_ATTRCACHE_SECS);
     let end = x.0.len();
     x.patch(args_len, (end - args_len + 4) as u32);
     x.patch(attrs_len, (end - attrs_len - 4) as u32);

@@ -318,8 +318,7 @@ fn is_nsfs(file: &File) -> bool {
     unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) == 0 && st.f_type as i64 == NSFS_MAGIC }
 }
 
-// EXTERNAL: Run `f` on a short-lived thread that joined `netns`, so no long-lived
-// thread is ever left in the wrong namespace.
+// EXTERNAL: Linux setns(2) is thread-scoped, so entering a container netns runs on a throwaway thread.
 fn in_netns<T: Send>(netns: &OwnedFd, f: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
     thread::scope(|s| {
         thread::Builder::new()

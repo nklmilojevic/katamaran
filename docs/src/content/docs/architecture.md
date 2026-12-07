@@ -46,3 +46,16 @@ On macOS, `madvise(MADV_FREE)` does not immediately remove dirty hypervisor-back
 1. At boot, `libkrun` maps guest RAM into separate 2 MiB XNU VM map entries (`RECLAIM_BLOCK_SIZE`, reducing `vm_map_entry` count by 32x compared to 64 KiB) by mapping the untouched region once with Tag 1 and overwriting only the odd 2 MiB blocks with Tag 2. Each block gets its own VM object on first fault.
 2. In the guest, `kat-init` sets `page_reporting_order = 4` (64 KiB on 4 KiB pages) on the virtio-balloon driver, configures an LZ4-compressed `/dev/zram0` swap device sized to guest RAM (with page discard enabled so freed swap slots release memory immediately), trims idle file and reclaimable slab caches toward a 128 MiB budget through cgroup v2 `memory.reclaim` (`swappiness=0`), and runs `compact_memory` after fragmentation exceeds 64 MiB.
 3. When the balloon reports free whole 2 MiB blocks, `libkrun` unmaps them from Hypervisor.framework, replaces them with fresh anonymous `mmap(MAP_FIXED)` blocks (immediately freeing the old VM objects and lowering macOS physical footprint), and maps them back into the guest. Smaller (`64 KiB..2 MiB`) or unaligned reports are unmapped from Stage-2 under the Stage-2 lock, released with `madvise(MADV_FREE)`, and remapped.
+
+## Control API
+
+`katamaran daemon` exposes a JSON-RPC 2.0 control API over `<home>/run/daemon.sock` (implemented in `crates/kat-daemon/src/api.rs`).
+
+- **Framing**: one `\n`-terminated UTF-8 JSON object per line (up to `MAX_LINE` bytes) in each direction. A client can send multiple requests on one connection and receives one matching `id` response in order.
+- **Streaming exceptions**: `logs` with `"follow": true` streams `logs.data` notifications (no `id`) after its initial response until the client closes the socket. `machine.create` emits `machine.progress` notifications (`{"message": "..."}`) before its final response.
+- **Methods**: `status`, `start`, `stop` (`{"wait": bool}`), `restart`, `logs`, `config.get`, `config.set` (`{"values": {...}}`), `stats`, `version`, `daemon.shutdown`, `machine.list`, `machine.info` (`{"name": "..."}`), `machine.create`, `machine.start`, `machine.stop`, `machine.delete`, `machine.default`, and Kubernetes lifecycle methods (`k8s.*`).
+- **Errors**: standard JSON-RPC codes plus `FAILED` for understood requests that cannot run in the current state (such as `start` while stopping).
+
+## Packed sparse disk template (`KATSPRS1`)
+
+Because macOS `codesign` hashes every logical byte of a bundled file (including sparse holes), `Katamaran.app` ships the 64 GiB data-disk template packed in a `.sparse` file (`crates/kat-daemon/src/sparse.rs`): an 8-byte `KATSPRS1` magic header, the logical byte size as little-endian `u64`, and a sequence of `(offset: u64 LE, len: u64 LE, payload: [u8; len])` extent records.

@@ -48,15 +48,12 @@ final class UnixSocket {
             close(s)
             throw SocketError.connect(path, e)
         }
-        // EXTERNAL: Assign `fd` only after `connect` succeeds so throwing above never runs `deinit` (`close(fd)` twice).
         fd = s
     }
 
     deinit { close(fd) }
 
-    // EXTERNAL: Converts a timeout in seconds into `timeval`, populating `tv_usec` from the
-    // fractional part and clamping any `timeout > 0` to at least 1 µs so sub-second
-    // timeouts never collapse to infinite (`0`).
+    // EXTERNAL: setsockopt(2) treats a zero timeval as infinite timeout, so positive timeouts clamp to at least 1us.
     static func makeTimeval(_ timeout: TimeInterval) -> timeval {
         guard timeout.isFinite, timeout > 0 else { return timeval(tv_sec: 0, tv_usec: 0) }
         let clamped = min(timeout, Double(Int32.max))

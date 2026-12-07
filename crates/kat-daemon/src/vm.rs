@@ -64,12 +64,7 @@ pub fn start(cfg: &VmConfig, vm_bin: &Path, timeout: Duration) -> anyhow::Result
     }
 }
 
-// EXTERNAL: Enforces a single wall-clock `deadline` across every `read`/`write` syscall
-// during a handshake using `poll` + nonblocking `recv`/`send`, so an idle or
-// trickling peer cannot extend the timeout and no persistent socket timeouts
-// are left on the descriptor (avoiding macOS `EINVAL` on `setsockopt` after
-// peer close). Sets `O_NONBLOCK` for the guard's lifetime because macOS XNU
-// ignores `MSG_DONTWAIT` on `AF_UNIX` `SOCK_STREAM` sends.
+// EXTERNAL: macOS XNU ignores MSG_DONTWAIT on AF_UNIX SOCK_STREAM sends and returns EINVAL from setsockopt after peer close.
 pub(crate) struct DeadlineStream<'a> {
     conn: &'a mut UnixStream,
     deadline: Instant,
@@ -257,8 +252,7 @@ fn handshake_io(
         },
     )?;
     drop(ds);
-    // EXTERNAL: `DeadlineStream` sets no socket timeouts; clearing them is best-effort
-    // (macOS `setsockopt` fails with `EINVAL` once the peer has closed).
+    // EXTERNAL: macOS setsockopt(2) returns EINVAL once the Unix socket peer has closed.
     let _ = conn.set_read_timeout(None);
     let _ = conn.set_write_timeout(None);
     Ok(hello)

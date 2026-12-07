@@ -9,8 +9,7 @@ use super::service::Notifier;
 
 static RECLAIMING: AtomicBool = AtomicBool::new(false);
 
-// EXTERNAL: How long free page reporting needs to return freed blocks: the kernel
-// reports free blocks a couple of seconds after they appear.
+// EXTERNAL: Linux mm/page_reporting.c delays reporting freed blocks by PAGE_REPORTING_DELAY (2s).
 const REPORT_WAIT: Duration = Duration::from_secs(3);
 
 struct Guard;
