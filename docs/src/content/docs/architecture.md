@@ -51,9 +51,10 @@ On macOS, `madvise(MADV_FREE)` does not immediately remove dirty hypervisor-back
 
 `katamaran daemon` exposes a JSON-RPC 2.0 control API over `<home>/run/daemon.sock` (implemented in `crates/kat-daemon/src/api.rs`).
 
-- **Framing**: one `\n`-terminated UTF-8 JSON object per line (up to `MAX_LINE` bytes) in each direction. A client can send multiple requests on one connection and receives one matching `id` response in order.
-- **Streaming exceptions**: `logs` with `"follow": true` streams `logs.data` notifications (no `id`) after its initial response until the client closes the socket. `machine.create` emits `machine.progress` notifications (`{"message": "..."}`) before its final response.
-- **Methods**: `status`, `start`, `stop` (`{"wait": bool}`), `restart`, `logs`, `config.get`, `config.set` (`{"values": {...}}`), `stats`, `version`, `daemon.shutdown`, `machine.list`, `machine.info` (`{"name": "..."}`), `machine.create`, `machine.start`, `machine.stop`, `machine.delete`, `machine.default`, and Kubernetes lifecycle methods (`k8s.*`).
+- **Framing**: one `\n`-terminated UTF-8 JSON object per line in each direction; incoming requests are capped at `MAX_LINE` (1 MiB). A client can send multiple requests on one connection and receives one matching `id` response in order.
+- **Streaming notifications**: `logs` with `"follow": true` streams `logs.data` notifications (no `id`) after its initial response until the client closes the socket. `machine.create` emits `machine.progress` notifications (`{"message": "..."}`), and `k8s.start`, `k8s.reset`, and `k8s.reset_images` emit `k8s.progress` notifications (`{"message": "..."}`) before their final response.
+- **Methods**: `status`, `start`, `stop` (`{"wait": bool}`, default `false`), `restart`, `logs`, `config.get`, `config.set` (`{"values": {...}}`), `stats`, `version`, `daemon.shutdown`, `machine.list`, `machine.info` (`{"name": "..."}`), `machine.create`, `machine.start`, `machine.stop`, `machine.delete`, `machine.default`, and Kubernetes lifecycle methods (`k8s.*`). `start` returns as soon as the VM is starting (poll `status` until `docker.state` is `ready`); `stop` with `wait: true` returns once the VM has exited.
+- **Stats**: `guest_cpu_percent` reports the busy share across all guest CPUs (`0`–`100`), while `host_cpu_percent` reports the VM process's CPU time in percent of one Mac core (and can exceed `100`).
 - **Errors**: standard JSON-RPC codes plus `FAILED` for understood requests that cannot run in the current state (such as `start` while stopping).
 
 ## Packed sparse disk template (`KATSPRS1`)

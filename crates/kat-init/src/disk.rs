@@ -137,9 +137,8 @@ pub fn find_target_device(
 ) -> io::Result<DevInfo> {
     let matches =
         |info: &DevInfo| fs_info.num_devices <= 1 || info.path.as_deref() == Some(dev_path);
-    // EXTERNAL: `BTRFS_IOC_FS_INFO` sets `max_id` to the highest live devid in the
-    // filesystem. Checking `max_id` first handles standard devid=1 images AND
-    // single-device custom images with any devid in a single ioctl.
+    // EXTERNAL: `BTRFS_IOC_FS_INFO.max_id` is the highest assigned devid (which may
+    // belong to a removed device), so probing it first is a fast path before scanning live devids.
     let mut seen = 0u64;
     if fs_info.max_id > 0
         && let Some(info) = read_dev_info(fs_info.max_id)?

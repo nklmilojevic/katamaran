@@ -273,7 +273,7 @@ fn dns_answers_wildcard_k8s_kat_local() {
     let q = make_query("app.k8s.kat.local", 1);
     let resp = build_dns_response(&q, Ipv4Addr::LOCALHOST).unwrap();
     assert_eq!(&resp[0..2], &[0x12, 0x34]);
-    assert_eq!(resp[3] & 0x0F, 0);
+    assert_eq!(&resp[2..4], &[0x85, 0x00]);
     assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
     assert_eq!(
         &resp[q.len()..],
@@ -282,12 +282,12 @@ fn dns_answers_wildcard_k8s_kat_local() {
 
     let q_aaaa = make_query("app.k8s.kat.local", 28);
     let resp_aaaa = build_dns_response(&q_aaaa, Ipv4Addr::LOCALHOST).unwrap();
-    assert_eq!(resp_aaaa[3] & 0x0F, 0);
+    assert_eq!(&resp_aaaa[2..4], &[0x85, 0x00]);
     assert_eq!(u16::from_be_bytes([resp_aaaa[6], resp_aaaa[7]]), 0);
 
     let q_other = make_query("example.com", 1);
     let resp_other = build_dns_response(&q_other, Ipv4Addr::LOCALHOST).unwrap();
-    assert_eq!(resp_other[3] & 0x0F, 3);
+    assert_eq!(&resp_other[2..4], &[0x85, 0x03]);
 }
 
 #[test]

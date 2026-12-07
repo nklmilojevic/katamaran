@@ -1400,3 +1400,28 @@ fn container_bind_mount_of_volume_keeps_distinct_handle_and_dotdot() {
     assert_eq!(t.lookup(&f_w, ".."), Err(NOTDIR));
     assert_eq!(t.read(&f_w, 0, 16).unwrap(), (b"world".to_vec(), true));
 }
+
+#[test]
+fn fsinfo_advertises_expected_capability_mask() {
+    let mut t = T::new("fsinfo");
+    let root = t.root();
+    let body = t.nfs(nfs_proc::FSINFO, |w| {
+        w.opaque(&root);
+    });
+    let mut r = Reader::new(&body);
+    assert_eq!(r.u32().unwrap(), OK);
+    assert!(get_post_op(&mut r).is_some());
+    let _rtmax = r.u32().unwrap();
+    let _rtpref = r.u32().unwrap();
+    let _rtmult = r.u32().unwrap();
+    let _wtmax = r.u32().unwrap();
+    let _wtpref = r.u32().unwrap();
+    let _wtmult = r.u32().unwrap();
+    let _dtpref = r.u32().unwrap();
+    let _maxfilesize = r.u64().unwrap();
+    let _time_delta_s = r.u32().unwrap();
+    let _time_delta_ns = r.u32().unwrap();
+    let properties = r.u32().unwrap();
+    assert_eq!(properties, 0x1b);
+    assert_eq!(r.remaining(), 0);
+}

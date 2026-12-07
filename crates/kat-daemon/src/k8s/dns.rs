@@ -163,7 +163,7 @@ pub fn build_dns_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
     const RCODE_NXDOMAIN: u8 = 3;
     const TYPE_A: u16 = 1;
     const CLASS_IN: u16 = 1;
-    const NAME_PTR_TO_HEADER_END: [u8; 2] = [0xC0, 0x0C];
+    const NAME_PTR_TO_HEADER_END: [u8; 2] = (0xC000u16 | DNS_HEADER_LEN as u16).to_be_bytes();
     const ANSWER_TTL_SECS: u32 = 30;
     const IPV4_RDATA_LEN: u16 = 4;
 

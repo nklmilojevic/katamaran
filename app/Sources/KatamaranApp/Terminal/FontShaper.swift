@@ -1,3 +1,4 @@
+// Adapted from Thurm (https://github.com/nklmilojevic/thurm), Apache-2.0.
 import AppKit
 import CoreText
 import Metal

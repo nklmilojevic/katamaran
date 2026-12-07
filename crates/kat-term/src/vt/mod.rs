@@ -52,7 +52,7 @@ pub struct Vt {
 
 // SAFETY: Vt exclusively owns its raw terminal and Effects allocation; callers synchronize access
 // (via KatTerm's mutex), and Drop frees raw before reclaiming Effects.
-// HOLD: libghostty-vt terminals have no thread affinity (verify against upstream Ghostty `src/terminal/c/terminal.zig`).
+// EXTERNAL: Upstream Ghostty's `src/terminal/c/terminal.zig` holds no thread-local state per terminal handle; it requires only external synchronization across threads.
 unsafe impl Send for Vt {}
 
 /// A selection: both ends as (column, row from the top of the scrollback), in the order the

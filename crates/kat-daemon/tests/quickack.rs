@@ -688,9 +688,7 @@ for r in bad:
     print(json.dumps(r))
 "#;
 
-// EXTERNAL: Installs a `/32` route to `argv[1]` over `eth0` whose RTAX_QUICKACK metric
-// is 0 and locked (RTAX_LOCK bit 15). iproute2 has no `lock` keyword for
-// `quickack`, so this sends RTM_NEWROUTE over rtnetlink directly.
+// EXTERNAL: iproute2 has no `lock` keyword for `quickack`, so this sends RTM_NEWROUTE over rtnetlink directly.
 const LOCKED_ROUTE_PY: &str = r#"
 import socket, struct, sys
 
@@ -749,7 +747,7 @@ fn assert_no_quickack_routes(out: &str, where_: &str) {
 }
 
 fn root() -> PathBuf {
-    // EXTERNAL: Canonical, so Unix socket paths stay under macOS's 104-byte limit.
+    // EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 

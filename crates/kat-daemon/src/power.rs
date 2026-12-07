@@ -20,7 +20,7 @@ const SYSTEM_HAS_POWERED_ON: u32 = IOKIT_COMMON | 0x300;
 
 fn classify(message: u32) -> (Option<PowerEvent>, bool) {
     match message {
-        // EXTERNAL: Idle sleep may still be vetoed; nothing to do yet.
+        // EXTERNAL: IOKit kIOMessageCanSystemSleep still requires IOAllowPowerChange; idle sleep may still be vetoed.
         CAN_SYSTEM_SLEEP => (None, true),
         SYSTEM_WILL_SLEEP => (Some(PowerEvent::WillSleep), true),
         SYSTEM_HAS_POWERED_ON => (Some(PowerEvent::Woke), false),

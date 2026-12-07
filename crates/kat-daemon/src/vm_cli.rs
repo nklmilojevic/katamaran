@@ -315,11 +315,8 @@ fn run_stdin_relay_fds(in_fd: RawFd, out_fd: RawFd, death_fd: RawFd) -> i32 {
         if pfds[1].revents == 0 {
             continue;
         }
-        // EXTERNAL: Read at most what is available right now, so a concurrent reader of
-        // a shared stdin draining it first can leave this helper blocked in
-        // `read` (and blind to `death_fd`) for at most one byte's worth of
-        // input. Readable-with-0-available (EOF, terminal ^D) reads 1 byte,
-        // which returns at once.
+        // EXTERNAL: FIONREAD is a point-in-time hint; capping the read to avail.max(1) avoids
+        // waiting for extra bytes beyond what is buffered (and reads 1 byte on EOF/^D).
         let mut avail: libc::c_int = 0;
         let want = if unsafe { libc::ioctl(in_fd, libc::FIONREAD, &mut avail) } == 0 {
             (avail.max(1) as usize).min(buf.len())

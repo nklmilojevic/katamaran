@@ -23,11 +23,22 @@ enum BoxDrawing {
     0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010
     """.split(separator: " ").map { String($0) }
 
-    private static let arms: [(up: Int, right: Int, down: Int, left: Int)?] = armWeightsUpRightDownLeft.map { entry in
-        let digits = entry.compactMap { $0.wholeNumberValue }
-        guard digits.count == 4 else { return nil }
-        return (up: digits[0], right: digits[1], down: digits[2], left: digits[3])
+    private enum ArmWeight: Int {
+        case none = 0
+        case light = 1
+        case heavy = 2
+        case double = 3
     }
+
+    private static let nonArmGlyph = "-"
+
+    private static let arms: [(up: ArmWeight, right: ArmWeight, down: ArmWeight, left: ArmWeight)?] =
+        armWeightsUpRightDownLeft.map { entry in
+            guard entry != nonArmGlyph else { return nil }
+            let weights = entry.compactMap { $0.wholeNumberValue.flatMap(ArmWeight.init(rawValue:)) }
+            guard weights.count == 4 else { return nil }
+            return (up: weights[0], right: weights[1], down: weights[2], left: weights[3])
+        }
 
     private static func dashed(_ ch: UInt32) -> (Bool, Bool, Int)? {
         switch ch {
@@ -73,21 +84,21 @@ enum BoxDrawing {
         return lineRects(up: a.up, right: a.right, down: a.down, left: a.left, width, height, light)
     }
 
-    private static func lineRects(up: Int, right: Int, down: Int, left: Int,
+    private static func lineRects(up: ArmWeight, right: ArmWeight, down: ArmWeight, left: ArmWeight,
                                   _ W: Int, _ H: Int, _ lightIn: Int) -> [BoxRect] {
         let l = max(1, min(lightIn, max(1, min(W, H) / 5)))
         let heavy = max(l + 1, l * 2)
-        func span(_ w: Int) -> Int {
+        func span(_ w: ArmWeight) -> Int {
             switch w {
-            case 1: return l
-            case 2: return heavy
-            case 3: return 3 * l
-            default: return 0
+            case .none: return 0
+            case .light: return l
+            case .heavy: return heavy
+            case .double: return 3 * l
             }
         }
         let cx = W / 2
         let cy = H / 2
-        func start(_ c: Int, _ w: Int) -> Int { c - span(w) / 2 }
+        func start(_ c: Int, _ w: ArmWeight) -> Int { c - span(w) / 2 }
 
         let vSpan = max(span(up), span(down))
         let hSpan = max(span(left), span(right))
@@ -98,10 +109,10 @@ enum BoxDrawing {
         let fullStartX = vSpan > 0 ? vStart : cx
         let fullEndY = hSpan > 0 ? hStart + hSpan : cy + 1
         let fullStartY = hSpan > 0 ? hStart : cy
-        func innerEndX(_ p: Int) -> Int { p == 3 ? start(cx, 3) + l : start(cx, p) + span(p) }
-        func innerStartX(_ p: Int) -> Int { p == 3 ? start(cx, 3) + 2 * l : start(cx, p) }
-        func innerEndY(_ p: Int) -> Int { p == 3 ? start(cy, 3) + l : start(cy, p) + span(p) }
-        func innerStartY(_ p: Int) -> Int { p == 3 ? start(cy, 3) + 2 * l : start(cy, p) }
+        func innerEndX(_ p: ArmWeight) -> Int { p == .double ? start(cx, .double) + l : start(cx, p) + span(p) }
+        func innerStartX(_ p: ArmWeight) -> Int { p == .double ? start(cx, .double) + 2 * l : start(cx, p) }
+        func innerEndY(_ p: ArmWeight) -> Int { p == .double ? start(cy, .double) + l : start(cy, p) + span(p) }
+        func innerStartY(_ p: ArmWeight) -> Int { p == .double ? start(cy, .double) + 2 * l : start(cy, p) }
 
         var out: [BoxRect] = []
         func add(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) {
@@ -110,41 +121,41 @@ enum BoxDrawing {
             if xe > x && ye > y { out.append(BoxRect(x: x, y: y, w: xe - x, h: ye - y, alpha: 1)) }
         }
 
-        if left == 1 || left == 2 {
-            let end = (up == 3 && down == 3 && right == 0) ? vStart + l : fullEndX
+        if left == .light || left == .heavy {
+            let end = (up == .double && down == .double && right == .none) ? vStart + l : fullEndX
             let y = start(cy, left)
             add(0, y, end, y + span(left))
-        } else if left == 3 {
-            let s = start(cy, 3)
-            add(0, s, up > 0 ? innerEndX(up) : fullEndX, s + l)
-            add(0, s + 2 * l, down > 0 ? innerEndX(down) : fullEndX, s + 3 * l)
+        } else if left == .double {
+            let s = start(cy, .double)
+            add(0, s, up != .none ? innerEndX(up) : fullEndX, s + l)
+            add(0, s + 2 * l, down != .none ? innerEndX(down) : fullEndX, s + 3 * l)
         }
-        if right == 1 || right == 2 {
-            let begin = (up == 3 && down == 3 && left == 0) ? vStart + 2 * l : fullStartX
+        if right == .light || right == .heavy {
+            let begin = (up == .double && down == .double && left == .none) ? vStart + 2 * l : fullStartX
             let y = start(cy, right)
             add(begin, y, W, y + span(right))
-        } else if right == 3 {
-            let s = start(cy, 3)
-            add(up > 0 ? innerStartX(up) : fullStartX, s, W, s + l)
-            add(down > 0 ? innerStartX(down) : fullStartX, s + 2 * l, W, s + 3 * l)
+        } else if right == .double {
+            let s = start(cy, .double)
+            add(up != .none ? innerStartX(up) : fullStartX, s, W, s + l)
+            add(down != .none ? innerStartX(down) : fullStartX, s + 2 * l, W, s + 3 * l)
         }
-        if up == 1 || up == 2 {
-            let end = (left == 3 && right == 3 && down == 0) ? hStart + l : fullEndY
+        if up == .light || up == .heavy {
+            let end = (left == .double && right == .double && down == .none) ? hStart + l : fullEndY
             let x = start(cx, up)
             add(x, 0, x + span(up), end)
-        } else if up == 3 {
-            let s = start(cx, 3)
-            add(s, 0, s + l, left > 0 ? innerEndY(left) : fullEndY)
-            add(s + 2 * l, 0, s + 3 * l, right > 0 ? innerEndY(right) : fullEndY)
+        } else if up == .double {
+            let s = start(cx, .double)
+            add(s, 0, s + l, left != .none ? innerEndY(left) : fullEndY)
+            add(s + 2 * l, 0, s + 3 * l, right != .none ? innerEndY(right) : fullEndY)
         }
-        if down == 1 || down == 2 {
-            let begin = (left == 3 && right == 3 && up == 0) ? hStart + 2 * l : fullStartY
+        if down == .light || down == .heavy {
+            let begin = (left == .double && right == .double && up == .none) ? hStart + 2 * l : fullStartY
             let x = start(cx, down)
             add(x, begin, x + span(down), H)
-        } else if down == 3 {
-            let s = start(cx, 3)
-            add(s, left > 0 ? innerStartY(left) : fullStartY, s + l, H)
-            add(s + 2 * l, right > 0 ? innerStartY(right) : fullStartY, s + 3 * l, H)
+        } else if down == .double {
+            let s = start(cx, .double)
+            add(s, left != .none ? innerStartY(left) : fullStartY, s + l, H)
+            add(s + 2 * l, right != .none ? innerStartY(right) : fullStartY, s + 3 * l, H)
         }
         return out
     }

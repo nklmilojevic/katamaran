@@ -188,7 +188,9 @@ final class AppModel {
 
     func k8sReset(images: Bool = false, idleTimeout: TimeInterval? = nil, done: ((Bool) -> Void)? = nil) {
         let d = daemon
-        let timeout = idleTimeout ?? (images ? 90 : 300)
+        let imagesResetIdleTimeout: TimeInterval = 90
+        let legacyDaemonResetTimeout: TimeInterval = 300
+        let timeout = idleTimeout ?? (images ? imagesResetIdleTimeout : legacyDaemonResetTimeout)
         perform("kubernetes", done: done) {
             if images {
                 _ = try d.callNotified("k8s.reset_images", idleTimeout: timeout)

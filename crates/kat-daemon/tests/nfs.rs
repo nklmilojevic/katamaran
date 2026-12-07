@@ -16,7 +16,7 @@ fn image_docker() -> Command {
     docker
 }
 
-// EXTERNAL: Resolved, so state paths stay short enough for Unix sockets.
+// EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

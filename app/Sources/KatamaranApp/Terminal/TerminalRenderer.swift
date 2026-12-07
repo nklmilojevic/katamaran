@@ -1,3 +1,4 @@
+// Adapted from Thurm (https://github.com/nklmilojevic/thurm), Apache-2.0.
 import Foundation
 import Metal
 import QuartzCore
@@ -160,8 +161,11 @@ fragment float4 fs_main(VOut in [[stage_in]],
         return float4(c.rgb * a, a);
     }
     case 7u: {
-        float d = abs(length(in.local - in.params.zw) - in.params.x);
-        float a = clamp(in.params.y * 0.5 - d + 0.5, 0.0, 1.0) * c.a;
+        float radius = in.params.x;
+        float thickness = in.params.y;
+        float2 center = in.params.zw;
+        float d = abs(length(in.local - center) - radius);
+        float a = clamp(thickness * 0.5 - d + 0.5, 0.0, 1.0) * c.a;
         return float4(c.rgb * a, a);
     }
     default:

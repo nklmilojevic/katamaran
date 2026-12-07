@@ -112,27 +112,27 @@ cargo xtask test-vm
 To verify `kat-init`'s SQLite version detector against a real `k3s` data directory (including one whose node record lives only in an uncheckpointed `state.db-wal`), run the ignored test on Linux with `/usr/bin/sqlite3` installed, keeping `state.db-wal` alongside `state.db`:
 
 ```sh
-KAT_REAL_K3S_DATA=<data-dir> KAT_REAL_K3S_VERSION=v1.37.2+k3s1 \
+KAT_REAL_K3S_DATA=/path/to/k3s-data KAT_REAL_K3S_VERSION=v1.37.2+k3s1 \
   cargo test -p kat-init -- --ignored detects_version_from_real_k3s_datastore
 ```
 
 To test the `kat-nfs` server directly against macOS's NFSv3 client without booting a VM, run the `serve` example and mount its Unix socket with `ticotsord`:
 
 ```sh
-cargo run -p kat-nfs --example serve -- <volumes-dir> <socket>
-mount_nfs -o vers=3,proto=ticotsord,port=<socket>,mountport=<socket> '<>:/' <dir>
+cargo run -p kat-nfs --example serve -- /path/to/volumes /tmp/kat-nfs.sock
+mount_nfs -o vers=3,proto=ticotsord,port=/tmp/kat-nfs.sock,mountport=/tmp/kat-nfs.sock '<>:/' /path/to/mount
 ```
 
 ## App automation flags
 
-The macOS app (`Katamaran.app/Contents/MacOS/Katamaran`) supports headless and automation flags used by `cargo xtask app-smoke` and screenshot scripts:
+The macOS app (`Katamaran.app/Contents/MacOS/KatamaranApp`) supports headless and automation flags used by `cargo xtask app-smoke` and screenshot scripts:
 
-- `--smoke-test`: exit `0` once the daemon answers `status` (or `1` after 20 s).
-- `--snapshot menu|settings|main <png>`: open that UI, capture it with `screencapture -l <window>`, and exit. Accepts `--appearance light|dark`, `--pane general|resources` (settings), and `--section <name>`, `--select <container or project>`, `--tab info|stats|logs|terminal|files` (main).
-- `--steps "<steps>"` with `--snapshot main <png>`: fake the daemon (serving Docker from `--fake-docker <socket>`), execute comma-separated steps 1 s apart, and capture the window at each `shot:<png>`. Supported steps: `section:<name>`, `docker:up|waiting|starting|stopping|stopped|none`, `select:<name>`, `list:<width>`, `sidebar`, `size:<w>x<h>`, `shot:<png>`.
+- `--smoke-test`: waits for the first daemon `status` response, verifies the status-bar symbols and menu state, steps through every main-window section pane, and exits `0` if all checks pass, `2` if a UI check fails, or `1` on the headless timeout (25 s).
+- `--snapshot menu|settings|main|logs <png>`: open that UI, capture it with `screencapture -l <window>`, and exit (`0` on success, `3` if capture fails, `1` on timeout). Accepts `--appearance light|dark`, `--pane general|resources|kubernetes` (settings), `--delay <seconds>` (main/logs, default `2.5`), and `--section <name>`, `--select <container or project>`, `--tab info|stats|logs|terminal|files` (main).
+- `--steps "<steps>"` with `--snapshot main <png>`: fakes the daemon status locally (pointing Docker requests at an externally served `--fake-docker <socket>`), runs comma-separated steps (waiting `0.1 s` after `shot:` and `1.2 s` after other steps, plus `1.0 s` before the final capture), and captures the window at each `shot:<png>`. Supported steps: `section:<name>`, `docker:up|waiting|starting|stopping|stopped|none`, `select:<name>`, `list:<width>`, `sidebar`, `size:<w>x<h>`, `shot:<png>`.
 - `--background`: launch without opening the main window (used at login).
-- `--terminal-input <text>`: type into the first container shell once it starts (`\r`, `\n`, `\t`, and `\e` escapes are decoded).
-- `--terminal-latency <n>`: type `n` keys into the container terminal and print the time each key took to reach the screen.
+- `--terminal-input <text>`: type into a container shell `0.8 s` after it starts (`\r`, `\n`, `\t`, and `\e` escapes are decoded); replayed whenever a container terminal session starts in that app run.
+- `--terminal-latency <n>`: type `n` keys into the container terminal and print summary latency statistics (`min`, `median`, `p95`, and `max` in ms).
 
 ## Repository layout
 

@@ -1,43 +1,45 @@
+// Adapted from Thurm (https://github.com/nklmilojevic/thurm), Apache-2.0.
 import AppKit
+import CKatTerm
 
 enum KeyMapping {
-    static let escape: UInt32 = 1
-    static let enter: UInt32 = 2
-    static let tab: UInt32 = 3
-    static let backspace: UInt32 = 4
-    static let insert: UInt32 = 5
-    static let delete: UInt32 = 6
-    static let left: UInt32 = 7
-    static let right: UInt32 = 8
-    static let up: UInt32 = 9
-    static let down: UInt32 = 10
-    static let pageUp: UInt32 = 11
-    static let pageDown: UInt32 = 12
-    static let home: UInt32 = 13
-    static let end: UInt32 = 14
-    static let capsLock: UInt32 = 15
-    static let scrollLock: UInt32 = 16
-    static let numLock: UInt32 = 17
-    static let printScreen: UInt32 = 18
-    static let pause: UInt32 = 19
-    static let menu: UInt32 = 20
-    static let kp0: UInt32 = 21
-    static let kpDecimal: UInt32 = 31
-    static let kpDivide: UInt32 = 32
-    static let kpMultiply: UInt32 = 33
-    static let kpSubtract: UInt32 = 34
-    static let kpAdd: UInt32 = 35
-    static let kpEnter: UInt32 = 36
-    static let kpEqual: UInt32 = 37
-    static let leftShift: UInt32 = 38
-    static let leftControl: UInt32 = 39
-    static let leftAlt: UInt32 = 40
-    static let leftSuper: UInt32 = 41
-    static let rightShift: UInt32 = 42
-    static let rightControl: UInt32 = 43
-    static let rightAlt: UInt32 = 44
-    static let rightSuper: UInt32 = 45
-    static let f1: UInt32 = 100
+    static let escape = UInt32(KAT_KEY_ESCAPE)
+    static let enter = UInt32(KAT_KEY_ENTER)
+    static let tab = UInt32(KAT_KEY_TAB)
+    static let backspace = UInt32(KAT_KEY_BACKSPACE)
+    static let insert = UInt32(KAT_KEY_INSERT)
+    static let delete = UInt32(KAT_KEY_DELETE)
+    static let left = UInt32(KAT_KEY_LEFT)
+    static let right = UInt32(KAT_KEY_RIGHT)
+    static let up = UInt32(KAT_KEY_UP)
+    static let down = UInt32(KAT_KEY_DOWN)
+    static let pageUp = UInt32(KAT_KEY_PAGE_UP)
+    static let pageDown = UInt32(KAT_KEY_PAGE_DOWN)
+    static let home = UInt32(KAT_KEY_HOME)
+    static let end = UInt32(KAT_KEY_END)
+    static let capsLock = UInt32(KAT_KEY_CAPS_LOCK)
+    static let scrollLock = UInt32(KAT_KEY_SCROLL_LOCK)
+    static let numLock = UInt32(KAT_KEY_NUM_LOCK)
+    static let printScreen = UInt32(KAT_KEY_PRINT_SCREEN)
+    static let pause = UInt32(KAT_KEY_PAUSE)
+    static let menu = UInt32(KAT_KEY_MENU)
+    static let kp0 = UInt32(KAT_KEY_KP_0)
+    static let kpDecimal = UInt32(KAT_KEY_KP_DECIMAL)
+    static let kpDivide = UInt32(KAT_KEY_KP_DIVIDE)
+    static let kpMultiply = UInt32(KAT_KEY_KP_MULTIPLY)
+    static let kpSubtract = UInt32(KAT_KEY_KP_SUBTRACT)
+    static let kpAdd = UInt32(KAT_KEY_KP_ADD)
+    static let kpEnter = UInt32(KAT_KEY_KP_ENTER)
+    static let kpEqual = UInt32(KAT_KEY_KP_EQUAL)
+    static let leftShift = UInt32(KAT_KEY_LEFT_SHIFT)
+    static let leftControl = UInt32(KAT_KEY_LEFT_CONTROL)
+    static let leftAlt = UInt32(KAT_KEY_LEFT_ALT)
+    static let leftSuper = UInt32(KAT_KEY_LEFT_SUPER)
+    static let rightShift = UInt32(KAT_KEY_RIGHT_SHIFT)
+    static let rightControl = UInt32(KAT_KEY_RIGHT_CONTROL)
+    static let rightAlt = UInt32(KAT_KEY_RIGHT_ALT)
+    static let rightSuper = UInt32(KAT_KEY_RIGHT_SUPER)
+    static let f1 = UInt32(KAT_KEY_F1)
 
     static let named: [UInt16: UInt32] = [
         0x24: enter,

@@ -27,8 +27,7 @@ impl Vm {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = root();
-        // EXTERNAL: Keep the path short so `<home>/run/gvproxy-api.sock` fits macOS's
-        // 104-byte SUN_PATH_MAX even in worktrees with longer names.
+        // EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
         let home = root.join(format!("target/taf-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         let mut child = Command::new(root.join("target/release/katamaran"))

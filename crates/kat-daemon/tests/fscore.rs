@@ -202,8 +202,6 @@ fn override_stat(path: &Path, value: &str) {
 }
 
 fn clone_id(path: &Path) -> u64 {
-    const ATTR_CMNEXT_CLONEID: u32 = 0x0000_0100;
-    const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x20;
     #[repr(C)]
     struct Out {
         len: u32,
@@ -211,7 +209,7 @@ fn clone_id(path: &Path) -> u64 {
     }
     let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
     al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
-    al.forkattr = ATTR_CMNEXT_CLONEID;
+    al.forkattr = libc::ATTR_CMNEXT_CLONEID;
     let mut out = [0u8; 16];
     let p = CString::new(path.as_os_str().as_bytes()).unwrap();
     let r = unsafe {
@@ -220,7 +218,7 @@ fn clone_id(path: &Path) -> u64 {
             (&mut al as *mut libc::attrlist).cast(),
             out.as_mut_ptr().cast(),
             std::mem::size_of::<Out>(),
-            FSOPT_ATTR_CMN_EXTENDED,
+            libc::FSOPT_ATTR_CMN_EXTENDED,
         )
     };
     assert_eq!(r, 0, "getattrlist: {}", std::io::Error::last_os_error());

@@ -285,7 +285,7 @@ fn concurrent_bidirectional_docker_streams_do_not_deadlock() {
         assert_import_succeeded("seed import", &resp);
     }
 
-    // EXTERNAL: RFC 9112 section 6.1 allows HTTP/1.0 responses to omit chunked transfer encoding.
+    // EXTERNAL: RFC 9112 section 6.1 forbids servers from sending Transfer-Encoding: chunked to an HTTP/1.0 client.
     let mut export = UnixStream::connect(&sock).expect("connect docker socket for export");
     export
         .set_read_timeout(Some(Duration::from_secs(30)))

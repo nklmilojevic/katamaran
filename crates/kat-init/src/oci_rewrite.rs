@@ -1233,14 +1233,11 @@ fn walk_native_manifest<S: BlobStore>(
                 }
                 return Ok(false);
             }
-            // HOLD: Mirror containerd v2.4.2's `images.Manifest` (`LimitManifests` +
-            // `OnlyStrict(target)`): keep only descriptors with omitted platform
-            // or strict platform match, stable-sort explicit platform matches
-            // ahead of omitted platform (preserving index order on ties, since
-            // `onlyStrict.Less` is false between two matching descriptors), then
-            // take ONLY the first entry (`limit = 1`). Never scan past a missing
-            // selected descriptor to a later equally ranked sibling that
-            // containerd will not select.
+            // EXTERNAL: For a featureless `linux/<arch>` target, containerd v2.4.2's
+            // `images.Manifest` (`LimitManifests` + `OnlyStrict(target)`) keeps omitted-platform
+            // and strict-match descriptors, places explicit matches ahead of omitted-platform
+            // entries while preserving index order on ties (`onlyStrict.Less` is false between
+            // equal matches), and selects only the first entry (`limit = 1`).
             let mut matching: Vec<ChildDescriptor> = children
                 .into_iter()
                 .filter(|c| match &c.platform {
@@ -2938,5 +2935,30 @@ mod tests {
             panic!("expected Ready amd64 rewrite when nested platformless leaf is amd64");
         };
         assert_eq!(plan.layer_digests, vec![amd64_layer]);
+    }
+
+    #[test]
+    fn bounded_string_cutoff_handles_escaped_quotes_and_trailing_backslash() {
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""ab\"c",1"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::TooLong
+        ));
+        assert_eq!(s.next_byte().unwrap(), Some(b','));
+        assert_eq!(s.next_byte().unwrap(), Some(b'1'));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""abc\"d",2"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::TooLong
+        ));
+        assert_eq!(s.next_byte().unwrap(), Some(b','));
+        assert_eq!(s.next_byte().unwrap(), Some(b'2'));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""abc\"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::Invalid
+        ));
     }
 }

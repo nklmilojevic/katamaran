@@ -19,7 +19,7 @@ fn nfs_fuzz_smoke_edge_cases_never_panic() {
     framed.extend_from_slice(&mount_export);
 
     let mut bad_auth_sys = Vec::new();
-    for word in [1u32, 0, 2, 100_003, 3, 3, 1, 20, 0, 0, 0, 0, 99] {
+    for word in [1u32, 0, 2, 100_003, 3, 3, 1, 20, 0, 0, 0, 0, 99, 0, 0] {
         bad_auth_sys.extend_from_slice(&word.to_be_bytes());
     }
     assert_eq!(

@@ -711,9 +711,8 @@ impl GrpcConn {
 
     fn apply_read_timeout(&self, op: &str) -> Result<Duration, String> {
         let left = remaining_or_timeout(self.deadline, op)?;
-        // EXTERNAL: Best-effort refresh: on macOS/BSD, setsockopt(SO_RCVTIMEO) returns
-        // EINVAL once the peer closes its half of a Unix socket even while
-        // response frames remain buffered in the kernel receive queue.
+        // EXTERNAL: On macOS/BSD, setsockopt(SO_RCVTIMEO) returns EINVAL once the peer
+        // disconnects a Unix socket even while response frames remain buffered in the receive queue.
         let _ = self.stream.set_read_timeout(Some(left));
         Ok(left)
     }
@@ -1398,15 +1397,11 @@ impl GrpcConn {
         }
     }
 
-    // HOLD: Link an already-committed shared content blob (from `moby`) into
-    // `namespace` (`k8s.io`) with zero disk writes and zero payload bytes.
-    //
-    // In containerd's shared content store (`core/metadata/content.go`),
-    // passing `expected = digest` and `total = size` causes `Writer` to open a
-    // shared `namespacedWriter` (`nw.w == nil`, `ws.Offset == size`) without
-    // creating any ingest file. Sending `action = COMMIT`, `offset = size`,
-    // `data = &[]` matches `ws.Offset`, skips `Truncate`/`createAndCopy`, and
-    // commits the BoltDB reference directly.
+    // EXTERNAL: In containerd's shared content store (`core/metadata/content.go`),
+    // passing `expected = digest` and `total = size` opens a shared `namespacedWriter`
+    // (`nw.w == nil`, `ws.Offset == size`) without creating an ingest file; sending
+    // `action = COMMIT`, `offset = size`, `data = &[]` skips blob payload writes
+    // (`Truncate`/`createAndCopy`) and commits only the BoltDB namespace reference.
     fn link_shared_content(
         &mut self,
         namespace: &str,
@@ -2106,8 +2101,9 @@ fn decode_create_lease_response(mut data: &[u8]) -> Result<String, String> {
 
 fn frame_grpc_message(payload: &[u8]) -> Result<Vec<u8>, String> {
     let len = u32::try_from(payload.len()).map_err(|_| "gRPC message too large".to_string())?;
+    const GRPC_UNCOMPRESSED_FLAG: u8 = 0;
     let mut framed = Vec::with_capacity(5 + payload.len());
-    framed.push(0);
+    framed.push(GRPC_UNCOMPRESSED_FLAG);
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(payload);
     Ok(framed)

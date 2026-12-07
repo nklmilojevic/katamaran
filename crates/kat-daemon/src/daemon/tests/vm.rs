@@ -1006,3 +1006,33 @@ fn sysctls_config_rpc_triggers_restart_flows_to_cmdline_and_surfaces_guest_error
     d.stop(true).unwrap();
     fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn start_with_hands_off_held_disk_lock() {
+    let home = temp("disk-lock-handoff");
+    let img = home.join("data/data.img");
+    fs::create_dir_all(img.parent().unwrap()).unwrap();
+    fs::write(&img, b"").unwrap();
+    let d = Daemon::new(home.clone());
+    let (tx, rx) = mpsc::channel();
+    d.start_with(
+        |cfg| Ok(test_run_args(cfg, &img)),
+        move |daemon, generation, _args, ctrl_rx, disk_lock| {
+            tx.send((daemon, generation, ctrl_rx, disk_lock)).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap();
+    let (daemon, generation, _ctrl_rx, disk_lock) = rx.recv().unwrap();
+    assert!(
+        crate::config::try_lock_disk(&home).unwrap().is_none(),
+        "handed-off disk lock should still be held"
+    );
+    drop(disk_lock);
+    assert!(
+        crate::config::try_lock_disk(&home).unwrap().is_some(),
+        "disk lock should be released once dropped"
+    );
+    daemon.on_exit(generation, Ok(()));
+    fs::remove_dir_all(&home).unwrap();
+}

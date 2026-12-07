@@ -3,21 +3,21 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 
-const SCAN_DIRS: &[&str] = &["crates", "app/Sources", "app/Tests", "app/Icon", "xtask"];
-const SCAN_FILES: &[&str] = &["app/Package.swift"];
+const SCAN_DIRS: &[&str] = &["crates", "app", "xtask"];
 const PUBLIC_LIB_PREFIXES: &[&str] = &[
     "crates/kat-proto/src/",
     "crates/kat-term/src/",
     "crates/kat-vmm/src/",
     "crates/kat-nfs/src/",
 ];
+const PUBLIC_C_HEADERS: &[&str] = &["crates/kat-term/include/kat_term.h"];
 const CLAP_CRATE_PREFIXES: &[&str] = &["crates/kat-daemon/src/", "xtask/src/"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Rust,
     Swift,
-    CHeader,
+    C,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,13 @@ enum CommentKind {
     OuterDoc,
     InnerDoc,
     Block,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineCommentHead {
+    SingleLineDirective,
+    BlockHead,
+    Disallowed,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +71,7 @@ pub fn check(root: &Path) -> anyhow::Result<()> {
             "{} comment violation(s) found.\n\
              Delete unnecessary comments and make the code self-documenting.\n\
              Only `// SAFETY: ...`, `// EXTERNAL: ...`, `// HOLD: ...`, license headers, \
-             SwiftPM directives, Clap `--help` docstrings, and public library API docs are allowed.",
+             SwiftPM directives, Clap `--help` docstrings, public C API headers, and public library API docs are allowed.",
             violations.len()
         );
     }
@@ -82,7 +89,7 @@ fn lang_for_path(rel: &str) -> Option<Lang> {
     } else if rel.ends_with(".swift") {
         Some(Lang::Swift)
     } else if rel.ends_with(".h") || rel.ends_with(".c") {
-        Some(Lang::CHeader)
+        Some(Lang::C)
     } else {
         None
     }
@@ -94,12 +101,6 @@ fn collect_files(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         let p = root.join(dir);
         if p.is_dir() {
             walk_dir(&p, &mut out)?;
-        }
-    }
-    for file in SCAN_FILES {
-        let p = root.join(file);
-        if p.is_file() {
-            out.push(p);
         }
     }
     out.sort();
@@ -125,6 +126,10 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_public_c_header(rel: &str) -> bool {
+    PUBLIC_C_HEADERS.contains(&rel)
+}
+
 fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
     let tokens = scan_comments(src, lang);
     let clap_doc_lines = if lang == Lang::Rust && is_clap_crate(rel) {
@@ -144,7 +149,7 @@ fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
         match tok.kind {
             CommentKind::Block => {
                 active_line_block_end = None;
-                if lang != Lang::CHeader {
+                if !is_public_c_header(rel) {
                     violations.push(Violation {
                         path: PathBuf::from(rel),
                         line: tok.line,
@@ -186,22 +191,30 @@ fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
                     });
                     continue;
                 }
-                if active_line_block_end == Some(tok.line.saturating_sub(1)) {
+                let is_continuation = active_line_block_end == Some(tok.line.saturating_sub(1))
+                    && !starts_with_comment_tag(&tok.text);
+                if is_continuation {
                     active_line_block_end = Some(tok.line);
                     continue;
                 }
-                if is_allowed_line_comment_head(rel, tok.line, &tok.text) {
-                    active_line_block_end = Some(tok.line);
-                } else {
-                    active_line_block_end = None;
-                    violations.push(Violation {
-                        path: PathBuf::from(rel),
-                        line: tok.line,
-                        message: format!(
-                            "untagged comment is not allowed (found `{}`); delete it or tag a genuine external/unsafe invariant with `// EXTERNAL: ...` or `// SAFETY: ...`",
-                            truncate_preview(&tok.text)
-                        ),
-                    });
+                match classify_line_comment_head(rel, tok.line, &tok.text) {
+                    LineCommentHead::BlockHead => {
+                        active_line_block_end = Some(tok.line);
+                    }
+                    LineCommentHead::SingleLineDirective => {
+                        active_line_block_end = None;
+                    }
+                    LineCommentHead::Disallowed => {
+                        active_line_block_end = None;
+                        violations.push(Violation {
+                            path: PathBuf::from(rel),
+                            line: tok.line,
+                            message: format!(
+                                "untagged comment is not allowed (found `{}`); delete it or tag a genuine external/unsafe invariant with `// EXTERNAL: ...` or `// SAFETY: ...`",
+                                truncate_preview(&tok.text)
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -212,18 +225,103 @@ fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
 
 fn is_public_lib_file(rel: &str) -> bool {
     PUBLIC_LIB_PREFIXES.iter().any(|p| rel.starts_with(p))
+        && !rel.ends_with("/main.rs")
+        && !rel.contains("/bin/")
         && !rel.ends_with("/tests.rs")
         && !rel.contains("/tests/")
+        && !rel.contains("/examples/")
+        && !rel.contains("/benches/")
+}
+
+fn rust_line_brace_counts(src: &str) -> Vec<(i32, i32)> {
+    let line_count = src.lines().count().max(1);
+    let mut counts = vec![(0i32, 0i32); line_count];
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut line_idx = 0usize;
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'\n' {
+            line_idx += 1;
+            i += 1;
+            continue;
+        }
+        if let Some((next_i, added_lines)) = try_skip_rust_raw_string(bytes, i) {
+            line_idx += added_lines;
+            i = next_i;
+            continue;
+        }
+        if b == b'\'' {
+            if let Some(next_i) = try_skip_rust_char_literal(src, i) {
+                i = next_i;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            let (next_i, added_lines) = skip_quoted_string(bytes, i);
+            line_idx += added_lines;
+            i = next_i;
+            continue;
+        }
+        if i + 1 < n && b == b'/' && bytes[i + 1] == b'/' {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && b == b'/' && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        line_idx += 1;
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if line_idx < counts.len() {
+            if b == b'{' {
+                counts[line_idx].0 += 1;
+            } else if b == b'}' {
+                counts[line_idx].1 += 1;
+            }
+        }
+        i += 1;
+    }
+
+    counts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    TestMod,
+    PrivateScope,
+    PubMod,
+    PubEnum,
+    PubTrait,
 }
 
 fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
     let lines: Vec<&str> = src.lines().collect();
+    let brace_counts = rust_line_brace_counts(src);
     let mut allowed = Vec::new();
     let mut brace_depth: i32 = 0;
-    let mut test_mod_depth: Option<i32> = None;
+    let mut scopes: Vec<(i32, ScopeKind)> = Vec::new();
     let mut pending_test_mod = false;
-    let mut pub_member_container_depth: Option<i32> = None;
-    let mut pending_pub_container = false;
+    let mut pending_scope: Option<ScopeKind> = None;
 
     for (idx, line) in lines.iter().enumerate() {
         let lineno = idx + 1;
@@ -233,51 +331,65 @@ fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
             pending_test_mod = true;
         }
 
-        let in_test = test_mod_depth.is_some();
-        if !in_test {
+        let in_hidden = scopes
+            .iter()
+            .any(|&(_, k)| matches!(k, ScopeKind::TestMod | ScopeKind::PrivateScope));
+        if !in_hidden {
             if trimmed.starts_with("//!") {
-                allowed.push(lineno);
+                let at_module_root = brace_depth == 0
+                    || scopes
+                        .last()
+                        .is_some_and(|&(d, k)| k == ScopeKind::PubMod && brace_depth == d);
+                if at_module_root {
+                    allowed.push(lineno);
+                }
             } else if trimmed.starts_with("///") && !trimmed.starts_with("////") {
-                let inside_pub_enum_or_trait =
-                    pub_member_container_depth.is_some_and(|d| brace_depth >= d);
-                if inside_pub_enum_or_trait || next_item_is_public(&lines, idx) {
+                let in_pub_enum = scopes
+                    .last()
+                    .is_some_and(|&(d, k)| k == ScopeKind::PubEnum && brace_depth <= d + 1);
+                let in_pub_trait_direct = scopes
+                    .last()
+                    .is_some_and(|&(d, k)| k == ScopeKind::PubTrait && brace_depth == d);
+                if in_pub_enum || in_pub_trait_direct || next_item_is_public(&lines, idx) {
                     allowed.push(lineno);
                 }
             }
         }
 
+        let (opens, closes) = brace_counts.get(idx).copied().unwrap_or((0, 0));
         if !trimmed.starts_with("//") {
-            if !in_test
-                && (trimmed.starts_with("pub enum ")
-                    || trimmed.starts_with("pub trait ")
-                    || trimmed.starts_with("pub unsafe trait "))
-            {
-                pending_pub_container = true;
+            if !in_hidden && pending_scope.is_none() {
+                if trimmed.starts_with("pub enum ") {
+                    pending_scope = Some(ScopeKind::PubEnum);
+                } else if trimmed.starts_with("pub trait ")
+                    || trimmed.starts_with("pub unsafe trait ")
+                {
+                    pending_scope = Some(ScopeKind::PubTrait);
+                } else if trimmed.starts_with("pub mod ") {
+                    pending_scope = Some(ScopeKind::PubMod);
+                } else if trimmed.starts_with("mod ")
+                    || trimmed.starts_with("pub(crate) mod ")
+                    || trimmed.starts_with("pub(super) mod ")
+                    || is_fn_item_head(trimmed)
+                {
+                    pending_scope = Some(ScopeKind::PrivateScope);
+                }
             }
-            let opens = trimmed.matches('{').count() as i32;
-            let closes = trimmed.matches('}').count() as i32;
-            if pending_test_mod && opens > 0 {
-                test_mod_depth = Some(brace_depth + 1);
+            if opens > 0 {
+                if pending_test_mod {
+                    scopes.push((brace_depth + 1, ScopeKind::TestMod));
+                    pending_test_mod = false;
+                    pending_scope = None;
+                } else if let Some(kind) = pending_scope.take() {
+                    scopes.push((brace_depth + 1, kind));
+                }
+            } else if trimmed.ends_with(';') {
                 pending_test_mod = false;
-            } else if pending_test_mod && trimmed.ends_with(';') {
-                pending_test_mod = false;
-            }
-            if pending_pub_container && opens > 0 {
-                pub_member_container_depth = Some(brace_depth + 1);
-                pending_pub_container = false;
-            } else if pending_pub_container && trimmed.ends_with(';') {
-                pending_pub_container = false;
+                pending_scope = None;
             }
             brace_depth += opens - closes;
-            if let Some(d) = test_mod_depth
-                && brace_depth < d
-            {
-                test_mod_depth = None;
-            }
-            if let Some(d) = pub_member_container_depth
-                && brace_depth < d
-            {
-                pub_member_container_depth = None;
+            while scopes.last().is_some_and(|&(d, _)| brace_depth < d) {
+                scopes.pop();
             }
         }
     }
@@ -285,6 +397,29 @@ fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
     allowed.sort_unstable();
     allowed.dedup();
     allowed
+}
+
+fn is_fn_item_head(trimmed: &str) -> bool {
+    let mut rest = trimmed;
+    for prefix in [
+        "pub(crate) ",
+        "pub(super) ",
+        "pub ",
+        "default ",
+        "const ",
+        "async ",
+        "unsafe ",
+    ] {
+        if let Some(next) = rest.strip_prefix(prefix) {
+            rest = next;
+        }
+    }
+    if let Some(after_extern) = rest.strip_prefix("extern ")
+        && let Some(idx) = after_extern.find("fn ")
+    {
+        rest = &after_extern[idx..];
+    }
+    rest.starts_with("fn ")
 }
 
 fn next_item_is_public(lines: &[&str], doc_idx: usize) -> bool {
@@ -312,22 +447,37 @@ fn is_clap_crate(rel: &str) -> bool {
     CLAP_CRATE_PREFIXES.iter().any(|p| rel.starts_with(p))
 }
 
-fn is_allowed_line_comment_head(rel: &str, line: usize, raw: &str) -> bool {
+fn starts_with_comment_tag(raw: &str) -> bool {
+    let body = raw.strip_prefix("//").unwrap_or("").trim();
+    ["SAFETY:", "EXTERNAL:", "HOLD:"]
+        .iter()
+        .any(|prefix| body.starts_with(prefix))
+}
+
+fn classify_line_comment_head(rel: &str, line: usize, raw: &str) -> LineCommentHead {
     let body = raw.strip_prefix("//").unwrap_or("").trim();
     if rel == "app/Package.swift" && line == 1 && body.starts_with("swift-tools-version:") {
-        return true;
+        return LineCommentHead::SingleLineDirective;
     }
     for prefix in ["SAFETY:", "EXTERNAL:", "HOLD:"] {
         if let Some(rest) = body.strip_prefix(prefix) {
-            return !rest.trim().is_empty();
+            return if rest.trim().is_empty() {
+                LineCommentHead::Disallowed
+            } else {
+                LineCommentHead::BlockHead
+            };
         }
     }
-    line <= 10
+    if line <= 10
         && (body.starts_with("SPDX-License-Identifier:")
             || body.starts_with("Copyright ")
             || body.starts_with("Licensed under ")
             || body.contains("Apache-2.0")
             || body.contains("MIT License"))
+    {
+        return LineCommentHead::BlockHead;
+    }
+    LineCommentHead::Disallowed
 }
 
 fn truncate_preview(s: &str) -> String {
@@ -343,45 +493,80 @@ fn truncate_preview(s: &str) -> String {
     out
 }
 
-fn is_clap_derive_line(trimmed: &str) -> bool {
-    trimmed.contains("derive(")
-        && (trimmed.contains("Parser")
-            || trimmed.contains("Subcommand")
-            || trimmed.contains("Args")
-            || trimmed.contains("ValueEnum"))
+fn attr_has_clap_derive(attr: &str) -> bool {
+    attr.contains("derive(")
+        && (attr.contains("Parser")
+            || attr.contains("Subcommand")
+            || attr.contains("Args")
+            || attr.contains("ValueEnum"))
 }
 
 fn find_clap_doc_lines(src: &str) -> Vec<usize> {
     let lines: Vec<&str> = src.lines().collect();
+    let brace_counts = rust_line_brace_counts(src);
     let mut allowed = Vec::new();
     let mut in_clap = false;
     let mut brace_depth: i32 = 0;
     let mut pending_clap = false;
+    let mut attr_buf = String::new();
+    let mut attr_start_idx: Option<usize> = None;
+    let mut attr_brackets: i32 = 0;
 
     for (idx, line) in lines.iter().enumerate() {
         let lineno = idx + 1;
         let trimmed = line.trim();
-        if is_clap_derive_line(trimmed) {
+
+        let mut clap_derive_found_at = None;
+        if attr_start_idx.is_some() {
+            attr_buf.push(' ');
+            attr_buf.push_str(trimmed);
+            attr_brackets += trimmed.matches('[').count() as i32;
+            attr_brackets -= trimmed.matches(']').count() as i32;
+            if attr_brackets <= 0 {
+                if attr_has_clap_derive(&attr_buf) {
+                    clap_derive_found_at = attr_start_idx;
+                }
+                attr_buf.clear();
+                attr_start_idx = None;
+                attr_brackets = 0;
+            }
+        } else if trimmed.starts_with("#[") {
+            let delta = trimmed.matches('[').count() as i32 - trimmed.matches(']').count() as i32;
+            if delta > 0 {
+                attr_buf.clear();
+                attr_buf.push_str(trimmed);
+                attr_start_idx = Some(idx);
+                attr_brackets = delta;
+            } else if attr_has_clap_derive(trimmed) {
+                clap_derive_found_at = Some(idx);
+            }
+        }
+
+        if let Some(start_idx) = clap_derive_found_at {
             pending_clap = true;
-            let mut back = idx;
+            let mut back = start_idx;
             while back > 0 {
                 back -= 1;
                 let prev = lines[back].trim();
                 if prev.starts_with("///") {
                     allowed.push(back + 1);
-                } else if prev.starts_with("#[") {
+                } else if prev.starts_with("#[")
+                    || prev.ends_with(',')
+                    || prev == ")]"
+                    || prev == "]"
+                {
                     continue;
                 } else {
                     break;
                 }
             }
         }
+
+        let (opens, closes) = brace_counts.get(idx).copied().unwrap_or((0, 0));
         if pending_clap {
             if trimmed.starts_with("///") {
                 allowed.push(lineno);
             }
-            let opens = trimmed.matches('{').count() as i32;
-            let closes = trimmed.matches('}').count() as i32;
             if opens > 0 {
                 in_clap = true;
                 brace_depth = opens - closes;
@@ -396,8 +581,7 @@ fn find_clap_doc_lines(src: &str) -> Vec<usize> {
             if trimmed.starts_with("///") {
                 allowed.push(lineno);
             }
-            brace_depth += trimmed.matches('{').count() as i32;
-            brace_depth -= trimmed.matches('}').count() as i32;
+            brace_depth += opens - closes;
             if brace_depth <= 0 {
                 in_clap = false;
                 brace_depth = 0;
@@ -439,7 +623,7 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
                 continue;
             }
             if b == b'\'' {
-                if let Some(next_i) = try_skip_rust_char_literal(bytes, i) {
+                if let Some(next_i) = try_skip_rust_char_literal(src, i) {
                     line_has_code = true;
                     i = next_i;
                     continue;
@@ -450,13 +634,19 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
             }
         }
 
-        if lang == Lang::Swift
-            && let Some((next_i, added_lines)) = try_skip_swift_string(bytes, i)
-        {
-            line_has_code = true;
-            line += added_lines;
-            i = next_i;
-            continue;
+        if lang == Lang::Swift {
+            if let Some((next_i, new_line)) = try_skip_swift_extended_regex(bytes, i, line) {
+                line_has_code = true;
+                line = new_line;
+                i = next_i;
+                continue;
+            }
+            if let Some((next_i, new_line)) = try_skip_swift_string(src, i, line, &mut out) {
+                line_has_code = true;
+                line = new_line;
+                i = next_i;
+                continue;
+            }
         }
 
         if lang != Lang::Swift && b == b'"' {
@@ -467,7 +657,7 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
             continue;
         }
 
-        if lang == Lang::CHeader && b == b'\'' {
+        if lang == Lang::C && b == b'\'' {
             line_has_code = true;
             let (next_i, added_lines) = skip_c_char_literal(bytes, i);
             line += added_lines;
@@ -480,49 +670,15 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
             while i < n && bytes[i] != b'\n' {
                 i += 1;
             }
-            let raw = &src[start..i];
-            let kind = if raw.starts_with("///") && !raw.starts_with("////") {
-                CommentKind::OuterDoc
-            } else if raw.starts_with("//!") {
-                CommentKind::InnerDoc
-            } else {
-                CommentKind::Line
-            };
-            out.push(CommentToken {
-                line,
-                kind,
-                text: raw.to_string(),
-                inline: line_has_code,
-            });
+            push_line_comment(&src[start..i], line, line_has_code, &mut out);
             continue;
         }
 
         if i + 1 < n && b == b'/' && bytes[i + 1] == b'*' {
-            let start = i;
-            let start_line = line;
-            let nested = lang != Lang::CHeader;
-            let mut depth = 1usize;
-            i += 2;
-            while i < n && depth > 0 {
-                if nested && i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\n' {
-                        line += 1;
-                    }
-                    i += 1;
-                }
-            }
-            out.push(CommentToken {
-                line: start_line,
-                kind: CommentKind::Block,
-                text: src[start..i].to_string(),
-                inline: line_has_code,
-            });
+            let (next_i, new_line) =
+                consume_block_comment(src, i, line, lang != Lang::C, line_has_code, &mut out);
+            line = new_line;
+            i = next_i;
             continue;
         }
 
@@ -531,6 +687,58 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
     }
 
     out
+}
+
+fn push_line_comment(raw: &str, line: usize, inline: bool, out: &mut Vec<CommentToken>) {
+    let kind = if raw.starts_with("///") && !raw.starts_with("////") {
+        CommentKind::OuterDoc
+    } else if raw.starts_with("//!") {
+        CommentKind::InnerDoc
+    } else {
+        CommentKind::Line
+    };
+    out.push(CommentToken {
+        line,
+        kind,
+        text: raw.to_string(),
+        inline,
+    });
+}
+
+fn consume_block_comment(
+    src: &str,
+    start: usize,
+    start_line: usize,
+    nested: bool,
+    inline: bool,
+    out: &mut Vec<CommentToken>,
+) -> (usize, usize) {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = start + 2;
+    let mut line = start_line;
+    let mut depth = 1usize;
+    while i < n && depth > 0 {
+        if nested && i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            if bytes[i] == b'\n' {
+                line += 1;
+            }
+            i += 1;
+        }
+    }
+    out.push(CommentToken {
+        line: start_line,
+        kind: CommentKind::Block,
+        text: src[start..i].to_string(),
+        inline,
+    });
+    (i, line)
 }
 
 fn try_skip_rust_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
@@ -575,7 +783,8 @@ fn try_skip_rust_raw_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     Some((n, added_lines))
 }
 
-fn try_skip_rust_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
+fn try_skip_rust_char_literal(src: &str, i: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
     let n = bytes.len();
     if i + 1 >= n {
         return None;
@@ -593,8 +802,7 @@ fn try_skip_rust_char_literal(bytes: &[u8], i: usize) -> Option<usize> {
         }
         return None;
     }
-    let rest = std::str::from_utf8(&bytes[i + 1..]).ok()?;
-    let ch = rest.chars().next()?;
+    let ch = src[i + 1..].chars().next()?;
     let end = i + 1 + ch.len_utf8();
     if end < n && bytes[end] == b'\'' {
         Some(end + 1)
@@ -649,7 +857,43 @@ fn skip_c_char_literal(bytes: &[u8], mut i: usize) -> (usize, usize) {
     (n, added_lines)
 }
 
-fn try_skip_swift_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+fn try_skip_swift_extended_regex(
+    bytes: &[u8],
+    i: usize,
+    mut line: usize,
+) -> Option<(usize, usize)> {
+    let n = bytes.len();
+    let mut j = i;
+    let mut hashes = 0usize;
+    while j < n && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if hashes == 0 || j >= n || bytes[j] != b'/' {
+        return None;
+    }
+    j += 1;
+    while j < n {
+        if bytes[j] == b'\n' {
+            line += 1;
+            j += 1;
+            continue;
+        }
+        if bytes[j] == b'/' && has_n_hashes(bytes, j + 1, hashes) {
+            return Some((j + 1 + hashes, line));
+        }
+        j += 1;
+    }
+    Some((n, line))
+}
+
+fn try_skip_swift_string(
+    src: &str,
+    i: usize,
+    mut line: usize,
+    out: &mut Vec<CommentToken>,
+) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
     let n = bytes.len();
     let mut j = i;
     let mut hashes = 0usize;
@@ -662,7 +906,6 @@ fn try_skip_swift_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
     }
     let multiline = j + 2 < n && bytes[j + 1] == b'"' && bytes[j + 2] == b'"';
     j += if multiline { 3 } else { 1 };
-    let mut added_lines = 0usize;
 
     while j < n {
         if bytes[j] == b'\\' {
@@ -673,20 +916,20 @@ fn try_skip_swift_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
             if k == hashes && j + 1 + hashes < n {
                 let after = j + 1 + hashes;
                 if bytes[after] == b'(' {
-                    let (next_j, interp_lines) = skip_swift_interpolation(bytes, after + 1);
-                    added_lines += interp_lines;
+                    let (next_j, next_line) = scan_swift_interpolation(src, after + 1, line, out);
+                    line = next_line;
                     j = next_j;
                     continue;
                 }
                 if bytes[after] == b'\n' {
-                    added_lines += 1;
+                    line += 1;
                 }
                 j = after + 1;
                 continue;
             }
         }
         if bytes[j] == b'\n' {
-            added_lines += 1;
+            line += 1;
             j += 1;
             continue;
         }
@@ -697,36 +940,73 @@ fn try_skip_swift_string(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
                 && bytes[j + 2] == b'"'
                 && has_n_hashes(bytes, j + 3, hashes)
             {
-                return Some((j + 3 + hashes, added_lines));
+                return Some((j + 3 + hashes, line));
             }
         } else if bytes[j] == b'"' && has_n_hashes(bytes, j + 1, hashes) {
-            return Some((j + 1 + hashes, added_lines));
+            return Some((j + 1 + hashes, line));
         }
         j += 1;
     }
 
-    Some((n, added_lines))
+    Some((n, line))
 }
 
-fn skip_swift_interpolation(bytes: &[u8], mut i: usize) -> (usize, usize) {
+fn scan_swift_interpolation(
+    src: &str,
+    mut i: usize,
+    mut line: usize,
+    out: &mut Vec<CommentToken>,
+) -> (usize, usize) {
+    let bytes = src.as_bytes();
     let n = bytes.len();
     let mut depth = 1usize;
-    let mut added_lines = 0usize;
+    let mut line_has_code = true;
     while i < n && depth > 0 {
-        if let Some((next_i, str_lines)) = try_skip_swift_string(bytes, i) {
-            added_lines += str_lines;
+        if let Some((next_i, next_line)) = try_skip_swift_extended_regex(bytes, i, line) {
+            line_has_code = true;
+            line = next_line;
+            i = next_i;
+            continue;
+        }
+        if let Some((next_i, next_line)) = try_skip_swift_string(src, i, line, out) {
+            line_has_code = true;
+            line = next_line;
+            i = next_i;
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_line_comment(&src[start..i], line, line_has_code, out);
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            let (next_i, next_line) = consume_block_comment(src, i, line, true, line_has_code, out);
+            line = next_line;
             i = next_i;
             continue;
         }
         match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b'\n' => added_lines += 1,
-            _ => {}
+            b'(' => {
+                depth += 1;
+                line_has_code = true;
+            }
+            b')' => {
+                depth -= 1;
+                line_has_code = true;
+            }
+            b'\n' => {
+                line += 1;
+                line_has_code = false;
+            }
+            b' ' | b'\t' | b'\r' => {}
+            _ => line_has_code = true,
         }
         i += 1;
     }
-    (i, added_lines)
+    (i, line)
 }
 
 fn has_n_hashes(bytes: &[u8], start: usize, count: usize) -> bool {
@@ -786,24 +1066,63 @@ unsafe fn ok() {}
     }
 
     #[test]
-    fn rejects_empty_tag_stubs() {
+    fn rejects_empty_tag_stubs_even_after_allowed_comment_and_directive() {
         let src = "// EXTERNAL:\n// SAFETY:   \n";
         let v = check_source("crates/kat-init/src/foo.rs", Lang::Rust, src);
         assert_eq!(v.len(), 2, "got: {v:#?}");
+
+        let chained = "// EXTERNAL: real rule.\n// SAFETY:\n";
+        let v = check_source("crates/kat-init/src/foo.rs", Lang::Rust, chained);
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+        assert_eq!(v[0].line, 2);
+
+        let after_directive = "// swift-tools-version:6.0\n// stray comment\n";
+        let v = check_source("app/Package.swift", Lang::Swift, after_directive);
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+        assert_eq!(v[0].line, 2);
     }
 
     #[test]
-    fn rejects_private_docs_in_public_lib_crates() {
+    fn rejects_ordinary_c_block_comments_outside_public_header() {
+        let src = "/* ordinary comment */\nint x = 0;\n";
+        let v = check_source("crates/kat-term/src/helper.c", Lang::C, src);
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+
+        let v = check_source("crates/kat-term/include/kat_term.h", Lang::C, src);
+        assert!(v.is_empty(), "unexpected violations: {v:#?}");
+    }
+
+    #[test]
+    fn rejects_private_and_binary_docs_in_public_lib_crates() {
         let src = r#"
 /// Public API doc.
-pub fn api() {}
+pub fn api() {
+    let s = "{";
+    /// Doc inside function body.
+    pub fn nested() {}
+}
 /// Private helper doc.
 fn helper() {}
 /// Crate-only doc.
 pub(crate) fn internal() {}
 pub enum Mode {
     /// Public enum variant doc.
-    Fast,
+    Fast {
+        /// Variant field doc.
+        flag: bool,
+    },
+}
+pub trait Runner {
+    /// Trait item doc.
+    fn run(&self) {
+        /// Doc inside default trait method body.
+        pub fn inner() {}
+    }
+}
+mod private_mod {
+    //! Inner doc in private module.
+    /// Doc in private module.
+    pub fn hidden() {}
 }
 #[cfg(test)]
 mod tests {
@@ -813,7 +1132,15 @@ mod tests {
 "#;
         let v = check_source("crates/kat-proto/src/example.rs", Lang::Rust, src);
         let lines: Vec<usize> = v.iter().map(|x| x.line).collect();
-        assert_eq!(lines, vec![4, 6, 14], "got: {v:#?}");
+        assert_eq!(lines, vec![5, 8, 10, 22, 27, 28, 33], "got: {v:#?}");
+
+        let bin_file = "/// Binary target doc.\npub fn main() {}\n";
+        let v = check_source(
+            "crates/kat-vmm/src/bin/katamaran-vm.rs",
+            Lang::Rust,
+            bin_file,
+        );
+        assert_eq!(v.len(), 1, "got: {v:#?}");
 
         let tests_file = "/// Doc in tests.rs.\npub fn helper() {}\n";
         let v = check_source(
@@ -822,6 +1149,26 @@ mod tests {
             tests_file,
         );
         assert_eq!(v.len(), 1, "got: {v:#?}");
+    }
+
+    #[test]
+    fn recognizes_multiline_clap_derives_and_ignores_braces_in_strings() {
+        let src = r#"
+/// Top-level CLI description.
+#[derive(
+    Debug,
+    clap::Parser,
+)]
+struct Cli {
+    /// Uses brace in default string.
+    #[arg(default_value = "}")]
+    fmt: String,
+    /// Second flag after string brace.
+    flag: bool,
+}
+"#;
+        let v = check_source("crates/kat-daemon/src/cli.rs", Lang::Rust, src);
+        assert!(v.is_empty(), "unexpected violations: {v:#?}");
     }
 
     #[test]
@@ -844,7 +1191,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_comment_tokens_inside_rust_and_swift_strings() {
+    fn ignores_comment_tokens_in_strings_and_regex_but_scans_swift_interpolations() {
         let rust = r##"
 const A: &str = "https://example.com // not a comment";
 const B: &str = r#"/* still not a comment */ // nope"#;
@@ -856,6 +1203,7 @@ const C: char = '/';
         let swift = r####"
 let url = "\(foo("http://" + sock))"
 let raw = #"{"url":"https://github.com/a/b"}"#
+let rx = #/https://example\.com/*not a comment*/#
 let multi = """
 // inside multiline string
 /* also inside */
@@ -863,5 +1211,14 @@ let multi = """
 "####;
         let v = check_source("app/Sources/KatamaranApp/S.swift", Lang::Swift, swift);
         assert!(v.is_empty(), "unexpected violations: {v:#?}");
+
+        let swift_interp_comment = "let s = \"\\(1 /* hidden comment */ + 2)\"\n";
+        let v = check_source(
+            "app/Sources/KatamaranApp/S.swift",
+            Lang::Swift,
+            swift_interp_comment,
+        );
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+        assert_eq!(v[0].line, 1);
     }
 }

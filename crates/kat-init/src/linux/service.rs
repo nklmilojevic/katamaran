@@ -326,6 +326,9 @@ impl DockerStack {
         }
     }
 
+    pub const STOP_BUDGET: Duration =
+        Duration::from_secs(STOP_TIMEOUT[DOCKERD].as_secs() + STOP_TIMEOUT[CONTAINERD].as_secs());
+
     pub fn stop(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
         fail_containerd_waiter(&self.inner, "docker stack is stopping".into());

@@ -102,7 +102,7 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
         default_hook(info);
         std::process::abort();
     }));
-    // EXTERNAL: POSIX pthread_sigmask must block signals before any thread is spawned so sigwait receives them.
+    // EXTERNAL: POSIX pthread_sigmask must block signals before spawning any thread so all threads inherit the mask and sigwait receives them.
     let signals = run::block_and_watch_signals()?;
     crate::autofwd::raise_nofile_limit();
 

@@ -22,14 +22,15 @@ const MAX_STOP_WORKERS: usize = 16;
 const MAX_DOCKER_LIST_BYTES: usize = 8 << 20;
 
 const _: () = {
-    let overlapping_k8s_or_machines =
-        if super::k8s::SHUTDOWN_K8S_BUDGET.as_secs() > MACHINES_BUDGET.as_secs() {
-            super::k8s::SHUTDOWN_K8S_BUDGET.as_secs()
-        } else {
-            MACHINES_BUDGET.as_secs()
-        };
-    let worst_case_secs = overlapping_k8s_or_machines
-        + CONTAINERS_TIMEOUT.as_secs()
+    let mut parallel_secs = super::k8s::SHUTDOWN_K8S_BUDGET.as_secs();
+    if MACHINES_BUDGET.as_secs() > parallel_secs {
+        parallel_secs = MACHINES_BUDGET.as_secs();
+    }
+    if CONTAINERS_TIMEOUT.as_secs() > parallel_secs {
+        parallel_secs = CONTAINERS_TIMEOUT.as_secs();
+    }
+    let worst_case_secs = parallel_secs
+        + DockerStack::STOP_BUDGET.as_secs()
         + TRIM_IDLE_TIMEOUT.as_secs()
         + PROCESSES_TIMEOUT.as_secs();
     assert!(worst_case_secs < HOST_SHUTDOWN_DEADLINE_SECS);
@@ -286,7 +287,7 @@ fn send_docker_request_on(
     Some(s)
 }
 
-// EXTERNAL: RFC 9112 section 6.1 allows HTTP/1.0 responses to omit chunked transfer encoding.
+// EXTERNAL: RFC 9112 section 6.1 forbids servers from sending Transfer-Encoding: chunked to an HTTP/1.0 client.
 fn docker_request_on_until(
     socket_path: &Path,
     request_line: &str,

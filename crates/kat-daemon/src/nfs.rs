@@ -16,6 +16,7 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const SERVER: &str = "Katamaran";
 const ADDRESS: &str = "127.0.0.1";
+const ATTRCACHE_SECS: u32 = 1;
 
 pub fn source() -> String {
     format!("{SERVER}:/")
@@ -24,7 +25,7 @@ pub fn source() -> String {
 pub fn options(port: u16) -> String {
     format!(
         "vers=3,proto=tcp,port={port},mountport={port},soft,intr,timeo=10,retrans=3,\
-         deadtimeout=30,locallocks,nfc,actimeo=1,rsize=1048576,wsize=1048576,readahead=16,\
+         deadtimeout=30,locallocks,nfc,actimeo={ATTRCACHE_SECS},rsize=1048576,wsize=1048576,readahead=16,\
          dsize=65536,noatime"
     )
 }
@@ -128,7 +129,6 @@ pub fn mount_args(port: u16) -> Vec<u8> {
     const WSIZE: u32 = 1 << 20;
     const READDIR_SIZE: u32 = 64 << 10;
     const READAHEAD: u32 = 16;
-    const ATTRCACHE_SECS: u32 = 1;
     const ATTRCACHE_COUNT: usize = 4;
     const REQUEST_TIMEOUT_SECS: u32 = 1;
     const SOFT_RETRY_COUNT: u32 = 3;
@@ -139,7 +139,6 @@ pub fn mount_args(port: u16) -> Vec<u8> {
     const FS_SERVER_INFO_LEN: u32 = 0;
     const FS_PATH_COMPONENTS: u32 = 0;
     const FS_LOCATION_INFO_LEN: u32 = 0;
-    const ROOTDIR_ATTRCACHE_SECS: u32 = 1;
 
     let flags = bits::<1>(&[NFS_MFLAG_SOFT, NFS_MFLAG_INTR, NFS_MFLAG_NFC]);
     let mut x = Xdr::default();
@@ -177,8 +176,8 @@ pub fn mount_args(port: u16) -> Vec<u8> {
     x.u32(FS_LOCATION_INFO_LEN);
     x.u32(MNT_FLAGS as u32);
     x.string(&source());
-    x.time(ROOTDIR_ATTRCACHE_SECS);
-    x.time(ROOTDIR_ATTRCACHE_SECS);
+    x.time(ATTRCACHE_SECS);
+    x.time(ATTRCACHE_SECS);
     let end = x.0.len();
     x.patch(args_len, (end - args_len + 4) as u32);
     x.patch(attrs_len, (end - attrs_len - 4) as u32);
@@ -290,8 +289,8 @@ pub fn mounts() -> Vec<(String, Mounted)> {
     Vec::new()
 }
 
-// EXTERNAL: The kernel lists a mount point by its real path; resolve the parent
-// only, never the mount point itself.
+// EXTERNAL: The kernel lists a mount point by its real path, and stat/canonicalize on a stale
+// or unresponsive NFS mount leaf can block or fail; resolve only the parent directory.
 fn table_path(dir: &Path) -> PathBuf {
     match (
         dir.parent().and_then(|p| p.canonicalize().ok()),

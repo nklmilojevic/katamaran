@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 const IMAGE: &str = "alpine:3.24.4";
 
-// EXTERNAL: Resolved, so the Unix sockets under the test home fit macOS's 104 bytes.
+// EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
 fn root() -> PathBuf {
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .expect("resolve the workspace root")

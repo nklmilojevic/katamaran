@@ -50,8 +50,10 @@ final class K8sStore {
     }
 
     struct WatchConfig: Sendable {
-        var timeoutSeconds: Int = 300
-        var readTimeout: TimeInterval = 330
+        static let defaultServerTimeoutSeconds = 300
+        static let readDeadlineMarginSeconds: TimeInterval = 30
+        var timeoutSeconds: Int = defaultServerTimeoutSeconds
+        var readTimeout: TimeInterval = TimeInterval(defaultServerTimeoutSeconds) + readDeadlineMarginSeconds
         var notifyDelay: TimeInterval = 0.05
         var minCleanWatchDuration: TimeInterval = 1.0
         var baseBackoff: TimeInterval = 1.0

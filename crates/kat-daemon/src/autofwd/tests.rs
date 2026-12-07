@@ -246,7 +246,7 @@ fn remove_shuts_down_promptly_and_enforces_concurrency_cap() {
         "remove took {:?}",
         t.elapsed()
     );
-    // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so a parallel test subprocess can briefly inherit a closed listener fd and cause transient `AddrInUse`.
+    // EXTERNAL: macOS lacks atomic SOCK_CLOEXEC on socket(2), so a concurrent test subprocess spawned between socket() and fcntl(FD_CLOEXEC) can briefly inherit a listener fd and cause transient AddrInUse.
     let bind_deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         match TcpListener::bind(("127.0.0.1", port)) {

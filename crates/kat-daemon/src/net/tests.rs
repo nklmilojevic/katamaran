@@ -1423,7 +1423,7 @@ fn tcp_echo(addr: Ipv4Addr, port: u16, msg: &str) -> String {
     out
 }
 
-// EXTERNAL: macOS ephemeral port range is `49152..=65535`.
+// EXTERNAL: macOS default ephemeral port range is `49152..=65535`.
 fn free_high_port() -> u16 {
     static NEXT: Mutex<u16> = Mutex::new(0);
     let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1443,7 +1443,7 @@ fn free_high_port() -> u16 {
     }
 }
 
-// EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so a parallel test subprocess can briefly inherit a closed socket fd and cause transient `AddrInUse`.
+// EXTERNAL: macOS lacks atomic SOCK_CLOEXEC on socket(2), so a concurrent test subprocess spawned between socket() and fcntl(FD_CLOEXEC) can briefly inherit a listener fd and cause transient AddrInUse.
 fn assert_port_rebindable(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {

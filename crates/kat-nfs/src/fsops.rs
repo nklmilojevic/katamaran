@@ -595,26 +595,16 @@ pub fn fsstat(fd: &OwnedFd) -> io::Result<(u64, u64, u64, u64, u64)> {
 /// so the server lists them as empty.
 #[cfg(target_os = "linux")]
 pub fn is_pseudo_fs(fd: &OwnedFd) -> bool {
-    const PROC_SUPER_MAGIC: i64 = 0x9fa0;
-    const SYSFS_MAGIC: i64 = 0x6265_6572;
-    const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
-    const CGROUP_SUPER_MAGIC: i64 = 0x0027_e0eb;
-    const DEVPTS_SUPER_MAGIC: i64 = 0x1cd1;
-    const DEBUGFS_MAGIC: i64 = 0x6462_6720;
-    const TRACEFS_MAGIC: i64 = 0x7472_6163;
-    const SECURITYFS_MAGIC: i64 = 0x7363_6673;
-    const BPF_FS_MAGIC: i64 = 0xcafe_4a11;
-
     const PSEUDO: [i64; 9] = [
-        PROC_SUPER_MAGIC,
-        SYSFS_MAGIC,
-        CGROUP2_SUPER_MAGIC,
-        CGROUP_SUPER_MAGIC,
-        DEVPTS_SUPER_MAGIC,
-        DEBUGFS_MAGIC,
-        TRACEFS_MAGIC,
-        SECURITYFS_MAGIC,
-        BPF_FS_MAGIC,
+        libc::PROC_SUPER_MAGIC as i64,
+        libc::SYSFS_MAGIC as i64,
+        libc::CGROUP2_SUPER_MAGIC as i64,
+        libc::CGROUP_SUPER_MAGIC as i64,
+        libc::DEVPTS_SUPER_MAGIC as i64,
+        libc::DEBUGFS_MAGIC as i64,
+        libc::TRACEFS_MAGIC as i64,
+        libc::SECURITYFS_MAGIC as i64,
+        libc::BPF_FS_MAGIC as i64,
     ];
     let mut s = MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(fd.as_raw_fd(), s.as_mut_ptr()) } < 0 {
