@@ -1,6 +1,7 @@
 import AppKit
 import CKatTerm
 
+// SAFETY: Every C API function on KatTerm acquires its internal Rust Mutex before touching terminal state.
 final class KatTerminal: @unchecked Sendable {
     let handle: OpaquePointer
 

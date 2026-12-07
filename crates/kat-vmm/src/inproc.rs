@@ -42,6 +42,7 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
         )
     };
     let net = Arc::new(InprocNet::new(tx));
+    // SAFETY: Transfers one owned Arc refcount to the in-process gvproxy RX callback for the VM process lifetime.
     let ctx = Arc::into_raw(net.clone()) as *mut c_void;
     let args: Vec<CString> = args
         .iter()

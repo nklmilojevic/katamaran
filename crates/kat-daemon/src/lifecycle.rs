@@ -13,7 +13,7 @@ use kat_proto::backoff::Backoff;
 
 use crate::vm::unix_now_ns;
 
-pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(45);
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(kat_proto::HOST_SHUTDOWN_DEADLINE_SECS);
 
 const CONTROL_QUEUE_FRAMES: usize = 256;
 const CONTROL_QUEUE_BYTES: usize = 4 << 20;

@@ -111,7 +111,7 @@ fn platform_list(platforms: &str) -> impl Iterator<Item = (&str, &str, Option<&s
     })
 }
 
-// EXTERNAL: Normalize `(architecture, variant)` following containerd's
+// EXTERNAL: Normalize amd64 and arm64 `(architecture, variant)` pairs following containerd's
 // `platforms.Normalize` rules.
 fn normalize_arch_variant(arch: &str, variant: Option<&str>) -> (String, Option<String>) {
     let arch = arch.to_ascii_lowercase();
@@ -1253,7 +1253,7 @@ fn walk_native_manifest<S: BlobStore>(
             let Some(selected) = matching.into_iter().next() else {
                 return Ok(false);
             };
-            // HOLD: Only the immediate selected descriptor's platform can skip
+            // EXTERNAL: Only the immediate selected descriptor's platform can skip
             // reading the leaf config — never inherit an ancestor index's
             // platform into a platformless leaf (matching containerd v2.4.2's
             // `images.Manifest`).
@@ -2939,6 +2939,22 @@ mod tests {
 
     #[test]
     fn bounded_string_cutoff_handles_escaped_quotes_and_trailing_backslash() {
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""ab",0"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::Value(ref v) if v == "ab"
+        ));
+        assert_eq!(s.next_byte().unwrap(), Some(b','));
+        assert_eq!(s.next_byte().unwrap(), Some(b'0'));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""abc",3"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::TooLong
+        ));
+        assert_eq!(s.next_byte().unwrap(), Some(b','));
+        assert_eq!(s.next_byte().unwrap(), Some(b'3'));
+
         let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""ab\"c",1"#));
         assert!(matches!(
             s.read_bounded_string(4).unwrap(),

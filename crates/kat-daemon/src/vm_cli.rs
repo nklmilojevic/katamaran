@@ -315,8 +315,8 @@ fn run_stdin_relay_fds(in_fd: RawFd, out_fd: RawFd, death_fd: RawFd) -> i32 {
         if pfds[1].revents == 0 {
             continue;
         }
-        // EXTERNAL: FIONREAD is a point-in-time hint; capping the read to avail.max(1) avoids
-        // waiting for extra bytes beyond what is buffered (and reads 1 byte on EOF/^D).
+        // EXTERNAL: FIONREAD reports bytes buffered at that instant; capping the read length to
+        // avail.max(1) avoids requesting more than is buffered (and still reads 1 byte on EOF/^D).
         let mut avail: libc::c_int = 0;
         let want = if unsafe { libc::ioctl(in_fd, libc::FIONREAD, &mut avail) } == 0 {
             (avail.max(1) as usize).min(buf.len())

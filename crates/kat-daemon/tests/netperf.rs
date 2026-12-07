@@ -384,7 +384,7 @@ fn data_path_stays_correct_under_load() {
         );
     }
 
-    // HOLD: busybox wget --post-file stops at the first NUL byte, so requests are written by hand and sent with nc.
+    // EXTERNAL: BusyBox wget --post-file stops at the first NUL byte, so binary requests are written by hand and sent with nc.
     let load = 4 * GIB;
     let script = format!(
         "head -c {GIB} /dev/urandom > /tmp/f && sha256sum /tmp/f | cut -d' ' -f1 && \

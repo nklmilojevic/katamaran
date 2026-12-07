@@ -17,14 +17,16 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const SERVER: &str = "Katamaran";
 const ADDRESS: &str = "127.0.0.1";
 const ATTRCACHE_SECS: u32 = 1;
+const REQUEST_TIMEOUT_SECS: u32 = 1;
 
 pub fn source() -> String {
     format!("{SERVER}:/")
 }
 
 pub fn options(port: u16) -> String {
+    let timeo_tenths = REQUEST_TIMEOUT_SECS * 10;
     format!(
-        "vers=3,proto=tcp,port={port},mountport={port},soft,intr,timeo=10,retrans=3,\
+        "vers=3,proto=tcp,port={port},mountport={port},soft,intr,timeo={timeo_tenths},retrans=3,\
          deadtimeout=30,locallocks,nfc,actimeo={ATTRCACHE_SECS},rsize=1048576,wsize=1048576,readahead=16,\
          dsize=65536,noatime"
     )
@@ -130,7 +132,6 @@ pub fn mount_args(port: u16) -> Vec<u8> {
     const READDIR_SIZE: u32 = 64 << 10;
     const READAHEAD: u32 = 16;
     const ATTRCACHE_COUNT: usize = 4;
-    const REQUEST_TIMEOUT_SECS: u32 = 1;
     const SOFT_RETRY_COUNT: u32 = 3;
     const DEAD_TIMEOUT_SECS: u32 = 30;
     const FS_LOCATIONS_COUNT: u32 = 1;

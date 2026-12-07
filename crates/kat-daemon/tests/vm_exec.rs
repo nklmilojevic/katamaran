@@ -366,7 +366,7 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     }
 }
 
-// EXTERNAL: POSIX non-interactive shells set `SIGINT` to `SIG_IGN` for asynchronous commands (background jobs).
+// EXTERNAL: POSIX non-interactive shells without job control set `SIGINT` to `SIG_IGN` for asynchronous commands.
 fn reset_signals_in_child(cmd: &mut Command, signals: &'static [libc::c_int]) {
     unsafe {
         cmd.pre_exec(move || {

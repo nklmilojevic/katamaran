@@ -109,18 +109,19 @@ Run the full VM integration test suite (boots real VMs; requires `docker` and `k
 cargo xtask test-vm
 ```
 
-To verify `kat-init`'s SQLite version detector against a real `k3s` data directory (including one whose node record lives only in an uncheckpointed `state.db-wal`), run the ignored test on Linux with `/usr/bin/sqlite3` installed, keeping `state.db-wal` alongside `state.db`:
+To verify `kat-init`'s SQLite version detector against a real `k3s` data directory (including one whose node record lives only in an uncheckpointed `state.db-wal`), point `KAT_REAL_K3S_DATA` at a stopped, stable copy of the data directory (keeping `state.db-wal` alongside `state.db`, since the test asserts the directory snapshot is unchanged) and run the ignored test on Linux with `/usr/bin/sqlite3` installed:
 
 ```sh
-KAT_REAL_K3S_DATA=/path/to/k3s-data KAT_REAL_K3S_VERSION=v1.37.2+k3s1 \
+KAT_REAL_K3S_DATA=/path/to/k3s-data-copy KAT_REAL_K3S_VERSION=v1.37.2+k3s1 \
   cargo test -p kat-init -- --ignored detects_version_from_real_k3s_datastore
 ```
 
-To test the `kat-nfs` server directly against macOS's NFSv3 client without booting a VM, run the `serve` example and mount its Unix socket with `ticotsord`:
+To test the `kat-nfs` server directly against macOS's NFSv3 client without booting a VM, create a private temporary directory for the Unix socket, run the `serve` example, and mount it with `ticotsord`:
 
 ```sh
-cargo run -p kat-nfs --example serve -- /path/to/volumes /tmp/kat-nfs.sock
-mount_nfs -o vers=3,proto=ticotsord,port=/tmp/kat-nfs.sock,mountport=/tmp/kat-nfs.sock '<>:/' /path/to/mount
+SOCK_DIR="$(mktemp -d)"
+cargo run -p kat-nfs --example serve -- /path/to/volumes "$SOCK_DIR/kat-nfs.sock"
+mount_nfs -o "vers=3,proto=ticotsord,port=$SOCK_DIR/kat-nfs.sock,mountport=$SOCK_DIR/kat-nfs.sock" '<>:/' /path/to/mount
 ```
 
 ## App automation flags

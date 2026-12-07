@@ -41,6 +41,7 @@ const CONTAINERD: usize = 0;
 const DOCKERD: usize = 1;
 const NAMES: [&str; 2] = ["containerd", "dockerd"];
 const STOP_TIMEOUT: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESTARTS: u32 = 10;
 
 fn backoff() -> Backoff {
@@ -153,7 +154,7 @@ impl Service {
             if !self.has_exited() {
                 self.reaper.signal_target(&self.target, libc::SIGKILL);
             }
-            let _ = self.exit.wait_timeout(Duration::from_secs(2));
+            let _ = self.exit.wait_timeout(KILL_WAIT_TIMEOUT);
         }
         eprintln!(
             "kat-init: shutdown: {} stopped in {} ms",
@@ -326,8 +327,11 @@ impl DockerStack {
         }
     }
 
-    pub const STOP_BUDGET: Duration =
-        Duration::from_secs(STOP_TIMEOUT[DOCKERD].as_secs() + STOP_TIMEOUT[CONTAINERD].as_secs());
+    pub const STOP_BUDGET: Duration = Duration::from_secs(
+        STOP_TIMEOUT[DOCKERD].as_secs()
+            + STOP_TIMEOUT[CONTAINERD].as_secs()
+            + 2 * KILL_WAIT_TIMEOUT.as_secs(),
+    );
 
     pub fn stop(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);

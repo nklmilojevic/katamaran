@@ -17,6 +17,8 @@ pub mod sysctl;
 pub mod vm_exec;
 
 pub const PROTOCOL_VERSION: u32 = 5;
+/// Deadline in seconds the host daemon waits for guest shutdown before killing the VM.
+pub const HOST_SHUTDOWN_DEADLINE_SECS: u64 = 45;
 /// vsock port the guest dials on the host (CID 2) for the control channel.
 pub const CONTROL_PORT: u32 = 1024;
 /// Guest vsock port where the agent serves the Docker API (relayed to

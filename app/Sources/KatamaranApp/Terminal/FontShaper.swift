@@ -112,7 +112,7 @@ final class FontShaper {
         let ascent = CTFontGetAscent(regular)
         let descent = CTFontGetDescent(regular)
         let leading = CTFontGetLeading(regular)
-        var chars: [UniChar] = [0x4D]
+        var chars: [UniChar] = [UniChar(UnicodeScalar("M").value)]
         var mGlyph: [CGGlyph] = [0]
         var advance: CGFloat = pixelSize * 0.6
         if CTFontGetGlyphsForCharacters(regular, &chars, &mGlyph, 1) {

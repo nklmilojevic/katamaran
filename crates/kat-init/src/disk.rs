@@ -41,6 +41,7 @@ pub fn target_bytes_from_cmdline(cmdline: &str) -> Option<u64> {
 }
 
 pub fn parse_sysfs_sectors(text: &str) -> io::Result<u64> {
+    const LINUX_SYSFS_SECTOR_BYTES: u64 = 512;
     let sectors: u64 = text.trim().parse().map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -48,7 +49,7 @@ pub fn parse_sysfs_sectors(text: &str) -> io::Result<u64> {
         )
     })?;
     sectors
-        .checked_mul(512)
+        .checked_mul(LINUX_SYSFS_SECTOR_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "block device size overflow"))
 }
 
@@ -138,7 +139,7 @@ pub fn find_target_device(
     let matches =
         |info: &DevInfo| fs_info.num_devices <= 1 || info.path.as_deref() == Some(dev_path);
     // EXTERNAL: `BTRFS_IOC_FS_INFO.max_id` is the highest assigned devid (which may
-    // belong to a removed device), so probing it first is a fast path before scanning live devids.
+    // belong to a missing or removed device), so probing it first is a fast path before scanning live devids.
     let mut seen = 0u64;
     if fs_info.max_id > 0
         && let Some(info) = read_dev_info(fs_info.max_id)?

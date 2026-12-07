@@ -345,7 +345,7 @@ pub(in super::super) fn detect_datastore_version_from_state_db_with(
         }
     }
 
-    // EXTERNAL: SQLite `immutable=1` skips locks and sidecars and ignores `-wal`, so uncheckpointed WAL content requires a writable open on a private copy.
+    // EXTERNAL: SQLite `immutable=1` skips locks and ignores `-wal`; reading uncheckpointed WAL content requires opening without `immutable=1`, so we open a private copy to avoid creating or mutating `-shm`/`-wal` on the live datastore.
     let mut _scratch = None;
     let sqlite_target = if wal_len.unwrap_or(0) == 0 {
         if !db_path.is_absolute() {

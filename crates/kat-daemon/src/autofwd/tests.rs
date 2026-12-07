@@ -115,7 +115,7 @@ fn fake_per_port_server(dir: &Path, port: u16) -> MockUnixServer {
     })
 }
 
-// EXTERNAL: macOS ephemeral port range is `49152..=65535` and `socket()` + `FIOCLEX` is non-atomic across parallel test spawns.
+// EXTERNAL: macOS default ephemeral port range is `49152..=65535` and `socket()` + `FIOCLEX` is non-atomic across parallel test spawns.
 fn add_free_port(fwd: &mut AutoForwards) -> u16 {
     use std::sync::atomic::AtomicU16;
     static NEXT: AtomicU16 = AtomicU16::new(0);

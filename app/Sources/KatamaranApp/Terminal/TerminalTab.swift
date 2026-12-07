@@ -104,7 +104,8 @@ final class ContainerTerminal: NSView {
             return
         }
         if state != .connecting {
-            term.feed(Data("\u{1B}[?1049l\u{1B}[!p\r\n".utf8))
+            let exitAltScreenAndSoftReset = "\u{1B}[?1049l\u{1B}[!p\r\n"
+            term.feed(Data(exitAltScreenAndSoftReset.utf8))
         }
         setState(.connecting)
         let grid = view.fittingGrid()

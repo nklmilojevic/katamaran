@@ -625,3 +625,32 @@ private final class Collector: @unchecked Sendable {
     let p = withUnsafeBytes(of: &raw.palette) { Array($0.bindMemory(to: UInt32.self)) }
     #expect(p == TerminalTheme.dark.palette)
 }
+
+@Test func boxDrawingMixedWeightAndDoubleLineGeometry() {
+    let w = 16
+    let h = 32
+    let light = 2
+
+    #expect(BoxDrawing.isProcedural(0x2550))
+    #expect(BoxDrawing.isProcedural(0x2560))
+    #expect(BoxDrawing.isProcedural(0x2520))
+    #expect(!BoxDrawing.isProcedural(0x2571))
+
+    let doubleHoriz = BoxDrawing.rects(for: 0x2550, width: w, height: h, light: light)
+    #expect(doubleHoriz.count == 4)
+    let yPositions = Set(doubleHoriz.map(\.y)).sorted()
+    #expect(yPositions.count == 2)
+    #expect(yPositions[1] - yPositions[0] == 2 * light)
+    #expect(doubleHoriz.allSatisfy { $0.h == light && $0.x >= 0 && $0.x + $0.w <= w })
+
+    let doubleTee = BoxDrawing.rects(for: 0x2560, width: w, height: h, light: light)
+    #expect(doubleTee.count == 6)
+    #expect(doubleTee.allSatisfy { $0.x >= 0 && $0.y >= 0 && $0.x + $0.w <= w && $0.y + $0.h <= h })
+
+    let mixedTee = BoxDrawing.rects(for: 0x2520, width: w, height: h, light: light)
+    #expect(mixedTee.count == 3)
+    let heavyVerts = mixedTee.filter { $0.w == 2 * light }
+    let lightHoriz = mixedTee.filter { $0.h == light && $0.x + $0.w == w }
+    #expect(heavyVerts.count == 2)
+    #expect(lightHoriz.count == 1)
+}

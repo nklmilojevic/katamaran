@@ -130,6 +130,8 @@ pub struct Encoders {
     mouse_event: ffi::MouseEvent,
 }
 
+// SAFETY: Encoders exclusively owns its Ghostty encoder and event handles; callers serialize access
+// through KatTerm's mutex, and Drop frees all handles.
 unsafe impl Send for Encoders {}
 
 impl Drop for Encoders {

@@ -595,22 +595,24 @@ pub fn fsstat(fd: &OwnedFd) -> io::Result<(u64, u64, u64, u64, u64)> {
 /// so the server lists them as empty.
 #[cfg(target_os = "linux")]
 pub fn is_pseudo_fs(fd: &OwnedFd) -> bool {
-    const PSEUDO: [i64; 9] = [
-        libc::PROC_SUPER_MAGIC as i64,
-        libc::SYSFS_MAGIC as i64,
-        libc::CGROUP2_SUPER_MAGIC as i64,
-        libc::CGROUP_SUPER_MAGIC as i64,
-        libc::DEVPTS_SUPER_MAGIC as i64,
-        libc::DEBUGFS_MAGIC as i64,
-        libc::TRACEFS_MAGIC as i64,
-        libc::SECURITYFS_MAGIC as i64,
-        libc::BPF_FS_MAGIC as i64,
+    #[allow(clippy::unnecessary_cast)]
+    const PSEUDO: [libc::c_ulong; 9] = [
+        libc::PROC_SUPER_MAGIC as libc::c_ulong,
+        libc::SYSFS_MAGIC as libc::c_ulong,
+        libc::CGROUP2_SUPER_MAGIC as libc::c_ulong,
+        libc::CGROUP_SUPER_MAGIC as libc::c_ulong,
+        libc::DEVPTS_SUPER_MAGIC as libc::c_ulong,
+        libc::DEBUGFS_MAGIC as libc::c_ulong,
+        libc::TRACEFS_MAGIC as libc::c_ulong,
+        libc::SECURITYFS_MAGIC as libc::c_ulong,
+        libc::BPF_FS_MAGIC as libc::c_ulong,
     ];
     let mut s = MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(fd.as_raw_fd(), s.as_mut_ptr()) } < 0 {
         return false;
     }
-    let t = unsafe { s.assume_init() }.f_type as i64;
+    #[allow(clippy::unnecessary_cast)]
+    let t = unsafe { s.assume_init() }.f_type as libc::c_ulong;
     PSEUDO.contains(&t)
 }
 

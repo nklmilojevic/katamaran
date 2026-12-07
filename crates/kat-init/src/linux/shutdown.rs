@@ -12,12 +12,12 @@ use super::nfs::Nfsd;
 use super::service::{DOCKER_SOCKET, DockerStack};
 use super::{DATA_MOUNTS, sys};
 
-const HOST_SHUTDOWN_DEADLINE_SECS: u64 = 45;
 const CONTAINER_STOP_SECS: u64 = 8;
 const CONTAINERS_TIMEOUT: Duration = Duration::from_secs(CONTAINER_STOP_SECS + 2);
 const MACHINES_BUDGET: Duration = Duration::from_secs(14);
 const TRIM_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROCESSES_TIMEOUT: Duration = Duration::from_secs(2);
+const PROCESSES_KILL_WAIT: Duration = Duration::from_secs(1);
 const MAX_STOP_WORKERS: usize = 16;
 const MAX_DOCKER_LIST_BYTES: usize = 8 << 20;
 
@@ -32,8 +32,9 @@ const _: () = {
     let worst_case_secs = parallel_secs
         + DockerStack::STOP_BUDGET.as_secs()
         + TRIM_IDLE_TIMEOUT.as_secs()
-        + PROCESSES_TIMEOUT.as_secs();
-    assert!(worst_case_secs < HOST_SHUTDOWN_DEADLINE_SECS);
+        + PROCESSES_TIMEOUT.as_secs()
+        + PROCESSES_KILL_WAIT.as_secs();
+    assert!(worst_case_secs < kat_proto::HOST_SHUTDOWN_DEADLINE_SECS);
 };
 
 pub fn run(stack: Option<&DockerStack>, nfs: Option<&Nfsd>, system: bool) {
@@ -423,7 +424,7 @@ fn stop_processes(timeout: Duration) -> usize {
     }
     let left = user_processes();
     unsafe { libc::kill(-1, libc::SIGKILL) };
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + PROCESSES_KILL_WAIT;
     while user_processes() > 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }

@@ -216,7 +216,7 @@ fn docker_proxy_addr(cmdline: &[u8], ip: &str, port: &str) -> Option<(String, Ip
 }
 
 // EXTERNAL: Netlink sock_diag (linux/inet_diag.h), in native byte order except the
-// ports in the socket id, which are big endian.
+// ports and IP addresses in `inet_diag_sockid`, which are in network byte order (big endian).
 
 pub const NLMSG_HDR: usize = 16;
 pub const NLMSG_ERROR: u16 = 2;
