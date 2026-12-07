@@ -54,7 +54,6 @@ pub struct Layout {
     pub machines: PathBuf,
 }
 
-/// A name usable as an export directory entry.
 fn entry_name_ok(name: &str) -> bool {
     fsops::name_ok(name.as_bytes()) && !name.starts_with('.')
 }
@@ -229,10 +228,8 @@ mod tests {
         std::fs::create_dir_all(d.join("volumes")).unwrap();
         std::fs::create_dir_all(d.join("machines")).unwrap();
 
-        // Intermediate symlink at volumes/<name> and machines/<name>
         std::os::unix::fs::symlink(&outside, d.join("volumes/evil")).unwrap();
         std::os::unix::fs::symlink(&outside, d.join("machines/evil")).unwrap();
-        // Leaf symlink at volumes/<name>/_data and machines/<name>/rootfs
         std::fs::create_dir_all(d.join("volumes/leaf")).unwrap();
         std::os::unix::fs::symlink(&outside, d.join("volumes/leaf/_data")).unwrap();
         std::fs::create_dir_all(d.join("machines/leaf")).unwrap();

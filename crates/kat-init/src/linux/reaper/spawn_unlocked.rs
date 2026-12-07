@@ -10,10 +10,6 @@ use super::{
 };
 use crate::linux::sys;
 
-/// Specification for [`Reaper::spawn_unlocked`], which spawns a child directly
-/// via `fork` + `execve` without holding PID 1's shared reaper lock across
-/// `fork`, `chdir`, `cgroup.procs`, or `execve`, and leaves `reap_loop` as the
-/// sole child-reaping owner on both success and failure.
 pub struct UnlockedSpawnSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -21,17 +17,9 @@ pub struct UnlockedSpawnSpec {
     pub stdin: OwnedFd,
     pub stdout: OwnedFd,
     pub stderr: OwnedFd,
-    /// Working directory entered by the child (after `fork`, while the parent
-    /// monitors `cancel_fd`), so a stalled filesystem never blocks the caller.
     pub cwd: CString,
     pub cgroup_procs_fd: Option<OwnedFd>,
-    /// True for PTY sessions (`setsid` + `TIOCSCTTY` + `pidfd_open`); false
-    /// for piped sessions (`setpgid(0, 0)`).
     pub pty: bool,
-    /// Optional peer socket/pipe monitored for hangup (`POLLRDHUP | POLLHUP |
-    /// POLLERR`) while waiting for the child to complete `execve`, so a stalled
-    /// spawn aborts, kills the child, and releases its session slot promptly if
-    /// the caller disconnects.
     pub cancel_fd: Option<RawFd>,
 }
 
@@ -492,7 +480,7 @@ impl Reaper {
             }
         };
 
-        // Do not rely on `write(go_w)` returning EPIPE if the child died before
+        // EXTERNAL: Do not rely on `write(go_w)` returning EPIPE if the child died before
         // gate release: a concurrent `fork()`/`clone3()` in another thread can
         // transiently hold `go_r`/`err_w` open in the sibling child.
         if child_dead_before_gate(&target) {

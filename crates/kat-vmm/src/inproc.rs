@@ -1,9 +1,3 @@
-//! gvproxy in the VM process: `libgvproxy.dylib` (gvproxy built with
-//! `-buildmode=c-shared`, see xtask) is loaded and started with gvproxy's
-//! command line. Frames then pass by function call between the virtio-net
-//! device and gVisor, instead of through a datagram socket and the threads
-//! that wait on it at both ends.
-
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -21,8 +15,6 @@ type StartFn = unsafe extern "C" fn(
     ctx: *mut c_void,
 ) -> c_int;
 
-/// gvproxy starting on its own thread, which overlaps the rest of the VM's
-/// setup (about 2 ms); the VM must not run before [`Starting::wait`].
 pub struct Starting(thread::JoinHandle<anyhow::Result<()>>);
 
 impl Starting {
@@ -33,9 +25,6 @@ impl Starting {
     }
 }
 
-/// Load gvproxy from `library` and start it with `args`. The device can be
-/// attached to the returned stack at once; the guest only reaches it once
-/// the VM runs, after [`Starting::wait`].
 pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>, Starting)> {
     let path = CString::new(library.as_os_str().as_bytes())?;
     // SAFETY: a valid C string; the library stays loaded for the life of
@@ -44,8 +33,6 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
     if handle.is_null() {
         bail!("load {}: {}", library.display(), dl_error());
     }
-    // SAFETY: the symbols are gvproxy's exports with these signatures
-    // (cmd/gvproxy/inproc.go).
     let (start, tx) = unsafe {
         (
             symbol::<StartFn>(handle, c"kat_gvproxy_start")?,
@@ -53,7 +40,6 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
         )
     };
     let net = Arc::new(InprocNet::new(tx));
-    // gvproxy holds this for the life of the process.
     let ctx = Arc::into_raw(net.clone()) as *mut c_void;
     let args: Vec<CString> = args
         .iter()
@@ -71,8 +57,6 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
             unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
             let argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
             let argc = c_int::try_from(argv.len()).context("too many gvproxy arguments")?;
-            // SAFETY: argv holds argc valid C strings that outlive the call;
-            // ctx is the InprocNet inproc_net_rx expects, kept alive above.
             let r = unsafe { start(argc, argv.as_ptr(), inproc_net_rx, ctx as *mut c_void) };
             if r != 0 {
                 bail!(
@@ -85,20 +69,15 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
     Ok((net, Starting(starting)))
 }
 
-/// # Safety
-/// `T` must be the function pointer type of the symbol `name`.
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &CStr) -> anyhow::Result<T> {
-    // SAFETY: handle is a live dlopen handle and name a C string.
     let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
     if p.is_null() {
         bail!("{}: {}", name.to_string_lossy(), dl_error());
     }
-    // SAFETY: T is a function pointer type, the same size as *mut c_void.
     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
 }
 
 fn dl_error() -> String {
-    // SAFETY: dlerror returns null or a C string valid until the next call.
     let e = unsafe { libc::dlerror() };
     if e.is_null() {
         "unknown error".into()
@@ -114,12 +93,6 @@ mod tests {
 
     use super::*;
 
-    /// Loads the real library if `cargo xtask gvproxy` built it, starts it,
-    /// verifies its `-services` API accepts `protocol: "unix"` exposes/unexposes
-    /// (the path `kat-daemon`'s `AddressesApi` uses for custom `forward_addresses`),
-    /// and asks gVisor for the gateway's MAC: the reply comes back through
-    /// the receive function and, with no guest attached, is counted as a
-    /// drop. One start per process, so one test.
     #[test]
     fn starts_gvproxy_and_exchanges_frames_with_it() {
         use std::io::{Read, Write};
@@ -172,8 +145,6 @@ mod tests {
             resp
         };
 
-        // Verify the in-process services API accepts `protocol: "unix"`
-        // expose/unexpose (used by custom forward_addresses).
         let fwd_sock = dir.join("fwd-8080.sock");
         let expose_body = serde_json::json!({
             "local": fwd_sock.to_str().unwrap(),

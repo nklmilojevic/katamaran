@@ -1,6 +1,3 @@
-//! Which emulator runs x86-64 programs (amd64 images) in the guest: the
-//! `amd64` config key and `run --amd64`.
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -9,7 +6,6 @@ use anyhow::bail;
 use kat_vmm::Amd64;
 use serde::{Deserialize, Serialize};
 
-/// Where macOS installs Rosetta for Linux (`softwareupdate --install-rosetta`).
 pub const ROSETTA_DIR: &str = "/Library/Apple/usr/libexec/oah/RosettaLinux";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -26,7 +22,6 @@ pub enum Emulation {
 impl Emulation {
     pub const NAMES: &str = "auto, rosetta, qemu or off";
 
-    /// The emulator for the VM, given where Rosetta for Linux would be.
     pub fn resolve(self, rosetta_dir: &Path) -> anyhow::Result<Amd64> {
         let installed = rosetta_dir.join("rosetta").is_file();
         let rosetta = || Amd64::Rosetta {

@@ -106,8 +106,6 @@ enum Command {
 }
 
 fn main() -> std::process::ExitCode {
-    // Fast-path the internal ordered I/O relay helper before clap parsing so
-    // it adds minimal startup overhead and never touches stdout/stderr (0/1/2).
     match std::env::args_os()
         .nth(1)
         .as_deref()
@@ -157,7 +155,6 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// The root of all host-side state: `$KATAMARAN_HOME`, or `~/.katamaran`.
 pub fn state_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("KATAMARAN_HOME") {
         return Ok(PathBuf::from(dir));
@@ -166,10 +163,6 @@ pub fn state_dir() -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(home).join(".katamaran"))
 }
 
-/// Ensure the Katamaran state root directory exists, is owned by the current
-/// effective user, and has no group/other permissions (`0o700`). Allows an
-/// intentional user-owned symlink (e.g., `~/.katamaran` relocated to another
-/// volume) while rejecting symlinks owned by other users.
 pub fn ensure_private_state_dir(path: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -245,8 +238,6 @@ pub fn ensure_private_state_dir(path: &std::path::Path) -> anyhow::Result<()> {
     }
 }
 
-/// Atomically create a private (`0o700`) directory (rejecting symlinks and
-/// non-directories, verifying ownership by `geteuid()`, and tightening mode).
 pub fn ensure_private_dir(path: &std::path::Path) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -279,8 +270,6 @@ pub fn ensure_private_dir(path: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Verify via `getpeereid` that a host Unix domain socket peer runs as the
-/// current effective UID.
 pub fn peer_is_current_user(conn: &std::os::unix::net::UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     peer_is_uid(conn.as_raw_fd(), unsafe { libc::geteuid() })
@@ -322,7 +311,6 @@ mod tests {
             0o700
         );
 
-        // Tightens overly permissive existing directory.
         std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o755)).unwrap();
         ensure_private_dir(&nested).unwrap();
         assert_eq!(
@@ -334,7 +322,6 @@ mod tests {
             0o700
         );
 
-        // Rejects symlink for strict private dir, while state dir allows user-owned symlink.
         let link = base.join("link");
         symlink(&nested, &link).unwrap();
         assert!(ensure_private_dir(&link).is_err());

@@ -2,7 +2,6 @@ use super::status::{client_gone, read_log, send_bounded};
 use super::*;
 
 impl Daemon {
-    /// Serve one client connection until it closes.
     pub(super) fn serve(self: Arc<Self>, conn: UnixStream) {
         let _ = conn.set_read_timeout(Some(CLIENT_READ_TIMEOUT));
         let Ok(mut out) = conn.try_clone() else {
@@ -180,9 +179,6 @@ impl Daemon {
             self.k8s_reset(remove_images, &mut progress)
         };
         if write_failed {
-            // A progress write failed or timed out (possibly leaving a partial
-            // JSON line on the stream). Do not write the terminal response and
-            // close the connection now that k8s_reset has finished.
             return Err(());
         }
         let resp = match res {
@@ -304,7 +300,6 @@ impl Daemon {
             }
         }
     }
-    /// Where the guest's files are mounted on the Mac, while they are.
     fn files_path(&self) -> Option<PathBuf> {
         let g = self.lock();
         g.run
@@ -339,8 +334,6 @@ impl Daemon {
             .map_err(|e| RpcError::new(api::INTERNAL_ERROR, e.to_string()))
     }
 
-    /// Answer with the current tail, then stream `logs.data` notifications
-    /// as the file grows, until the client goes away.
     fn follow_logs(&self, id: Value, p: &LogsParams, out: &mut UnixStream) {
         let write_timeout = self.progress_write_timeout();
         let path = self.log_path(p.source);

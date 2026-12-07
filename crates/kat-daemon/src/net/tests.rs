@@ -92,7 +92,6 @@ fn refused_port_is_reported_once_and_retried_after_relisten() {
         Some(Event::Refused(TCP, 5000, _))
     ));
     assert_eq!(f.add(TCP, 5000), None);
-    // Never exposed, so removing it clears the refusal without calling unexpose.
     assert_eq!(f.remove(TCP, 5000), Some(Event::RefusedCleared(TCP, 5000)));
     assert_eq!(f.remove(TCP, 5000), None);
     assert!(matches!(f.add(TCP, 5000), Some(Event::Refused(..))));
@@ -172,7 +171,6 @@ fn forwarder_retries_transient_errors_and_cancels_on_remove() {
         }
     }
 
-    // Single Add fails transiently twice, then automatically succeeds without another Add.
     let calls = Arc::new(AtomicUsize::new(0));
     let (ev_tx, ev_rx) = mpsc::channel();
     let tx = spawn_forwarder_with(
@@ -198,7 +196,6 @@ fn forwarder_retries_transient_errors_and_cancels_on_remove() {
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     drop(tx);
 
-    // Remove cancels a pending transient retry so it never forwards later.
     let calls = Arc::new(AtomicUsize::new(0));
     let (ev_tx, ev_rx) = mpsc::channel();
     let tx = spawn_forwarder_with(
@@ -218,7 +215,6 @@ fn forwarder_retries_transient_errors_and_cancels_on_remove() {
         Event::Transient(TCP, 8081, _)
     ));
     tx.send(PortChange::Remove(TCP, 8081, 1)).unwrap();
-    // The remove cancels the retry and clears the add's reported error.
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::RefusedCleared(TCP, 8081)
@@ -256,7 +252,6 @@ fn forwarder_retries_failed_unexpose_and_cancels_on_re_add() {
         }
     }
 
-    // Unexpose fails once then automatically retries and succeeds without a second Remove.
     let unexpose_calls = Arc::new(AtomicUsize::new(0));
     let (ev_tx, ev_rx) = mpsc::channel();
     let tx = spawn_forwarder_with(
@@ -280,8 +275,6 @@ fn forwarder_retries_failed_unexpose_and_cancels_on_re_add() {
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::RemoveFailed(TCP, 9100, _)
     ));
-    // The first attempt is reported done right away, exactly once; the
-    // background retry then reports the removal.
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::RemoveDone(TCP, 9100, 1)
@@ -294,7 +287,6 @@ fn forwarder_retries_failed_unexpose_and_cancels_on_re_add() {
     assert_eq!(unexpose_calls.load(Ordering::SeqCst), 2);
     drop(tx);
 
-    // A new Add cancels a pending unexpose retry while the port is still active.
     let unexpose_calls = Arc::new(AtomicUsize::new(0));
     let (ev_tx, ev_rx) = mpsc::channel();
     let tx = spawn_forwarder_with(
@@ -323,8 +315,6 @@ fn forwarder_retries_failed_unexpose_and_cancels_on_re_add() {
         Event::RemoveDone(TCP, 9101, 1)
     );
     tx.send(PortChange::Add(TCP, 9101)).unwrap();
-    // The re-add re-reports the forward, replacing the failed removal in
-    // status, and cancels the pending unexpose retry.
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::Forwarded(TCP, 9101, vec![Ipv4Addr::LOCALHOST])
@@ -341,7 +331,6 @@ fn direct_unexpose_treats_proxy_not_found_as_removed() {
     fs::create_dir_all(&dir).unwrap();
     let fake = FakeGvproxy::start(&dir);
     let mut api = GvproxyApi::new(fake.api_sock.clone(), GUEST);
-    // gvproxy already closed the listener (e.g. the first reply was lost).
     assert_eq!(api.unexpose(TCP, 18_080), Ok(()));
     drop(fake);
     let _ = fs::remove_dir_all(&dir);
@@ -464,7 +453,6 @@ fn in_process_gvproxy_hands_the_vm_its_command_line() {
     }
     assert!(gv.token.is_file());
 
-    // The VM process served the API socket and could not remove it.
     fs::write(&gv.api_socket, "").unwrap();
     gv.stop();
     assert!(!gv.api_socket.exists() && !gv.token.exists());
@@ -478,10 +466,6 @@ struct ConnState {
     fin_sent: bool,
 }
 
-/// Minimal Ethernet/ARP/TCP state machine for [`GUEST`]: answers ARP and
-/// echoes `"guest:<data>"` on TCP connections to [`GUEST`], shared by both
-/// vfkit (`gvproxy` binary) and in-process (`libgvproxy.dylib`) round-trip
-/// tests.
 struct SyntheticGuestState {
     conns: BTreeMap<(u16, u16), ConnState>,
     next_isn: u32,
@@ -605,10 +589,6 @@ impl SyntheticGuestState {
     }
 }
 
-/// Minimal guest network responder connected to gvproxy's `-listen-vfkit`
-/// unixgram socket: answers ARP for [`GUEST`] and echoes `"guest:<data>"`
-/// on TCP connections to [`GUEST`], exercising real payload delivery
-/// through gvproxy's gVisor stack and forwarders.
 struct SyntheticGuest {
     stop: Arc<AtomicBool>,
     peer_sock: PathBuf,
@@ -767,9 +747,6 @@ impl Drop for SyntheticGuest {
     }
 }
 
-/// Talks to a real gvproxy if one is built: expose a port, deliver TCP
-/// payloads end-to-end through gvproxy's stack (both directly and via
-/// [`AddressesApi`]'s per-port Unix sockets), unexpose it, and see it gone.
 #[test]
 fn gvproxy_forwarder_api_round_trip() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -810,11 +787,8 @@ fn gvproxy_forwarder_api_round_trip() {
     assert!(again.to_string().contains("already running"), "{again}");
     api.unexpose(TCP, port).unwrap();
     assert_port_rebindable(port);
-    // A retried unexpose after a lost reply finds no proxy; that is a
-    // completed removal, not an error.
     api.unexpose(TCP, port).unwrap();
 
-    // Privileged port (< 1024): exposes unprivileged on macOS via lo0-scoped wildcard.
     let (low, ()) = try_test_low_port(|candidate| api.expose(TCP, candidate));
     assert!(
         LoopbackTcpListener::bind(low).is_err(),
@@ -824,11 +798,6 @@ fn gvproxy_forwarder_api_round_trip() {
     api.unexpose(TCP, low).unwrap();
     assert_port_rebindable(low);
 
-    // Forward addresses beyond 127.0.0.1: gvproxy serves the guest port
-    // on a Unix socket and the daemon listens on the Mac's addresses and
-    // relays real payloads end-to-end, privileged ports included.
-    // Without an alias this only covers 127.0.0.1; CI sets
-    // KATAMARAN_REQUIRE_LO0_ALIAS so a missing alias fails instead.
     let alias = TestLo0Alias::acquire();
     if alias.is_none() {
         eprintln!("note: no lo0 alias configured; alias payloads through gvproxy not tested");
@@ -858,8 +827,6 @@ fn gvproxy_forwarder_api_round_trip() {
         assert!(!sock.exists());
         assert_port_rebindable(p);
     }
-    // When only localhost is busy and a real lo0 alias is configured, the
-    // alias still binds and delivers payloads while localhost is skipped.
     if let Some(a) = &alias {
         let busy_lo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let partial_port = busy_lo.local_addr().unwrap().port();
@@ -870,8 +837,6 @@ fn gvproxy_forwarder_api_round_trip() {
         assert!(!crate::autofwd::Upstream::socket(&gv_dir, partial_port).exists());
         drop(busy_lo);
     }
-    // When every configured address is already in use, the forward is
-    // refused and nothing is left behind in gvproxy.
     let busy = LoopbackTcpListener::bind_on(&configured, 0).unwrap();
     assert_eq!(busy.addrs(), configured.as_slice());
     let busy_port = busy.local_addr().unwrap().port();
@@ -883,7 +848,6 @@ fn gvproxy_forwarder_api_round_trip() {
     drop(busy);
     assert_eq!(addrs.port_label(TCP, port), addrs_label(&configured));
 
-    // Dropping AddressesApi stops active listeners and removes their sockets.
     addrs.expose(TCP, port).unwrap();
     let sock = crate::autofwd::Upstream::socket(&gv_dir, port);
     assert!(sock.exists());
@@ -897,12 +861,6 @@ fn gvproxy_forwarder_api_round_trip() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Loads the default in-process `libgvproxy.dylib` with the exact arguments
-/// produced by [`Gvproxy::in_process`], wires [`SyntheticGuestState`] to
-/// its C frame callbacks (`kat_gvproxy_start` / `kat_gvproxy_tx`), and
-/// verifies [`AddressesApi`] (`protocol: "unix"`) delivers real TCP
-/// payloads end-to-end on regular and privileged ports (and `lo0` aliases)
-/// and cleans up cleanly on unexpose and drop.
 #[cfg(target_os = "macos")]
 #[test]
 fn in_process_gvproxy_addresses_api_round_trip() {
@@ -982,7 +940,6 @@ fn in_process_gvproxy_addresses_api_round_trip() {
         !start_sym.is_null() && !tx_sym.is_null(),
         "missing inproc gvproxy symbols"
     );
-    // SAFETY: exported by cmd/gvproxy/inproc.go with these exact C signatures.
     let start_fn: StartFn = unsafe { std::mem::transmute(start_sym) };
     let tx_fn: TxFn = unsafe { std::mem::transmute(tx_sym) };
 
@@ -1067,11 +1024,9 @@ fn in_process_gvproxy_addresses_api_round_trip() {
             sock.display()
         );
         assert_port_rebindable(p);
-        // Repeated unexpose after removal finds "proxy not found" and succeeds.
         addrs.unexpose(TCP, p).unwrap();
     }
 
-    // Dropping AddressesApi stops active listeners and cleans up sockets.
     addrs.expose(TCP, high).unwrap();
     let sock = crate::autofwd::Upstream::socket(&gv_dir, high);
     assert!(sock.exists());
@@ -1119,8 +1074,6 @@ fn loopback_tcp_listener_binds_low_port_and_filters_endpoints() {
     assert!(!is_allowed_v4_pair(&only_lo, lo, lan));
     assert!(!is_allowed_v4_pair(&only_lo, v6, v6));
 
-    // An lo0 alias: reachable when listed, from itself, loopback, or
-    // another lo0 alias, never from a LAN peer.
     let alias: SocketAddr = "172.16.1.200:443".parse().unwrap();
     let alias_peer: SocketAddr = "172.16.1.200:50000".parse().unwrap();
     let other_alias_peer: SocketAddr = "172.16.1.201:50000".parse().unwrap();
@@ -1147,7 +1100,6 @@ fn loopback_tcp_listener_binds_low_port_and_filters_endpoints() {
 #[test]
 fn forward_addresses_must_be_on_loopback() {
     assert!(is_loopback_interface_addr(Ipv4Addr::LOCALHOST));
-    // TEST-NET-1: assigned to no interface.
     let nowhere = Ipv4Addr::new(192, 0, 2, 1);
     assert!(!is_loopback_interface_addr(nowhere));
     assert_eq!(
@@ -1156,7 +1108,6 @@ fn forward_addresses_must_be_on_loopback() {
             .map(|e| e.kind()),
         Some(io::ErrorKind::AddrNotAvailable)
     );
-    // Skipped and deduplicated, while the loopback address still binds.
     let l = LoopbackTcpListener::bind_on(&[nowhere, Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST], 0)
         .unwrap();
     assert_eq!(l.raw_fds().len(), 1);
@@ -1216,7 +1167,6 @@ fn dropping_forwarder_cancels_queued_changes_and_retries() {
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         8001
     );
-    // Queue additional operations behind the in-flight call.
     fwd.send(PortChange::Add(TCP, 8002)).unwrap();
     fwd.send(PortChange::Add(TCP, 8003)).unwrap();
     fwd.send(PortChange::Remove(TCP, 8001, 1)).unwrap();
@@ -1286,8 +1236,6 @@ fn accept_unix_until_stop(
     }
 }
 
-/// Read a complete HTTP/1.1 request (headers up to `\r\n\r\n` plus the full
-/// `Content-Length` body), handling arbitrary chunking across `read` calls.
 fn read_http_request(conn: &mut UnixStream) -> Option<(String, String)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
@@ -1329,9 +1277,6 @@ fn read_http_request(conn: &mut UnixStream) -> Option<(String, String)> {
     Some((path, body))
 }
 
-/// Minimal fake gvproxy `-services` server implementing `/forwarder/expose`
-/// and `/forwarder/unexpose` for `protocol: "unix"` with echo sockets and
-/// configurable lost-response fault injection.
 struct FakeGvproxy {
     api_sock: PathBuf,
     drop_next_expose_reply: Arc<AtomicBool>,
@@ -1411,7 +1356,6 @@ impl FakeGvproxy {
                                     },
                                 );
                                 if s_drop_exp.swap(false, Ordering::SeqCst) {
-                                    // Simulate lost HTTP response after socket bound.
                                     continue;
                                 }
                                 write_resp(&mut conn, "200 OK", "");
@@ -1427,7 +1371,6 @@ impl FakeGvproxy {
                     }
                     "/services/forwarder/unexpose" => {
                         if s_fail_unexp.swap(false, Ordering::SeqCst) {
-                            // Drop connection before removing the proxy.
                             continue;
                         }
                         if proxies.remove(&local).is_none() {
@@ -1435,7 +1378,6 @@ impl FakeGvproxy {
                             continue;
                         }
                         if s_drop_unexp.swap(false, Ordering::SeqCst) {
-                            // Simulate lost HTTP response after proxy closed.
                             continue;
                         }
                         write_resp(&mut conn, "200 OK", "");
@@ -1480,8 +1422,8 @@ fn tcp_echo(addr: Ipv4Addr, port: u16, msg: &str) -> String {
     out
 }
 
-/// Hand out distinct high ports across parallel tests outside macOS's
-/// ephemeral port range (`49152..=65535`).
+// EXTERNAL: Hand out distinct high ports across parallel tests outside macOS's
+// ephemeral port range (`49152..=65535`).
 fn free_high_port() -> u16 {
     static NEXT: Mutex<u16> = Mutex::new(0);
     let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1501,9 +1443,9 @@ fn free_high_port() -> u16 {
     }
 }
 
-/// Confirm `port` can be rebound once closed, polling briefly on
-/// `AddrInUse` in case a parallel test subprocess briefly inherited the fd
-/// during macOS's non-atomic `socket()` + `FIOCLEX` window.
+// EXTERNAL: Confirm `port` can be rebound once closed, polling briefly on
+// `AddrInUse` in case a parallel test subprocess briefly inherited the fd
+// during macOS's non-atomic `socket()` + `FIOCLEX` window.
 fn assert_port_rebindable(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -1531,7 +1473,6 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
         &dir,
         &[Ipv4Addr::LOCALHOST],
     );
-    // UDP reports 127.0.0.1 even when configured with extra addresses.
     let alias = Ipv4Addr::new(172, 16, 1, 200);
     let udp_check = AddressesApi::new(
         GvproxyApi::new(fake.api_sock.clone(), GUEST),
@@ -1548,7 +1489,6 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
     let port = free_high_port();
     let sock = crate::autofwd::Upstream::socket(&dir, port);
 
-    // 1. First expose binds the socket in gvproxy, then loses the response.
     fake.drop_next_expose_reply.store(true, Ordering::SeqCst);
     assert!(matches!(
         fwd.add(TCP, port),
@@ -1556,8 +1496,6 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
     ));
     assert!(sock.exists(), "live gvproxy socket must exist after bound");
 
-    // Retry must preserve the live socket, reconcile "already running",
-    // bind the Mac TCP listener, and relay payloads.
     assert_eq!(
         fwd.add(TCP, port),
         Some(Event::Forwarded(TCP, port, vec![Ipv4Addr::LOCALHOST]))
@@ -1568,10 +1506,6 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
     );
     assert_eq!(fwd.remove(TCP, port), Some(Event::Removed(TCP, port)));
 
-    // 2. Rollback failure when Mac port is busy and unexpose fails before
-    // gvproxy removes the proxy: live socket is preserved and reconciled
-    // when the guest removes the refused port and later re-adds it, OR
-    // cleaned up promptly via unexpose retries when left removed.
     let busy_port = free_high_port();
     let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, busy_port)).unwrap();
     let busy_sock = crate::autofwd::Upstream::socket(&dir, busy_port);
@@ -1585,9 +1519,6 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
         busy_sock.exists(),
         "failed rollback must not unlink a live gvproxy socket"
     );
-    // Removing the refused port without re-adding cleans up the leaked
-    // gvproxy Unix socket (even if cleanup itself hits a transient failure
-    // and must be retried).
     fake.fail_next_unexpose_before_remove
         .store(true, Ordering::SeqCst);
     assert!(matches!(
@@ -1603,7 +1534,7 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
         !busy_sock.exists(),
         "removing a refused port after rollback failure must clean up its Unix socket"
     );
-    // After freeing the Mac port and re-adding, forwarding works cleanly.
+    // EXTERNAL: After freeing the Mac port and re-adding, forwarding works cleanly.
     // Retry briefly in case a parallel test subprocess transiently inherited
     // `busy`'s fd during macOS's non-atomic `socket()` + `FIOCLEX` window.
     drop(busy);
@@ -1625,8 +1556,6 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
         "gv:rollback-ok"
     );
 
-    // 3. Verify the worker thread automatically retries upstream cleanup
-    // for a refused port left removed without ever re-adding it.
     drop(fwd);
     let busy2_port = free_high_port();
     let busy2 = TcpListener::bind((Ipv4Addr::LOCALHOST, busy2_port)).unwrap();
@@ -1656,8 +1585,6 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
     fake.fail_next_unexpose_before_remove
         .store(true, Ordering::SeqCst);
     worker.send(PortChange::Remove(TCP, busy2_port, 1)).unwrap();
-    // The port never listened on the Mac, so a failed gvproxy cleanup
-    // only clears its refusal in status; the cleanup retries quietly.
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::RefusedCleared(TCP, busy2_port)
@@ -1693,9 +1620,6 @@ fn addresses_api_makes_unexpose_idempotent_and_reconciles_readd() {
         &[Ipv4Addr::LOCALHOST],
     ));
 
-    // Removing a published port closes its Mac listeners even when gvproxy
-    // cannot confirm dropping its private Unix socket: the removal is
-    // complete on the Mac, and a re-add reconciles the uncertain socket.
     for fail_before_remove in [false, true] {
         let p = free_high_port();
         assert_eq!(
@@ -1704,18 +1628,14 @@ fn addresses_api_makes_unexpose_idempotent_and_reconciles_readd() {
         );
         assert_eq!(tcp_echo(Ipv4Addr::LOCALHOST, p, "before"), "gv:before");
         if fail_before_remove {
-            // gvproxy errors before dropping its socket.
             fake.fail_next_unexpose_before_remove
                 .store(true, Ordering::SeqCst);
         } else {
-            // gvproxy drops its socket but the reply is lost.
             fake.drop_next_unexpose_reply.store(true, Ordering::SeqCst);
         }
         assert_eq!(fwd.remove(TCP, p), Some(Event::Removed(TCP, p)));
         assert_port_rebindable(p);
 
-        // The guest re-adds the port: the gvproxy socket is verified or
-        // recreated and the new listener relays again.
         assert_eq!(
             fwd.add(TCP, p),
             Some(Event::Forwarded(TCP, p, vec![Ipv4Addr::LOCALHOST]))
@@ -1740,10 +1660,6 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
     fs::create_dir_all(&dir).unwrap();
     let fake = FakeGvproxy::start(&dir);
 
-    // 1. Active port whose gvproxy unexpose fails before removing the
-    // proxy: Mac listeners close and Event::Removed arrives immediately,
-    // while the worker quietly retries gvproxy cleanup in the background
-    // until the Unix socket disappears without any re-add.
     let (ev_tx, ev_rx) = mpsc::channel();
     let worker = spawn_forwarder_with(
         AddressesApi::new(
@@ -1780,8 +1696,6 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
         Event::RemoveDone(TCP, p1, 1)
     );
     assert_port_rebindable(p1);
-    // Background retry finishes the upstream unexpose quietly (never
-    // emitting RemoveFailed) and removes the Unix socket.
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::RefusedCleared(TCP, p1)
@@ -1793,8 +1707,6 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
     assert!(ev_rx.recv_timeout(Duration::from_millis(100)).is_err());
     drop(worker);
 
-    // 2. Re-adding the port before the background cleanup retry runs
-    // cancels the cleanup retry and reconciles the existing Unix socket.
     let (ev_tx, ev_rx) = mpsc::channel();
     let worker = spawn_forwarder_with(
         AddressesApi::new(
@@ -1834,7 +1746,6 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::Forwarded(TCP, p2, vec![Ipv4Addr::LOCALHOST])
     );
-    // Past the retry window: no cleanup retry fired to tear down p2.
     assert!(ev_rx.recv_timeout(Duration::from_millis(150)).is_err());
     assert!(sock2.exists());
     assert_eq!(tcp_echo(Ipv4Addr::LOCALHOST, p2, "kept"), "gv:kept");
@@ -1851,8 +1762,6 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
     assert!(!sock2.exists());
     drop(worker);
 
-    // 3. Persistent upstream cleanup failure stops after
-    // MAX_TRANSIENT_RETRIES without emitting RemoveFailed.
     struct AlwaysFailCleanup {
         unexpose_calls: Arc<AtomicUsize>,
         cleaned: bool,
@@ -1865,7 +1774,6 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
         fn unexpose(&mut self, _: PortProto, _: u16) -> Result<(), ForwardError> {
             let n = self.unexpose_calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
-                // Simulate Mac listeners closed while upstream stays stuck.
                 Ok(())
             } else {
                 Err(ForwardError::Transient("gvproxy gone".into()))
@@ -1956,7 +1864,6 @@ fn addresses_api_enforces_listener_descriptor_cap_without_leaking_gvproxy_socket
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let fake = FakeGvproxy::start(&dir);
-    // 2 listener fds fits 2 single-address ports (1 fd each on Tokio).
     let budget = crate::autofwd::RelayBudget::with_limits(2, 4);
     let mut api = AddressesApi::with_budget(
         GvproxyApi::new(fake.api_sock.clone(), GUEST),
@@ -1983,7 +1890,6 @@ fn addresses_api_enforces_listener_descriptor_cap_without_leaking_gvproxy_socket
     );
     assert!(!api.has_pending_cleanup(TCP, p3));
 
-    // Unexposing p1 returns its descriptor so p3 can bind and relay.
     api.unexpose(TCP, p1).unwrap();
     assert_eq!(budget.listener_fds(), 1);
     api.expose(TCP, p3).unwrap();
@@ -2012,8 +1918,6 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
     fs::create_dir_all(&dir).unwrap();
     let fake = FakeGvproxy::start(&dir);
 
-    // Exactly 1 listener descriptor: fits one socket, even
-    // though `forward_addresses` lists two entries (localhost + missing).
     let budget = crate::autofwd::RelayBudget::with_limits(1, 4);
     let configured = [Ipv4Addr::LOCALHOST, missing];
     let mut api = AddressesApi::with_budget(
@@ -2041,10 +1945,6 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
     check_small(&mut api, low);
     drop(api);
 
-    // If a real lo0 alias is configured, verify privileged-port (<1024)
-    // accounting for both unprivileged (single lo0-scoped wildcard socket ->
-    // 1 fd) and root (two specific sockets -> 2 fds; 1 fd refuses with
-    // CapacityExhausted without leaking a gvproxy Unix socket).
     if let Some(alias) = TestLo0Alias::acquire() {
         let both = [Ipv4Addr::LOCALHOST, alias.addr];
         if unsafe { libc::geteuid() } != 0 {
@@ -2096,8 +1996,6 @@ fn addresses_api_preflight_allows_smaller_bind_with_missing_alias_and_low_port()
             drop(api_tight);
         }
 
-        // High port with 1 fd and real alias busy: partial bind on
-        // localhost succeeds within 1 fd.
         let busy_alias = TcpListener::bind((alias.addr, 0)).unwrap();
         let partial_port = busy_alias.local_addr().unwrap().port();
         let mut api_partial = AddressesApi::with_budget(
@@ -2159,9 +2057,6 @@ fn bind_reserved_preserves_partial_bind_when_second_addr_is_busy_at_single_slot(
     let alias = Ipv4Addr::new(172, 16, 1, 200);
     let two_addrs = vec![Ipv4Addr::LOCALHOST, alias];
 
-    // Case 1: Only 1 socket slot remains, addr 1
-    // is bindable, and addr 2 is busy (AddrInUse). Partial bind on addr 1
-    // must succeed without ever exceeding 1 held slot.
     let (active, peak) = make_tracker();
     let (listener, permits) = LoopbackTcpListener::bind_eligible_addrs_reserved(
         two_addrs.clone(),
@@ -2197,9 +2092,6 @@ fn bind_reserved_preserves_partial_bind_when_second_addr_is_busy_at_single_slot(
     drop(permits);
     assert_eq!(active.load(Ordering::SeqCst), 0);
 
-    // Case 2: Only 1 socket slot remains, and BOTH addresses are actually
-    // free/bindable. Must report CapacityExhausted and release all slots
-    // without ever exceeding 1 held slot.
     let (active2, peak2) = make_tracker();
     let res = LoopbackTcpListener::bind_eligible_addrs_reserved(
         two_addrs,
@@ -2208,7 +2100,6 @@ fn bind_reserved_preserves_partial_bind_when_second_addr_is_busy_at_single_slot(
         &mut || try_slot(&active2, &peak2),
         &mut |addr, port, _| {
             if addr == alias {
-                // Simulate a distinct free alias address at the same port.
                 TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             } else {
                 TcpListener::bind((addr, port))
@@ -2227,7 +2118,6 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
     fs::create_dir_all(&dir).unwrap();
     let fake = FakeGvproxy::start(&dir);
 
-    // 2 listener fds = 2 single-address ports.
     let budget = crate::autofwd::RelayBudget::with_limits(2, 4);
     let api = AddressesApi::with_budget(
         GvproxyApi::new(fake.api_sock.clone(), GUEST),
@@ -2258,8 +2148,6 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
     );
     assert_eq!(budget.listener_fds(), 2);
 
-    // Pool is full: send ONE Add for p3 and ONE Add for p4 -> both enter
-    // CapacityWait rather than Refused and leave no gvproxy sockets.
     worker.send(PortChange::Add(TCP, p3)).unwrap();
     assert!(matches!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -2272,7 +2160,6 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
         Event::CapacityWait(TCP, p, _) if p == p4
     ));
-    // Guest cancels p4 before capacity returns.
     worker.send(PortChange::Remove(TCP, p4, 1)).unwrap();
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -2283,8 +2170,6 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
         Event::RemoveDone(TCP, p4, 1)
     );
 
-    // Removing p1 releases 3 descriptors and automatically forwards p3
-    // without any second PortChange::Add from the guest.
     worker.send(PortChange::Remove(TCP, p1, 2)).unwrap();
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -2301,8 +2186,6 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
     assert_eq!(tcp_echo(Ipv4Addr::LOCALHOST, p3, "resumed"), "gv:resumed");
     assert!(!crate::autofwd::Upstream::socket(&dir, p4).exists());
 
-    // Cross-forwarder release: an automatic listener sharing the same
-    // RelayBudget frees a slot and wakes the published worker for p5.
     worker.send(PortChange::Remove(TCP, p2, 3)).unwrap();
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -2368,8 +2251,6 @@ fn bound_if_index(fd: RawFd) -> libc::c_uint {
     idx
 }
 
-/// Find an active non-loopback IPv4 address on this Mac (e.g. `en0`) to test
-/// non-loopback peer rejection against filtered loopback listeners.
 fn first_non_loopback_v4() -> Option<Ipv4Addr> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -2398,9 +2279,6 @@ fn first_non_loopback_v4() -> Option<Ipv4Addr> {
     found
 }
 
-/// A non-loopback source address for the peer-rejection probe. In strict
-/// mode (`KATAMARAN_REQUIRE_LO0_ALIAS`) a missing one fails the test rather
-/// than silently skipping the probe.
 fn probe_source_v4() -> Option<Ipv4Addr> {
     let found = first_non_loopback_v4();
     assert!(
@@ -2411,8 +2289,6 @@ fn probe_source_v4() -> Option<Ipv4Addr> {
     found
 }
 
-/// A TCP socket bound to local source `src`; panics instead of skipping if
-/// the bind fails, so the probe can never pass without running.
 fn socket_from(src: Ipv4Addr) -> OwnedFd {
     let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     assert!(raw >= 0, "socket: {}", io::Error::last_os_error());
@@ -2443,10 +2319,6 @@ fn socket_from(src: Ipv4Addr) -> OwnedFd {
     fd
 }
 
-/// Connect from a specific local source IPv4 to `(dst, port)` and confirm
-/// the listener does not echo data (either connect fails or peer is dropped).
-/// A control connection first proves that `src` reaches an unfiltered
-/// listener on `dst`, so the rejection comes from the forward's peer filter.
 fn assert_non_loopback_source_rejected(src: Ipv4Addr, dst: Ipv4Addr, port: u16) {
     let control = TcpListener::bind((dst, 0)).unwrap();
     let control_port = control.local_addr().unwrap().port();
@@ -2492,15 +2364,12 @@ fn assert_non_loopback_source_rejected(src: Ipv4Addr, dst: Ipv4Addr, port: u16) 
         )
     } < 0
     {
-        // Blocked at connect time.
         return;
     }
     let mut s = TcpStream::from(fd);
     s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let _ = s.write_all(b"lan-probe");
     let _ = s.shutdown(std::net::Shutdown::Write);
-    // The filter closes the accepted connection: EOF or a reset. A timeout
-    // means the connection stayed open, which is not a rejection.
     let mut resp = Vec::new();
     match s.read_to_end(&mut resp) {
         Ok(_) => {}
@@ -2528,12 +2397,10 @@ fn specific_alias_socket_scopes_to_lo0_and_rejects_non_loopback_peer() {
     let lo0 = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
     assert_ne!(lo0, 0);
 
-    // Default localhost path keeps the plain TcpListener without filtering.
     let plain = LoopbackTcpListener::bind_on(&[Ipv4Addr::LOCALHOST], 0).unwrap();
     assert_eq!(plain.filter_endpoints, vec![false]);
     assert_eq!(bound_if_index(plain.raw_fds()[0]), 0);
 
-    // Specific-address alias scope: IP_BOUND_IF == lo0 + local peer filter.
     let (scoped, _) =
         LoopbackTcpListener::bind_on_inner(&[Ipv4Addr::LOCALHOST], 0, true, &mut || Some(()))
             .unwrap();
@@ -2567,9 +2434,6 @@ fn specific_alias_socket_scopes_to_lo0_and_rejects_non_loopback_peer() {
     server.join().unwrap();
 }
 
-/// A real `lo0` alias for integration testing: uses `KATAMARAN_TEST_LO0_ALIAS`,
-/// an already-assigned non-`127.0.0.1` IPv4 on `lo0`, or (when running as root)
-/// provisions and removes a temporary alias via `ifconfig lo0`.
 struct TestLo0Alias {
     addr: Ipv4Addr,
     provisioned: bool,
@@ -2591,7 +2455,6 @@ impl TestLo0Alias {
                 provisioned: false,
             });
         }
-        // Discover any existing non-127.0.0.1 IPv4 alias on lo0.
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         if unsafe { libc::getifaddrs(&mut head) } == 0 {
             let mut found = None;
@@ -2620,7 +2483,6 @@ impl TestLo0Alias {
                 });
             }
         }
-        // When running as root, provision a temporary alias and remove it on Drop.
         if unsafe { libc::geteuid() } == 0 {
             let candidate = Ipv4Addr::new(172, 16, 254, 200);
             let ok = Command::new("/sbin/ifconfig")
@@ -2643,9 +2505,6 @@ impl TestLo0Alias {
     }
 }
 
-/// Whether an opt-in test requirement such as `KATAMARAN_REQUIRE_LO0_ALIAS`
-/// is set. CI sets these so alias and real-gvproxy coverage fails loudly
-/// instead of being skipped when its prerequisites are missing.
 fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
 }
@@ -2673,7 +2532,6 @@ fn alias_forwarding_round_trip_on_regular_and_low_ports() {
     let lo0 = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
     let configured = [Ipv4Addr::LOCALHOST, alias.addr];
 
-    // Verify socket scoping directly on a real specific-address alias bind.
     let direct = LoopbackTcpListener::bind_on(&configured, 0).unwrap();
     assert_eq!(direct.addrs(), &configured);
     assert_eq!(direct.raw_fds().len(), 2);
@@ -2681,8 +2539,6 @@ fn alias_forwarding_round_trip_on_regular_and_low_ports() {
     assert_eq!(bound_if_index(direct.raw_fds()[1]), lo0);
     drop(direct);
 
-    // End-to-end AddressesApi payload round trips on both configured
-    // addresses for regular (>=1024) and privileged (<1024) ports.
     let dir = std::env::temp_dir().join(format!("kat-alias-rt-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -2736,7 +2592,6 @@ fn bind_darwin_lo0_wildcard_fallback_disables_so_reuseaddr() {
     assert_eq!(rc, 0);
     assert_eq!(reuse, 0, "SO_REUSEADDR must be 0 on wildcard fallback");
 
-    // Second wildcard bind on the same port must fail with AddrInUse.
     let err = bind_darwin_lo0(Ipv4Addr::UNSPECIFIED, port).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
     drop(first);
@@ -2753,11 +2608,9 @@ fn gvproxy_api_tracks_uncertain_state_and_addresses_api_delegates_udp_cleanup() 
     let listener = UnixListener::bind(&sock).unwrap();
 
     let srv = thread::spawn(move || {
-        // 1. Expose UDP 5353: accept and close without replying -> Transient.
         let (conn1, _) = listener.accept().unwrap();
         drop(conn1);
 
-        // 2. Retry expose UDP 5353: reply 500 "proxy already running" -> GvproxyApi reconciles to Ok(()).
         let (mut conn2, _) = listener.accept().unwrap();
         let mut buf = [0u8; 1024];
         let _ = conn2.read(&mut buf);
@@ -2766,7 +2619,6 @@ fn gvproxy_api_tracks_uncertain_state_and_addresses_api_delegates_udp_cleanup() 
             );
         drop(conn2);
 
-        // 3. Expose UDP 5354: Transient again -> left uncertain for Forwards cleanup.
         let (conn3, _) = listener.accept().unwrap();
         drop(conn3);
     });
@@ -2777,11 +2629,9 @@ fn gvproxy_api_tracks_uncertain_state_and_addresses_api_delegates_udp_cleanup() 
     assert!(matches!(err, ForwardError::Transient(_)));
     assert!(api.has_pending_cleanup(PortProto::Udp, 5353));
 
-    // Retry gets "proxy already running", reconciles cleanly, and clears pending cleanup.
     api.expose(PortProto::Udp, 5353).unwrap();
     assert!(!api.has_pending_cleanup(PortProto::Udp, 5353));
 
-    // Uncertain UDP port propagates has_pending_cleanup through AddressesApi.
     assert!(matches!(
         api.expose(PortProto::Udp, 5354),
         Err(ForwardError::Transient(_))

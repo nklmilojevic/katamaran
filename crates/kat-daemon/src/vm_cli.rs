@@ -1,7 +1,3 @@
-//! `kat vm shell` and `kat vm exec`: root shell and command execution inside
-//! the Linux VM's own namespaces (not an LXC machine), relayed over
-//! `<home>/run/vm-exec.sock` (see [`kat_proto::vm_exec`]).
-
 use std::collections::VecDeque;
 use std::ffi::CString;
 #[cfg(test)]
@@ -29,8 +25,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
 const VM_START_TIMEOUT: Duration = Duration::from_secs(180);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(50);
-/// Maximum time a non-PTY `SIGINT` waits for the guest to acknowledge receipt
-/// (`SignalAck`) before falling back to disconnecting the session.
 const SIGINT_DELIVERY_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(clap::Subcommand)]
@@ -94,9 +88,6 @@ fn exec_cmd(args: VmExecArgs) -> anyhow::Result<()> {
     run_spec(args.workdir, &args.env, args.cmd, args.tty, args.no_stdin)
 }
 
-/// Reopen any closed standard descriptor (`kat vm exec ... >&-`) on
-/// `/dev/null`, so it can neither fail local I/O setup nor be silently reused
-/// by a later `open`/`pipe` and mistaken for the caller's stdio.
 fn ensure_stdio_open() {
     for fd in 0..3 {
         if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
@@ -132,9 +123,6 @@ fn run_spec(
     ensure_stdio_open();
     let spec = build_spec(workdir, extra_env, argv, allocate_pty)?;
     let initial_tty_size = spec.tty.as_ref().map(|t| (t.rows, t.cols));
-    // Every fallible local setup step (helper processes, pipes) happens BEFORE
-    // the command is submitted, so a local failure never leaves a root command
-    // running in the VM with an unknown outcome.
     let local = LocalIo::prepare(Some(1), Some(2), no_stdin)
         .context("cannot set up local terminal I/O for the VM session")?;
     let (conn, session_token, sock_path) = connect_and_start(&spec)?;
@@ -148,8 +136,6 @@ fn run_spec(
     )? {
         SessionExit::Code(code) => std::process::exit(code),
         SessionExit::Signal(sig) => {
-            // Raw mode has already been restored; re-raise with default
-            // disposition so parent processes observe the signal termination.
             unsafe {
                 libc::signal(sig, libc::SIG_DFL);
                 libc::raise(sig);
@@ -178,8 +164,6 @@ fn build_spec(
             cols,
         }
     });
-    // Non-PTY sessions are flow-controlled per stream so a stalled stdout
-    // reader can never block stderr (see `kat_proto::vm_exec`).
     let output_window = if tty.is_none() {
         vm_exec::OUTPUT_WINDOW_DEFAULT
     } else {
@@ -192,8 +176,6 @@ fn build_spec(
         tty,
         output_window,
     };
-    // Reject an oversized command line/environment locally, before anything
-    // is sent, so the outcome is never ambiguous.
     if vm_exec::write(&mut io::sink(), &VmExecMsg::Exec(spec.clone())).is_err() {
         bail!(
             "the command and environment are too large to send to the VM (limit {} KiB)",
@@ -233,7 +215,6 @@ fn parse_env(
     Ok(env)
 }
 
-/// Restores the terminal mode when dropped.
 struct RawMode {
     fd: RawFd,
     saved: libc::termios,
@@ -293,30 +274,16 @@ fn needs_blocking_relay(fd: RawFd) -> bool {
     !(unsafe { libc::fstat(fd, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFREG)
 }
 
-/// Entrypoint for the hidden `katamaran vm-io-relay` helper process.
-///
-/// Reads destination-tagged frames from fd 3 and writes them in strict FIFO
-/// order to inherited stdout (fd 4) or stderr (fd 5), reporting any write
-/// `errno` on fd 6 before exiting and signalling downstream write progress with
-/// a byte on the nonblocking fd 7. Never touches fds 0/1/2 (`/dev/null`).
 pub fn run_io_relay_helper() -> ! {
     let code = run_output_relay_fds(3, 4, 5, 6, 7);
     unsafe { libc::_exit(code) }
 }
 
-/// Entrypoint for the hidden `katamaran vm-stdin-relay` helper process
-/// (fds: 3 = caller's blocking stdin, 4 = private pipe to the session,
-/// 5 = death pipe whose write end only the session holds).
 pub fn run_stdin_relay_helper() -> ! {
     let code = run_stdin_relay_fds(3, 4, 5);
     unsafe { libc::_exit(code) }
 }
 
-/// Copy `in_fd` to `out_fd` without ever touching `in_fd`'s file flags. Reads
-/// only when `in_fd` is readable AND the session is still alive: once
-/// `death_fd` reports hangup (the session ended or was killed, even by
-/// `SIGKILL`), the helper exits without consuming any more of the caller's
-/// input.
 fn run_stdin_relay_fds(in_fd: RawFd, out_fd: RawFd, death_fd: RawFd) -> i32 {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
@@ -348,7 +315,7 @@ fn run_stdin_relay_fds(in_fd: RawFd, out_fd: RawFd, death_fd: RawFd) -> i32 {
         if pfds[1].revents == 0 {
             continue;
         }
-        // Read at most what is available right now, so a concurrent reader of
+        // EXTERNAL: Read at most what is available right now, so a concurrent reader of
         // a shared stdin draining it first can leave this helper blocked in
         // `read` (and blind to `death_fd`) for at most one byte's worth of
         // input. Readable-with-0-available (EOF, terminal ^D) reads 1 byte,
@@ -394,9 +361,6 @@ fn relay_read_exact(fd: RawFd, buf: &mut [u8]) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Best-effort progress notification: one byte on the nonblocking
-/// `progress_fd` (dropped when the pipe is already full, which still leaves
-/// the reader a pending wakeup).
 fn relay_note_progress(progress_fd: RawFd) {
     if progress_fd >= 0 {
         let b = [0u8; 1];
@@ -409,12 +373,6 @@ fn relay_note_progress(progress_fd: RawFd) {
     }
 }
 
-/// Upper bound per downstream `write` in the relay helper. A blocking pipe
-/// write returns only once its whole buffer is accepted, so every
-/// `RELAY_WRITE_SLICE` bytes a reader consumes produce a progress note. The
-/// split-drain survivor therefore treats a reader as stalled only if it
-/// consumes less than one slice (4 KiB) within `SPLIT_DRAIN_SURVIVOR_IDLE`
-/// (2 s), while bulk relaying stays at 16 writes per 64 KiB frame.
 const RELAY_WRITE_SLICE: usize = 4 << 10;
 
 fn relay_write_all(fd: RawFd, data: &[u8], progress_fd: RawFd) -> Result<(), libc::c_int> {
@@ -434,8 +392,6 @@ fn relay_write_all(fd: RawFd, data: &[u8], progress_fd: RawFd) -> Result<(), lib
         match e.kind() {
             io::ErrorKind::Interrupted => continue,
             io::ErrorKind::WouldBlock => {
-                // Support callers where one of stdout/stderr was already
-                // O_NONBLOCK while the other was blocking.
                 let mut pfd = libc::pollfd {
                     fd,
                     events: libc::POLLOUT,
@@ -483,8 +439,6 @@ fn run_output_relay_fds(
     status_fd: RawFd,
     progress_fd: RawFd,
 ) -> i32 {
-    // Ignore SIGPIPE so downstream broken pipes return EPIPE explicitly and
-    // can be reported over `status_fd`.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
@@ -580,9 +534,6 @@ struct HelperProc {
 }
 
 impl HelperProc {
-    /// Spawn the single ordered output relay helper with `3 -> cmd_r`,
-    /// `4 -> out_fd` (or `/dev/null`), `5 -> err_fd` (or `/dev/null`),
-    /// `6 -> status_w`, `7 -> progress_w`.
     fn spawn_output_relay(
         cmd_r: RawFd,
         out_fd: Option<RawFd>,
@@ -603,8 +554,6 @@ impl HelperProc {
         )
     }
 
-    /// Spawn the stdin relay helper with `3 -> stdin_fd`, `4 -> pipe_w`,
-    /// `5 -> death_r` (see [`run_stdin_relay_fds`]).
     fn spawn_stdin_relay(stdin_fd: RawFd, pipe_w: RawFd, death_r: RawFd) -> io::Result<Self> {
         Self::spawn_self_helper(
             c"vm-stdin-relay",
@@ -613,10 +562,6 @@ impl HelperProc {
         )
     }
 
-    /// Spawn this executable as a hidden helper (`<exe> <mode>`) via
-    /// `posix_spawn` with `0/1/2 -> /dev/null`, `fds[i] -> 3 + i` (`None` ->
-    /// `/dev/null`), an empty environment, termination signals blocked, and
-    /// `POSIX_SPAWN_CLOEXEC_DEFAULT` so nothing else is inherited.
     fn spawn_self_helper(
         mode: &std::ffi::CStr,
         test_env: &std::ffi::CStr,
@@ -626,8 +571,6 @@ impl HelperProc {
         let exe_c = CString::new(exe.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in executable path"))?;
 
-        // Relocate every source descriptor above all target fds so no
-        // `dup2` can clobber a source that is still to be mapped.
         let first_free = 3 + fds.len() as RawFd;
         let mut dups: Vec<Option<OwnedFd>> = Vec::with_capacity(fds.len());
         for fd in fds {
@@ -773,13 +716,6 @@ impl Drop for HelperProc {
     }
 }
 
-/// Returns `true` only when `fstat` proves `a` and `b` refer to distinct
-/// underlying destinations (different file types, different device numbers for
-/// block devices, or distinct nonzero `(st_dev, st_ino)` pairs for pipes and
-/// files). Returns `false` conservatively for identical, dup'd, character-
-/// device pairs (such as a direct PTY slave paired with `/dev/tty`, which
-/// alias the same controlling terminal despite different `st_rdev`), or
-/// ambiguous descriptors (such as sockets reporting `st_ino == 0`).
 fn provably_distinct_fds(a: RawFd, b: RawFd) -> bool {
     if a < 0 || b < 0 || a == b {
         return false;
@@ -795,7 +731,7 @@ fn provably_distinct_fds(a: RawFd, b: RawFd) -> bool {
         return true;
     }
     if fa == libc::S_IFCHR {
-        // Two character devices can alias the same controlling terminal (e.g.
+        // EXTERNAL: Two character devices can alias the same controlling terminal (e.g.
         // direct PTY slave + `/dev/tty`, where XNU `cttywrite` forwards to the
         // controlling terminal despite different `st_rdev`). Keep one ordered
         // relay conservatively.
@@ -804,23 +740,15 @@ fn provably_distinct_fds(a: RawFd, b: RawFd) -> bool {
     if fa == libc::S_IFBLK {
         return sa.st_rdev != sb.st_rdev;
     }
-    // On macOS, pipes and files carry unique nonzero st_ino; sockets may
+    // EXTERNAL: On macOS, pipes and files carry unique nonzero st_ino; sockets may
     // report st_ino == 0, which we treat conservatively as potentially shared.
     sa.st_ino != 0 && sb.st_ino != 0 && (sa.st_dev != sb.st_dev || sa.st_ino != sb.st_ino)
 }
 
-/// Ordered output relay helper for one or both blocking inherited stdio fds.
-///
-/// Receives destination-tagged frames over a private nonblocking pipe and
-/// writes them to inherited stdout/stderr in FIFO order without ever setting
-/// `O_NONBLOCK` on any inherited descriptor. Also exposes a pollable `status_r`
-/// pipe that wakes the session immediately if a downstream reader closes
-/// (`EPIPE`) even when the guest produces no further output.
 struct OutputRelay {
     proc: HelperProc,
     cmd_w: Option<OwnedFd>,
     status_r: OwnedFd,
-    /// Nonblocking; readable whenever the helper made downstream progress.
     progress_r: OwnedFd,
     handles_out: bool,
     handles_err: bool,
@@ -871,8 +799,6 @@ impl OutputRelay {
         self.status_r.as_raw_fd()
     }
 
-    /// Read an optional 4-byte `errno` reported on `status_r`. Returns `None`
-    /// on clean EOF (0 bytes).
     fn read_status_errno(&self) -> Option<libc::c_int> {
         let mut buf = [0u8; 4];
         let mut off = 0usize;
@@ -897,8 +823,6 @@ impl OutputRelay {
         }
     }
 
-    /// Interpret a `status_r` wakeup during an active session (before `cmd_w`
-    /// has been closed) as either `LocalBrokenPipe` or `LocalError`.
     fn classify_active_failure(&self) -> RelayOutcome {
         match self.read_status_errno() {
             None | Some(libc::EPIPE) => RelayOutcome::LocalBrokenPipe,
@@ -1030,8 +954,6 @@ impl OutputRelay {
         }
     }
 
-    /// Close `cmd_w` and wait for this relay helper to drain all queued frames,
-    /// aborting immediately if `term_wake_r` fires.
     fn finish(&mut self, term_wake_r: RawFd) -> RelayFinish {
         self.cmd_w.take();
         loop {
@@ -1078,32 +1000,17 @@ impl Drop for OutputRelay {
     }
 }
 
-/// Maximum bytes buffered per stream on the host when a split output relay's
-/// command pipe is full and the guest is NOT flow-controlled
-/// (`ExecSpec::output_window == 0`). Windowed sessions never reach it: the
-/// guest sends at most `output_window` unacknowledged bytes per stream, so the
-/// host keeps reading the connection (and delivering stderr) unconditionally.
 const SPLIT_STREAM_QUEUE_CAP: usize = 2 << 20;
-/// After one split channel fails during the post-exit drain, how long the
-/// surviving channel may go without observable progress before it is aborted
-/// (so an unread peer pipe cannot hang teardown, while a slow but live reader
-/// still receives every buffered byte).
 #[cfg(not(test))]
 const SPLIT_DRAIN_SURVIVOR_IDLE: Duration = Duration::from_secs(2);
-/// Shortened so tests can prove that a slow reader outlasting the idle period
-/// in total, but progressing within it, still receives every byte, while
-/// leaving wide scheduling headroom on loaded CI runners.
 #[cfg(test)]
 const SPLIT_DRAIN_SURVIVOR_IDLE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct PendingBytes {
-    /// Encoded chunks with the guest payload bytes (flow-control credit) each
-    /// releases once fully written downstream.
     chunks: VecDeque<(Vec<u8>, usize)>,
     head_off: usize,
     bytes: usize,
-    /// Credit released by fully written chunks, not yet granted to the guest.
     released: usize,
 }
 
@@ -1178,7 +1085,6 @@ fn flush_nonblock_fd(fd: RawFd, pending: &mut PendingBytes) -> FlushOutcome {
     FlushOutcome::Ok
 }
 
-/// One independent stream (stdout or stderr) inside [`OutputRelays::Split`].
 enum SplitChannel {
     Relay {
         relay: OutputRelay,
@@ -1199,8 +1105,6 @@ impl SplitChannel {
         }
     }
 
-    /// Readable when the relay helper has written downstream since the last
-    /// [`drain_wake`] (direct channels report progress via `pending` instead).
     fn progress_fd(&self) -> Option<&OwnedFd> {
         match self {
             Self::Relay { relay, .. } => Some(&relay.progress_r),
@@ -1228,7 +1132,6 @@ impl SplitChannel {
         }
     }
 
-    /// Guest payload bytes fully handed downstream since the last call.
     fn take_released(&mut self) -> usize {
         match self {
             Self::Relay { pending, .. } | Self::Direct { pending, .. } => pending.take_released(),
@@ -1281,9 +1184,6 @@ impl SplitChannel {
         self.try_flush()
     }
 
-    /// Close `cmd_w` once all host-queued bytes have been pushed into the
-    /// helper pipe. Returns `true` when this channel has no helper left to
-    /// wait on (i.e. an idle `Direct` channel).
     fn close_if_idle(&mut self) -> bool {
         match self {
             Self::Relay { relay, pending, .. } => {
@@ -1328,14 +1228,6 @@ impl SplitChannel {
     }
 }
 
-/// Manages blocking output relay helpers for stdout and stderr:
-/// - Uses ONE shared ordered FIFO helper when stdout and stderr share a
-///   destination (e.g. `2>&1`, same TTY, `/dev/tty` alias, or ambiguous
-///   `fstat` identity), preserving exact guest frame order.
-/// - Uses TWO independent nonblocking channels when stdout and stderr are
-///   provably distinct (e.g. separate pipes with distinct nonzero `fstat`
-///   device/inode pairs, or pipe + TTY) so a full stdout pipe (and even a full
-///   stdout relay command pipe) never blocks reading or delivering stderr.
 enum OutputRelays {
     None,
     Shared(OutputRelay),
@@ -1390,22 +1282,11 @@ impl OutputRelays {
         }
     }
 
-    /// Drain both split channels concurrently. A failure on one channel aborts
-    /// ONLY that channel and is recorded as the result; the surviving channel
-    /// keeps flushing every byte already received from the guest (e.g. stderr
-    /// diagnostics after `head` closed stdout) until it drains, fails, or makes
-    /// no observable progress for [`SPLIT_DRAIN_SURVIVOR_IDLE`] (an unread peer
-    /// pipe), at which point it is aborted too. Progress is either host-queued
-    /// bytes leaving `pending` or, once those are all inside a relay helper,
-    /// the helper's own downstream writes (its `progress_r` pipe), so a slow
-    /// but live reader is never cut off mid-drain.
     fn finish_split(mut chans: [&mut SplitChannel; 2], term_wake_r: RawFd) -> RelayFinish {
         let mut done = [false; 2];
         let mut failure: Option<RelayFinish> = None;
         let mut survivor_deadline: Option<Instant> = None;
         let mut last_pending = [chans[0].pending().bytes, chans[1].pending().bytes];
-        // Discard progress notes from the active session; only writes made
-        // during this drain count.
         for chan in &chans {
             if let Some(p) = chan.progress_fd() {
                 drain_wake(p);
@@ -1428,8 +1309,6 @@ impl OutputRelays {
         };
 
         loop {
-            // Flush host-queued frames and close `cmd_w` as soon as a channel's
-            // host queue empties so both helpers drain concurrently.
             for i in 0..2 {
                 if done[i] {
                     continue;
@@ -1455,7 +1334,6 @@ impl OutputRelays {
                         RelayFinish::Error(e),
                     ),
                 }
-                // Observable progress by the survivor extends its deadline.
                 let now_pending = chans[i].pending().bytes;
                 if now_pending < last_pending[i]
                     && let Some(dl) = survivor_deadline.as_mut()
@@ -1473,9 +1351,6 @@ impl OutputRelays {
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
-                        // Give any already-ready progress or clean completion one
-                        // nonblocking check before aborting so OS scheduler
-                        // preemption cannot kill a live or finished helper.
                         let mut made_progress = false;
                         for i in 0..2 {
                             if done[i] {
@@ -1533,8 +1408,6 @@ impl OutputRelays {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // Per channel at base 1 + 3*i: [status_fd POLLIN, write_fd POLLOUT,
-            // progress_fd POLLIN].
             for (i, chan) in chans.iter().enumerate() {
                 if done[i] {
                     continue;
@@ -1639,22 +1512,8 @@ impl OutputRelays {
     }
 }
 
-/// Local stdio plumbing for a session, created BEFORE `Exec` is submitted.
-///
-/// NEVER calls `F_SETFL(O_NONBLOCK)` on any inherited stdio descriptor: blocking
-/// stdin is relayed via [`StdinHelper`], blocking stdout/stderr via
-/// [`OutputRelays`] (one shared FIFO for merged or ambiguous sinks so `2>&1`
-/// preserves frame order; independent relays for provably distinct sinks so a
-/// full stdout pipe never blocks stderr).
-///
-/// The stdin relay is deliberately NOT part of it: it starts only once the
-/// session is live and the host terminal is in raw mode (see
-/// [`LocalIo::start_stdin`]), so typeahead during VM boot stays in the tty
-/// buffer instead of being consumed (and echoed) early.
 struct LocalIo {
     output_relays: OutputRelays,
-    /// Read end of an already-closed pipe that stands in for stdin (immediate
-    /// EOF, so the guest sees `DataEnd`) with `--no-stdin`, or as a fallback.
     eof_stdin: Option<OwnedFd>,
 }
 
@@ -1670,10 +1529,6 @@ impl LocalIo {
         self.eof_stdin.is_none()
     }
 
-    /// Start relaying `stdin_fd` (after `Started`, after raw mode). Returns the
-    /// helper (if one is needed) and the fd `writer_worker` reads. On failure
-    /// the caller ends the session (the guest then hangs up the command): an
-    /// interactive session without input could not even be interrupted.
     fn start_stdin(&mut self, stdin_fd: RawFd) -> io::Result<(Option<StdinHelper>, RawFd)> {
         if let Some(r) = &self.eof_stdin {
             return Ok((None, r.as_raw_fd()));
@@ -1684,23 +1539,15 @@ impl LocalIo {
     }
 }
 
-/// Nonblocking read end of a pipe whose write end is already closed.
 fn eof_pipe() -> io::Result<OwnedFd> {
     let (r, w) = pipe_cloexec(true)?;
     drop(w);
     Ok(r)
 }
 
-/// Relays an inherited blocking `stdin_fd` into a private nonblocking pipe via
-/// a dedicated `vm-stdin-relay` helper process so `run_session_io` never modifies
-/// `stdin_fd`'s shared open file description (`O_NONBLOCK`), yet teardown can
-/// still terminate and reap a blocked reader promptly even if another process
-/// drained the last ready byte.
 struct StdinHelper {
     _proc: HelperProc,
     read_end: OwnedFd,
-    /// Held only by this process; its hangup (on drop or process death) makes
-    /// the helper exit without reading more of the caller's input.
     _death_w: OwnedFd,
 }
 
@@ -1801,7 +1648,6 @@ fn is_tty(fd: RawFd) -> bool {
     fd >= 0 && unsafe { libc::isatty(fd) == 1 }
 }
 
-/// Self-pipe write fd used by the async-signal-safe `sigaction` handler.
 static SIGNAL_PIPE_FD: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(target_os = "macos")]
@@ -1861,7 +1707,6 @@ impl SignalGuard {
             if unsafe { libc::sigaction(sig, std::ptr::null(), &mut old) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Respect explicitly ignored signals (e.g., SIGINT in background jobs).
             if old.sa_sigaction == libc::SIG_IGN {
                 continue;
             }
@@ -1904,8 +1749,6 @@ impl Drop for SignalGuard {
             }
         }
         SIGNAL_PIPE_FD.store(-1, Ordering::Release);
-        // Wake the dispatcher via a stop byte and close the write end so the
-        // reader observes EOF even if the pipe was already full of signals.
         if let Some(sig_w) = self.sig_w.take() {
             let stop: u8 = 0;
             loop {
@@ -1937,13 +1780,10 @@ fn fd_ready(fd: RawFd) -> bool {
     rc > 0 && pfd.revents != 0
 }
 
-/// Connect to a Unix domain stream socket while honoring an absolute `deadline`.
 fn connect_with_deadline(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     connect_with_deadline_cancellable(path, deadline, None)
 }
 
-/// Connect to a Unix domain stream socket while honoring an absolute `deadline`
-/// and waking immediately if `stop_r` becomes readable/closed.
 fn connect_with_deadline_cancellable(
     path: &Path,
     deadline: Instant,
@@ -2126,9 +1966,6 @@ fn map_probe_io(e: io::Error) -> Probe {
     Probe::Failed(e.into())
 }
 
-/// Perform a versioned handshake (`Hello` -> `HelloAck`) and side-effect-free
-/// readiness probe (`Ping` -> `Pong`) within `deadline`, leaving the connection
-/// open to submit `Exec` once ready.
 fn probe_ready(path: &Path, deadline: Instant) -> Probe {
     let mut conn = match connect_with_deadline(path, deadline) {
         Ok(s) => s,
@@ -2182,10 +2019,6 @@ fn probe_ready(path: &Path, deadline: Instant) -> Probe {
     }
 }
 
-/// Submit `spec` ONCE on an already-ready connection and wait for `Started`
-/// within `deadline`. Never retries: once `Exec` may have reached the guest,
-/// any disconnect or timeout surfaces an uncertain-outcome error instead of
-/// risking replaying a side-effecting root command.
 fn submit_exec(
     mut conn: UnixStream,
     spec: &ExecSpec,
@@ -2230,24 +2063,16 @@ fn submit_exec(
             ),
         }
     };
-    // Clear any socket timeouts before entering the untimed interactive session
-    // (best-effort if the peer closed immediately after sending `Started`).
     let _ = conn.set_read_timeout(None);
     let _ = conn.set_write_timeout(None);
     Ok((conn, token))
 }
 
-/// Poll `path` with side-effect-free readiness probes until `deadline`.
-/// Consults `poll_status` only for terminal VM failures or an already-running
-/// older VM lacking `vm-exec.sock`, never gating on `DockerState`.
 fn wait_for_ready_socket(
     path: &Path,
     mut deadline: Instant,
     mut poll_status: impl FnMut() -> anyhow::Result<Option<Status>>,
 ) -> anyhow::Result<UnixStream> {
-    // Once the daemon reports the VM `Running`, its exec listener only gets
-    // the short handshake bound (a guest whose listener is down must fail
-    // fast instead of after the whole boot timeout).
     let running_cap = |deadline: &mut Instant, s: &Status| {
         if matches!(s.state, VmState::Running) {
             *deadline = (*deadline).min(Instant::now() + HANDSHAKE_TIMEOUT);
@@ -2290,8 +2115,6 @@ fn wait_for_ready_socket(
                         }
                         VmState::Running => {
                             running_cap(&mut deadline, &s);
-                            // Re-probe once in case the VM finished booting
-                            // between our probe and the status check.
                             match probe_ready(
                                 path,
                                 (Instant::now() + PROBE_ATTEMPT_TIMEOUT).min(deadline),
@@ -2346,9 +2169,6 @@ fn wait_for_ready_socket(
     }
 }
 
-/// Connect to the guest's VM exec service (starting the VM if stopped without
-/// waiting for Docker readiness), perform a side-effect-free readiness check,
-/// then send `spec` once and wait for `Started`.
 fn connect_and_start(spec: &ExecSpec) -> anyhow::Result<(UnixStream, [u8; 16], PathBuf)> {
     let home = crate::state_dir()?;
     let path = socket_path(&home);
@@ -2359,23 +2179,13 @@ fn connect_and_start(spec: &ExecSpec) -> anyhow::Result<(UnixStream, [u8; 16], P
             return Ok((conn, token, path));
         }
         Probe::Failed(e) => return Err(e),
-        // Not ready yet (`ClosedBeforeReady` / `TimedOut`: the VM process bound
-        // the Unix socket but kat-init may still be booting): like a missing
-        // socket, wait under the daemon's VM state — up to `VM_START_TIMEOUT`
-        // while it boots, `HANDSHAKE_TIMEOUT` once it reports Running.
         Probe::ClosedBeforeReady | Probe::TimedOut | Probe::NoSocket(_) => {}
     }
 
-    // Socket is absent: consult the daemon, start the VM if needed, and poll
-    // the exec socket directly (never gating on Docker readiness so debugging
-    // a failing containerd/dockerd stack works immediately).
     let mut c = crate::cli::ensure_daemon()?;
     let s = c.status()?;
     match s.state {
         VmState::Running => {
-            // A VM that is already running gets only the short handshake
-            // bound (and keeps polling daemon status so a stop/crash fails
-            // fast and a missing socket reports `kat restart` immediately).
             let conn = wait_for_ready_socket(&path, Instant::now() + HANDSHAKE_TIMEOUT, || {
                 c.status().map(Some)
             })?;
@@ -2387,8 +2197,6 @@ fn connect_and_start(spec: &ExecSpec) -> anyhow::Result<(UnixStream, [u8; 16], P
             c.call(&Call::Start)?;
         }
         VmState::Stopping => {
-            // The daemon rejects Start while stopping: wait for the stop to
-            // finish, then start the VM again.
             eprintln!("katamaran: waiting for the VM to stop before starting it");
             let deadline = Instant::now() + VM_START_TIMEOUT;
             loop {
@@ -2420,26 +2228,11 @@ fn connect_and_start(spec: &ExecSpec) -> anyhow::Result<(UnixStream, [u8; 16], P
 }
 
 enum WriterCtrl {
-    Resize {
-        rows: u16,
-        cols: u16,
-    },
-    /// Replenish the guest's send window for an output stream.
-    OutputWindow {
-        stream: u8,
-        bytes: u32,
-    },
-    /// Guest-granted stdin credit (`VmExecMsg::InputWindow`).
+    Resize { rows: u16, cols: u16 },
+    OutputWindow { stream: u8, bytes: u32 },
     InputWindow(u32),
 }
 
-/// Host side of windowed (non-PTY) flow control; see [`kat_proto::vm_exec`].
-///
-/// Tracks the guest's remaining per-stream output credit, returns credit (via
-/// `writer_worker`) once output has been handed to the local sink, and forwards
-/// guest stdin credit to `writer_worker`. Because the guest can never have more
-/// than `output_window` unacknowledged bytes per stream, the split relay keeps
-/// reading the connection while stdout is blocked without unbounded buffering.
 struct FlowCtl {
     remaining: [u64; 2],
     ctrl_tx: mpsc::Sender<WriterCtrl>,
@@ -2455,7 +2248,6 @@ impl FlowCtl {
         }
     }
 
-    /// Account for an output frame received from the guest.
     fn on_output(&mut self, stream: u8, len: usize) -> anyhow::Result<()> {
         let rem = &mut self.remaining[usize::from(stream)];
         let len = len as u64;
@@ -2473,7 +2265,6 @@ impl FlowCtl {
         Ok(())
     }
 
-    /// Return `bytes` of output credit to the guest.
     fn grant(&mut self, stream: u8, bytes: usize) {
         if bytes == 0 {
             return;
@@ -2623,10 +2414,6 @@ fn recv_oob_frame(
     }
 }
 
-/// Deliver a non-PTY signal to the guest session on a dedicated out-of-band
-/// control connection (`Hello`/`HelloAck`, then `SignalSession` -> `SignalAck`),
-/// completely decoupled from stdio backpressure and strictly bounded by
-/// `deadline`.
 fn send_signal_oob(
     connect_ctrl: &(impl Fn(Instant, RawFd) -> io::Result<UnixStream> + ?Sized),
     token: [u8; 16],
@@ -2678,14 +2465,6 @@ fn send_signal_oob(
     }
 }
 
-/// Nonblocking single-owner writer for stdin and PTY resize frames.
-///
-/// Using a single `poll` + nonblocking `send` loop eliminates any shared socket
-/// writer mutex and guarantees `Resize` takes priority over further stdin reads.
-/// Pick the next coalesced output-credit frame, alternating between stdout and
-/// stderr (`next` is the stream tried first and advances past the stream
-/// chosen) so continuously replenished stdout credit can never starve a pending
-/// stderr grant.
 fn take_output_credit(pending: &mut [u64; 2], next: &mut usize) -> Option<VmExecMsg> {
     let stream = [*next, 1 - *next].into_iter().find(|&i| pending[i] > 0)?;
     let bytes = pending[stream].min(u64::from(u32::MAX));
@@ -2697,9 +2476,6 @@ fn take_output_credit(pending: &mut [u64; 2], next: &mut usize) -> Option<VmExec
     })
 }
 
-/// `stdin_window`: `Some(INPUT_WINDOW)` in windowed sessions, where stdin is
-/// only read (and sent as `Data`) while guest-granted credit remains, so the
-/// guest never has to stop reading the connection; `None` = unmetered (PTY).
 fn writer_worker(
     sock: UnixStream,
     stdin_fd: RawFd,
@@ -2717,7 +2493,6 @@ fn writer_worker(
     let mut stdin_buf = vec![0u8; CHUNK];
 
     loop {
-        // 1. Drain any pending high-priority control events without blocking.
         while let Ok(ev) = ctrl_rx.try_recv() {
             match ev {
                 WriterCtrl::Resize { rows, cols } => pending_resize = Some((rows, cols)),
@@ -2733,8 +2508,6 @@ fn writer_worker(
             }
         }
 
-        // 2. If no frame is mid-flight, pick the next frame in priority order:
-        //    resize, coalesced output credit, then stdin.
         if out_off == out_buf.len() {
             out_buf.clear();
             out_off = 0;
@@ -2747,7 +2520,6 @@ fn writer_worker(
             }
         }
 
-        // 3. Flush as much of the active frame as possible without blocking.
         if out_off < out_buf.len() {
             let mut flush_done = false;
             loop {
@@ -2783,8 +2555,6 @@ fn writer_worker(
             }
         }
 
-        // 4. Wait for stop, control wakeup, socket writability (if mid-frame),
-        //    or stdin readability (only when idle and no resize is pending).
         let need_write = out_off < out_buf.len();
         let can_read_stdin = stdin_open
             && !need_write
@@ -2852,7 +2622,6 @@ fn writer_worker(
         }
         if pfds[1].revents != 0 {
             drain_wake(&ctrl_wake_r);
-            // Loop immediately so resize/credit frames run before stdin.
             continue;
         }
         if let Some(i) = sock_idx
@@ -3159,9 +2928,6 @@ fn read_frame_cancellable(
     }
 }
 
-/// Distinguishes guest-side exits and disconnects (where already-received
-/// buffered output must still be drained) from local output failures and
-/// signal cancellations.
 enum RelayOutcome {
     GuestExit(i32),
     GuestError(anyhow::Error),
@@ -3170,8 +2936,6 @@ enum RelayOutcome {
     Cancelled,
 }
 
-/// Relay stdio for an already-`Started` VM exec session; returns how the
-/// session terminated.
 fn run_session(
     conn: UnixStream,
     session_token: [u8; 16],
@@ -3201,7 +2965,6 @@ fn run_session(
     )
 }
 
-/// [`run_session_io_windowed`] against an unmetered guest (`output_window == 0`).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_session_io(
@@ -3234,10 +2997,6 @@ fn run_session_io(
     )
 }
 
-/// `output_window` must equal the `ExecSpec::output_window` the guest accepted
-/// (nonzero enables bidirectional flow control for non-PTY sessions). `local`
-/// is the I/O prepared before `Exec` was sent (production); `None` prepares it
-/// here from `stdin_fd`/`out`/`err` (tests with in-process fake guests).
 #[allow(clippy::too_many_arguments)]
 fn run_session_io_windowed(
     conn: UnixStream,
@@ -3255,19 +3014,12 @@ fn run_session_io_windowed(
     local: Option<LocalIo>,
 ) -> anyhow::Result<SessionExit> {
     let allocate_pty = initial_tty_size.is_some();
-    // The guest ignores `output_window` for PTY sessions; mirror that here.
     let output_window = if allocate_pty { 0 } else { output_window };
-    // With `--no-stdin` the terminal is not forwarded, so it must never be put
-    // in raw mode (which would also disable local Ctrl-C).
     let forwards_stdin = local.as_ref().is_none_or(LocalIo::forwards_stdin);
     let stdin_is_tty = forwards_stdin && is_tty(stdin_fd);
     let stdout_is_tty = is_tty(stdout_fd);
     let want_raw = allocate_pty && stdin_is_tty;
 
-    // Install signal wakeups BEFORE entering raw mode or starting the stdin
-    // relay so catchable termination signals always unwind cleanly and
-    // restore host termios. Propagate setup failure rather than entering raw
-    // mode unprotected.
     let (mut sig_guard, sig_r) =
         match SignalGuard::install(&[libc::SIGTERM, libc::SIGHUP, libc::SIGINT, libc::SIGQUIT]) {
             Ok(pair) => pair,
@@ -3292,8 +3044,6 @@ fn run_session_io_windowed(
     let (stdin_helper, worker_stdin_fd) = match local.start_stdin(stdin_fd) {
         Ok(v) => v,
         Err(e) => {
-            // Disconnecting makes the guest hang up the command; raw mode and
-            // signal handlers are restored as this frame unwinds.
             let _ = conn.shutdown(Shutdown::Both);
             return Err(anyhow::Error::new(e)
                 .context("cannot relay stdin to the VM command; the command was hung up"));
@@ -3304,12 +3054,11 @@ fn run_session_io_windowed(
         eof_stdin: _eof_stdin,
     } = local;
 
-    // macOS XNU ignores MSG_DONTWAIT on AF_UNIX SOCK_STREAM sends; put the
+    // EXTERNAL: macOS XNU ignores MSG_DONTWAIT on AF_UNIX SOCK_STREAM sends; put the
     // shared socket open file description in nonblocking mode so writer_worker
     // and FrameReader can never block inside send/recv.
     conn.set_nonblocking(true)?;
 
-    // Independent socket handle used exclusively for lock-free `shutdown(Both)`.
     let shutdown_sock = Arc::new(conn.try_clone()?);
     let writer_sock = conn.try_clone()?;
 
@@ -3463,8 +3212,6 @@ fn run_session_io_windowed(
         let ctrl_wake_w = ctrl_wake_w.clone();
         Some(thread::spawn(move || {
             loop {
-                // Compare immediately against the dimensions sent in ExecSpec
-                // so a resize during VM startup is delivered right away.
                 let now = get_window_size();
                 if now != last {
                     last = now;
@@ -3510,9 +3257,6 @@ fn run_session_io_windowed(
     );
     drop(flow);
 
-    // Shut down the socket lock-free BEFORE joining relay workers so a blocked
-    // writer cannot hang cleanup (e.g. after BrokenPipe on stdout) and the
-    // guest observes disconnect promptly.
     let _ = shutdown_sock.shutdown(Shutdown::Both);
     drop(stop_w);
     let _ = writer_thread.join();
@@ -3524,14 +3268,7 @@ fn run_session_io_windowed(
     }
     drop(stdin_helper);
 
-    // Drain buffered output on EVERY guest exit (including status 141) AND on
-    // guest disconnect/protocol errors (preserving already-received diagnostics)
-    // while keeping the drain interruptible on termination signals. Abort
-    // immediately only on local sink failure or signal cancellation.
     let mut drain_outcome: Option<RelayFinish> = None;
-    // A broken split stream mid-session (e.g. `| head` closed stdout) still
-    // delivers what the other stream already received: `finish` aborts only
-    // the failed channel and drains the survivor under its idle bound.
     let should_drain = terminated_by.load(Ordering::Acquire) == 0
         && match outcome {
             RelayOutcome::GuestExit(_) | RelayOutcome::GuestError(_) => true,
@@ -3567,7 +3304,6 @@ fn run_session_io_windowed(
     }
 }
 
-/// Return output credit for bytes `ch` has fully handed downstream.
 fn grant_released(flow: Option<&mut FlowCtl>, ch: &mut SplitChannel, stream: u8) {
     let released = ch.take_released();
     if let Some(f) = flow {
@@ -3575,15 +3311,6 @@ fn grant_released(flow: Option<&mut FlowCtl>, ch: &mut SplitChannel, stream: u8)
     }
 }
 
-/// Multiplex guest output frames across two independent split channels without
-/// letting a full stdout pipe (or full stdout relay command pipe) block
-/// reading or delivering stderr frames queued behind it.
-///
-/// With `flow` (windowed guest), the connection is read unconditionally: each
-/// host queue is bounded by the guest's per-stream window, and credit is
-/// returned only as bytes leave the queue, so a blocked stdout throttles only
-/// the guest's stdout. Without `flow` (unmetered guest), reading pauses once
-/// either queue reaches [`SPLIT_STREAM_QUEUE_CAP`] to bound host memory.
 fn relay_split_cancellable(
     conn: UnixStream,
     out: &mut SplitChannel,
@@ -3733,9 +3460,6 @@ fn relay_split_cancellable(
     }
 }
 
-/// Read output/exit frames from `conn` into `output_relays` (or direct `out` /
-/// `err` sinks), waking immediately on `term_wake_r` or downstream helper
-/// failure (`status_fd`) even if the guest sends no further frames.
 fn relay_output_cancellable(
     conn: UnixStream,
     out: &mut OutputSink<'_>,
@@ -3843,14 +3567,13 @@ mod tests {
     use crate::config::Config;
     use clap::Parser;
 
-    /// Serializes unit tests that install process-wide signal handlers.
     static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Holds [`SIGNAL_TEST_LOCK`] and temporarily resets `SIGINT`/`SIGTERM` to
-    /// `SIG_DFL` (and unblocks them on this thread) so signal tests work even
-    /// when `cargo test` is launched from a non-interactive background shell
-    /// (where POSIX sets `SIGINT` to `SIG_IGN`). Restores prior dispositions
-    /// and mask on drop.
+    // EXTERNAL: Holds [`SIGNAL_TEST_LOCK`] and temporarily resets `SIGINT`/`SIGTERM` to
+    // `SIG_DFL` (and unblocks them on this thread) so signal tests work even
+    // when `cargo test` is launched from a non-interactive background shell
+    // (where POSIX sets `SIGINT` to `SIG_IGN`). Restores prior dispositions
+    // and mask on drop.
     struct SignalTestGuard {
         saved: Vec<(libc::c_int, libc::sigaction)>,
         prev_mask: libc::sigset_t,
@@ -3925,7 +3648,7 @@ mod tests {
     fn test_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        // Keep paths short so Unix socket paths stay well under macOS SUN_LEN (104).
+        // EXTERNAL: Keep paths short so Unix socket paths stay well under macOS SUN_LEN (104).
         let dir = PathBuf::from(format!("/tmp/kve-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -4268,7 +3991,6 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let server = thread::spawn(move || {
-            // 1. probe_ready: wrong-version HelloAck
             let (mut c1, _) = listener.accept().unwrap();
             assert!(matches!(
                 vm_exec::read(&mut c1).unwrap(),
@@ -4283,7 +4005,6 @@ mod tests {
             )
             .unwrap();
 
-            // 2. probe_ready: VmExecMsg::Error
             let (mut c2, _) = listener.accept().unwrap();
             assert!(matches!(
                 vm_exec::read(&mut c2).unwrap(),
@@ -4291,7 +4012,6 @@ mod tests {
             ));
             vm_exec::write(&mut c2, &VmExecMsg::Error("unsupported".into())).unwrap();
 
-            // 3. probe_ready: unexpected VmExecMsg::Pong
             let (mut c3, _) = listener.accept().unwrap();
             assert!(matches!(
                 vm_exec::read(&mut c3).unwrap(),
@@ -4299,7 +4019,6 @@ mod tests {
             ));
             vm_exec::write(&mut c3, &VmExecMsg::Pong).unwrap();
 
-            // 4. send_signal_oob: unexpected VmExecMsg::Pong
             let (mut c4, _) = listener.accept().unwrap();
             assert!(matches!(
                 vm_exec::read(&mut c4).unwrap(),
@@ -4307,7 +4026,6 @@ mod tests {
             ));
             vm_exec::write(&mut c4, &VmExecMsg::Pong).unwrap();
 
-            // 5. send_signal_oob: wrong-version HelloAck
             let (mut c5, _) = listener.accept().unwrap();
             assert!(matches!(
                 vm_exec::read(&mut c5).unwrap(),
@@ -4539,10 +4257,6 @@ mod tests {
         );
         assert_eq!(during.c_lflag & libc::ICANON, 0);
 
-        // Flood master -> slave -> writer_worker while `guest` never reads so
-        // the socket send buffer is completely full before SIGTERM arrives.
-        // Put `master` in nonblocking mode so the flood thread never blocks on
-        // a partial PTY queue after `session` stops reading `slave`.
         let master_fd = master.as_raw_fd();
         unsafe {
             let fl = libc::fcntl(master_fd, libc::F_GETFL);
@@ -4580,7 +4294,7 @@ mod tests {
 
         let mut after: libc::termios = unsafe { std::mem::zeroed() };
         assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) }, 0);
-        // macOS sets the transient kernel state bit PENDIN when restoring canonical mode.
+        // EXTERNAL: macOS sets the transient kernel state bit PENDIN when restoring canonical mode.
         assert_eq!(
             after.c_lflag & !libc::PENDIN,
             before.c_lflag & !libc::PENDIN
@@ -4635,14 +4349,10 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Inherited output fd must stay blocking even during the active session.
         assert_eq!(
             unsafe { libc::fcntl(out_w.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
             0
         );
-        // Keep `out_r` open without reading while the guest floods stdout so
-        // both `out_w` and OutputHelper's private pipe saturate and
-        // `relay_output_cancellable` blocks waiting on the full pipe.
         let guest_flood = thread::spawn(move || {
             let chunk = vec![b'O'; 16 << 10];
             loop {
@@ -4713,8 +4423,6 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // When stdin, stdout, and stderr share the SAME open file description
-        // (interactive TTY), `O_NONBLOCK` must NEVER be set on it.
         assert_eq!(
             unsafe { libc::fcntl(slave_dup.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
             0
@@ -4820,8 +4528,6 @@ mod tests {
                 signal: libc::SIGINT,
             })
         );
-        // Acknowledge receipt out-of-band; sleep past sigint_timeout to verify
-        // SignalAck disarms the timeout so a trapping guest command finishes.
         vm_exec::write(&mut ctrl_conn, &VmExecMsg::SignalAck).unwrap();
         thread::sleep(Duration::from_millis(160));
         vm_exec::write(&mut guest, &VmExecMsg::Stdout(b"caught-int\n".to_vec())).unwrap();
@@ -4843,8 +4549,6 @@ mod tests {
         let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
         let (ctrl_done_tx, ctrl_done_rx) = mpsc::channel::<()>();
         let ctrl_server = thread::spawn(move || {
-            // Accept the OOB control connection so local `send(SignalSession)`
-            // succeeds immediately, yet never send `SignalAck`.
             let (_c, _) = ctrl_listener.accept().unwrap();
             let _ = ctrl_done_rx.recv_timeout(Duration::from_secs(5));
         });
@@ -4927,8 +4631,6 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Every inherited stdio descriptor must stay blocking DURING the active
-        // session as well as after exit.
         assert_eq!(
             unsafe { libc::fcntl(stdin_r.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
             0
@@ -5002,18 +4704,11 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Inherited stdin must STAY blocking during the active session so rival
-        // readers sharing the open file description never see spurious EAGAIN.
         assert_eq!(
             unsafe { libc::fcntl(dup_r.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
             0
         );
 
-        // Race a rival blocking reader thread against StdinHelper, then let
-        // the guest exit while stdin_w is still open (so StdinHelper blocks in
-        // read(0)). Running the rival reader on a background thread avoids any
-        // poll-vs-read hang on the main thread if StdinHelper wins the byte;
-        // teardown must kill/reap the helper promptly before `wf` is closed.
         let rival = thread::spawn(move || {
             let mut scratch = [0u8; 1];
             loop {
@@ -5021,7 +4716,6 @@ mod tests {
                 if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                // Blocking fd must never surface EAGAIN to a rival reader.
                 assert!(
                     rc >= 0,
                     "rival blocking read failed: {}",
@@ -5043,7 +4737,6 @@ mod tests {
             unsafe { libc::fcntl(stdin_r.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
             0
         );
-        // Closing stdin_w delivers EOF if StdinHelper won the single byte.
         drop(wf);
         let _ = rival.join().unwrap();
         drop(stdin_r);
@@ -5090,7 +4783,6 @@ mod tests {
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // 1. Saturate host -> guest stdin while guest never reads stdin.
         let feeder = thread::spawn(move || {
             let mut f = std::fs::File::from(stdin_w);
             let chunk = vec![b'I'; 16 << 10];
@@ -5101,7 +4793,6 @@ mod tests {
             }
         });
 
-        // 2. Saturate guest -> host stdout while downstream `out_r` is paused.
         let chunk = vec![b'O'; 16 << 10];
         let expected_chunks = 20usize;
         let expected_len = chunk.len() * expected_chunks;
@@ -5114,8 +4805,6 @@ mod tests {
             vm_exec::write(&mut guest, &VmExecMsg::Exit { code: 77 }).unwrap();
         });
 
-        // 3. OOB control listener accepts SignalSession and sends SignalAck
-        //    even though BOTH stdin and stdout on the data socket are stalled.
         let ctrl_server = thread::spawn(move || {
             let (mut c, _) = ctrl_listener.accept().unwrap();
             assert!(matches!(
@@ -5141,16 +4830,12 @@ mod tests {
             let _ = acked_tx.send(());
         });
 
-        // Allow both pipes/socket directions to saturate, then raise SIGINT.
         thread::sleep(Duration::from_millis(100));
         unsafe { libc::raise(libc::SIGINT) };
 
         ctrl_server.join().unwrap();
-        // Keep stdout paused WELL PAST `sigint_timeout` to confirm the OOB
-        // SignalAck genuinely completed without timing out the session.
         thread::sleep(Duration::from_millis(240));
 
-        // Now resume draining stdout; all bytes and guest exit 77 must arrive.
         let reader = thread::spawn(move || {
             let mut f = std::fs::File::from(out_r);
             let mut buf = Vec::new();
@@ -5178,7 +4863,6 @@ mod tests {
         let ctrl_listener = UnixListener::bind(&ctrl_sock).unwrap();
         let (ctrl_done_tx, ctrl_done_rx) = mpsc::channel::<()>();
         let ctrl_server = thread::spawn(move || {
-            // Accept OOB connection so local send succeeds, but stay silent.
             let (_c, _) = ctrl_listener.accept().unwrap();
             let _ = ctrl_done_rx.recv_timeout(Duration::from_secs(5));
         });
@@ -5233,8 +4917,6 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(120));
 
-        // Even with BOTH stdin and stdout stalled, a single SIGINT MUST time
-        // out cleanly when the guest never acknowledges OOB SignalSession.
         let t = Instant::now();
         unsafe { libc::raise(libc::SIGINT) };
         let exit = session.join().unwrap().unwrap();
@@ -5306,8 +4988,6 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(120));
 
-        // First SIGINT awaits OOB ack (5s timeout); second SIGINT must cancel
-        // immediately without waiting for the timeout.
         unsafe { libc::raise(libc::SIGINT) };
         ctrl_acc_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let t = Instant::now();
@@ -5370,7 +5050,6 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Feed stdin while `guest` never reads so writer_worker blocks on POLLOUT.
         let feeder = thread::spawn(move || {
             let mut f = std::fs::File::from(stdin_w);
             let chunk = vec![b'I'; 16 << 10];
@@ -5437,16 +5116,12 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(80));
 
-        // Peer remains open and sends Stdout while never draining stdin; the
-        // sink returns BrokenPipe, and run_session_io must shut down the socket
-        // and join writer_worker promptly instead of hanging.
         let t = Instant::now();
         vm_exec::write(&mut guest, &VmExecMsg::Stdout(b"boom".to_vec())).unwrap();
         let exit = session.join().unwrap().unwrap();
         assert_eq!(exit, SessionExit::Code(128 + libc::SIGPIPE));
         assert!(t.elapsed() < Duration::from_secs(2));
 
-        // Peer must see EOF once buffered frames are drained.
         let mut ds = DeadlineStream::new(
             &mut guest,
             Instant::now() + Duration::from_secs(2),
@@ -5532,7 +5207,6 @@ mod tests {
         let _lock = SignalTestGuard::lock();
         let (stdin_r, stdin_w) = pipe_cloexec(false).unwrap();
         let (merged_r, out_w) = pipe_cloexec(false).unwrap();
-        // Distinct descriptor number pointing to the exact same pipe writer (2>&1).
         let err_w = out_w.try_clone().unwrap();
         assert_ne!(out_w.as_raw_fd(), err_w.as_raw_fd());
 
@@ -5629,8 +5303,6 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Close downstream reader, send ONE small stdout frame, and keep the
-        // guest socket completely open and idle.
         drop(out_r);
         let t = Instant::now();
         vm_exec::write(&mut guest, &VmExecMsg::Stdout(b"single-chunk\n".to_vec())).unwrap();
@@ -5639,7 +5311,6 @@ mod tests {
         assert_eq!(exit, SessionExit::Code(128 + libc::SIGPIPE));
         assert!(t.elapsed() < Duration::from_secs(2));
 
-        // Guest must observe socket shutdown promptly.
         let mut ds = DeadlineStream::new(
             &mut guest,
             Instant::now() + Duration::from_secs(2),
@@ -5685,8 +5356,6 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Send enough output to keep bytes buffered in the output relay while
-        // the downstream reader is paused, then exit with guest status 141.
         let payload = vec![b'Z'; 96 << 10];
         let guest_bg = {
             let payload = payload.clone();
@@ -5753,7 +5422,6 @@ mod tests {
             let payload = payload.clone();
             thread::spawn(move || {
                 vm_exec::write(&mut guest, &VmExecMsg::Stdout(payload)).unwrap();
-                // Disconnect abruptly without sending Exit.
                 drop(guest);
             })
         };
@@ -5791,8 +5459,6 @@ mod tests {
             out_dup.as_raw_fd()
         ));
         drop(out_dup);
-        // Two character devices (e.g. PTY slave vs `/dev/tty`) conservatively
-        // share one ordered relay.
         let (_m1, s1) = open_test_pty(24, 80);
         let (_m2, s2) = open_test_pty(24, 80);
         assert!(!provably_distinct_fds(s1.as_raw_fd(), s2.as_raw_fd()));
@@ -5823,11 +5489,6 @@ mod tests {
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Overflow BOTH the downstream stdout pipe AND the stdout relay
-        // helper's command pipe (512 KiB >> 2 * 64 KiB + helper buffer) while
-        // `out_r` stays completely unread, queue another small stdout frame,
-        // and then emit a stderr readiness marker. The marker MUST still be
-        // read from `conn` and arrive on `err_r` before reading `out_r`.
         let fill_chunk = vec![b'O'; 16 << 10];
         let fill_chunks = 32usize;
         let tail_payload = b"queued-after-fill\n";
@@ -5871,8 +5532,6 @@ mod tests {
         }
         assert_eq!(got_err, marker);
 
-        // Now release guest exit and drain stdout (verifying every host-queued
-        // byte flushes cleanly during `OutputRelays::finish`).
         let _ = unblock_tx.send(());
         let out_reader = thread::spawn(move || {
             let mut f = std::fs::File::from(out_r);
@@ -5929,13 +5588,6 @@ mod tests {
             });
 
             ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            // Fill BOTH stdout and stderr beyond pipe+relay capacity while
-            // keeping `err_r` open and unread for the entire test. Send Exit,
-            // wait for host socket shutdown (proving Exit was received and
-            // drain has begun), then close ONLY `out_r`. Split draining must
-            // abort ONLY stdout, keep the stderr survivor draining until it
-            // makes no progress for `SPLIT_DRAIN_SURVIVOR_IDLE`, then abort
-            // the still-blocked stderr helper and return `expected`.
             let guest_bg = thread::spawn(move || {
                 let chunk = vec![b'E'; 16 << 10];
                 for _ in 0..16 {
@@ -6002,10 +5654,6 @@ mod tests {
             });
 
             ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            // Buffer enough stdout to hold the output relay open during drain,
-            // send Exit { code }, then wait for host socket shutdown (which
-            // occurs strictly after GuestExit is received and before drain
-            // completes) before dropping `out_r` to trigger drain-time EPIPE.
             let guest_bg = thread::spawn(move || {
                 vm_exec::write(&mut guest, &VmExecMsg::Stdout(vec![b'E'; 96 << 10])).unwrap();
                 vm_exec::write(&mut guest, &VmExecMsg::Exit { code: guest_code }).unwrap();
@@ -6031,17 +5679,11 @@ mod tests {
 
     #[test]
     fn split_drain_keeps_flushing_stderr_to_slow_reader_after_stdout_epipe() {
-        // Host-queued stderr far beyond what the pipe + relay can hold.
         split_drain_after_stdout_epipe(24, 8 << 10, Duration::from_millis(5));
     }
 
     #[test]
     fn split_drain_tracks_relay_helper_progress_for_slow_stderr_reader() {
-        // Everything fits in the relay command pipe + stderr pipe (112 KiB < 128 KiB),
-        // so the host queue empties at once while 48 KiB (12 slices) still sits behind
-        // the 64 KiB stderr pipe buffer; draining those slices takes longer than
-        // `SPLIT_DRAIN_SURVIVOR_IDLE` in total while each 4 KiB slice completes well
-        // within it, which only the helper's progress pipe can observe.
         let pause = Duration::from_millis(110);
         let chunk = 16usize << 10;
         let chunks = 7usize;
@@ -6053,9 +5695,6 @@ mod tests {
 
     #[test]
     fn split_drain_survivor_tolerates_reader_consuming_less_than_a_slice_per_read() {
-        // Each read takes a quarter of a relay write slice (4 reads per progress note);
-        // 112 KiB exceeds the 64 KiB kernel pipe buffer so the helper blocks mid-drain,
-        // and one slice is consumed well within the idle period while the full drain is not.
         let pause = Duration::from_millis(25);
         let chunk = 16usize << 10;
         let chunks = 7usize;
@@ -6097,9 +5736,6 @@ mod tests {
         });
 
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        // Buffer stderr, send Exit, wait until drain has begun, then close stdout
-        // (EPIPE during drain) and only THEN start a slow stderr reader: every
-        // stderr byte already received from the guest must still be delivered.
         let chunk = 16usize << 10;
         let session_done_bg = session_done.clone();
         let guest_bg = thread::spawn(move || {
@@ -6135,7 +5771,6 @@ mod tests {
 
         let exit = session.join().unwrap().unwrap();
         session_done.store(true, Ordering::Release);
-        // Nonzero guest status wins over the drain-time stdout EPIPE.
         assert_eq!(exit, SessionExit::Code(3));
         drop(out_w);
         drop(err_w);
@@ -6158,9 +5793,6 @@ mod tests {
         let (stdin_r, stdin_w) = pipe_cloexec(false).unwrap();
         let (out_r, out_w) = pipe_cloexec(false).unwrap();
         let (err_r, err_w) = pipe_cloexec(false).unwrap();
-        // A window larger than `SPLIT_STREAM_QUEUE_CAP`: an unmetered host
-        // would stop reading the connection at the cap and never see the
-        // stderr marker queued behind this much blocked stdout.
         let window = (SPLIT_STREAM_QUEUE_CAP + (1 << 20)) as u32;
 
         let (host, mut guest) = UnixStream::pair().unwrap();
@@ -6216,7 +5848,6 @@ mod tests {
             vm_exec::write(&mut guest, &VmExecMsg::Exit { code: 0 }).unwrap();
         });
 
-        // The marker arrives while `out_r` is still completely unread.
         let mut got_err = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut buf = [0u8; 64];
@@ -6242,7 +5873,6 @@ mod tests {
             "stdout credit returned for bytes still queued on the host"
         );
 
-        // Draining stdout hands the queued bytes downstream, returning credit.
         let out_reader = thread::spawn(move || {
             let mut f = std::fs::File::from(out_r);
             let mut out = Vec::new();
@@ -6310,8 +5940,6 @@ mod tests {
         let mut next = 0usize;
         assert!(take_output_credit(&mut pending, &mut next).is_none());
         let credit = |stream: u8, bytes: u32| VmExecMsg::OutputWindow { stream, bytes };
-        // stdout credit is replenished before every selection; stderr credit
-        // stays pending and must still get the very next turn.
         pending = [100, 7];
         assert_eq!(
             take_output_credit(&mut pending, &mut next),
@@ -6338,7 +5966,6 @@ mod tests {
             Some(credit(0, 10))
         );
         assert!(take_output_credit(&mut pending, &mut next).is_none());
-        // Oversized coalesced credit is split into u32-sized grants.
         pending = [u64::from(u32::MAX) + 5, 0];
         assert_eq!(
             take_output_credit(&mut pending, &mut next),
@@ -6372,7 +5999,6 @@ mod tests {
         let feeder = thread::spawn(move || {
             let mut f = std::fs::File::from(stdin_w);
             let chunk = vec![b's'; 32 << 10];
-            // Far more than the window; blocks once the writer stops reading.
             for _ in 0..32 {
                 if io::Write::write_all(&mut f, &chunk).is_err() {
                     return;
@@ -6404,7 +6030,6 @@ mod tests {
         notify_wake(&ctrl_wake_w);
         assert_eq!(read_data_until_quiet(&mut guest), 10_000);
 
-        // Output credit is sent ahead of further stdin.
         ctrl_tx
             .send(WriterCtrl::OutputWindow {
                 stream: vm_exec::OUTPUT_STREAM_STDERR,
@@ -6454,7 +6079,6 @@ mod tests {
         let (in_r, in_w) = pipe_cloexec(false).unwrap();
         let (out_r, out_w) = pipe_cloexec(false).unwrap();
         let (death_r, death_w) = pipe_cloexec(false).unwrap();
-        // Input is pending AND the session is gone: nothing may be consumed.
         assert_eq!(
             unsafe { libc::write(in_w.as_raw_fd(), b"typed".as_ptr().cast(), 5) },
             5
@@ -6474,7 +6098,6 @@ mod tests {
             0
         );
 
-        // While the session is alive it relays, and exits on stdin EOF.
         let (in_r, in_w) = pipe_cloexec(false).unwrap();
         let (out_r, out_w) = pipe_cloexec(false).unwrap();
         let (death_r, _death_w) = pipe_cloexec(false).unwrap();
@@ -6498,7 +6121,7 @@ mod tests {
         let (stdin_r, stdin_w) = pipe_cloexec(false).unwrap();
         let (out_r, out_w) = pipe_cloexec(false).unwrap();
         let (err_r, err_w) = pipe_cloexec(false).unwrap();
-        drop(out_r); // `| head` already gone: the first stdout write fails.
+        drop(out_r);
 
         let (host, mut guest) = UnixStream::pair().unwrap();
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -6524,7 +6147,6 @@ mod tests {
         });
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // More stderr than the pipe holds is received BEFORE stdout breaks.
         let chunk = 16usize << 10;
         let chunks = 8usize;
         for i in 0..chunks {
@@ -6580,9 +6202,6 @@ mod tests {
         let dir = test_dir("stale-nosock");
         let sock = dir.join("vm-exec.sock");
         let sock_bg = sock.clone();
-        // First probe sees NoSocket (socket not yet bound); on the very first
-        // `poll_status` check, the server binds a silent listener so subsequent
-        // probes time out. The final error must report timeout, not the stale NoSocket.
         let (probed_tx, probed_rx) = mpsc::channel::<()>();
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let server = thread::spawn(move || {

@@ -1,12 +1,6 @@
 import AppKit
 import Sparkle
 
-/// Automatic updates via Sparkle, driven by `SUFeedURL` and `SUPublicEDKey` in
-/// Info.plist (injected only on release builds; local dev builds never update).
-/// Release builds set `SUEnableAutomaticChecks = true`,
-/// `SUScheduledCheckInterval = 86400` (daily), and
-/// `SUAllowsAutomaticUpdates = false` so Sparkle always offers a dialog instead
-/// of silently deferring installation until quit.
 @MainActor
 final class Updater: NSObject, NSMenuItemValidation {
     static let shared = Updater()
@@ -15,8 +9,6 @@ final class Updater: NSObject, NSMenuItemValidation {
     private var observations: [NSKeyValueObservation] = []
     private var observers: [() -> Void] = []
 
-    /// Version string of an update found by a scheduled check that has not yet
-    /// received user attention.
     private(set) var pendingUpdateVersion: String?
 
     var isConfigured: Bool { controller != nil }
@@ -60,9 +52,9 @@ final class Updater: NSObject, NSMenuItemValidation {
         controller?.checkForUpdates(sender)
     }
 
-    /// Cooperative `NSApp.activate()` does not reliably activate an inactive
-    /// `.accessory` (`LSUIElement`) app; match Sparkle's `SPUStandardUserDriver`
-    /// activation path so update dialogs and alerts come forward.
+    // EXTERNAL: Cooperative `NSApp.activate()` does not reliably activate an inactive
+    // `.accessory` (`LSUIElement`) app; match Sparkle's `SPUStandardUserDriver`
+    // activation path so update dialogs and alerts come forward.
     private func activateForUpdateUI() {
         NSApp.activate(ignoringOtherApps: true)
     }

@@ -1,27 +1,3 @@
-//! File changes on the Mac, sent to the guest for the paths guest processes
-//! watch with inotify.
-//!
-//! The guest kernel reports each virtio-fs inode a guest process watches
-//! (`FsWatch`, ref-counted in the kernel, so one id per watched inode).
-//! This watches the same paths with FSEvents, one stream per directory of
-//! the smallest set covering them all, keeps a snapshot (inode, size, times,
-//! mode, owner) of each watched directory's entries and of each watched
-//! path, and on every FSEvents batch compares the named entries with the
-//! snapshot to tell what happened: FSEvents' own flags accumulate and only
-//! say where to look. The result goes to the guest as `FsEvents`, by watch
-//! id and child name; the guest kernel raises the inotify events and drops
-//! its caches.
-//!
-//! Streams always start from now: a stream started from an older event id
-//! replays FSEvents' history, which can take seconds. A change made between
-//! the guest's watch and its stream going live is found instead by looking
-//! at each newly watched path once more shortly after (see `Node::fresh`).
-//!
-//! An event can also come late: the path it names may already be renamed by
-//! the time it is looked at, and FSEvents says so only in its next batch. A
-//! path gone without a removed or renamed flag is held until its own event,
-//! or its object turning up elsewhere, tells which it was (see `Held`).
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -40,32 +16,17 @@ mod tests;
 
 use state::{State, unix_time};
 
-/// FSEvents' latency: changes within it arrive together.
 const LATENCY: f64 = 0.01;
-/// A burst of watch changes updates the streams once, this long after the first.
 const RESTART_DELAY: Duration = Duration::from_millis(5);
-/// A newly watched path is looked at again this long after the watch, once
-/// its stream is up and FSEvents has delivered what it saw before.
 const RESCAN_DELAY: Duration = Duration::from_millis(30);
-/// A path gone without saying why is reported deleted this long after, unless
-/// FSEvents' following events show it renamed first. Also how long a rename
-/// split across batches keeps its cookie for the destination.
 const HOLD: Duration = Duration::from_millis(50);
-/// Maximum serialized `FsEvent` bytes per `Msg::FsEvents` frame.
 const MAX_EVENT_BYTES: usize = kat_proto::MAX_FRAME - kat_proto::HEADER;
-/// Maximum queued FSEvents batches before coalescing to a full rescan.
 const MAX_INPUT_QUEUE: usize = 2048;
-/// Maximum watched paths/ids tracked at once.
 const MAX_WATCHES: usize = 16_384;
-/// Maximum directory entries indexed per watched directory.
 const MAX_CHILDREN_PER_DIR: usize = 32_768;
-/// Maximum held paths waiting for late rename resolution.
 const MAX_HELD: usize = 4096;
-/// Maximum cross-batch rename cookies retained.
 const MAX_MOVED_OUT: usize = 4096;
-/// A guest watch is set this long before the host hears of it, at most.
 const WATCH_SLACK: Duration = Duration::from_millis(50);
-/// Noisy trees left out of the streams unless a guest process watches inside them.
 const EXCLUDE: [&str; 2] = [".git/objects", "node_modules/.cache"];
 
 pub struct Watcher {
@@ -227,7 +188,6 @@ impl FsQueue {
 }
 
 impl Watcher {
-    /// `shares` maps guest paths to host paths. Events go out on `out`.
     pub fn start(shares: Vec<(String, PathBuf)>, out: Control) -> Watcher {
         let queue = FsQueue::new();
         let run_queue = Arc::clone(&queue);
@@ -241,7 +201,6 @@ impl Watcher {
         }
     }
 
-    /// Take a guest watch message.
     pub fn handle(&self, msg: Msg) {
         let input = match msg {
             Msg::FsWatch { id, dir, path } => ControlMsg::Watch { id, dir, path },
@@ -252,7 +211,6 @@ impl Watcher {
         self.queue.push_control(input);
     }
 
-    /// Stop watching; no message is sent after this returns.
     pub fn stop(mut self) {
         self.shutdown();
     }
@@ -333,7 +291,6 @@ fn run(queue: &Arc<FsQueue>, mut st: State, out: Control) {
         if update_at.is_some_and(|t| t <= now) {
             update_at = None;
             let roots = st.roots();
-            // Start replacement streams before dropping old ones so coverage has zero gap.
             for root in &roots {
                 let excluded = st.exclusions(std::slice::from_ref(root));
                 if streams
@@ -391,7 +348,6 @@ fn run(queue: &Arc<FsQueue>, mut st: State, out: Control) {
     }
 }
 
-/// With KATAMARAN_FSWATCH_DEBUG set, a timestamped trace on stderr.
 fn debug(what: std::fmt::Arguments<'_>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *ON.get_or_init(|| std::env::var_os("KATAMARAN_FSWATCH_DEBUG").is_some()) {

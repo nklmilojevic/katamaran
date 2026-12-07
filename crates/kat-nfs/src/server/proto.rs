@@ -1,5 +1,3 @@
-//! NFSv3 protocol constants, XDR codecs, attribute conversion, and error mapping.
-
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,10 +10,47 @@ pub const PROG_NFS: u32 = 100_003;
 pub const PROG_MOUNT: u32 = 100_005;
 /// Largest READ or WRITE: matches `rsize`/`wsize` on the Mac side.
 pub const MAX_IO: u32 = 1 << 20;
-/// The export's filesystem id, `KATN`.
-pub(super) const FSID: u64 = 0x4b41_544e;
+pub(super) const FSID: u64 = u32::from_be_bytes(*b"KATN") as u64;
+
+pub(crate) mod mount_proc {
+    pub const NULL: u32 = 0;
+    pub const MNT: u32 = 1;
+    pub const DUMP: u32 = 2;
+    pub const UMNT: u32 = 3;
+    pub const UMNTALL: u32 = 4;
+    pub const EXPORT: u32 = 5;
+}
+
+pub(crate) mod nfs_proc {
+    pub const NULL: u32 = 0;
+    pub const GETATTR: u32 = 1;
+    pub const SETATTR: u32 = 2;
+    pub const LOOKUP: u32 = 3;
+    pub const ACCESS: u32 = 4;
+    pub const READLINK: u32 = 5;
+    pub const READ: u32 = 6;
+    pub const WRITE: u32 = 7;
+    pub const CREATE: u32 = 8;
+    pub const MKDIR: u32 = 9;
+    pub const SYMLINK: u32 = 10;
+    pub const MKNOD: u32 = 11;
+    pub const REMOVE: u32 = 12;
+    pub const RMDIR: u32 = 13;
+    pub const RENAME: u32 = 14;
+    pub const LINK: u32 = 15;
+    pub const READDIR: u32 = 16;
+    pub const READDIRPLUS: u32 = 17;
+    pub const FSSTAT: u32 = 18;
+    pub const FSINFO: u32 = 19;
+    pub const PATHCONF: u32 = 20;
+    pub const COMMIT: u32 = 21;
+}
+
+pub(super) const FSF3_LINK: u32 = 0x01;
+pub(super) const FSF3_SYMLINK: u32 = 0x02;
+pub(super) const FSF3_HOMOGENEOUS: u32 = 0x08;
+pub(super) const FSF3_CANSETTIME: u32 = 0x10;
 pub(super) const FILE_SYNC: u32 = 2;
-/// Fixed XDR byte length of `post_op(Some(Fattr))`.
 pub(super) const POST_OP_ATTR_LEN: usize = 88;
 
 pub mod nfsstat {
@@ -92,8 +127,6 @@ pub(super) fn st_err(e: io::Error) -> u32 {
     errno_status(&e)
 }
 
-/// While walking to a node: a name that is gone, not a directory any more,
-/// or replaced by a symlink means the handle no longer names that file.
 pub(super) fn walk_err(e: io::Error) -> u32 {
     match e.raw_os_error() {
         Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => STALE,
@@ -192,7 +225,6 @@ pub(super) fn post_op(w: &mut Writer, a: Option<Fattr>) {
     }
 }
 
-/// wcc_data without pre-operation attributes.
 pub(super) fn wcc(w: &mut Writer, after: Option<Fattr>) {
     w.bool(false);
     post_op(w, after);

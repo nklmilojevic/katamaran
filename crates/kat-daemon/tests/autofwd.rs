@@ -1,12 +1,3 @@
-//! Auto-forwarding of unpublished container ports and vsock forwarding of
-//! Docker ports published on the VM's loopback (`-p 127.0.0.1:...`,
-//! `-p '[::1]:...'`): ports are reachable on the Mac's 127.0.0.1, stop being
-//! forwarded when the container goes, keep their first owner when two
-//! containers listen on one port, and non-docker-proxy loopback listeners and
-//! ports the Mac already uses are left alone. Needs the internet (to pull
-//! alpine) and the `docker` CLI. Ignored by default; `cargo xtask test-vm`
-//! runs it.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -18,7 +9,7 @@ use std::time::{Duration, Instant};
 
 const IMAGE: &str = "alpine:3.24.4";
 
-/// Resolved, so the Unix sockets under the test home fit macOS's 104 bytes.
+// EXTERNAL: Resolved, so the Unix sockets under the test home fit macOS's 104 bytes.
 fn root() -> PathBuf {
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .expect("resolve the workspace root")
@@ -36,7 +27,7 @@ impl Vm {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = root();
-        // Keep the path short so `<home>/run/gvproxy-api.sock` fits macOS's
+        // EXTERNAL: Keep the path short so `<home>/run/gvproxy-api.sock` fits macOS's
         // 104-byte SUN_PATH_MAX even in worktrees with longer names.
         let home = root.join(format!("target/taf-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
@@ -69,7 +60,6 @@ impl Vm {
         }
     }
 
-    /// Wait for a line containing `needle`; panic on timeout with all output.
     fn wait_for(&mut self, needle: &str, timeout: Duration) {
         if self.output.iter().any(|l| l.contains(needle)) {
             return;
@@ -123,7 +113,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -164,7 +153,6 @@ fn http_get(port: u16) -> Option<String> {
     Some(resp)
 }
 
-/// A container answering every connection on `port` with `reply`.
 fn serve(vm: &Vm, name: &str, bind: &str, port: u16, reply: &str) {
     let server = format!(
         "while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\n{reply}\\n' | nc -l -s {bind} -p {port}; done"
@@ -172,8 +160,6 @@ fn serve(vm: &Vm, name: &str, bind: &str, port: u16, reply: &str) {
     vm.docker(&["run", "-d", "--name", name, IMAGE, "sh", "-c", &server]);
 }
 
-/// A container answering every connection on container port 80 with `reply`,
-/// published with `-p <publish>`.
 fn serve_published(vm: &Vm, name: &str, publish: &str, reply: &str) {
     let server = format!(
         "while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\n{reply}\\n' | nc -l -p 80; done"
@@ -204,7 +190,6 @@ fn unpublished_container_ports_are_forwarded() {
     vm.wait_for("docker ready", Duration::from_secs(120));
     vm.docker(&["pull", "-q", IMAGE]);
 
-    // Unpublished, on every address: forwarded at the same port.
     let port = free_port();
     serve(&vm, "kat-af-a", "0.0.0.0", port, "from-a");
     let latency = wait_reply(port, "from-a", Duration::from_secs(3));
@@ -214,22 +199,17 @@ fn unpublished_container_ports_are_forwarded() {
         Duration::from_secs(5),
     );
 
-    // A second container on the same port: the first keeps it, then the
-    // second takes over without the Mac's port ever going away.
     serve(&vm, "kat-af-b", "0.0.0.0", port, "from-b");
     thread::sleep(Duration::from_secs(1));
     assert!(http_get(port).is_some_and(|r| r.contains("from-a")));
     vm.docker(&["rm", "-f", "kat-af-a"]);
     wait_reply(port, "from-b", Duration::from_secs(3));
 
-    // Loopback-only inside the container stays private.
     let private = free_port();
     serve(&vm, "kat-af-lo", "127.0.0.1", private, "private");
     thread::sleep(Duration::from_secs(2));
     assert!(TcpStream::connect(("127.0.0.1", private)).is_err());
 
-    // A port the Mac already uses is skipped (after the handover retry window)
-    // and the Mac's listener keeps it.
     let mac = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy = mac.local_addr().unwrap().port();
     serve(&vm, "kat-af-busy", "0.0.0.0", busy, "busy");
@@ -239,8 +219,6 @@ fn unpublished_container_ports_are_forwarded() {
     );
     drop(mac);
 
-    // `-p other:inner`: the published port works, the inner port is not
-    // taken on the Mac.
     let (outer, inner) = (free_port(), free_port());
     let server = format!(
         "while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\npublished\\n' | nc -l -p {inner}; done"
@@ -261,7 +239,6 @@ fn unpublished_container_ports_are_forwarded() {
     thread::sleep(Duration::from_secs(1));
     assert!(TcpStream::connect(("127.0.0.1", inner)).is_err());
 
-    // Removing the owner removes the forward and frees the Mac's port.
     vm.docker(&[
         "rm",
         "-f",
@@ -282,13 +259,10 @@ fn unpublished_container_ports_are_forwarded() {
 #[test]
 #[ignore = "boots the system VM and uses the internet; run with `cargo xtask test-vm`"]
 fn loopback_published_ports_are_forwarded() {
-    // Run with auto-forwarding off to confirm loopback `-p` publishes still
-    // work while unpublished container ports stay unforwarded.
     let mut vm = Vm::start(&["--no-auto-forward"]);
     vm.wait_for("docker ready", Duration::from_secs(120));
     vm.docker(&["pull", "-q", IMAGE]);
 
-    // `-p 127.0.0.1:<port>:80` is forwarded to macOS 127.0.0.1:<port>.
     let port4 = free_port();
     serve_published(
         &vm,
@@ -303,7 +277,6 @@ fn loopback_published_ports_are_forwarded() {
         Duration::from_secs(5),
     );
 
-    // `-p [::1]:<port>:80` is also forwarded to macOS 127.0.0.1:<port>.
     let port6 = free_port();
     serve_published(&vm, "kat-lo-v6", &format!("[::1]:{port6}:80"), "from-lo-v6");
     let latency6 = wait_reply(port6, "from-lo-v6", Duration::from_secs(5));
@@ -313,7 +286,6 @@ fn loopback_published_ports_are_forwarded() {
         Duration::from_secs(5),
     );
 
-    // Privileged port (< 1024, e.g. ddev's 127.0.0.1:80/443) works without root.
     if let Some(low) = free_low_port() {
         serve_published(
             &vm,
@@ -330,13 +302,9 @@ fn loopback_published_ports_are_forwarded() {
         );
     }
 
-    // With `--no-auto-forward`, an unpublished container listener stays private.
     let unpub = free_port();
     serve(&vm, "kat-lo-unpub", "0.0.0.0", unpub, "unpublished");
 
-    // An arbitrary root-namespace loopback listener NOT held by docker-proxy
-    // (a `--network host` container binding 127.0.0.1 inside the VM) must stay
-    // private to the VM and never be exposed on macOS.
     let vm_private = free_port();
     let priv_server = format!(
         "while true; do printf 'HTTP/1.0 200 OK\\r\\n\\r\\nprivate-vm\\n' | nc -l -s 127.0.0.1 -p {vm_private}; done"
@@ -363,8 +331,6 @@ fn loopback_published_ports_are_forwarded() {
         "non-docker-proxy VM loopback port {vm_private} must not be forwarded"
     );
 
-    // Handover from wildcard publish (gvproxy) to loopback publish (vsock) on
-    // the same port succeeds without failing on transient AddrInUse.
     let handover = free_port();
     serve_published(
         &vm,
@@ -382,7 +348,6 @@ fn loopback_published_ports_are_forwarded() {
     );
     wait_reply(handover, "from-handover-lo", Duration::from_secs(10));
 
-    // Removing the containers tears down the Mac listeners and frees the ports.
     vm.docker(&[
         "rm",
         "-f",

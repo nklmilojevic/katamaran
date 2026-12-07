@@ -1,15 +1,3 @@
-//! List-then-watch client for Kubernetes Services over the guest's root-only
-//! `kubectl proxy` Unix socket.
-//!
-//! Replaces the old 2-second `k3s kubectl get svc -A` subprocess poll loop:
-//! LISTs `/api/v1/services` once to obtain the initial `NodePort`/`LoadBalancer`
-//! TCP port set and `resourceVersion`, then streams
-//! `/api/v1/services?watch=1&allowWatchBookmarks=true&resourceVersion=<rv>&timeoutSeconds=<N>`
-//! and updates forwarded ports incrementally on `ADDED`/`MODIFIED`/`DELETED`.
-//!
-//! All framing, headers, chunks, and NDJSON lines are strictly bounded and
-//! panic-free (`kat-init` runs as PID 1 with `panic = "abort"`).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
@@ -30,24 +18,16 @@ const MAX_LIST_BODY_BYTES: usize = 16 << 20;
 const MAX_WATCH_LINE_BYTES: usize = 4 << 20;
 const READ_BUF_BYTES: usize = 16 << 10;
 
-/// Timing and retry configuration for [`run_service_port_watch_loop`].
 #[derive(Debug, Clone)]
 pub struct WatchConfig {
     pub connect_timeout: Duration,
     pub list_timeout: Duration,
-    /// Socket `SO_RCVTIMEO` slice used so `stop` is checked promptly even on an
-    /// idle watch stream.
-    pub poll_interval: Duration,
-    /// Server-side `timeoutSeconds` query parameter on watch requests.
+    pub stop_check_interval: Duration,
     pub watch_timeout_secs: u64,
-    /// Client-side idle watchdog slightly above `watch_timeout_secs` to recover
-    /// from a silently stalled proxy socket.
     pub watch_read_timeout: Duration,
-    /// Minimum lifetime for a 0-event clean watch EOF to be treated as normal.
     pub min_clean_watch_duration: Duration,
     pub base_backoff: Duration,
     pub max_backoff: Duration,
-    /// Fallback re-LIST interval if the API response omits `resourceVersion`.
     pub fallback_relist_interval: Duration,
 }
 
@@ -56,7 +36,7 @@ impl Default for WatchConfig {
         Self {
             connect_timeout: Duration::from_secs(5),
             list_timeout: Duration::from_secs(15),
-            poll_interval: Duration::from_millis(250),
+            stop_check_interval: Duration::from_millis(250),
             watch_timeout_secs: 300,
             watch_read_timeout: Duration::from_secs(330),
             min_clean_watch_duration: Duration::from_secs(1),
@@ -67,9 +47,6 @@ impl Default for WatchConfig {
     }
 }
 
-/// Continuously maintains the set of forwarded Kubernetes `NodePort` /
-/// `LoadBalancer` TCP ports by running list-then-watch against `socket_path`
-/// until `stop` becomes true.
 pub fn run_service_port_watch_loop(
     socket_path: &Path,
     internal_ports: &[u16],
@@ -104,9 +81,6 @@ pub fn run_service_port_watch_loop(
                 }
                 ListOutcome::Err(e) => {
                     list_failures = list_failures.saturating_add(1);
-                    // `spawn_api_proxy` starts concurrently with this watcher, so
-                    // avoid noisy startup logs for the first couple of ENOENT/
-                    // ECONNREFUSED attempts while `kubectl proxy` binds its socket.
                     let startup_transient = list_failures <= 4
                         && matches!(
                             e.kind(),
@@ -191,10 +165,6 @@ fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     }
 }
 
-// MARK: - Service port extraction & state table
-
-/// Extracts forwarded TCP ports (`NodePort` and `LoadBalancer`) from a single
-/// Kubernetes `Service` JSON object, excluding `internal_ports`.
 pub fn extract_service_ports(svc: &serde_json::Value, internal_ports: &[u16]) -> BTreeSet<u16> {
     let mut ports = BTreeSet::new();
     let Some(spec) = svc.get("spec") else {
@@ -405,8 +375,6 @@ impl ServicePortTable {
     }
 }
 
-// MARK: - HTTP/1.1 over Unix socket
-
 pub fn encode_watch_path(rv: &str, timeout_secs: u64) -> io::Result<String> {
     if rv.is_empty() || rv.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return Err(io::Error::new(
@@ -462,7 +430,7 @@ fn open_request(
     let deadline = Instant::now() + config.connect_timeout;
     let mut stream = connect_unix_until(socket_path, deadline)?;
     stream.set_write_timeout(Some(config.connect_timeout))?;
-    stream.set_read_timeout(Some(config.poll_interval))?;
+    stream.set_read_timeout(Some(config.stop_check_interval))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
@@ -608,7 +576,6 @@ fn watch_services(
         }
     }
 
-    // Flush any trailing non-newline-terminated event on a clean EOF.
     if let Some(outcome) = line_state.flush_trailing() {
         return outcome;
     }

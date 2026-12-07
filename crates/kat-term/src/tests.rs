@@ -1,5 +1,3 @@
-//! The C ABI as the app uses it: output in, cells out; keys, paste, mouse and selection.
-
 use std::ffi::CString;
 
 use super::*;
@@ -140,7 +138,6 @@ fn snapshot_reports_changes_only() {
 fn colors_are_resolved() {
     let t = T::new(20, 2);
     unsafe { kat_term_set_theme(t.0, &DARK) };
-    // Red on default, then 24-bit on blue, then inverse, bold and underline.
     t.feed("\x1b[31mR\x1b[0m\x1b[38;2;1;2;3;44mT\x1b[0m\x1b[7mI\x1b[0m\x1b[1;4mB\x1b[0m\x1b[2mD");
     let (info, cells) = t.snapshot();
     assert_eq!(info.foreground, 0xEEEEEE);
@@ -157,7 +154,6 @@ fn colors_are_resolved() {
     assert_eq!(cells[3].ul, term::NO_COLOR);
     assert_ne!(cells[4].flags & cf::DIM, 0);
     assert!(cells[4].fg < 0xEEEEEE);
-    // A new theme recolors what is already on screen.
     let light = Theme {
         foreground: 0x222222,
         background: 0xFAFAFA,
@@ -173,7 +169,6 @@ fn colors_are_resolved() {
 #[test]
 fn wide_characters_and_clusters() {
     let t = T::new(10, 2);
-    // A wide CJK character, then e + combining acute accent.
     t.feed("漢e\u{301}x");
     let (_, cells) = t.snapshot();
     assert_eq!(cells[0].ch, '漢' as u32);
@@ -208,10 +203,8 @@ fn keys_follow_modes() {
     assert_eq!(t.key(1, keys::named::UP, 0, ""), b"\x1b[A");
     assert_eq!(t.key(0, 'b' as u32, keys::mods::ALT, "b"), b"\x1bb");
     assert_eq!(t.key(1, keys::named::F1, 0, ""), b"\x1bOP");
-    // Application cursor keys (vim, less).
     t.feed("\x1b[?1h");
     assert_eq!(t.key(1, keys::named::UP, 0, ""), b"\x1bOA");
-    // The kitty keyboard protocol, when the program pushes it.
     t.feed("\x1b[>1u");
     assert_eq!(t.key(1, keys::named::ESCAPE, 0, ""), b"\x1b[27u");
 }
@@ -256,7 +249,6 @@ fn paste_is_bracketed_when_asked() {
 fn mouse_selects_or_reports() {
     let t = T::new(20, 3);
     t.feed("hello world\r\nsecond line");
-    // Double click selects a word.
     let (r, _) = t.mouse(0, 0, 7, 0, 0, 2);
     assert_eq!(r, MouseOutcome::SelectionChanged as u8);
     let (r, _) = t.mouse(1, 0, 7, 0, 0, 2);
@@ -265,9 +257,7 @@ fn mouse_selects_or_reports() {
     let (_, cells) = t.snapshot();
     assert_ne!(cells[7].flags & cf::SELECTED, 0);
     assert_eq!(cells[0].flags & cf::SELECTED, 0);
-    // Dragging across lines.
     t.mouse(0, 0, 6, 0, 0, 1);
-    // Released on the left half of column 6: up to and including column 5.
     t.mouse(2, 0, 6, 1, 0, 1);
     t.mouse(1, 0, 6, 1, 0, 1);
     assert_eq!(
@@ -276,12 +266,10 @@ fn mouse_selects_or_reports() {
     );
     assert!(unsafe { kat_term_clear_selection(t.0) });
     assert!(!unsafe { kat_term_has_selection(t.0) });
-    // With SGR mouse reporting on, clicks go to the program.
     t.feed("\x1b[?1000h\x1b[?1006h");
     let (r, bytes) = t.mouse(0, 0, 2, 1, 0, 1);
     assert_eq!(r, MouseOutcome::Reported as u8);
     assert_eq!(bytes, b"\x1b[<0;3;2M");
-    // Shift still selects.
     let (r, _) = t.mouse(0, 0, 2, 1, keys::mods::SHIFT, 2);
     assert_eq!(r, MouseOutcome::SelectionChanged as u8);
 }
@@ -303,7 +291,6 @@ fn wheel_scrolls_back_or_goes_to_the_program() {
         cursor::HIDDEN,
         "cursor is below the viewport"
     );
-    // Typing goes back to the bottom.
     t.key(0, 'x' as u32, 0, "x");
     let (info, _) = t.snapshot();
     assert_eq!(info.display_offset, 0);
@@ -311,7 +298,6 @@ fn wheel_scrolls_back_or_goes_to_the_program() {
     let (info, _) = t.snapshot();
     assert_eq!(info.display_offset, info.history_size);
     unsafe { kat_term_scroll(t.0, 3, 0) };
-    // On the alternate screen with alternate scroll, the wheel is arrow keys.
     t.feed("\x1b[?1049h\x1b[?1007h");
     assert_eq!(take(unsafe { kat_term_wheel(t.0, 1, 0, 0, 0) }), b"\x1b[A");
     let (info, _) = t.snapshot();
@@ -328,7 +314,6 @@ fn resize_reflows() {
     assert_eq!(t.row(0), "0123456789abcdef");
     let (info, _) = t.snapshot();
     assert_eq!(info.cols, 20);
-    // Size reports answer with the new size.
     t.feed("\x1b[18t");
     assert_eq!(take(unsafe { kat_term_take_replies(t.0) }), b"\x1b[8;3;20t");
 }
@@ -360,28 +345,23 @@ fn snapshot_two_step_sizing_preserves_generation_until_copied() {
     let t = T::new(10, 2);
     t.feed("hi");
 
-    // Step 1: query size with NULL buffer; generation must stay 0 so step 2 copies cells.
     let mut info = GridInfo::default();
     assert!(unsafe { kat_term_snapshot(t.0, &mut info, std::ptr::null_mut(), 0) });
     assert_eq!((info.cols, info.rows, info.generation), (10, 2, 0));
 
-    // Step 2: retry immediately without touching info.generation.
     let mut cells = vec![Cell::default(); info.cols as usize * info.rows as usize];
     assert!(unsafe { kat_term_snapshot(t.0, &mut info, cells.as_mut_ptr(), cells.len()) });
     assert_ne!(info.generation, 0);
     assert_eq!(cells[0].ch, 'h' as u32);
     assert_eq!(cells[1].ch, 'i' as u32);
 
-    // Step 3: unchanged returns false.
     assert!(!unsafe { kat_term_snapshot(t.0, &mut info, cells.as_mut_ptr(), cells.len()) });
 
-    // Resize larger: old buffer is too small, so generation stays at previous value.
     let gen_before = info.generation;
     unsafe { kat_term_resize(t.0, 20, 4, 10, 20) };
     assert!(unsafe { kat_term_snapshot(t.0, &mut info, cells.as_mut_ptr(), cells.len()) });
     assert_eq!((info.cols, info.rows, info.generation), (20, 4, gen_before));
 
-    // Retry with resized buffer copies cells and advances generation.
     cells.resize(info.cols as usize * info.rows as usize, Cell::default());
     assert!(unsafe { kat_term_snapshot(t.0, &mut info, cells.as_mut_ptr(), cells.len()) });
     assert_ne!(info.generation, gen_before);
@@ -395,7 +375,6 @@ fn huge_geometry_and_wheel_lines_do_not_overflow() {
     t.feed("hello world");
     unsafe { kat_term_resize(t.0, 10, 4, u32::MAX, u32::MAX) };
 
-    // Mouse selection & drag with u32::MAX cell dimensions must not panic.
     let press = KatMouseEvent {
         kind: 0,
         button: 0,
@@ -419,16 +398,13 @@ fn huge_geometry_and_wheel_lines_do_not_overflow() {
     let drag = KatMouseEvent { kind: 2, ..press };
     let _ = send_mouse(&drag);
 
-    // Mouse reporting with u32::MAX cell dimensions and i32::MAX / i32::MIN wheel lines.
     t.feed("\x1b[?1000h\x1b[?1006h");
     let _ = send_mouse(&press);
     let up = take(unsafe { kat_term_wheel(t.0, i32::MAX, 5, 2, 0) });
     let down = take(unsafe { kat_term_wheel(t.0, i32::MIN, 5, 2, 0) });
-    // Each clamped wheel event produces one SGR sequence (< 20 bytes), bounded at 1024 events.
     assert!(!up.is_empty() && up.len() <= 1024 * 20);
     assert!(!down.is_empty() && down.len() <= 1024 * 20);
 
-    // Alternate scroll mode also clamps lines.
     t.feed("\x1b[?1000l\x1b[?1049h\x1b[?1007h");
     let arrows = take(unsafe { kat_term_wheel(t.0, i32::MAX, 0, 0, 0) });
     assert_eq!(arrows.len(), 1024 * 3);
@@ -439,13 +415,10 @@ fn ctrl_shift_char_with_c0_or_pua_text_preserves_shift() {
     let t = T::new(20, 4);
     t.feed("\x1b[>1u");
 
-    // C0 control text ("\x03") must be stripped before consumed_mods is computed,
-    // preserving SHIFT so Ctrl+Shift+c encodes CSI 99;6u rather than CSI 99;5u.
     assert_eq!(
         t.key(0, 'c' as u32, keys::mods::CTRL | keys::mods::SHIFT, "\x03"),
         b"\x1b[99;6u"
     );
-    // macOS PUA function-key text must also be stripped.
     assert_eq!(
         t.key(
             0,
@@ -455,17 +428,14 @@ fn ctrl_shift_char_with_c0_or_pua_text_preserves_shift() {
         ),
         b"\x1b[99;6u"
     );
-    // Mixed printable + control text must be stripped.
     assert_eq!(
         t.key(0, 'c' as u32, keys::mods::CTRL | keys::mods::SHIFT, "a\x03"),
         b"\x1b[99;6u"
     );
-    // Named keys with PUA text must ignore the PUA text.
     assert_eq!(
         t.key(1, keys::named::UP, 0, "\u{F700}"),
         t.key(1, keys::named::UP, 0, "")
     );
-    // Shift+a with "A" still consumes Shift and sends "A".
     assert_eq!(t.key(0, 'a' as u32, keys::mods::SHIFT, "A"), b"A");
 }
 
@@ -482,7 +452,6 @@ fn pty_replies_capped_at_64k_without_splitting_sequences() {
         "reply must not be split mid-DCS sequence"
     );
 
-    // After draining, subsequent queries succeed normally.
     t.feed("\x1b[6n");
     assert_eq!(take(unsafe { kat_term_take_replies(t.0) }), b"\x1b[1;1R");
 }
@@ -505,7 +474,6 @@ fn snapshot_handles_uninitialized_bool_fields() {
     let info = unsafe { uninit.assume_init() };
     assert_eq!((info.cols, info.rows), (10, 2));
     assert_ne!(info.generation, 0);
-    // Verify the bool fields hold valid 0/1 byte representations in memory.
     let blinking_byte = unsafe { std::ptr::addr_of!(info.cursor_blinking).cast::<u8>().read() };
     let wide_byte = unsafe { std::ptr::addr_of!(info.cursor_wide).cast::<u8>().read() };
     assert!(blinking_byte <= 1);
@@ -527,7 +495,6 @@ fn null_and_oversized_slice_guards_and_out_param_zero_init() {
     assert!(out.ptr.is_null());
     assert_eq!(out.len, 0);
 
-    // Oversized slice and invalid kat_bytes_free inputs must be ignored safely.
     let t = T::new(10, 2);
     let sample = b"abc";
     unsafe {
@@ -583,8 +550,6 @@ fn shift_wheel_bypasses_mouse_and_alt_scroll_on_alt_screen() {
     assert!(!take(unsafe { kat_term_wheel(t.0, 1, 0, 0, 0) }).is_empty());
     assert!(take(unsafe { kat_term_wheel(t.0, 1, 0, 0, keys::mods::SHIFT) }).is_empty());
 
-    // Without mouse tracking, alt-scroll alone still encodes arrows without Shift and
-    // bypasses with Shift.
     t.feed("\x1b[?1000l");
     assert_eq!(take(unsafe { kat_term_wheel(t.0, 1, 0, 0, 0) }), b"\x1b[A");
     assert!(take(unsafe { kat_term_wheel(t.0, 1, 0, 0, keys::mods::SHIFT) }).is_empty());
@@ -600,7 +565,6 @@ fn reset_and_esc_c_clear_pty_bell_and_mark_title_changed() {
     assert_eq!(take(unsafe { kat_term_title(t.0, &mut changed) }), b"old");
     assert!(!changed);
 
-    // Host reset clears pending PTY replies and bell, and marks title changed.
     t.feed("\x1b[6n\x07");
     unsafe { kat_term_reset(t.0) };
     assert!(take(unsafe { kat_term_take_replies(t.0) }).is_empty());
@@ -608,7 +572,6 @@ fn reset_and_esc_c_clear_pty_bell_and_mark_title_changed() {
     assert!(take(unsafe { kat_term_title(t.0, &mut changed) }).is_empty());
     assert!(changed);
 
-    // In-band ESC c (RIS) also clears pending PTY replies and bell, and marks title changed.
     t.feed("\x1b]2;another\x07");
     let _ = take(unsafe { kat_term_title(t.0, &mut changed) });
     let _ = take(unsafe { kat_term_title(t.0, &mut changed) });

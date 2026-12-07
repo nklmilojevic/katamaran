@@ -17,14 +17,9 @@ use super::state_db::{
 };
 
 pub(in super::super) fn parse_k3s_minor(version: &str) -> Option<(u32, u32)> {
-    // Strict: the guard must never accept a malformed tag such as
-    // `v1.37.2+k3sgarbage`; anything that is not a canonical release tag is
-    // treated as unreadable and fails closed.
     parse_strict_k3s_tag(version)
 }
 
-/// True once k3s has initialized server state under `data_dir`.
-/// `prepare_dirs_and_sysctls` only creates `agent/etc/cni/net.d`, never `server/`.
 fn datastore_exists(data_dir: &Path) -> Result<bool, String> {
     let server_dir = data_dir.join("server");
     match fs::symlink_metadata(&server_dir) {
@@ -38,7 +33,6 @@ pub(in super::super) fn server_version_stamp(data_dir: &Path) -> PathBuf {
     data_dir.join("server/db").join(SERVER_VERSION_STAMP)
 }
 
-/// True when the stamp would be written: `server/` and `server/db/` exist.
 pub(in super::super) fn server_db_dir_exists(data_dir: &Path) -> Result<bool, String> {
     for dir in [data_dir.join("server"), data_dir.join("server/db")] {
         match fs::symlink_metadata(&dir) {
@@ -56,8 +50,6 @@ pub(in super::super) fn server_db_dir_exists(data_dir: &Path) -> Result<bool, St
     Ok(true)
 }
 
-/// Record `version` in `server/db/SERVER_VERSION_STAMP` when that directory
-/// exists (a fresh datastore gets its stamp on its next start).
 pub(in super::super) fn write_server_version_stamp(
     data_dir: &Path,
     version: &str,
@@ -67,8 +59,6 @@ pub(in super::super) fn write_server_version_stamp(
     }
     let stamp = server_version_stamp(data_dir);
     if matches!(read_marker_file(&stamp)?, MarkerFile::Present(v) if v == version) {
-        // Already visible, but an earlier rename may not have been made durable
-        // (its directory sync failed), so sync again rather than trusting it.
         return sync_dir(&data_dir.join("server/db"));
     }
     write_atomic(&stamp, format!("{version}\n").as_bytes())
@@ -85,18 +75,17 @@ pub(in super::super) fn read_trimmed_file(path: &Path) -> Result<Option<String>,
     }
 }
 
-/// Oldest supported Kubernetes minor. k3s is launched with
-/// `--kube-proxy-arg=proxy-mode=nftables`, and kube-proxy's nftables mode
-/// (`NFTablesProxyMode`) is beta and enabled by default only from v1.31, so
-/// older releases would fail to start kube-proxy. k3s v1.31.0–v1.31.5 bundle
-/// k3s-root v0.14.0 without `nft`; kube-proxy then resolves the rootfs
-/// `nftables` package's `/usr/sbin/nft` through `PATH` (see `guest/rootfs/build.sh`
-/// and `path_resolves_rootfs_nft_for_oldest_supported_k3s`). `scripts/k3s-nft-check.sh`
-/// runs a release in the guest's pinned Alpine image with these flags and checks that
-/// kube-proxy builds its nftables tables with the rootfs `nft`.
+// EXTERNAL: Oldest supported Kubernetes minor. k3s is launched with
+// `--kube-proxy-arg=proxy-mode=nftables`, and kube-proxy's nftables mode
+// (`NFTablesProxyMode`) is beta and enabled by default only from v1.31, so
+// older releases would fail to start kube-proxy. k3s v1.31.0–v1.31.5 bundle
+// k3s-root v0.14.0 without `nft`; kube-proxy then resolves the rootfs
+// `nftables` package's `/usr/sbin/nft` through `PATH` (see `guest/rootfs/build.sh`
+// and `path_resolves_rootfs_nft_for_oldest_supported_k3s`). `scripts/k3s-nft-check.sh`
+// runs a release in the guest's pinned Alpine image with these flags and checks that
+// kube-proxy builds its nftables tables with the rootfs `nft`.
 pub(super) const MIN_K8S_MINOR: u32 = 31;
 pub(super) fn parse_strict_k3s_tag(v: &str) -> Option<(u32, u32)> {
-    // Digits only, without leading zeros: release tags never pad numbers.
     let canonical_number = |n: &str| {
         !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (n == "0" || !n.starts_with('0'))
     };
@@ -129,8 +118,6 @@ pub(super) fn parse_strict_k3s_tag(v: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// Validate a k3s release tag (`v<major>.<minor>.<patch>[-<pre>]+k3s<n>` with
-/// `major == 1` and `minor >= MIN_K8S_MINOR`), matching the host daemon's config check.
 pub(in super::super) fn validate_k3s_release_tag(v: &str) -> Result<(), String> {
     let Some((major, minor)) = parse_strict_k3s_tag(v) else {
         return Err(format!(
@@ -145,8 +132,6 @@ pub(in super::super) fn validate_k3s_release_tag(v: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Atomically create a new mode-0600 file at `target` without ever overwriting
-/// an existing file or following a symlink at `target`.
 fn write_atomic_new(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
@@ -178,7 +163,6 @@ fn write_atomic_new(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let _ = fs::remove_file(&tmp);
     match link_res {
         Ok(()) => sync_dir(parent).inspect_err(|_| {
-            // Do not leave a marker in place that the caller was told failed.
             let _ = fs::remove_file(target);
         }),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(format!(
@@ -285,10 +269,6 @@ pub(in super::super) fn mark_datastore_version_at_with(
             return Err(format!("stat {}: {e}", data_version_file.display()));
         }
     }
-    // mark-version is only for datastores whose version is genuinely unknown.
-    // A stamp (even a corrupt one) or a trusted pre-tracking node record already
-    // determines the version, and marking over it could let a skipped minor or
-    // a downgrade through.
     let stamp = server_version_stamp(data_dir);
     match read_marker_file(&stamp)? {
         MarkerFile::Missing => {}
@@ -327,16 +307,6 @@ pub(in super::super) fn mark_datastore_version_at_with(
     write_atomic_new(data_version_file, format!("{version}\n").as_bytes())
 }
 
-/// Return the k3s version associated with an existing datastore under `data_dir`.
-///
-/// Never falls back to `VERSION_FILE` (the installed binary's version). The
-/// recorded version is the newer of `data_version_file` and the
-/// `server/db/SERVER_VERSION_STAMP` stamp, or the stamp alone when the marker is
-/// absent; an empty, non-regular, or invalid record fails closed. The
-/// `server/db/state.db` node record is then always applied as a lower bound.
-/// With neither record, the node record is accepted only when it is one of
-/// `PRE_TRACKING_K3S_VERSIONS`; anything else is rejected with
-/// `kat k8s mark-version` guidance.
 pub(in super::super) fn effective_datastore_version_with(
     data_dir: &Path,
     data_version_file: &Path,
@@ -351,8 +321,6 @@ pub(in super::super) fn effective_datastore_version_with(
         MarkerFile::Missing => {
             let stamp = server_version_stamp(data_dir);
             match read_marker_file(&stamp)? {
-                // Written before every tracking-era launch, so it is at least the
-                // newest k3s that a tracking-enabled release ran against `server/`.
                 MarkerFile::Present(v) if parse_k3s_minor(&v).is_some() => Some(v),
                 MarkerFile::Present(v) => {
                     return Err(corrupt_datastore_version_error(
@@ -369,8 +337,6 @@ pub(in super::super) fn effective_datastore_version_with(
                         "is not a regular file",
                     ));
                 }
-                // No tracking-enabled release ever launched k3s against this
-                // `server/`, so only a pre-tracking pinned build can have opened it.
                 MarkerFile::Missing => None,
             }
         }
@@ -387,10 +353,6 @@ pub(in super::super) fn effective_datastore_version_with(
             ));
         }
     };
-    // The node record is always a lower bound: k3s's kubelet reports the server's
-    // own release, so whatever it records has opened this datastore. That catches
-    // data run by a release that did not update the marker or stamp (for example
-    // an older katamaran after a rollback).
     let detected = detect_datastore_version_from_state_db_with(data_dir, probe, run_cmd);
     match (recorded, detected) {
         (Some(recorded), detected) => Ok(Some(newer_minor(recorded, detected))),
@@ -408,7 +370,6 @@ pub(in super::super) fn effective_datastore_version_with(
     }
 }
 
-/// `recorded`, unless the state.db node record shows a newer minor.
 fn newer_minor(recorded: String, detected: Option<String>) -> String {
     match (detected, parse_k3s_minor(&recorded)) {
         (Some(d), Some(recorded_mm))
@@ -420,11 +381,6 @@ fn newer_minor(recorded: String, detected: Option<String>) -> String {
     }
 }
 
-/// Publish the outer marker and the `server/db/` stamp before spawning k3s. Any
-/// failure, including a directory sync failure after a rename already made the
-/// new tag visible, runs `restore` (which puts both files back to their prior
-/// states) before returning the error, so a failed attempt never leaves a newer
-/// recorded version behind for a datastore k3s did not open.
 pub(in super::super) fn publish_version_files(
     data_dir: &Path,
     data_version_file: &Path,
@@ -440,8 +396,6 @@ pub(in super::super) fn publish_version_files(
         } else if let Some(parent) = data_version_file.parent()
             && matches!(read_marker_file(data_version_file)?, MarkerFile::Present(_))
         {
-            // The marker already records this version, possibly from an attempt
-            // whose directory sync failed: make it durable before k3s starts.
             sync_dir(parent)?;
         }
         if write_stamp {
@@ -457,8 +411,6 @@ pub(in super::super) fn publish_version_files(
     res
 }
 
-/// Stamp a datastore that k3s created during this start once its `server/db/`
-/// exists, clearing `*pending` on success (failures are logged and retried).
 pub(in super::super) fn stamp_new_datastore(data_dir: &Path, version: &str, pending: &mut bool) {
     if !*pending {
         return;
@@ -477,10 +429,6 @@ pub(in super::super) fn stamp_new_datastore(data_dir: &Path, version: &str, pend
     }
 }
 
-/// Katamaran always writes `.katamaran-version` and the `server/db/` stamp
-/// together, so they only disagree when one was restored without the other
-/// (for example `server/db/` from a newer backup beside a stale outer marker).
-/// Use whichever records the newer minor so the downgrade guard still holds.
 fn newer_of_marker_and_stamp(
     data_dir: &Path,
     data_version_file: &Path,
@@ -512,8 +460,6 @@ fn newer_of_marker_and_stamp(
     }
 }
 
-/// Refuse to install or start a lower Kubernetes minor or skip one or more
-/// intermediate minors against an existing datastore without modifying `data_dir`.
 pub(in super::super) fn check_datastore_compatible_with(
     data_dir: &Path,
     data_version_file: &Path,

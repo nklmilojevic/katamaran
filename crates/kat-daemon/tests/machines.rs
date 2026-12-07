@@ -1,10 +1,3 @@
-//! Linux machines through the CLI and the daemon: create an Alpine machine,
-//! shell into it as the Mac user (same uid, passwordless sudo), see /Users
-//! and the machine's files under the Mac mount, stop, autostart across a VM
-//! restart, delete. Prints the create time and the machine's idle memory.
-//! Ignored by default; `cargo xtask test-vm` builds everything and runs it.
-//! Needs the internet (images.linuxcontainers.org).
-
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -12,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn root() -> PathBuf {
-    // Canonical, so socket paths stay under SUN_LEN.
+    // EXTERNAL: Canonical, so socket paths stay under SUN_LEN.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
@@ -62,7 +55,6 @@ fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// The daemon this test spawned: SIGTERM stops the VM, then the daemon.
 struct Daemon {
     child: Child,
     home: PathBuf,
@@ -134,7 +126,6 @@ fn machine_lifecycle_user_and_files() {
     let _daemon = Daemon::spawn(&home);
     ok(&cli(&home, &["start"]), "start");
 
-    // Create: download (or cache), unpack, user setup, boot, sudo install.
     let t = Instant::now();
     ok(
         &cli(&home, &["machine", "create", "t1", "--distro", "alpine"]),
@@ -152,7 +143,6 @@ fn machine_lifecycle_user_and_files() {
     let list = ok(&cli(&home, &["machine", "list"]), "machine list");
     assert!(list.contains("t1 *"), "{list}");
 
-    // The Mac user, same uid, own group, home, passwordless sudo.
     let uid = unsafe { libc::getuid() };
     let user = mac_user();
     assert_eq!(sh(&home, "t1", "id -u"), uid.to_string());
@@ -166,13 +156,10 @@ fn machine_lifecycle_user_and_files() {
         ),
         "0\n"
     );
-    // The default machine when none is named, and the exit code comes back.
     assert_eq!(sh(&home, "", "hostname"), "t1");
     let out = cli(&home, &["shell", "--", "sh", "-c", "exit 7"]);
     assert_eq!(out.status.code(), Some(7));
 
-    // /Users at the same path, owned by the user; the shell starts in the
-    // Mac's working directory.
     let probe = home.join("probe.txt");
     std::fs::write(&probe, "from the mac\n").unwrap();
     assert_eq!(
@@ -195,7 +182,6 @@ fn machine_lifecycle_user_and_files() {
         "back\n"
     );
 
-    // The machine's files on the Mac, both ways.
     let mfiles = files.join("machines/t1");
     wait_until("the files mount", Duration::from_secs(30), || {
         mfiles.join("etc/alpine-release").is_file()
@@ -206,21 +192,18 @@ fn machine_lifecycle_user_and_files() {
         std::fs::read_to_string(&note).is_ok_and(|s| s == "hi\n")
     });
 
-    // Internet through the VM.
     sh(
         &home,
         "t1",
         "wget -q -O /dev/null https://images.linuxcontainers.org/meta/1.0/index-system",
     );
 
-    // Idle overhead: the machine's own cgroup.
     let mem = sh(&home, "t1", "cat /sys/fs/cgroup/memory.current");
     println!(
         "idle machine memory: {:.1} MiB",
         mem.parse::<f64>().unwrap() / (1 << 20) as f64
     );
 
-    // Stop, start, then a VM restart brings a running machine back.
     ok(&cli(&home, &["machine", "stop", "t1"]), "machine stop");
     assert_eq!(machine_json(&home, "t1")["state"], "stopped");
     ok(&cli(&home, &["machine", "start", "t1"]), "machine start");
@@ -233,7 +216,6 @@ fn machine_lifecycle_user_and_files() {
     );
     assert_eq!(sh(&home, "t1", "cat ~/note"), "hi");
 
-    // A stopped machine stays stopped across a restart.
     ok(&cli(&home, &["machine", "stop", "t1"]), "machine stop");
     ok(&cli(&home, &["restart"]), "restart");
     thread::sleep(Duration::from_secs(3));
@@ -266,8 +248,6 @@ fn machine_over_ssh() {
         &cli(&home, &["machine", "create", "s1", "--distro", "alpine"]),
         "machine create",
     );
-    // `katamaran ssh` runs the system ssh with the katamaran config, whose
-    // ProxyCommand is the SSH server.
     assert_eq!(
         ok(&cli(&home, &["ssh", "s1", "--", "id", "-un"]), "ssh").trim(),
         mac_user()

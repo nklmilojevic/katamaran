@@ -32,7 +32,6 @@ pub use server::Server;
 /// `readahead` READs in flight on one connection.
 pub const WORKERS: usize = 8;
 
-/// RAII guard ensuring `Conn::inflight` is always decremented on exit or panic.
 struct InflightGuard(Arc<Conn>);
 
 impl Drop for InflightGuard {
@@ -91,9 +90,6 @@ fn serve_inner(server: Arc<Server>, stream: UnixStream) -> io::Result<(io::Resul
                 })?,
         );
     }
-    // Drop the reader's Receiver handle so the channel closes as soon as all
-    // worker threads exit (otherwise tx.send() blocks forever if >24 requests
-    // were buffered before workers hit a write error).
     drop(rx);
     let mut reader = io::BufReader::with_capacity(256 << 10, stream);
     let mut reply_buf = Vec::new();
@@ -150,20 +146,15 @@ fn serve_inner(server: Arc<Server>, stream: UnixStream) -> io::Result<(io::Resul
     Ok((result, inflight, closed))
 }
 
-/// What the threads serving one connection share.
 struct Conn {
     server: Arc<Server>,
     writer: Mutex<UnixStream>,
-    /// Requests read and not yet answered.
     inflight: AtomicU64,
-    /// Set once a read, send, or write error shuts down the connection.
     closed: AtomicBool,
-    /// Request buffers on their way back to the reader.
     spare: mpsc::SyncSender<Vec<u8>>,
 }
 
 impl Conn {
-    /// Answer one request, building the reply in `reply_buf`.
     fn answer(
         &self,
         record: Vec<u8>,
@@ -200,16 +191,21 @@ impl Conn {
     }
 }
 
-/// A request the reader may answer itself: lookups, attributes, access
-/// checks and READs, which come from the guest's caches. Calls that change
-/// or list directories, and WRITEs, which wait for the disk, go to the pool.
 fn quick(record: &[u8]) -> bool {
+    use server::nfs_proc;
     match rpc::parse_call(record) {
-        Ok(call) if call.prog == server::PROG_NFS && call.vers == 3 => {
-            // NULL, GETATTR, LOOKUP, ACCESS, READLINK, READ, FSSTAT, FSINFO,
-            // PATHCONF.
-            matches!(call.proc_, 0 | 1 | 3 | 4 | 5 | 6 | 18 | 19 | 20)
-        }
+        Ok(call) if call.prog == server::PROG_NFS && call.vers == 3 => matches!(
+            call.proc_,
+            nfs_proc::NULL
+                | nfs_proc::GETATTR
+                | nfs_proc::LOOKUP
+                | nfs_proc::ACCESS
+                | nfs_proc::READLINK
+                | nfs_proc::READ
+                | nfs_proc::FSSTAT
+                | nfs_proc::FSINFO
+                | nfs_proc::PATHCONF
+        ),
         _ => true,
     }
 }
@@ -245,8 +241,6 @@ mod tests {
             machines: d.join("machines"),
         }));
 
-        // Framing error (truncated header) closes cleanly without hanging workers,
-        // even if the peer never closes its write half.
         let (mut client, srv) = UnixStream::pair().unwrap();
         let h = thread::spawn({
             let server = server.clone();
@@ -258,8 +252,6 @@ mod tests {
         assert_eq!(res.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
         drop(client);
 
-        // Peer disconnecting mid-pipelined-requests causes worker/read shutdown
-        // and returns promptly without hanging.
         let (mut client, srv) = UnixStream::pair().unwrap();
         let h = thread::spawn({
             let server = server.clone();
@@ -298,8 +290,6 @@ mod tests {
             pipeline.extend_from_slice(&rec);
         }
 
-        // >24 pipelined NULL RPC calls followed by abrupt client drop must not
-        // deadlock serve() on tx.send() after workers exit on EPIPE.
         for round in 0..5 {
             let (mut client, srv) = UnixStream::pair().unwrap();
             let (done_tx, done_rx) = mpsc::channel();
@@ -324,7 +314,6 @@ mod tests {
             assert_eq!(inflight, 0);
         }
 
-        // Also exercise the public serve() entrypoint directly with 40 pipelined NULL calls.
         let (mut client, srv) = UnixStream::pair().unwrap();
         let (done_tx, done_rx) = mpsc::channel();
         let h = thread::spawn({
@@ -344,7 +333,6 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(2));
         let _ = h.join().unwrap();
 
-        // Half-close (SHUT_WR) with 40 pipelined NULL calls must still drain and reply to all 40.
         let (mut client, srv) = UnixStream::pair().unwrap();
         let h = thread::spawn({
             let server = server.clone();

@@ -15,8 +15,6 @@ use super::{TMP_SEQ, context_name, kubeconfig_path};
 
 const MAX_KUBECONFIG_BYTES: usize = 8 << 20;
 
-/// Rewrite k3s's default kubeconfig YAML to point at `127.0.0.1:<port>` and use
-/// `ctx` (`katamaran` or `katamaran-<suffix>`) as the cluster, user, and context name.
 pub fn rewrite_kubeconfig(raw: &str, ctx: &str, api_port: u16) -> String {
     let mut out = String::with_capacity(raw.len() + 64);
     for line in raw.lines() {
@@ -42,9 +40,6 @@ pub fn rewrite_kubeconfig(raw: &str, ctx: &str, api_port: u16) -> String {
     out
 }
 
-/// Create a private (mode 0600) temp file next to `target`, write `bytes` to
-/// it, sync, and atomically rename it over `target`. Credentials are never
-/// written to a world-readable file.
 fn write_private_atomic(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let parent = target
         .parent()
@@ -81,7 +76,7 @@ struct KubeconfigLock(File);
 
 impl Drop for KubeconfigLock {
     fn drop(&mut self) {
-        // Explicitly unlock before closing the fd so a concurrent fork() in
+        // EXTERNAL: Explicitly unlock before closing the fd so a concurrent fork() in
         // another thread cannot keep the open-file-description flock alive
         // until the child completes exec().
         unsafe {
@@ -395,8 +390,6 @@ pub(super) fn remove_context_from_kubeconfig_yaml(
     Ok(Some(serialize_kubeconfig_map(&doc)?))
 }
 
-/// Save `<home>/run/kubeconfig.yaml` and merge the context into `~/.kube/config`
-/// (without clobbering any existing contexts).
 pub fn write_and_merge_kubeconfig(
     home: &Path,
     raw: &str,
@@ -474,13 +467,11 @@ pub(super) fn write_and_merge_kubeconfig_in_with_timeout(
     Ok(local_path)
 }
 
-/// Remove `ctx` from `~/.kube/config` and delete `<home>/run/kubeconfig.yaml`.
 pub fn remove_kubeconfig(home: &Path, ctx: &str) -> anyhow::Result<()> {
     let user_home = std::env::var_os("HOME").map(PathBuf::from);
     remove_kubeconfig_for_user_home(home, user_home.as_deref(), ctx)
 }
 
-/// Like [`remove_kubeconfig`], using an explicit `user_home` instead of `$HOME`.
 pub fn remove_kubeconfig_for_user_home(
     home: &Path,
     user_home: Option<&Path>,
@@ -489,8 +480,6 @@ pub fn remove_kubeconfig_for_user_home(
     remove_kubeconfig_in(home, user_home, ctx)
 }
 
-/// Like [`remove_kubeconfig_for_user_home`], enforcing a finite `timeout` on
-/// shared-lock acquisition while invoking `progress` every `heartbeat` interval.
 pub fn remove_kubeconfig_bounded(
     home: &Path,
     user_home: Option<&Path>,

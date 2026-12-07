@@ -8,7 +8,6 @@ fn stopped_daemon_answers_without_a_vm() {
     assert_eq!(s.state, VmState::Stopped);
     assert_eq!(s.docker.state, DockerState::Stopped);
     assert!(s.vm.is_none());
-    // Stop while stopped is a no-op, even when waiting.
     d.handle(&Call::Stop { wait: true }).unwrap();
     let mut values = std::collections::BTreeMap::new();
     values.insert("cpus".to_string(), "1".to_string());
@@ -22,7 +21,6 @@ fn stopped_daemon_answers_without_a_vm() {
         d.handle(&Call::ConfigSet(bad)).unwrap_err().code,
         api::INVALID_PARAMS
     );
-    // Setting disk accepts unit suffixes and refuses shrinking data.img.
     let mut disk = std::collections::BTreeMap::new();
     disk.insert("disk".to_string(), "500G".to_string());
     let v = d.handle(&Call::ConfigSet(disk)).unwrap();
@@ -87,7 +85,6 @@ fn tracks_and_clears_port_forward_errors() {
         }]
     );
 
-    // Successful bind replaces the error and records bound addresses.
     let alias = std::net::Ipv4Addr::new(172, 16, 1, 200);
     d.on_event(
         1,
@@ -104,7 +101,6 @@ fn tracks_and_clears_port_forward_errors() {
     );
     assert!(st.port_errors.is_empty());
 
-    // Another failure is cleared on PortErrorClear.
     d.on_event(
         1,
         Event::PortFailed(
@@ -133,7 +129,6 @@ fn set_config_reports_k8s_toggled_only_when_enable_state_changes() {
     fs::write(&kc, "fixture-kubeconfig\n").unwrap();
     d.k8s.lock().unwrap().kubeconfig = Some(kc.clone());
 
-    // Enabling kubernetes transitions false -> true without invoking disable cleanup.
     let mut enable = std::collections::BTreeMap::new();
     enable.insert("kubernetes".into(), "on".into());
     let mut cleaned = false;
@@ -142,7 +137,6 @@ fn set_config_reports_k8s_toggled_only_when_enable_state_changes() {
     assert!(v.config.kubernetes);
     assert!(!cleaned);
 
-    // Passing kubernetes=on again with new k8s_disable does NOT toggle kubernetes.
     let mut unchanged = std::collections::BTreeMap::new();
     unchanged.insert("kubernetes".into(), "on".into());
     unchanged.insert("k8s_disable".into(), "traefik".into());
@@ -151,7 +145,6 @@ fn set_config_reports_k8s_toggled_only_when_enable_state_changes() {
     assert_eq!(v.config.k8s_disable, vec!["traefik"]);
     assert!(!cleaned);
 
-    // Disabling kubernetes transitions true -> false and runs only the injected fixture cleanup.
     let mut disable = std::collections::BTreeMap::new();
     disable.insert("kubernetes".into(), "off".into());
     let v = d
@@ -166,7 +159,6 @@ fn set_config_reports_k8s_toggled_only_when_enable_state_changes() {
     assert!(!kc.exists());
     assert!(d.k8s.lock().unwrap().kubeconfig.is_none());
 
-    // ConfigGet never reports k8s_toggled and omits it from JSON.
     let get = d.handle(&Call::ConfigGet).unwrap();
     assert!(get.get("k8s_toggled").is_none());
 
@@ -244,7 +236,6 @@ fn foreground_grown_disk_reports_attached_size_without_perpetual_pending() {
         .unwrap()
         .set_len(64u64 << 30)
         .unwrap();
-    // Simulate a foreground `katamaran run --disk-gib 500` while config.toml stays at default 64 GiB.
     assert_eq!(
         run::prepare_data_disk(&img, &img, Some(500)).unwrap(),
         500u64 << 30
@@ -286,7 +277,6 @@ fn foreground_grown_disk_reports_attached_size_without_perpetual_pending() {
     assert_eq!(vm.requested_disk_gib, None);
     assert_eq!(status.saved_disk_gib(), crate::config::DEFAULT_DISK_GIB);
 
-    // Retaining the larger image does not cause perpetual pending work.
     let view = d.config_view().unwrap();
     assert!(!view.restart_required);
     let text = crate::cli::summary(&status);
@@ -324,7 +314,6 @@ fn startup_disk_preparation_blocks_concurrent_shrink_edits() {
         |cfg| Ok(test_run_args(cfg, &img)),
         move |daemon, generation, args, rx, disk_lock| {
             thread::spawn(move || {
-                // Startup has snapshotted target = 500 GiB and holds disk_lock, paused before growing data.img.
                 let _ = paused_tx.send(());
                 proceed_rx.recv().unwrap();
                 let bytes = run::prepare_data_disk(&img_for_vm, &args.data_template, args.disk_gib)
@@ -341,7 +330,6 @@ fn startup_disk_preparation_blocks_concurrent_shrink_edits() {
     .unwrap();
     paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    // While startup image preparation is in flight, a smaller concurrent RPC disk edit must fail.
     let mut shrink = BTreeMap::new();
     shrink.insert("disk".into(), "200G".into());
     let err = d.handle(&Call::ConfigSet(shrink.clone())).unwrap_err();
@@ -353,17 +341,14 @@ fn startup_disk_preparation_blocks_concurrent_shrink_edits() {
     );
     assert_eq!(Config::load(&home).unwrap().disk_gib, Some(500));
 
-    // Unrelated settings still succeed while disk preparation is in flight.
     let mut unrelated = BTreeMap::new();
     unrelated.insert("cpus".into(), "1".into());
     d.handle(&Call::ConfigSet(unrelated)).unwrap();
 
-    // Resume startup so data.img is extended to 500 GiB.
     proceed_tx.send(()).unwrap();
     grown_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(fs::metadata(&img).unwrap().len(), 500u64 << 30);
 
-    // Now shrink is rejected against the grown 500 GiB image, while growing further succeeds.
     let err = d.handle(&Call::ConfigSet(shrink)).unwrap_err();
     assert_eq!(err.code, api::INVALID_PARAMS);
     assert!(err.message.contains("cannot shrink"), "{}", err.message);
@@ -393,7 +378,6 @@ fn published_removal_preserves_live_automatic_forward_on_same_port() {
     }
 
     let alias = std::net::Ipv4Addr::new(172, 16, 1, 200);
-    // 1. Published forward is active on port 8080.
     d.on_event(
         1,
         Event::PortAdd(
@@ -403,8 +387,6 @@ fn published_removal_preserves_live_automatic_forward_on_same_port() {
             vec![std::net::Ipv4Addr::LOCALHOST, alias],
         ),
     );
-    // 2. Automatic forward for the same port arrives while the listener
-    // pool is full (queued with a capacity error; published stays live).
     d.on_event(
         1,
         Event::PortFailed(
@@ -428,8 +410,6 @@ fn published_removal_preserves_live_automatic_forward_on_same_port() {
         "live published port must suppress transient automatic error"
     );
 
-    // 3. Published worker releases the listener, firing the capacity wake
-    // BEFORE its Removed event reaches the session: automatic binds first.
     d.on_event(
         1,
         Event::PortAdd(
@@ -439,7 +419,6 @@ fn published_removal_preserves_live_automatic_forward_on_same_port() {
             vec![alias],
         ),
     );
-    // While both are momentarily recorded, published takes precedence.
     assert_eq!(
         d.status().ports,
         vec![Port {
@@ -449,8 +428,6 @@ fn published_removal_preserves_live_automatic_forward_on_same_port() {
         }]
     );
 
-    // 4. Published Removed arrives afterwards: must clear ONLY Published,
-    // keeping the live Automatic alias visible in status.
     d.on_event(
         1,
         Event::PortRemove(run::PortOrigin::Published, PortProto::Tcp, 8080),
@@ -466,7 +443,6 @@ fn published_removal_preserves_live_automatic_forward_on_same_port() {
     );
     assert!(st.port_errors.is_empty());
 
-    // 5. Removing Automatic clears the status entry cleanly.
     d.on_event(
         1,
         Event::PortRemove(run::PortOrigin::Automatic, PortProto::Tcp, 8080),
@@ -518,8 +494,6 @@ fn guest_data_disk_resize_failure_exposes_status_error_without_failing_docker() 
         "{text}"
     );
 
-    // Once the VM restarts and boots without a resize error, the pending
-    // restart flag clears.
     d.on_event(
         1,
         Event::Restarting {
@@ -579,7 +553,6 @@ fn daemon_preserves_untouched_small_image_and_honors_explicit_64g_growth() {
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     };
 
-    // 1. Untouched default config does not grow the 8 GiB image.
     start_sim(None);
     assert_eq!(fs::metadata(&img).unwrap().len(), small_bytes);
     let status = d.status();
@@ -591,8 +564,6 @@ fn daemon_preserves_untouched_small_image_and_honors_explicit_64g_growth() {
     assert!(text.contains("8 GiB disk"), "{text}");
     assert!(!text.contains("pending"), "{text}");
 
-    // 2. Explicitly running `config set disk=64G` persists `disk_gib = 64`
-    //    and flags a pending restart against the attached 8 GiB disk.
     let mut grow_64 = BTreeMap::new();
     grow_64.insert("disk".into(), "64G".into());
     let v = d.handle(&Call::ConfigSet(grow_64)).unwrap();
@@ -608,7 +579,6 @@ fn daemon_preserves_untouched_small_image_and_honors_explicit_64g_growth() {
         "{pending_text}"
     );
 
-    // 3. Restarting grows the 8 GiB image to 64 GiB and clears pending.
     d.stop(true).unwrap();
     start_sim(Some(64));
     assert_eq!(fs::metadata(&img).unwrap().len(), 64u64 << 30);
@@ -720,7 +690,6 @@ fn padded_image_equal_target_flags_filesystem_only_restart_and_clears_after_rest
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     };
 
-    // 1. Boot with a pre-padded 100 GiB backing image and no saved disk target.
     start_sim(None);
     let initial = d.status();
     assert_eq!(initial.vm.as_ref().unwrap().disk_gib, 100);
@@ -728,8 +697,6 @@ fn padded_image_equal_target_flags_filesystem_only_restart_and_clears_after_rest
     assert!(!d.config_view().unwrap().restart_required);
     assert!(!crate::cli::summary(&initial).contains("pending"));
 
-    // 2. Setting disk=100G (equal to the backing image) flags a pending
-    //    restart so kat-init can expand the guest Btrfs filesystem to 100 GiB.
     let mut set_100 = BTreeMap::new();
     set_100.insert("disk".into(), "100G".into());
     let v = d.handle(&Call::ConfigSet(set_100)).unwrap();
@@ -740,7 +707,6 @@ fn padded_image_equal_target_flags_filesystem_only_restart_and_clears_after_rest
         "{pending_text}"
     );
 
-    // 3. Restarting passes Some(100) to the guest and clears pending.
     d.stop(true).unwrap();
     start_sim(Some(100));
     let after = d.status();
@@ -748,7 +714,6 @@ fn padded_image_equal_target_flags_filesystem_only_restart_and_clears_after_rest
     assert!(!d.config_view().unwrap().restart_required);
     assert!(!crate::cli::summary(&after).contains("pending"));
 
-    // 4. Lowering or removing disk_gib directly in config.toml does not flag pending.
     Config {
         disk_gib: Some(64),
         ..Config::default()
@@ -792,9 +757,6 @@ fn boot_time_will_sleep_does_not_freeze_freshly_started_vm() {
 
     let (daemon, generation, rx, disk_lock) = rx_chan.recv().unwrap();
 
-    // 1. While VmState::Starting and vm_pid == None, WillSleep must be
-    //    ignored immediately without waiting for POWER_ACK_TIMEOUT or
-    //    queueing into `rx`.
     let t = Instant::now();
     d.power(PowerEvent::WillSleep);
     assert!(
@@ -807,7 +769,6 @@ fn boot_time_will_sleep_does_not_freeze_freshly_started_vm() {
         "pre-boot WillSleep must not be queued"
     );
 
-    // 2. Once Booted sets vm_pid, WillSleep IS forwarded.
     drop(disk_lock);
     daemon.on_event(
         generation,
@@ -831,7 +792,6 @@ fn boot_time_will_sleep_does_not_freeze_freshly_started_vm() {
     }
     live_power.join().unwrap();
 
-    // 3. While VmState::Stopping, WillSleep is ignored immediately.
     d.stop(false).unwrap();
     assert!(matches!(
         rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -872,11 +832,6 @@ fn pause_and_resume_are_serialized_while_stop_unblocks_in_flight_reclaim() {
     drop(disk_lock);
     daemon.on_event(generation, Event::ServiceReady("docker".into()));
 
-    // 1. Caller A starts `pause`, which blocks on `Control::Reclaim` before
-    //    sending `Control::Pause`. Concurrent Caller B calling `pause` and
-    //    Caller C calling `resume` must serialize behind `pause_op` rather than
-    //    preempting A's reclaim with an out-of-order `Control::Pause` or no-op
-    //    `Control::Resume`.
     let d_a = d.clone();
     let a = thread::spawn(move || d_a.pause());
     let reclaim_tx = match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
@@ -889,13 +844,11 @@ fn pause_and_resume_are_serialized_while_stop_unblocks_in_flight_reclaim() {
     let d_c = d.clone();
     let c = thread::spawn(move || d_c.resume());
 
-    // Neither B nor C can reach `rx` while A holds `pause_op`.
     assert!(
         rx.recv_timeout(Duration::from_millis(80)).is_err(),
         "concurrent pause/resume bypassed pause_op serialization"
     );
 
-    // Finish A's reclaim and pause.
     reclaim_tx.send(Ok(128 << 20)).unwrap();
     match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
         Control::Pause(tx) => tx.send(Ok(())).unwrap(),
@@ -904,10 +857,6 @@ fn pause_and_resume_are_serialized_while_stop_unblocks_in_flight_reclaim() {
     let a_res = a.join().unwrap().unwrap();
     assert_eq!(a_res.reclaimed_bytes, Some(128 << 20));
 
-    // Once A completes with `r.paused = true`, B sees `r.paused == true` (no-op)
-    // and C sends `Control::Resume`. Note B and C may acquire `pause_op` in
-    // either order; if C runs first, B sees `r.paused == false` and also pauses,
-    // so respond to any `Reclaim`/`Pause`/`Resume` arriving on `rx`.
     let responder = thread::spawn(move || {
         while let Ok(ctrl) = rx.recv_timeout(Duration::from_millis(200)) {
             match ctrl {
@@ -929,9 +878,6 @@ fn pause_and_resume_are_serialized_while_stop_unblocks_in_flight_reclaim() {
     assert!(c.join().unwrap().is_ok());
     responder.join().unwrap();
 
-    // 2. Verify `Daemon::stop` does NOT acquire `pause_op`: start a fresh run,
-    //    block `pause_with_timeouts` in `Reclaim`, and call `stop(false)` — it
-    //    must immediately enqueue `Control::Shutdown` without deadlocking.
     daemon.on_exit(generation, Ok(()));
     let (tx_chan2, rx_chan2) = mpsc::channel();
     d.start_with(
@@ -1006,8 +952,6 @@ fn sysctls_config_rpc_triggers_restart_flows_to_cmdline_and_surfaces_guest_error
     assert!(!cmdline1.contains("kat.sysctl="), "{cmdline1}");
     assert!(!d.config_view().unwrap().restart_required);
 
-    // Updating sysctls saves config, exposes it top-level on ConfigView/Status,
-    // and marks restart_required while the VM is running.
     let mut vals = BTreeMap::new();
     vals.insert(
         "sysctls".into(),
@@ -1032,7 +976,6 @@ fn sysctls_config_rpc_triggers_restart_flows_to_cmdline_and_surfaces_guest_error
     );
     assert!(status_val["config"].get("sysctls").is_none());
 
-    // Restarting passes encoded kat.sysctl= tokens and clears restart_required.
     d.stop(true).unwrap();
     let (gen2, cmdline2) = start_capturing_cmdline();
     assert!(
@@ -1045,7 +988,6 @@ fn sysctls_config_rpc_triggers_restart_flows_to_cmdline_and_surfaces_guest_error
     );
     assert!(!d.config_view().unwrap().restart_required);
 
-    // A non-fatal guest sysctl error surfaces in status without failing Docker.
     d.on_event(
         gen2,
         Event::ServiceFailed(

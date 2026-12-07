@@ -1,5 +1,3 @@
-//! Paged READDIR and READDIRPLUS implementation and bounded listing cache.
-
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -12,7 +10,6 @@ use crate::nodes::{HANDLE_LEN, Id, Kind, VDir, VFile};
 use crate::rpc::Cred;
 use crate::xdr::Writer;
 
-/// Listings kept for paged READDIR(PLUS) calls.
 pub(super) const MAX_LISTINGS: usize = 64;
 pub(super) const MAX_LISTING_ENTRIES: usize = 250_000;
 pub(super) const LISTING_TTL: Duration = Duration::from_secs(120);
@@ -29,9 +26,6 @@ fn prune_listings(listings: &mut HashMap<(Id, u64), Listing>, now: Instant) {
 }
 
 impl Server {
-    /// All names in a directory, `.` and `..` first. Paged calls reuse the
-    /// listing their verifier names, so a page boundary never skips or
-    /// repeats an entry while the directory changes.
     fn listing(&self, dir: Id, cookie: u64, verf: u64) -> R<(u64, Names, bool)> {
         if cookie != 0 {
             let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
@@ -104,8 +98,6 @@ impl Server {
         listings.insert((dir, verf), Listing { names, at: now });
     }
 
-    /// One entry of a listing: its node, handle, and attributes. `Ok(None)` if
-    /// it went away since the listing was read; `Err(STALE)` if `dir` went stale.
     pub(super) fn entry(
         &self,
         dir: Id,
@@ -157,7 +149,6 @@ impl Server {
         w.u32(OK);
         post_op(w, Some(dattr));
         w.u64(verf);
-        // Room for the RPC header, the end marker and eof.
         let budget = (max as usize).saturating_sub(w.len() - mark + 32);
         let start = w.len();
         let mut eof = true;

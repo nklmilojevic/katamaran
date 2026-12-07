@@ -1,9 +1,3 @@
-//! Guest TCP quick ACK end to end on real Kubernetes (k3s) pods, local Docker
-//! bridges (`docker0`), and the `--cmdline kat.quickack=0` opt-out. Needs
-//! internet access (to pull k3s and alpine) and the `kubectl` and `docker`
-//! CLIs on `PATH`. Ignored by default; `cargo xtask test-vm` builds everything
-//! and runs it.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::net::UnixStream;
@@ -18,11 +12,6 @@ const BASE_IMAGE: &str = "alpine:3.24.4";
 const TEST_IMAGE: &str = "kat-quickack-test:1";
 const QUICKACK_PARAM: &str = "/sys/module/kat/parameters/quickack";
 
-/// Tiny Python HTTP/1.1 keep-alive server that explicitly leaves Nagle enabled
-/// (`TCP_NODELAY = 0`) and sends each response in two separate `send()` calls
-/// (headers first, then a 10 KiB body — below the 65468-byte guest MSS).
-/// Without quick ACK, the client's delayed-ACK timer stalls every keep-alive
-/// request for ~40–50 ms.
 const SPLIT_WRITE_SERVER_PY: &str = r#"
 import fcntl, socket, struct, sys, termios, threading, time
 
@@ -33,8 +22,6 @@ HDR = (
     b"Connection: keep-alive\r\n"
     b"\r\n"
 )
-# 32 MiB sent in 4 x 8 MiB chunks (only 4 write/PSH boundaries) so sustained
-# bulk measurements have tightly bounded drain-path ACK overhead.
 BULK_CHUNK = b"b" * (8 * 1024 * 1024)
 BULK_CHUNKS = 4
 BULK_HDR = (
@@ -97,9 +84,6 @@ SPLIT20_HDR = _split20_hdr.replace(
 )
 assert len(SPLIT20_HDR) == len(_split20_hdr)
 SPLIT20_FIRST = SPLIT20_HDR + b"u" * (SPLIT20_FIRST_LEN - len(SPLIT20_HDR))
-# 100000-byte first write spanning more than one 64 KiB MSS (it may arrive as
-# one GSO/GRO skb whose short last segment carries PSH), then a 4 KiB tail
-# Nagle holds behind the unacknowledged short remainder.
 SPLIT100_FIRST_LEN = 100000
 SPLIT100_SECOND = b"v" * 4096
 SPLIT100_HDR = _split20_hdr.replace(
@@ -115,9 +99,6 @@ _two_hdr = (
     b"Connection: keep-alive\r\n"
     b"\r\n"
 )
-# Two separate 2 KiB writes (header + body start, then the body rest): both
-# far below the sender's MSS, so Nagle holds the second until the first is
-# ACKed. Repeating it settles the receiver's adaptive rcv_mss at 2 KiB.
 TWO_BODY = 2 * TWO_WRITE - len(_two_hdr)
 TWO_HDR = _two_hdr.replace(b"XXXX", str(TWO_BODY).encode())
 assert len(TWO_HDR) == len(_two_hdr)
@@ -174,20 +155,12 @@ def handle(conn):
                     time.sleep(0.0005)
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
             elif req_hdr.startswith(b"GET /three "):
-                # Three sub-MSS writes with TCP_NODELAY=0. Wait (bounded) until
-                # the peer has ACKed write 1 so write 2 goes out on its own
-                # (hdr + 2 KiB < 4 KiB lowat), confirm write 2 left the send
-                # queue, then queue write 3 (8 KiB) behind Nagle so it waits
-                # on write 2's ACK: the second delayed-ACK deadline under test.
                 conn.sendall(THREE_HDR)
                 wait_outq_empty(conn, SIOCOUTQ, "ACK of the three-write header")
                 conn.sendall(THREE_MID)
                 wait_outq_empty(conn, SIOCOUTQNSD, "three-write middle chunk to be sent")
                 conn.sendall(THREE_TAIL)
             elif req_hdr.startswith(b"GET /split20k "):
-                # 20 KiB first write (header + body start), then a 4 KiB tail
-                # Nagle holds until the first write is ACKed. Both are far
-                # below the 64 KiB MSS but above any fixed small-write cutoff.
                 conn.sendall(SPLIT20_FIRST)
                 conn.sendall(SPLIT20_SECOND)
             elif req_hdr.startswith(b"GET /split100k "):
@@ -205,10 +178,6 @@ def handle(conn):
                     b"\r\n" + mss
                 )
             elif req_hdr.startswith(b"GET /pacedshort "):
-                # Short, non-full-MSS PSH writes with TCP_NODELAY paced 12 ms
-                # apart (between the capped timer and the stock 40 ms timer):
-                # once the single per-batch capped timer is spent, stock
-                # delayed-ACK batching must remain intact.
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 mss = conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
                 assert len(PACED_SHORT_CHUNK) < mss, (len(PACED_SHORT_CHUNK), mss)
@@ -218,10 +187,6 @@ def handle(conn):
                     conn.sendall(PACED_SHORT_CHUNK)
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
             elif req_hdr.startswith(b"GET /fullmss "):
-                # Full-sized PSH segments (exactly one MSS per write) paced
-                # 12 ms apart: longer than the shortened delayed-ACK cap, shorter
-                # than the stock 40 ms delayed-ACK timer, so stock TCP batches
-                # several segments per ACK.
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 mss = conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
                 chunk = b"f" * mss
@@ -266,21 +231,6 @@ print("READY", flush=True)
 serve(8080)
 "#;
 
-/// Keep-alive client that opens ONE persistent TCP connection to `host:8080`,
-/// reads commands from stdin (`<count>` for split-write bursts, `bulk` for a
-/// 32 MiB sustained download, `short` for an unpaced 512x4 KiB short-write
-/// stream, `paced` for a 32x4 KiB paced short-write stream that lets the reader
-/// drain between writes, `pushed` for a 48x60000B pushed multi-segment stream,
-/// `fullmss` for 48 exactly-one-MSS PSH segments paced 12 ms apart,
-/// `split20k <count>` / `split100k <count>` for 20 KiB or 100000 B first
-/// writes followed by a 4 KiB tail, or
-/// `rcvlowat <N>` to set `SO_RCVLOWAT` and gate reads on `select.poll()`),
-/// and prints two space-separated floats flushed after each workload command.
-/// Passing an optional count on argv runs a single burst and exits; passing
-/// `<count> <path> <lowat> [port]` (path `two2k` or `split20k`) instead warms a
-/// fresh connection with 30 of those responses and then times `<count>` of
-/// them under `SO_RCVLOWAT=<lowat>`. Port 8082 of the split-write server clamps
-/// its receive window to 32 KiB.
 const KEEP_ALIVE_CLIENT_PY: &str = r#"
 import os, select, socket, struct, sys, time
 
@@ -491,9 +441,6 @@ def set_lowat(n):
     use_poll = cur_lowat > 1
 
 if is_bulkbench:
-    # Fresh connection with fixed SO_RCVBUF: enter pingpong mode and exhaust
-    # initial quickack budget, warm up once with a bulk transfer, then report
-    # median-of-3 per-socket pure ACK count and elapsed ms.
     for _ in range(25):
         recv_one_response(req)
     measure_stream(bulk_req, 32 * 1024 * 1024)
@@ -502,10 +449,6 @@ if is_bulkbench:
     med_acks, med_ms = samples[1]
     print(f"{med_acks} {med_ms:.3f}", flush=True)
 elif len(sys.argv) > 4:
-    # Fresh connection: warm it with 30 responses of the given path at
-    # SO_RCVLOWAT=1 (rcv_mss settles at the response's write size, pingpong
-    # mode, quickack budget spent), then time <count> of them with the given
-    # SO_RCVLOWAT so the first write alone cannot wake poll().
     mode = sys.argv[3]
     path_req = {
         "two2k": two2k_req,
@@ -517,9 +460,6 @@ elif len(sys.argv) > 4:
         run_burst(30, path_req)
         sys.stdout = stdout
     if mode == "split20k_asym":
-        # Verify the asymmetric condition on this exact socket: the response
-        # sender has a jumbo send MSS (>= 65000) while advertising a low
-        # receive MSS (<= 1460) in its SYN-ACK (seen here as tcpi_snd_mss).
         _, mss_body = recv_one_response(mss_req)
         sender_mss = int(mss_body.strip())
         client_snd_mss, _, _ = tcp_info_stats(sock)
@@ -564,13 +504,6 @@ else:
 sock.close()
 "#;
 
-/// Receiver side of the accepted-connection near-MSS probe, listening on
-/// port 8081. The receiving socket is the *accepted* one, so the handshake
-/// has already deducted the TCP timestamp option from its `advmss`. Each
-/// message is a near-MSS first write plus a 1 KiB tail; the receiver polls
-/// with `SO_RCVLOWAT` above the first write, reads the whole message, and
-/// replies with one byte. Each phase of messages is announced as
-/// `<first> <tail> <count>\n`.
 const NEAR_MSS_RECEIVER_PY: &str = r#"
 import select, socket, threading
 
@@ -596,9 +529,6 @@ def handle(conn):
         poller = select.poll()
         poller.register(conn, select.POLLIN)
         while True:
-            # Each phase starts with "<first> <tail> <count>\n" at
-            # SO_RCVLOWAT=1. Arm the phase watermark before sending the
-            # acknowledgment that releases message 0.
             set_lowat(conn, 1)
             meta = recv_line(conn)
             if meta is None:
@@ -644,14 +574,6 @@ while True:
     threading.Thread(target=handle, args=(c,), daemon=True).start()
 "#;
 
-/// Sender side of the accepted-connection near-MSS probe (Nagle enabled).
-/// Connects to `argv[1]:8081`, first grows the receiver's advertised window
-/// with 60000 B + 1 KiB messages until the sender's MSS (which Linux caps at
-/// half the peer's largest window) reaches the full link MSS, asserts it is
-/// near the 64 KiB link MSS, then sends 30 warm-up and `argv[2]` timed
-/// messages of an `MSS - 8` first write (just below the full-sized payload,
-/// above it if the timestamp option were deducted twice) and a 1 KiB tail that
-/// Nagle holds until the first write is ACKed. Prints `<p50> <total>`.
 const NEAR_MSS_SENDER_PY: &str = r#"
 import socket, sys, time
 
@@ -689,12 +611,6 @@ total = (time.monotonic() - t_all) * 1000.0
 print(f"{times[len(times) // 2]:.3f} {total:.3f}", flush=True)
 "#;
 
-/// Probes whether Linux's delayed-ACK timer fires (`TcpExt: DelayedACKs` in
-/// `/proc/net/netstat`) on a keep-alive TCP connection to `host:port`.
-/// Warms up with 25 quick exchanges (draining initial quickacks and entering
-/// pingpong mode), then issues 6 exchanges pausing 100 ms after reading each
-/// response so the 40–50 ms delayed-ACK timer fires unless quick ACK is active.
-/// Prints `<delta>` (change in `DelayedACKs`) to stdout.
 const DELACK_PROBE_PY: &str = r#"
 import socket, sys, time
 
@@ -739,8 +655,6 @@ for _ in range(25):
 
 before = delayed_acks()
 for _ in range(6):
-    # Re-enter pingpong mode after the previous delayed-ACK timer expiry
-    # exited it (TCP_PINGPONG_THRESH = 3), then pause past the 40-50 ms timer.
     for _ in range(4):
         sock.sendall(req)
         buf = recv_resp(sock, buf)
@@ -750,10 +664,6 @@ sock.close()
 print(after - before)
 "#;
 
-/// Dumps every IPv4 and IPv6 route in every table of the current network
-/// namespace with `ip -j route show table all` and inspects the structured
-/// `metrics` of each one. Prints `routes=<n> eth0=<n> quickack=<n>` and then
-/// one JSON line per route that carries a QUICKACK metric (locked or not).
 const ROUTE_CHECK_PY: &str = r#"
 import json, subprocess
 
@@ -778,9 +688,9 @@ for r in bad:
     print(json.dumps(r))
 "#;
 
-/// Installs a `/32` route to `argv[1]` over `eth0` whose RTAX_QUICKACK metric
-/// is 0 and locked (RTAX_LOCK bit 15). iproute2 has no `lock` keyword for
-/// `quickack`, so this sends RTM_NEWROUTE over rtnetlink directly.
+// EXTERNAL: Installs a `/32` route to `argv[1]` over `eth0` whose RTAX_QUICKACK metric
+// is 0 and locked (RTAX_LOCK bit 15). iproute2 has no `lock` keyword for
+// `quickack`, so this sends RTM_NEWROUTE over rtnetlink directly.
 const LOCKED_ROUTE_PY: &str = r#"
 import socket, struct, sys
 
@@ -814,8 +724,6 @@ if kind != NLMSG_ERROR or err != 0:
     raise SystemExit(f"RTM_NEWROUTE failed: type={kind} error={err}")
 "#;
 
-/// Runs [`ROUTE_CHECK_PY`] output through assertions: some routes exist,
-/// at least one uses `eth0`, and none carries a QUICKACK metric.
 fn assert_no_quickack_routes(out: &str, where_: &str) {
     let summary = out
         .lines()
@@ -841,7 +749,7 @@ fn assert_no_quickack_routes(out: &str, where_: &str) {
 }
 
 fn root() -> PathBuf {
-    // Canonical, so Unix socket paths stay under macOS's 104-byte limit.
+    // EXTERNAL: Canonical, so Unix socket paths stay under macOS's 104-byte limit.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
@@ -976,9 +884,6 @@ impl Daemon {
             .arg("daemon")
             .env("KATAMARAN_HOME", home)
             .env("HOME", user_home)
-            // Bind the *.k8s.kat.local responder to an ephemeral port instead of
-            // the one in /etc/resolver/k8s.kat.local, which the developer's own
-            // daemon may hold (ISOLATED_DNS_ENV in src/k8s.rs).
             .env("KATAMARAN_ISOLATED_DNS", "1")
             .env("KATAMARAN_GUEST_DIR", root().join("guest/out"))
             .stdin(Stdio::null())
@@ -1129,7 +1034,7 @@ fn docker(docker_host: &str, args: &[&str]) -> Output {
 fn build_test_image(docker_host: &str) {
     let mut build = Command::new("docker")
         .env("DOCKER_HOST", docker_host)
-        // Keep the build (and its result) on the test VM's engine: a selected
+        // EXTERNAL: Keep the build (and its result) on the test VM's engine: a selected
         // context or Buildx builder could build elsewhere and never load the
         // image that `kat k8s sync-images` mirrors into k3s.
         .env_remove("DOCKER_CONTEXT")
@@ -1158,8 +1063,6 @@ struct HostHttpServer {
 }
 
 impl HostHttpServer {
-    /// Minimal keep-alive HTTP/1.1 server on the Mac host (`127.0.0.1`),
-    /// reached by guest containers through `host.docker.internal` over `eth0`.
     fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind host HTTP server");
         listener
@@ -1261,8 +1164,6 @@ fn parse_latencies_delacks(out: &str, what: &str) -> (f64, f64, u64) {
     (p50, total, delacks)
 }
 
-/// Reuse a locally cached k3s binary from the user's real `~/.katamaran/cache/k3s`
-/// if present so repeated test runs avoid re-downloading ~60 MiB.
 fn seed_k3s_cache(home: &Path) {
     let Some(real_home) = std::env::var_os("HOME") else {
         return;
@@ -1328,15 +1229,12 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
     );
     let docker_host = format!("unix://{}", home.join("run/docker.sock").display());
 
-    // Build a single alpine image containing python3 + iproute2 and sync it
-    // into k3s so pods do not depend on in-cluster DNS or repeated apk fetches.
     build_test_image(&docker_host);
     ok(
         &cli(&home, &user_home, &["k8s", "sync-images"]),
         "kat k8s sync-images",
     );
 
-    // Verify the guest kernel exposes kat.quickack enabled by default.
     let param_val = ok(
         &docker(
             &docker_host,
@@ -1350,7 +1248,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "expected {QUICKACK_PARAM} to default to Y"
     );
 
-    // Launch two ordinary non-host-network pods.
     for name in ["qa-peer", "qa-probe"] {
         ok(
             &kubectl(
@@ -1362,8 +1259,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
                     &format!("--image={TEST_IMAGE}"),
                     "--image-pull-policy=Never",
                     "--",
-                    // The test's daemon guard tears the whole VM down; a finite
-                    // sleep could make the pod terminal mid-test.
                     "sleep",
                     "infinity",
                 ],
@@ -1397,7 +1292,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
     let peer_ip = peer_ip.trim().to_string();
     assert!(!peer_ip.is_empty(), "qa-peer has empty podIP");
 
-    // Start the split-write keep-alive server in qa-peer.
     let _peer_srv = ChildGuard(
         Command::new("kubectl")
             .arg("--kubeconfig")
@@ -1435,7 +1329,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         .is_ok_and(|o| o.status.success())
     });
 
-    // Receiver for the accepted-connection near-MSS probe (qa-peer:8081).
     let _peer_recv = ChildGuard(
         Command::new("kubectl")
             .arg("--kubeconfig")
@@ -1490,11 +1383,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
             .is_ok_and(|o| o.status.success())
         },
     );
-    // Accepted socket receiving a write just below the full-sized payload
-    // (MSS - 8) under SO_RCVLOWAT: the handshake already deducted the TCP
-    // timestamp option from its advmss, so deducting it again would misjudge
-    // that write as full-sized and leave the Nagle-held tail waiting for the
-    // stock delayed-ACK timer.
     let run_near_mss = |what: &str| -> (f64, f64) {
         let out = ok_result(near_mss("15", Duration::from_secs(60)), what);
         parse_latencies(&out, what)
@@ -1509,13 +1397,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "accepted-socket near-MSS split write stalled with quickack=Y (p50={near_on_p50:.2}ms total={near_on_total:.2}ms)"
     );
 
-    // 1) Open ONE persistent keep-alive TCP connection from qa-probe to qa-peer
-    //    and exercise three bursts on that exact established socket:
-    //    - quickack=Y (default): fast (< 1 ms/req, no delayed-ACK stall)
-    //    - toggle kat.quickack=0 at runtime: ALREADY-ESTABLISHED socket
-    //      immediately hits the ~40–50 ms delayed-ACK stall
-    //    - toggle kat.quickack=1 at runtime: SAME established socket
-    //      immediately returns to < 1 ms/req
     let mut client = ChildGuard(
         Command::new("kubectl")
             .arg("--kubeconfig")
@@ -1615,9 +1496,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "pod-to-pod keep-alive stalled (p50={pod_p50:.2}ms total={pod_total:.2}ms)"
     );
 
-    // Measure sustained 32 MiB bulk on a fresh connection with fixed SO_RCVBUF,
-    // matched pingpong+bulk warm-up, and per-socket TCP_INFO pure ACK counts,
-    // plus warm up the persistent connection before short-write streams.
     let (bulk_acks_on, bulk_ms_on) = bulk_bench("sustained 32MiB bulk (quickack=Y)");
     eprintln!(
         "pod-to-pod sustained 32MiB bulk median (quickack=Y): pure_acks={bulk_acks_on:.0} elapsed={bulk_ms_on:.2}ms"
@@ -1640,11 +1518,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "pod-to-pod paced short-write 32x4KiB stream (quickack=Y): pure_acks={paced_acks_on:.0} elapsed={paced_ms_on:.2}ms"
     );
 
-    // Poll-driven split-write keep-alive with SO_RCVLOWAT=4096 (above ~80B
-    // headers, below 10 KiB body): poll() cannot wake on the short header, so
-    // __tcp_ack_snd_check() must ACK the pushed header below SO_RCVLOWAT.
-    // Also record DelayedACKs delta so we prove draining the 10 KiB tail does
-    // not fire delayed ACKs (establishing a clean baseline for `three_delack`).
     send_cmd(&mut send_raw, "rcvlowat 4096", "set SO_RCVLOWAT=4096");
     let (lowat_on_p50, lowat_on_total, lowat_on_delacks) = send_cmd_delacks(
         &mut send_raw,
@@ -1663,11 +1536,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "two-write SO_RCVLOWAT=4096 burst unexpectedly triggered DelayedACKs (delacks={lowat_on_delacks})"
     );
 
-    // Three-write response with SO_RCVLOWAT=4096 (70B hdr + 2 KiB mid < 4 KiB,
-    // followed by 8 KiB tail behind Nagle): write 1 is ACKed immediately and
-    // write 2's delayed ACK is capped to a short deadline rather than 40-50 ms.
-    // Assert DelayedACKs increments (middle write was ACKed by the capped timer,
-    // not an immediate ACK) while staying well under the stock 40-50 ms stall.
     let (three_on_p50, three_on_total, three_on_delacks) = send_cmd_delacks(
         &mut send_raw,
         "three_delack 10",
@@ -1685,9 +1553,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "SO_RCVLOWAT=4096 three-write did not ACK the middle write via delayed-ACK timer (three_delacks={three_on_delacks}, two_write_delacks={lowat_on_delacks})"
     );
 
-    // 20 KiB + 4 KiB split write with SO_RCVLOWAT=22528 on the warmed
-    // connection (rcv_mss ~64 KiB): the 20 KiB first write is short relative
-    // to the peer's MSS, so it is ACKed early and Nagle releases the tail.
     send_cmd(&mut send_raw, "rcvlowat 22528", "set SO_RCVLOWAT=22528");
     let (split20_on_p50, split20_on_total) = send_cmd(
         &mut send_raw,
@@ -1702,12 +1567,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "SO_RCVLOWAT=22528 20KiB+4KiB split write stalled with quickack=Y (p50={split20_on_p50:.2}ms total={split20_on_total:.2}ms)"
     );
 
-    // 100000 B first write spanning one MSS: the receiver classifies the
-    // short, PSH-carrying last segment (not the GSO skb's gso_size), so it
-    // never holds back the ACK Nagle's 4 KiB tail waits for. Stock Linux also
-    // ACKs immediately here once more than one full frame is unacknowledged
-    // and the window advances, so there is no quickack=N stall to contrast;
-    // this guards against the policy delaying it.
     send_cmd(&mut send_raw, "rcvlowat 102400", "set SO_RCVLOWAT=102400");
     let (split100_on_p50, split100_on_total) = send_cmd(
         &mut send_raw,
@@ -1722,10 +1581,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "SO_RCVLOWAT=102400 100000B+4KiB split write stalled with quickack=Y (p50={split100_on_p50:.2}ms total={split100_on_total:.2}ms)"
     );
 
-    // Repeated two-write 2 KiB responses on a fresh connection whose adaptive
-    // rcv_mss settles at 2 KiB, polled with SO_RCVLOWAT=3072: the first write
-    // is still a short push (judged against the advertised MSS, not rcv_mss),
-    // so it is ACKed early and Nagle releases the second write.
     let one_shot = |path: &str, lowat: &str, port: &str, what: &str| -> (f64, f64) {
         let out = ok(
             &kubectl(
@@ -1749,10 +1604,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         parse_latencies(&out, what)
     };
     let two2k = |what: &str| one_shot("two2k", "3072", "8080", what);
-    // The response sender (server) clamps its own receive window to 32 KiB,
-    // which caps the reader's send MSS at 16 KiB. That limit only governs the
-    // reader's sends, so the server's 20 KiB first write must still count as
-    // short and be ACKed early.
     let split20k_clamped = |what: &str| one_shot("split20k", "22528", "8082", what);
     let (clamp_on_p50, clamp_on_total) =
         split20k_clamped("window-clamped server 20KiB+4KiB split write (quickack=Y)");
@@ -1772,10 +1623,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "SO_RCVLOWAT=3072 two-write 2KiB stalled with quickack=Y (p50={two_on_p50:.2}ms total={two_on_total:.2}ms)"
     );
 
-    // Multi-segment pushed stream with SO_RCVLOWAT=262144 (>4 segments):
-    // 60000B pushes are short relative to the ~64 KiB MSS, but
-    // !after(rcv_wup, copied_seq) limits immediate ACKs to one per unread
-    // batch and the capped timer batches the rest (compared with quickack=N).
     send_cmd(&mut send_raw, "rcvlowat 262144", "set SO_RCVLOWAT=262144");
     let (pushed_acks_on, pushed_ms_on) = median_of_3(
         &mut send_raw,
@@ -1785,9 +1632,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
     eprintln!(
         "pod-to-pod SO_RCVLOWAT=262144 pushed 48x60000B median (quickack=Y): pure_acks={pushed_acks_on:.0} elapsed={pushed_ms_on:.2}ms"
     );
-    // Full-sized PSH segments paced 12 ms apart below SO_RCVLOWAT: neither the
-    // immediate ACK nor the shortened delayed-ACK cap may apply, so ACK
-    // batching must match stock (compared against quickack=N below).
     let (fullmss_acks_on, fullmss_ms_on) = median_of_3(
         &mut send_raw,
         "fullmss",
@@ -1796,10 +1640,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
     eprintln!(
         "pod-to-pod SO_RCVLOWAT=262144 paced 48xMSS median (quickack=Y): pure_acks={fullmss_acks_on:.0} elapsed={fullmss_ms_on:.2}ms"
     );
-    // Short, non-full-MSS TCP_NODELAY stream (48 x 6000 B) paced 12 ms apart
-    // below SO_RCVLOWAT=262144: once the bounded per-batch capped timer is
-    // spent, stock delayed-ACK batching must remain intact instead of ACKing
-    // every push.
     let (paced_short_acks_on, paced_short_ms_on) = median_of_3(
         &mut send_raw,
         "pacedshort",
@@ -1830,7 +1670,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
             ),
             "disable kat.quickack",
         );
-        // Same already-established socket immediately observes quickack=0.
         let (off_p50, off_total) = send_cmd(
             &mut send_raw,
             "8",
@@ -1932,8 +1771,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         eprintln!(
             "pod-to-pod SO_RCVLOWAT=262144 pushed 48x60000B median (quickack=N): pure_acks={pushed_acks_off:.0} elapsed={pushed_ms_off:.2}ms"
         );
-        // 48 pushed segments: ACKing each one below 262144 would give ~48+
-        // pure ACKs; stock pacing must handle subsequent segments in each batch.
         assert!(
             pushed_acks_on < 40.0 && pushed_acks_on <= pushed_acks_off * 1.4 + 6.0,
             "SO_RCVLOWAT=262144 pushed stream inflated ACKs (on={pushed_acks_on:.0}, off={pushed_acks_off:.0})"
@@ -1946,9 +1783,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         eprintln!(
             "pod-to-pod SO_RCVLOWAT=262144 paced 48xMSS median (quickack=N): pure_acks={fullmss_acks_off:.0} elapsed={fullmss_ms_off:.2}ms"
         );
-        // ACKing every full-sized segment (immediately or via the capped
-        // timer) would give ~48 pure ACKs, while stock batches the 12 ms-paced
-        // segments; the small slack covers the final sub-SO_RCVLOWAT drain.
         assert!(
             fullmss_acks_on <= fullmss_acks_off * 1.25 + 6.0,
             "SO_RCVLOWAT=262144 paced full-MSS stream lost ACK batching (on={fullmss_acks_on:.0}, off={fullmss_acks_off:.0})"
@@ -1961,9 +1795,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         eprintln!(
             "pod-to-pod SO_RCVLOWAT=262144 paced short 48x6000B median (quickack=N): pure_acks={paced_short_acks_off:.0} elapsed={paced_short_ms_off:.2}ms"
         );
-        // 48 short TCP_NODELAY writes paced 12 ms apart below SO_RCVLOWAT:
-        // ACKing every push via repeated capped timers would give ~48 pure ACKs;
-        // bounded capping keeps batching close to stock Linux.
         assert!(
             paced_short_acks_on < 38.0 && paced_short_acks_on <= paced_short_acks_off * 1.25 + 6.0,
             "SO_RCVLOWAT=262144 paced short 48x6000B stream lost delayed-ACK batching (on={paced_short_acks_on:.0}, off={paced_short_acks_off:.0})"
@@ -1986,9 +1817,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         eprintln!(
             "pod-to-pod short-write 512x4KiB stream median (quickack=N): pure_acks={short_acks_off:.0} elapsed={short_ms_off:.2}ms"
         );
-        // 2 MiB fits inside the warmed receive buffer so stock Linux itself
-        // varies with vCPU scheduling; ensure quickack=Y stays far below
-        // 1-ACK-per-write (512 writes).
         assert!(
             short_acks_on < 128.0,
             "quickack=Y inflated short-write stream ACK traffic (on={short_acks_on:.0}, off={short_acks_off:.0})"
@@ -2007,7 +1835,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         );
 
         restore.restore();
-        // Same already-established socket immediately observes quickack=1 again.
         let (on_p50, on_total) = send_cmd(
             &mut send_raw,
             "15",
@@ -2021,19 +1848,10 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
             "established socket stayed stalled after restoring quickack=1 (p50={on_p50:.2}ms total={on_total:.2}ms)"
         );
 
-        // Matched fresh-connection bulk benchmark: fixed SO_RCVBUF (256 KiB),
-        // identical pingpong + warm-up sequence, 4 x 8 MiB server writes (at
-        // most 4 drain-path PSH boundaries), and per-connection TCP_INFO pure
-        // ACK counts. Sample quickack=Y on both sides of quickack=N and check
-        // that enabled pure ACKs stay tightly bounded and strictly reject a
-        // doubled stock baseline (< 1.8x stock and <= 1.35x stock + 8).
         let (bulk_acks_on2, bulk_ms_on2) = bulk_bench("sustained 32MiB bulk restored (quickack=Y)");
         eprintln!(
             "pod-to-pod sustained 32MiB bulk median restored (quickack=Y): pure_acks={bulk_acks_on2:.0} elapsed={bulk_ms_on2:.2}ms"
         );
-        // Coarse throughput guard for the per-packet receive-path hooks: a
-        // 32 MiB transfer takes a few ms either way, so only a gross slowdown
-        // (well beyond vCPU scheduling noise) trips this.
         let bulk_ms_on_best = bulk_ms_on.min(bulk_ms_on2);
         assert!(
             bulk_ms_on_best <= bulk_ms_off * 2.0 + 5.0,
@@ -2052,9 +1870,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
     drop(client_in);
     drop(client);
 
-    // 2) Kubernetes ClusterIP Service path (qa-probe -> qa-svc ClusterIP ->
-    //    qa-peer via kube-proxy DNAT): routed via pod's default gateway, stays
-    //    in-VM (never crosses virtio-net), so quick ACK still applies.
     ok(
         &kubectl(
             &kubeconfig,
@@ -2121,9 +1936,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "pod-to-ClusterIP keep-alive stalled (p50={svc_p50:.2}ms total={svc_total:.2}ms)"
     );
 
-    // 3) Root namespace (`--network host`) to bridged Docker container over
-    //    `docker0`: verifies root bridge dsts get quickack without mutating
-    //    live routing tables or touching the `eth0` uplink.
     let srv_id = ok(
         &docker(
             &docker_host,
@@ -2211,12 +2023,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         "root-to-bridge keep-alive stalled (p50={br_p50:.2}ms total={br_total:.2}ms)"
     );
 
-    // 3b) IPv6 Docker bridge functional probe (`AF_INET6` listener and client
-    //     on a custom IPv6-enabled bridge) plus asymmetric low-`advmss` jumbo
-    //     path probe (server advertises `advmss 1460` only on its route back to
-    //     the root client while keeping the 65520 MTU path, sending 20 KiB +
-    //     4 KiB below SO_RCVLOWAT=22528). Both are contrasted under
-    //     quickack=Y vs quickack=N.
     let v6_net = format!("kat-qa-v6-{}", std::process::id());
     ok(
         &docker(
@@ -2301,9 +2107,6 @@ fn pod_and_bridge_split_write_keepalive_has_no_delack_stall() {
         },
     );
 
-    // Server with a low `advmss 1460` metric only on its route toward the root
-    // `docker0` gateway, without lowering interface or route MTU (still 65520):
-    // it advertises MSS=1460 in SYN-ACK while sending jumbo segments.
     let asym_srv_id = ok(
         &docker(
             &docker_host,
@@ -2481,10 +2284,6 @@ exec python3 -c "$SRV_PY""#,
         restore.restore();
     }
 
-    // A route that locks RTAX_QUICKACK (here locked at 0) overrides
-    // Katamaran's default: a bridged container client on such a route sees the
-    // stock delayed-ACK stall even with kat.quickack=1. Deleting the route and
-    // reconnecting over the ordinary bridge subnet route restores quick ACKs.
     let locked_out = ok(
         &docker(
             &docker_host,
@@ -2532,11 +2331,6 @@ python3 -c "$CLIENT_PY" "$1" 21"#,
         "keep-alive stalled after removing the locked route (p50={unlocked_p50:.2}ms total={unlocked_total:.2}ms)"
     );
 
-    // 4) Container-to-uplink (`eth0` / virtio-net -> host.docker.internal)
-    //    vs container-to-container (`docker0`, in-VM): verifies packets
-    //    arriving over virtio-net (`eth0`) do NOT force quick ACKs (delayed
-    //    ACKs fire normally), while in-VM container traffic sends immediate
-    //    quick ACKs (zero delayed ACKs).
     let host_srv = HostHttpServer::start();
     let uplink_delacks: u64 = ok(
         &docker(
@@ -2589,9 +2383,6 @@ python3 -c "$CLIENT_PY" "$1" 21"#,
         "expected immediate quick ACKs (0 delayed ACKs) on in-VM container connection"
     );
 
-    // 5) No route in any table of the guest root namespace or a pod's
-    //    namespace (where a userspace workaround used to rewrite routes)
-    //    carries a QUICKACK metric, locked or not.
     let root_routes = ok(
         &docker(
             &docker_host,
@@ -2634,9 +2425,6 @@ fn cmdline_opt_out_disables_quickack() {
         fn drop(&mut self) {
             if let Ok(None) = self.0.try_wait() {
                 unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
-                // `katamaran run` gives its katamaran-vm child up to 45 s
-                // (lifecycle::SHUTDOWN_TIMEOUT) before killing and reaping it
-                // itself; wait past that so SIGKILL never skips that cleanup.
                 for _ in 0..1300 {
                     if let Ok(Some(_)) = self.0.try_wait() {
                         break;

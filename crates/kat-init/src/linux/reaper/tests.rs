@@ -206,7 +206,6 @@ fn spawn_unlocked_fails_when_child_dies_before_gate_release() {
 fn wait_state_distinguishes_alive_zombie_and_reaped_and_err_drain_is_nonblocking() {
     let (r, w) = sys::pipe().unwrap();
     sys::set_nonblocking(&r).unwrap();
-    // Simulate a sibling holding err_w open: drain must return immediately without blocking.
     let (_, off) = drain_err_pipe_nonblocking(&r);
     assert_eq!(off, 0);
     let bytes = libc::ENOENT.to_ne_bytes();
@@ -567,8 +566,6 @@ fn drain_pipe_capped_bounds_output_and_leaked_grandchild_fd() {
     assert!(t.elapsed() < Duration::from_secs(1));
     drop(wf);
 
-    // Continuous writer exceeding `max_bytes` must still respect `post_exit` deadline
-    // instead of spinning in the inner read loop without hitting `WouldBlock`.
     let (r, w) = sys::pipe().unwrap();
     let (wake_r, wake_w) = sys::pipe().unwrap();
     let stop = std::sync::Arc::new(AtomicBool::new(false));

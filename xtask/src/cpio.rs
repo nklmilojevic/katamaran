@@ -1,6 +1,3 @@
-//! Minimal writer for uncompressed `newc` cpio archives, the format the Linux
-//! kernel unpacks as an initramfs.
-
 const MAGIC: &str = "070701";
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;

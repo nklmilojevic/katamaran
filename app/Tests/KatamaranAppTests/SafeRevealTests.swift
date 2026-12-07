@@ -8,7 +8,6 @@ import Testing
     #expect(SafePaths.isValidSingleComponent("evil.app"))
     #expect(SafePaths.isValidSingleComponent("payload.command"))
 
-    // Empty, dot, dot-dot, slashes, NUL, and grapheme-cluster bypasses.
     for bad in ["", ".", "..", "a/b", "/abs", "../.ssh", "a\0b", "/\u{0301}", "\0\u{0301}", "a/\u{0301}b"] {
         #expect(!SafePaths.isValidSingleComponent(bad), "expected rejection for \(bad.debugDescription)")
     }
@@ -23,7 +22,6 @@ import Testing
     let okVol = SafePaths.mountedDockerSubdirectory(mount: mounted, category: "volumes", name: "pgdata")
     #expect(okVol?.path == "/Users/me/Katamaran/docker/volumes/pgdata")
 
-    // ".app" is a valid component name — safety comes from revealing in Finder, never LSOpen.
     let okApp = SafePaths.mountedDockerSubdirectory(mount: mounted, category: "containers", name: "evil.app")
     #expect(okApp?.path == "/Users/me/Katamaran/docker/containers/evil.app")
 

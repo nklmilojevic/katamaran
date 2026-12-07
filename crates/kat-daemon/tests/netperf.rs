@@ -1,13 +1,3 @@
-//! Network data path under load: a 10 GiB download from the Mac whose
-//! SHA-256 must match while other downloads saturate the link, an upload
-//! checked the same way while other uploads run, a download through a
-//! published port checked the same way, and a burst of short connections
-//! that must all succeed. Prints throughput; asserts correctness. Needs the internet (to
-//! build a small alpine image with curl and coreutils, whose sha256sum is
-//! eight times busybox's) and the `docker` CLI. Ignored by default; `cargo xtask
-//! test-vm` builds everything and runs it. KAT_NETPERF_GIB overrides the
-//! size of the checked download.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -20,7 +10,7 @@ const BASE: &str = "alpine:3.24.4";
 const IMAGE: &str = "kat-netperf-test";
 const GIB: u64 = 1 << 30;
 
-/// Resolved, so the Unix sockets under the test home fit macOS's 104 bytes.
+// EXTERNAL: Resolved, so the Unix sockets under the test home fit macOS's 104 bytes.
 fn root() -> PathBuf {
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .expect("resolve the workspace root")
@@ -66,7 +56,6 @@ impl Vm {
         }
     }
 
-    /// Wait for a line containing `needle`; panic on timeout with all output.
     fn wait_for(&mut self, needle: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
@@ -108,7 +97,6 @@ impl Vm {
         out
     }
 
-    /// `sh -c script` in a throwaway container; its stdout, trimmed.
     fn sh(&self, script: &str) -> String {
         let out = self.docker(&["run", "--rm", IMAGE, "sh", "-c", script]);
         String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -122,7 +110,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -140,7 +127,6 @@ impl Drop for Vm {
     }
 }
 
-/// SHA-256 from CommonCrypto (libSystem), so the test needs no crate.
 struct Sha256([u32; 32]);
 
 unsafe extern "C" {
@@ -169,8 +155,6 @@ impl Sha256 {
     }
 }
 
-/// A deterministic pseudo-random byte stream (xorshift64*), fast enough
-/// not to limit the transfer.
 struct Stream(u64);
 
 impl Stream {
@@ -184,11 +168,6 @@ impl Stream {
     }
 }
 
-/// The Mac side, on 127.0.0.1 (containers reach it as host.docker.internal):
-///   GET /stream/<bytes>/<seed>  the stream; its hash is reported on `hashes`
-///   GET /zeros/<bytes>          zeros, as fast as possible
-///   POST /sink                  replies with the body's SHA-256
-///   GET /small                  "ok"
 fn serve(hashes: mpsc::Sender<String>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -280,7 +259,6 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// The trimmed stdout of `docker args` once it succeeds, within a minute.
 fn wait_for_output(vm: &Vm, args: &[&str]) -> String {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -294,9 +272,6 @@ fn wait_for_output(vm: &Vm, args: &[&str]) -> String {
     }
 }
 
-/// Read everything 127.0.0.1:port sends; its SHA-256, size and how long it
-/// took. Retries while the forward or the server is not up yet, which shows
-/// as a connection closed without data.
 fn download_published(port: u16) -> (String, u64, Duration) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut buf = vec![0u8; 1 << 20];
@@ -354,7 +329,6 @@ fn data_path_stays_correct_under_load() {
     let port = serve(hashes);
     let url = |path: &str| format!("http://host.docker.internal:{port}{path}");
 
-    // Throughput alone, for the log.
     let t = Instant::now();
     let n = vm.sh(&format!(
         "curl -sS -o /dev/null -w '%{{size_download}}' {}",
@@ -363,7 +337,6 @@ fn data_path_stays_correct_under_load() {
     assert_eq!(n, (4 * GIB).to_string());
     eprintln!("download: {:.2} GiB/s", gib_per_s(4 * GIB, t.elapsed()));
 
-    // The checked download, with two full-speed downloads alongside.
     let load: Vec<Child> = (0..2)
         .map(|_| {
             vm.docker_cmd(&[
@@ -411,7 +384,7 @@ fn data_path_stays_correct_under_load() {
         );
     }
 
-    // Upload: the container hashes a random file and posts it while two
+    // HOLD: Upload: the container hashes a random file and posts it while two
     // other uploads run alongside. busybox wget's --post-file stops at the
     // first NUL byte, so requests are written by hand and sent with nc.
     let load = 4 * GIB;
@@ -437,8 +410,6 @@ fn data_path_stays_correct_under_load() {
         assert!(l.ends_with(&format!(" {load}")), "load upload: {out}");
     }
 
-    // Published port: the Mac downloads a random file a container serves
-    // through -p, and its hash must match the container's.
     let pub_port = free_port();
     let container = "kat-netperf-pub";
     vm.docker(&[
@@ -459,7 +430,6 @@ fn data_path_stays_correct_under_load() {
     ]);
     let want = wait_for_output(&vm, &["exec", container, "cat", "/tmp/sum"]);
     let (got, n, elapsed) = download_published(pub_port);
-    // Usually gone already: socat exits after one connection (--rm).
     let _ = vm.docker_cmd(&["rm", "-f", container]).output();
     assert_eq!((got.as_str(), n), (want.as_str(), GIB), "published port");
     eprintln!(
@@ -467,10 +437,6 @@ fn data_path_stays_correct_under_load() {
         gib_per_s(GIB, elapsed)
     );
 
-    // Short connections, each a new flow through the stack's forwarder,
-    // from successive containers: each starts with the same source port
-    // sequence, so 4-tuples repeat while the stack still holds the earlier
-    // ones in TIME_WAIT.
     for round in 0..4 {
         let failures = vm.sh(&format!(
             "f=0; for i in $(seq 500); do curl -sf -m 5 -o /dev/null {} || f=$((f+1)); done; echo $f",
@@ -482,8 +448,6 @@ fn data_path_stays_correct_under_load() {
         );
     }
 
-    // The same source port again right away: the Mac side closed first, so
-    // the stack holds the 4-tuple in TIME_WAIT when the next SYN arrives.
     let reuse = vm.sh(&format!(
         "for i in 1 2 3; do curl -sf -m 5 --local-port 40000 -o /dev/null {} || echo fail; done; echo done",
         url("/small")

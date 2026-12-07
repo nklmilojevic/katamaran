@@ -22,27 +22,16 @@ pub struct DirIndex {
     dir_seq: Option<u64>,
     root_id: Option<u64>,
     dir_ids: HashSet<u64>,
-    /// `nodeid -> Option<(parent_nodeid, ascii_lower(name))>` from `GuestCache`.
     anchors: HashMap<u64, Option<AnchorKey>>,
-    /// `(parent_nodeid, ascii_lower(name)) -> child dir nodeids` from `GuestCache`.
     children: HashMap<AnchorKey, Vec<u64>>,
-    /// Same, learned from host-side renames of cached directories before the
-    /// guest re-looks them up and refreshes their anchor.
     aliases: HashMap<AnchorKey, Vec<u64>>,
     /// Directory nodeids whose cached children include a non-ASCII name;
     /// non-ASCII event components beneath them fall back to `lstat` so Unicode
     /// case-folding and NFC/NFD normalization never false-negative.
     non_ascii_parents: HashSet<u64>,
-    /// True if any cached directory cannot be traced back to a single root.
     has_orphan: bool,
-    /// Cached directories observed as renamed out of a cached parent and not
-    /// yet seen at a new cached parent, along with their `GuestCache` anchor
-    /// at that moment.
     pub(super) moved_dirs: HashMap<u64, Option<AnchorKey>>,
-    /// Host paths in uncached directories observed pointing to a cached hardlinked
-    /// inode (`path -> nodeid`), so unlinking them can still invalidate `st_nlink`/`ctime`.
     pub(super) hardlink_paths: HashMap<PathBuf, u64>,
-    /// Last `(nodes.len(), nodes.activity())` at which `hardlink_paths` was pruned.
     hardlink_prune_sig: Option<(usize, u64)>,
     pub(super) max_hardlink_paths: usize,
 }
@@ -310,7 +299,6 @@ pub(super) fn plan_with_index(
             out.push(i);
         }
     };
-    // Directory path -> the node id the guest holds it by, once per batch.
     let mut dirs: HashMap<&Path, Option<u64>> = HashMap::new();
     let mut batch_moved_out: Vec<(u64, Option<AnchorKey>)> = Vec::new();
     let mut batch_relocated: HashSet<u64> = HashSet::new();
@@ -329,7 +317,6 @@ pub(super) fn plan_with_index(
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
-        // The guest holds a name only in a directory it holds.
         let parent = match (rel.as_os_str().is_empty(), path.parent(), path.file_name()) {
             (true, _, _) => None,
             (false, Some(dir), Some(name)) => {
@@ -342,8 +329,6 @@ pub(super) fn plan_with_index(
                 match held {
                     Some(id) => Some((id, name.as_encoded_bytes())),
                     None => {
-                        // Parent directory is uncached; probe only if hardlinked inodes exist
-                        // and emit `Inval::Inode` only (never `Inval::Entry` for an uncached dir).
                         if flags & ITEM_IS_HARDLINK != 0
                             || nodes.has_hardlinked()
                             || index.hardlink_paths.contains_key(path)

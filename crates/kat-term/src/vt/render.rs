@@ -1,6 +1,3 @@
-//! Render-state extraction for `Vt`: viewport colors, cursor, dirty rows, cells, and
-//! grapheme clusters.
-
 use std::ptr;
 
 use ghostty_vt_rs_sys as ffi;

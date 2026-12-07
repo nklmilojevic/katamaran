@@ -209,7 +209,6 @@ impl Daemon {
             }
         };
         if let Some(started) = already_running_settings {
-            // Never report success while silently ignoring changed or invalid settings.
             let prepared =
                 crate::k8s::prepare_start(&self.home).map_err(|e| failed(format!("{e:#}")))?;
             if started.as_ref() != Some(&prepared.settings) {
@@ -234,8 +233,6 @@ impl Daemon {
             PathBuf,
             crate::k8s::K8sStartSettings,
         )> {
-            // Validate config.toml and k3s-config.yaml and check guest support
-            // before downloading and installing k3s (the VM is already up here).
             let prepared = crate::k8s::prepare_start(&self.home)?;
             crate::k8s::ensure_start_supported(&self.home, &prepared.msg)?;
             crate::k8s::ensure_installed(&self.home, &prepared.settings.version, progress)?;
@@ -267,8 +264,6 @@ impl Daemon {
         };
 
         let cleanup_kubeconfig = |merged: bool| {
-            // Caller holds `self.k8s_op`, so no newer start can run concurrently;
-            // double-check state != "running" before removing the merged user context.
             let can_remove_user =
                 merged && self.k8s.lock().unwrap_or_else(|e| e.into_inner()).state != "running";
             if can_remove_user {
@@ -380,10 +375,6 @@ impl Daemon {
             prev
         };
         let vm_state = self.lock().state;
-        // Keep API/DNS relays and saved config intact until the guest confirms
-        // k3s has actually stopped. Only tolerate k8s.sock connect failures when
-        // the VM is still starting or k8s was already stopped; never ignore an
-        // error returned by the guest Stop RPC itself.
         if vm_state.is_active() && crate::k8s::socket_path(&self.home).exists() {
             match crate::k8s::connect_handshake(&self.home) {
                 Ok((mut stream, _caps)) => {
@@ -413,8 +404,6 @@ impl Daemon {
                 }
             }
         }
-        // Always tear down host relays and state once the guest stopped k3s,
-        // even if persisting config or removing ~/.kube/config later fails.
         let relays = {
             let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
             k.reset_and_take_relays("stopped", None)
@@ -495,9 +484,6 @@ impl Daemon {
                 }
                 progress(m);
             };
-            // Persist `kubernetes = false` immediately when the guest confirms
-            // active cluster data was detached so even a daemon crash during
-            // deferred reclamation or image purge cannot leave auto-start on.
             let mut on_data_deleted = || {
                 if persist_res.is_none() {
                     persist_res = Some(self.persist_k8s_enabled(false));
@@ -533,12 +519,6 @@ impl Daemon {
             Ok(())
         };
 
-        // A started reset whose reply ended without `Done` / `Error` (the guest
-        // connection failed) may already have deleted cluster data without the
-        // host seeing the checkpoint; disable auto-start conservatively so the
-        // next boot never silently starts a fresh, empty cluster. A guest that
-        // never replied or stayed in `ResetQueued` before mutating cluster state
-        // did not start the reset, so auto-start is left alone.
         let outcome_unknown = reset_res.is_err()
             && guest_replied
             && guest_reset_attempted
@@ -714,8 +694,6 @@ impl Daemon {
             other => return Err(failed(format!("unexpected mark-version reply {other:?}"))),
         }
         {
-            // Clear only the failure this command resolves (an unmarked datastore);
-            // any other startup failure stays visible until the next start.
             let mut k = self.k8s.lock().unwrap_or_else(|e| e.into_inner());
             if k.state == "failed"
                 && k.error

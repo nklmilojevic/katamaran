@@ -1,13 +1,9 @@
 import AppKit
 
-// Building blocks of the main window, all in system colors so they follow
-// light and dark mode and the accent color.
-
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// A vertical stack in a scroll view that tracks the scroll view's width.
 @MainActor
 final class ScrollingStack {
     let scroll = NSScrollView()
@@ -38,7 +34,6 @@ final class ScrollingStack {
         ])
     }
 
-    /// Replace the stack's views; each spans the stack's width.
     func set(_ views: [NSView]) {
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         for v in views {
@@ -48,8 +43,6 @@ final class ScrollingStack {
     }
 }
 
-/// A rounded, tinted square with a white symbol, and an optional status dot:
-/// the "app icon" of a container, project, volume, image or network.
 final class IconTile: NSView {
     var symbol = "shippingbox.fill" { didSet { needsDisplay = true } }
     var tint: NSColor = .systemBlue { didSet { needsDisplay = true } }
@@ -94,7 +87,6 @@ final class IconTile: NSView {
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
-/// Icons for what an image probably is, by name. Unknown images get a box.
 enum ImageIcon {
     private static let kinds: [(symbol: String, names: [String])] = [
         ("cylinder.split.1x2.fill", ["postgres", "mysql", "mariadb", "mongo", "redis", "valkey", "clickhouse",
@@ -115,7 +107,6 @@ enum ImageIcon {
         .systemGreen, .systemRed, .systemCyan, .systemBrown, .systemMint, .systemYellow,
     ]
 
-    /// The repository's last path component, without tag or digest: "library/nginx:alpine" → "nginx".
     static func baseName(_ image: String) -> String {
         var s = image
         if let at = s.firstIndex(of: "@") { s = String(s[..<at]) }
@@ -129,7 +120,6 @@ enum ImageIcon {
         return kinds.first { $0.names.contains { name.contains($0) } }?.symbol ?? "shippingbox.fill"
     }
 
-    /// The same color for the same name, every launch.
     static func tint(for key: String) -> NSColor {
         var h: UInt32 = 2166136261
         for b in baseName(key).utf8 { h = (h ^ UInt32(b)) &* 16777619 }
@@ -148,8 +138,6 @@ extension ContainerHealth {
     }
 }
 
-/// A centered symbol, title, message and optional button: "No containers",
-/// "Katamaran is stopped".
 @MainActor
 final class EmptyStateView: NSView {
     let icon = NSImageView()
@@ -213,7 +201,6 @@ final class EmptyStateView: NSView {
     @objc private func act() { onAction() }
 }
 
-/// A filled line over the last samples.
 final class SparklineView: NSView {
     var values: [Double] = [] { didSet { needsDisplay = true } }
     var maxValue: Double = 100 { didSet { needsDisplay = true } }
@@ -249,7 +236,6 @@ final class SparklineView: NSView {
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
 
-/// A rounded card: title, a big value, a detail line and a sparkline.
 @MainActor
 final class MetricCard: NSBox {
     let titleLabel = label(font: .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium), color: .secondaryLabelColor)
@@ -305,8 +291,6 @@ final class MetricCard: NSBox {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// A row of a details group: a fixed-width key and a wrapping, selectable value
-/// (or any view).
 @MainActor
 final class InfoRow: NSView {
     static let keyWidth: CGFloat = 112
@@ -350,7 +334,6 @@ final class InfoRow: NSView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// A link-styled button: ports open in the browser, paths in Finder.
 @MainActor
 func linkButton(_ title: String, target: AnyObject?, action: Selector, tag: Int = 0) -> NSButton {
     let b = NSButton(title: title, target: target, action: action)
@@ -363,7 +346,6 @@ func linkButton(_ title: String, target: AnyObject?, action: Selector, tag: Int 
     return b
 }
 
-/// A small borderless symbol button for list rows.
 @MainActor
 func rowButton(_ symbol: String, _ tip: String, target: AnyObject?, action: Selector) -> NSButton {
     let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip) ?? NSImage(),
@@ -380,7 +362,6 @@ func rowButton(_ symbol: String, _ tip: String, target: AnyObject?, action: Sele
     return b
 }
 
-/// A group header for list sections ("Running", "In Use").
 @MainActor
 func sectionHeader(_ title: String) -> NSTableCellView {
     let cell = NSTableCellView()
@@ -438,7 +419,7 @@ func bytes(_ n: Int64) -> String {
 
 func rate(_ bytesPerSecond: Double) -> String {
     guard bytesPerSecond.isFinite, bytesPerSecond > 0 else { return bytes(0) + "/s" }
-    // Double(Int64.max) rounds up to 2^63, which traps Int64(...), so clamp strictly below 2^63.
+    // EXTERNAL: Double(Int64.max) rounds up to 2^63, which traps Int64(...), so clamp strictly below 2^63.
     let clamped = min(bytesPerSecond, Double(Int64.max - 1024))
     return bytes(Int64(clamped)) + "/s"
 }
@@ -453,7 +434,6 @@ func absolute(_ date: Date?) -> String {
     return DisplayFormatterCache.shared.absolute(date)
 }
 
-/// Ask before something that can't be undone, as a sheet on `window`.
 @MainActor
 func confirm(_ window: NSWindow?, title: String, message: String, button: String, then: @escaping () -> Void) {
     let alert = NSAlert()

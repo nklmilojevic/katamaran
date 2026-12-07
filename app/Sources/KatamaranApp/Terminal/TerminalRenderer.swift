@@ -3,11 +3,6 @@ import Metal
 import QuartzCore
 import CKatTerm
 
-// The Metal grid renderer, adapted from Thurm's (Renderer.swift): instanced quads for
-// backgrounds, glyphs from the atlases, decorations and the cursor.
-
-// MARK: - Constants of kat_term.h
-
 enum CellFlag {
     static let bold: UInt16 = 1 << 0
     static let italic: UInt16 = 1 << 1
@@ -25,7 +20,6 @@ enum CellFlag {
     static let dim: UInt16 = 1 << 14
 }
 
-/// `KAT_NO_COLOR`: underline color "use fg".
 let kNoColor: UInt32 = 0xFF00_0000
 
 enum TermMode {
@@ -47,15 +41,9 @@ enum CursorShapeCode {
     static let hidden: UInt8 = 4
 }
 
-// MARK: - GPU instance format
-
-/// One instanced quad. Must match `struct Quad` in the shader (64 bytes).
 struct QuadInstance {
-    /// x, y, width, height in pixels (origin top-left).
     var rect: SIMD4<Float>
-    /// Texture rectangle in texels (u0, v0, u1, v1), or kind specific parameters.
     var uv: SIMD4<Float>
-    /// Straight (non premultiplied) RGBA.
     var color: SIMD4<Float>
     var kind: UInt32
     var pad0: UInt32 = 0
@@ -80,13 +68,10 @@ enum QuadKind {
     static let arc: UInt32 = 7
 }
 
-/// Converts 0xRRGGBB to a float color.
 @inline(__always)
 func rgba(_ rgb: UInt32, _ alpha: Float = 1) -> SIMD4<Float> {
     SIMD4<Float>(Float((rgb >> 16) & 0xFF) / 255, Float((rgb >> 8) & 0xFF) / 255, Float(rgb & 0xFF) / 255, alpha)
 }
-
-// MARK: - Shader (compiled at runtime; SwiftPM cannot build .metal files)
 
 private let shaderSource = """
 #include <metal_stdlib>
@@ -151,7 +136,6 @@ fragment float4 fs_main(VOut in [[stage_in]],
         return colorAtlas.sample(nearestPx, in.uv) * c.a;
     }
     case 3u: {
-        // Undercurl: params.x = thickness, params.y = wavelength, params.z = phase (quad x).
         float t = max(in.params.x, 1.0);
         float period = max(in.params.y, 2.0);
         float amp = max((in.size.y - t) * 0.5, 0.0);
@@ -164,21 +148,18 @@ fragment float4 fs_main(VOut in [[stage_in]],
         return float4(c.rgb * a, a);
     }
     case 5u: {
-        // Dotted: params.x = dot size, params.z = phase.
         float t = max(in.params.x, 1.0);
         float x = in.local.x + in.params.z;
         float a = (fmod(x, 2.0 * t) < t) ? c.a : 0.0;
         return float4(c.rgb * a, a);
     }
     case 6u: {
-        // Dashed: params.y = dash length, params.z = phase.
         float dash = max(in.params.y, 2.0);
         float x = in.local.x + in.params.z;
         float a = (fmod(x, 2.0 * dash) < dash) ? c.a : 0.0;
         return float4(c.rgb * a, a);
     }
     case 7u: {
-        // Quarter-circle stroke: params = (radius, thickness, center x, center y) in the quad.
         float d = abs(length(in.local - in.params.zw) - in.params.x);
         float a = clamp(in.params.y * 0.5 - d + 0.5, 0.0, 1.0) * c.a;
         return float4(c.rgb * a, a);
@@ -189,19 +170,14 @@ fragment float4 fs_main(VOut in [[stage_in]],
 }
 """
 
-// MARK: - Shared Metal state
-
 final class MetalContext {
     static let shared: MetalContext? = MetalContext()
 
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pipeline: MTLRenderPipelineState
-    /// The most recently committed frame (all terminals share this queue).
     var lastCommitted: MTLCommandBuffer?
 
-    /// Blocks until the GPU finished every committed frame, before the CPU rewrites a texture
-    /// region those frames may still sample (a wiped glyph atlas that got no new texture).
     func waitForGPU() {
         if let cb = lastCommitted, cb.status != .completed, cb.status != .error {
             cb.waitUntilCompleted()
@@ -240,20 +216,15 @@ final class MetalContext {
     }
 }
 
-// MARK: - Grid snapshot
-
-/// A copy of a terminal's grid, refreshed from `kat_term_snapshot`.
 final class GridSnapshot {
     private(set) var info = kat_grid_info()
     private(set) var cells: [kat_cell] = []
-    /// Grapheme clusters per row: column → full cluster text.
     private(set) var rowClusters: [[Int: String]] = []
     private(set) var valid = false
 
     var cols: Int { Int(info.cols) }
     var rows: Int { Int(info.rows) }
 
-    /// Pulls the latest grid. Returns true when anything changed.
     func update(_ term: OpaquePointer) -> Bool {
         var newInfo = info
         if !valid { newInfo.generation = UInt64.max }
@@ -265,7 +236,6 @@ final class GridSnapshot {
         var attempts = 0
         while cells.count < count && attempts < 4 {
             attempts += 1
-            // Too small for the new size: only `info` was filled.
             cells = [kat_cell](repeating: kat_cell(), count: count)
             newInfo.generation = UInt64.max
             changed = cells.withUnsafeMutableBufferPointer {
@@ -304,18 +274,13 @@ final class GridSnapshot {
     }
 }
 
-// MARK: - Renderer
-
-/// Everything besides the grid that affects a frame.
 struct RenderParams {
     var shaper: FontShaper
     var padX: Int
     var padY: Int
     var viewportWidth: Int
     var viewportHeight: Int
-    /// View is first responder of the key window (solid cursor); hollow otherwise.
     var focused: Bool
-    /// Blink phase.
     var cursorOn: Bool
     var themeBackground: UInt32
 }
@@ -333,8 +298,6 @@ final class TerminalRenderer {
     private var glyphQuads: [QuadInstance] = []
     private var decorations: [QuadInstance] = []
     private var cursorOver: [QuadInstance] = []
-    /// Quad buffers reused round robin; `inFlight` keeps the CPU from rewriting one the GPU
-    /// may still read.
     private static let bufferCount = 3
     private var quadBuffers: [MTLBuffer?] = Array(repeating: nil, count: bufferCount)
     private var quadBufferIndex = 0
@@ -342,13 +305,10 @@ final class TerminalRenderer {
     private var allQuads: [QuadInstance] = []
     private var segments: [DrawSegment] = []
 
-    /// Draws a frame; `presented` gets the time it reached the screen.
     @discardableResult
     func draw(layer: CAMetalLayer, params p: RenderParams, presented: ((CFTimeInterval) -> Void)? = nil) -> Bool {
         guard let ctx = MetalContext.shared else { return false }
         guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
-        // Rasterizing a glyph can wipe a full atlas; quads built before that point to stale
-        // texels, so build again against the fresh atlas.
         let epochs = (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color.epoch)
         buildQuads(p)
         if epochs != (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color.epoch) {
@@ -367,7 +327,6 @@ final class TerminalRenderer {
               let encoder = commands.makeRenderCommandEncoder(descriptor: pass)
         else { return false }
 
-        // All quads in one buffer, in paint order.
         allQuads.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
         for quads in [backgrounds, cursorUnder, glyphQuads, decorations, cursorOver] where !quads.isEmpty {
@@ -399,7 +358,7 @@ final class TerminalRenderer {
         }
         encoder.endEncoding()
         if let presented {
-            // presentedTime is 0 when the system has no timestamp for it: then when it was handed over.
+            // EXTERNAL: presentedTime is 0 when the system has no timestamp for it: then when it was handed over.
             drawable.addPresentedHandler { d in presented(d.presentedTime > 0 ? d.presentedTime : CACurrentMediaTime()) }
         }
         if layer.presentsWithTransaction {
@@ -414,8 +373,6 @@ final class TerminalRenderer {
         return true
     }
 
-    /// The next quad buffer, at least `length` bytes. Waits while the GPU still reads every
-    /// buffer; on success the caller signals `inFlight` when its command buffer completes.
     private func nextQuadBuffer(device: MTLDevice, length: Int) -> MTLBuffer? {
         inFlight.wait()
         quadBufferIndex = (quadBufferIndex + 1) % Self.bufferCount
@@ -428,8 +385,6 @@ final class TerminalRenderer {
         quadBuffers[quadBufferIndex] = buffer
         return buffer
     }
-
-    // MARK: Quad building
 
     private func buildQuads(_ p: RenderParams) {
         backgrounds.removeAll(keepingCapacity: true)
@@ -465,7 +420,6 @@ final class TerminalRenderer {
         let padX = Float(p.padX)
         let padY = Float(p.padY)
 
-        // Cursor geometry.
         let cursorRow = Int(info.cursor_row)
         let cursorCol = Int(info.cursor_col)
         let cursorShown = (info.modes & TermMode.showCursor) != 0
@@ -482,7 +436,6 @@ final class TerminalRenderer {
                 let rowCells = UnsafeBufferPointer(rebasing: allCells[(r * cols)..<((r + 1) * cols)])
                 let y = padY + Float(r) * fch
 
-                // Backgrounds, merging horizontal runs of the same color.
                 var runStart = -1
                 var runColor: UInt32 = 0
                 for c in 0...cols {
@@ -500,7 +453,6 @@ final class TerminalRenderer {
                     }
                 }
 
-                // Text.
                 let clusters = r < snapshot.rowClusters.count ? snapshot.rowClusters[r] : [:]
                 let shaped = shaper.shapeRow(rowCells, clusters: clusters)
                 let baselineY = y + Float(shaper.baseline)
@@ -525,7 +477,6 @@ final class TerminalRenderer {
                         kind: entry.color ? QuadKind.colorGlyph : QuadKind.grayGlyph))
                 }
 
-                // Procedural box drawing / block elements, and decorations.
                 let thickness = Float(shaper.lineThickness)
                 for c in 0..<cols {
                     let cell = rowCells[c]
@@ -592,7 +543,6 @@ final class TerminalRenderer {
             }
         }
 
-        // Cursor.
         if cursorShown {
             let color = rgba(info.cursor_color)
             let x = padX + Float(cursorCol) * fcw

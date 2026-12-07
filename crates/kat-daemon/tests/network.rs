@@ -1,8 +1,3 @@
-//! Guest networking end to end: a real `docker pull`, outbound HTTP from a
-//! container, automatic port forwarding to the Mac's 127.0.0.1 and
-//! host.docker.internal. Needs internet access and the `docker` CLI. Ignored
-//! by default; `cargo xtask test-vm` builds everything and runs it.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -13,7 +8,7 @@ use std::time::{Duration, Instant};
 
 const IMAGE: &str = "alpine:3.24.4";
 
-/// Resolved, so the Unix sockets under the test home fit macOS's 104 bytes.
+// EXTERNAL: Resolved, so the Unix sockets under the test home fit macOS's 104 bytes.
 fn root() -> PathBuf {
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .expect("resolve the workspace root")
@@ -59,7 +54,6 @@ impl Vm {
         }
     }
 
-    /// Wait for a line containing `needle`; panic on timeout with all output.
     fn wait_for(&mut self, needle: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
@@ -110,7 +104,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -157,7 +150,6 @@ fn containers_reach_the_internet_and_the_mac_and_ports_are_forwarded() {
     let mut vm = Vm::start();
     vm.wait_for("docker ready", Duration::from_secs(120));
 
-    // A fresh data disk, so this is a real pull over the network.
     let t = Instant::now();
     vm.docker(&["pull", "-q", IMAGE]);
     eprintln!("pulled {IMAGE} in {:?}", t.elapsed());
@@ -166,9 +158,6 @@ fn containers_reach_the_internet_and_the_mac_and_ports_are_forwarded() {
     let page = String::from_utf8_lossy(&page.stdout);
     assert!(page.contains("Example Domain"), "example.com: {page}");
 
-    // DNS goes through the Mac's resolver: answers carry real TTLs, a name
-    // that does not exist is NXDOMAIN, and AAAA for an IPv4-only name is
-    // NODATA (NOERROR), without which musl's getaddrinfo fails outright.
     let script = r#"apk add -q bind-tools >/dev/null 2>&1 || exit 3
 status() { dig +tries=1 +time=5 +noall +comments "$@" | sed -n 's/.*status: \([A-Z]*\).*/\1/p'; }
 echo "aaaa=$(status github.com AAAA)"
@@ -190,7 +179,6 @@ getent hosts github.com >/dev/null && echo getaddrinfo=ok"#;
     );
     assert_eq!(field("getaddrinfo"), "ok", "{dns}");
 
-    // host.docker.internal reaches a listener on the Mac's 127.0.0.1.
     let mac = TcpListener::bind("127.0.0.1:0").unwrap();
     let mac_port = mac.local_addr().unwrap().port();
     let server = thread::spawn(move || {
@@ -210,7 +198,6 @@ getent hosts github.com >/dev/null && echo getaddrinfo=ok"#;
     assert_eq!(String::from_utf8_lossy(&got.stdout), "hello-from-the-mac\n");
     server.join().unwrap();
 
-    // `-p port:80` is forwarded from the Mac's 127.0.0.1 without any flag.
     let port = free_port();
     let server = r#"while true; do printf 'HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\nhello-from-k8n\n' | nc -l -p 80; done"#;
     let cid = vm.docker(&[
@@ -237,7 +224,6 @@ getent hosts github.com >/dev/null && echo getaddrinfo=ok"#;
     };
     eprintln!("port {port} reachable {latency:?} after the container started");
 
-    // Removing the container removes the forward and frees the Mac's port.
     vm.docker(&["rm", "-f", &cid]);
     vm.wait_for(
         &format!("stopped forwarding 127.0.0.1:{port}/tcp"),
@@ -245,7 +231,6 @@ getent hosts github.com >/dev/null && echo getaddrinfo=ok"#;
     );
     assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
 
-    // Privileged port (< 1024, e.g. `-p 80:80`) is forwarded without root.
     if let Some(low) = free_low_port() {
         let cid = vm.docker(&[
             "run",

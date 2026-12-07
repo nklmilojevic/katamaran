@@ -5,12 +5,10 @@ fn wait_for_docker_ready_respects_allow_start_vm_and_fails_on_docker_error() {
     let home = temp("k8s-wait");
     let d = Daemon::new(home.clone());
 
-    // Stopped VM with allow_start_vm = false fails immediately without starting VM.
     let err = d.wait_for_docker_ready(false).unwrap_err();
     assert!(err.message.contains("not running"), "got: {}", err.message);
     assert_eq!(d.status().state, VmState::Stopped);
 
-    // Running VM with DockerState::Failed fails immediately instead of hanging 180s.
     {
         let mut g = d.lock();
         g.state = VmState::Running;
@@ -30,7 +28,6 @@ fn wait_for_docker_ready_respects_allow_start_vm_and_fails_on_docker_error() {
         err.message
     );
 
-    // Stopping VM also fails immediately even if docker was Ready.
     {
         let mut g = d.lock();
         g.state = VmState::Stopping;
@@ -66,7 +63,6 @@ fn k8s_lifecycle_events_bump_epoch_and_clear_kubeconfig() {
         k.kubeconfig = Some(kc.clone());
     }
 
-    // Event::Restarting bumps epoch, clears kubeconfig, and deletes run/kubeconfig.yaml.
     d.on_event(
         1,
         Event::Restarting {
@@ -82,7 +78,6 @@ fn k8s_lifecycle_events_bump_epoch_and_clear_kubeconfig() {
     }
     assert!(!kc.exists());
 
-    // Event::ServiceReady("docker") while Stopping must NOT trigger autostart.
     let cfg = Config {
         kubernetes: true,
         ..Config::default()
@@ -101,7 +96,6 @@ fn k8s_lifecycle_events_bump_epoch_and_clear_kubeconfig() {
     assert_eq!(d.lock().state, VmState::Stopping);
     assert_eq!(d.k8s.lock().unwrap().state, "stopped");
 
-    // on_exit bumps epoch and removes run/kubeconfig.yaml.
     fs::write(&kc, "dummy2").unwrap();
     d.k8s.lock().unwrap().kubeconfig = Some(kc.clone());
     d.on_exit(1, Ok(()));
@@ -124,7 +118,6 @@ fn k8s_stop_tolerates_missing_guest_when_starting_or_stopped() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&user_home).unwrap();
     let d = Daemon::new_for_test(home.clone(), user_home, "katamaran-test-stop");
-    // Create a dummy (unconnectable) k8s.sock path to simulate Starting VM before guest listens.
     let sock = crate::k8s::socket_path(&home);
     fs::create_dir_all(sock.parent().unwrap()).unwrap();
     fs::write(&sock, b"").unwrap();
@@ -132,12 +125,10 @@ fn k8s_stop_tolerates_missing_guest_when_starting_or_stopped() {
         let mut g = d.lock();
         g.state = VmState::Starting;
     }
-    // Should tolerate connect error while Starting and reset k8s state cleanly.
     d.k8s_stop_inner(true, false).unwrap();
     assert_eq!(d.k8s.lock().unwrap().state, "stopped");
     assert!(d.k8s.lock().unwrap().epoch >= 1);
 
-    // Must NOT ignore an explicit guest Stop RPC error even when prev_state == "stopped".
     let _ = fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).unwrap();
     let guest = thread::spawn(move || {
@@ -174,7 +165,6 @@ fn k8s_reset_only_tears_down_host_state_after_reset_request_is_sent() {
     fs::create_dir_all(kc.parent().unwrap()).unwrap();
     fs::write(&kc, "dummy-kc").unwrap();
 
-    // 1. Connection failure before Reset is sent must NOT tear down running host state.
     {
         let mut g = d.lock();
         g.state = VmState::Running;
@@ -196,7 +186,6 @@ fn k8s_reset_only_tears_down_host_state_after_reset_request_is_sent() {
     }
     assert!(kc.exists());
 
-    // 2. Once guest receives Reset and fails mid-cleanup, host state and kubeconfig ARE torn down.
     let sock = crate::k8s::socket_path(&home);
     let listener = UnixListener::bind(&sock).unwrap();
     let guest = thread::spawn(move || {
@@ -241,13 +230,11 @@ fn k8s_mark_version_validates_state_and_forwards_tag() {
     let sock = crate::k8s::socket_path(&home);
     fs::create_dir_all(sock.parent().unwrap()).unwrap();
 
-    // 1. Invalid version tag is rejected with INVALID_PARAMS before touching the guest.
     let err = d.k8s_mark_version("latest").unwrap_err();
     assert_eq!(err.code, api::INVALID_PARAMS);
     let err = d.k8s_mark_version("v1.30.9+k3s1").unwrap_err();
     assert_eq!(err.code, api::INVALID_PARAMS);
 
-    // 2. Non-running VM states are rejected without booting or toggling auto-start suppression.
     for (state, expected_hint) in [
         (VmState::Stopped, "kat config set kubernetes=off"),
         (VmState::Error, "kat start"),
@@ -268,7 +255,6 @@ fn k8s_mark_version_validates_state_and_forwards_tag() {
         assert!(!d.k8s.lock().unwrap().suppress_autostart);
     }
 
-    // 3. Running Kubernetes cluster is rejected before contacting the guest.
     {
         let mut g = d.lock();
         g.state = VmState::Running;
@@ -279,7 +265,6 @@ fn k8s_mark_version_validates_state_and_forwards_tag() {
     assert_eq!(err.code, api::FAILED);
     assert!(err.message.contains("kat k8s stop"), "{}", err.message);
 
-    // 4. Stopped/failed cluster on a running VM forwards MarkDatastoreVersion and clears stale error.
     {
         let mut k = d.k8s.lock().unwrap();
         k.state = "failed".into();
@@ -382,8 +367,6 @@ fn k8s_reset_preserves_host_state_when_guest_closes_without_accepting() {
         k.kubeconfig = Some(kc.clone());
     }
 
-    // Simulate a guest that completes handshake, reads Reset, and closes
-    // immediately without emitting ResetAccepted.
     let guest = thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
         accept_k8s_hello(&mut conn);
@@ -428,9 +411,7 @@ fn k8s_reset_disables_autostart_when_started_reset_outcome_is_unknown() {
     let sock = crate::k8s::socket_path(&home);
     let listener = UnixListener::bind(&sock).unwrap();
 
-    // (do_handshake, guest frames, expect auto-start disabled)
     let cases: [(bool, Vec<kat_proto::k8s::K8sMsg>, bool); 4] = [
-        // Started plain reset, then the connection drops: outcome unknown.
         (
             true,
             vec![
@@ -440,12 +421,8 @@ fn k8s_reset_disables_autostart_when_started_reset_outcome_is_unknown() {
             ],
             true,
         ),
-        // The guest drops the connection without reading or replying (for
-        // example at its connection limit): nothing started.
         (false, vec![], false),
-        // Queued only, then the connection drops: nothing started.
         (true, vec![kat_proto::k8s::K8sMsg::ResetQueued], false),
-        // Started, then a clean guest error: data known to be intact.
         (
             true,
             vec![
@@ -521,8 +498,6 @@ fn k8s_reset_images_handles_post_ack_and_partial_image_cleanup_failures() {
     let sock = crate::k8s::socket_path(&home);
     let listener = UnixListener::bind(&sock).unwrap();
 
-    // 1. Failure after ResetAccepted but before ResetDataCleared: host state is torn down,
-    //    but kubernetes auto-start is NOT disabled because data deletion wasn't confirmed.
     Config {
         kubernetes: true,
         ..Config::default()
@@ -560,8 +535,6 @@ fn k8s_reset_images_handles_post_ack_and_partial_image_cleanup_failures() {
         "data deletion was not confirmed, so kubernetes config should remain enabled"
     );
 
-    // 2. Partial success: ResetAccepted + ResetDataCleared, then image purge fails.
-    //    Host state is torn down, kubernetes=false IS persisted, and the error reports both.
     fs::write(&kc, "kc-2").unwrap();
     {
         let mut k = d.k8s.lock().unwrap();
@@ -636,17 +609,13 @@ fn k8s_start_refuses_silent_noop_when_settings_changed_while_running() {
     }
 
     let mut noop = |_: &str| {};
-    // 1. Identical settings succeed as a no-op.
     let st = d.k8s_start_inner(false, false, false, &mut noop).unwrap();
     assert_eq!(st.state, "running");
 
-    // 2. Comment/formatting-only YAML edit still matches normalized JSON.
     fs::write(&yaml_path, "# edited comment\ndisable: [metrics-server]\n").unwrap();
     let st = d.k8s_start_inner(false, false, false, &mut noop).unwrap();
     assert_eq!(st.state, "running");
 
-    // 3. Changing k8s_disable is refused instead of silently returning Ok,
-    //    and leaves the running cluster intact.
     let mut changed_disable = cfg.clone();
     changed_disable
         .set("k8s_disable", "traefik,servicelb", &host)
@@ -659,7 +628,6 @@ fn k8s_start_refuses_silent_noop_when_settings_changed_while_running() {
     assert_eq!(d.k8s.lock().unwrap().state, "running");
     cfg.save(&home).unwrap();
 
-    // 4. Changing k8s_args is refused.
     let mut changed_args = cfg.clone();
     changed_args
         .set("k8s_args", "--debug --kubelet-arg=max-pods=200", &host)
@@ -671,7 +639,6 @@ fn k8s_start_refuses_silent_noop_when_settings_changed_while_running() {
     assert!(err.message.contains("kat k8s stop"), "got: {}", err.message);
     cfg.save(&home).unwrap();
 
-    // 5. Changing k8s_version is refused.
     let mut changed_ver = cfg.clone();
     changed_ver
         .set("k8s_version", "v1.32.5+k3s1", &host)
@@ -683,21 +650,18 @@ fn k8s_start_refuses_silent_noop_when_settings_changed_while_running() {
     assert!(err.message.contains("kat k8s stop"), "got: {}", err.message);
     cfg.save(&home).unwrap();
 
-    // 6. Changing k3s-config.yaml content is refused.
     fs::write(&yaml_path, "disable: [servicelb]\n").unwrap();
     let err = d
         .k8s_start_inner(false, false, false, &mut noop)
         .unwrap_err();
     assert!(err.message.contains("kat k8s stop"), "got: {}", err.message);
 
-    // 7. Removing k3s-config.yaml is refused.
     fs::remove_file(&yaml_path).unwrap();
     let err = d
         .k8s_start_inner(false, false, false, &mut noop)
         .unwrap_err();
     assert!(err.message.contains("kat k8s stop"), "got: {}", err.message);
 
-    // 8. Invalid k3s-config.yaml returns the validation error and keeps state running.
     fs::write(&yaml_path, "bind-address: 0.0.0.0\n").unwrap();
     let err = d
         .k8s_start_inner(false, false, false, &mut noop)
@@ -705,7 +669,6 @@ fn k8s_start_refuses_silent_noop_when_settings_changed_while_running() {
     assert!(err.message.contains("bind-address"), "got: {}", err.message);
     assert_eq!(d.k8s.lock().unwrap().state, "running");
 
-    // Clean up ApiProxy before removing temp dir.
     d.k8s.lock().unwrap().api_proxy = None;
     fs::remove_dir_all(&home).unwrap();
 }

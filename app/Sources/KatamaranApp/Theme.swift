@@ -1,7 +1,6 @@
 import AppKit
 
 extension NSFont {
-    /// Numbers and logs use the system monospaced font.
     static func mono(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
         .monospacedSystemFont(ofSize: size, weight: weight)
     }
@@ -16,7 +15,6 @@ func label(_ text: String = "", font: NSFont = .systemFont(ofSize: 12), color: N
     return l
 }
 
-/// A filled dot for menu items (container state).
 func dotImage(_ color: NSColor, size: CGFloat = 8) -> NSImage {
     let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { r in
         color.setFill()

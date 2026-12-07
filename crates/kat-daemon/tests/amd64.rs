@@ -1,8 +1,3 @@
-//! amd64 images: `docker run --platform linux/amd64` under each x86-64
-//! emulator (`run --amd64 rosetta|qemu`). Under Rosetta, x86 code must also
-//! keep x86's store order (TSO), which the guest kernel switches on per task.
-//! Ignored by default; `cargo xtask test-vm` builds everything and runs it.
-
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -13,8 +8,6 @@ use std::time::{Duration, Instant};
 
 const ROSETTA: &str = "/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta";
 
-/// Message passing: the writer stores data then flag, the reader loads flag
-/// then data. Under x86's TSO the reader never sees a newer flag than data.
 const LITMUS: &str = r#"
 #include <pthread.h>
 #include <stdio.h>
@@ -113,7 +106,6 @@ impl Vm {
         }
     }
 
-    /// `docker run --rm --platform linux/amd64 <args>`; panics on failure.
     fn run_amd64(&self, args: &[&str]) -> String {
         let out = Command::new("docker")
             .env(
@@ -143,7 +135,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -161,8 +152,6 @@ impl Drop for Vm {
     }
 }
 
-/// Boot with `amd64`, check that x86-64 programs run, and that a threaded
-/// x86 program sees no store reordering.
 fn amd64_images_run(amd64: &str) {
     let mut vm = Vm::start(amd64);
     vm.wait_for("docker ready", Duration::from_secs(120));
@@ -172,8 +161,6 @@ fn amd64_images_run(amd64: &str) {
         "x86_64"
     );
 
-    // A real workload: install a compiler, build and run a threaded program.
-    // The work directory is under /Users, which the guest shares.
     let work = vm.home.join("work");
     std::fs::create_dir_all(&work).unwrap();
     std::fs::write(work.join("mp.c"), LITMUS).unwrap();
@@ -279,12 +266,6 @@ fn run_ok(cmd: &mut Command, what: &str) -> String {
     stdout
 }
 
-/// Regression test for single-manifest `linux/amd64` Docker-to-CRI mirroring:
-/// `kat k8s sync-images` must publish the emulated rewrite (config platform
-/// `arm64`, unchanged layers) for a local amd64 image with no native variant.
-/// Running the pod with `imagePullPolicy=Never` guarantees kubelet resolves the
-/// synced tag locally through CRI (failing with `ErrImageNeverPull` if sync
-/// took the unchanged native path) and executes the x86-64 binary under emulation.
 #[test]
 #[ignore = "boots the system VM with k3s; run with `cargo xtask test-vm`"]
 fn k8s_runs_synced_single_manifest_amd64_image() {
@@ -328,8 +309,6 @@ fn k8s_runs_synced_single_manifest_amd64_image() {
         c
     };
 
-    // Build and `docker load` a local single-manifest linux/amd64 image (not a
-    // multi-arch OCI index, and not present in any registry).
     run_ok(
         &mut docker_cmd(&["pull", "--platform", "linux/amd64", "alpine:3.24.4"]),
         "docker pull amd64 alpine",
@@ -369,10 +348,8 @@ fn k8s_runs_synced_single_manifest_amd64_image() {
     );
     assert_eq!(arch.trim(), "amd64");
 
-    // Sync into k8s.io explicitly.
     run_ok(&mut kat_cmd(&["k8s", "sync-images"]), "kat k8s sync-images");
 
-    // Resolve the tag through CRI with imagePullPolicy=Never and assert x86_64.
     let kubeconfig = run_ok(
         &mut kat_cmd(&["k8s", "kubeconfig", "--path"]),
         "kat k8s kubeconfig --path",

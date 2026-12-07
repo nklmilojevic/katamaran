@@ -22,33 +22,15 @@ pub(in super::super) enum NativeAvailability {
 pub(in super::super) enum SyncAction {
     Skip,
     SkipDigestAmd64,
-    MirrorNative {
-        clear_source_label: bool,
-    },
+    MirrorNative { clear_source_label: bool },
     MirrorRewrite,
-    /// A Katamaran amd64 mirror whose source would no longer be mirrored
-    /// because emulation is off: kept (never deleted automatically) and logged.
     KeepMirrorEmulationOff,
-    /// Kubernetes has an unlabelled image under this name whose digest differs
-    /// from Docker's, and sync would otherwise leave it silently.
     ReportDivergedTag,
     Relist,
     ReportProbeError,
-    /// `k8s.io` already has an unlabelled tag under this name that is neither
-    /// a Katamaran mirror nor an exact copy of the `moby` source, and has no
-    /// complete local native content. It is never replaced (a Delete→Create
-    /// swap cannot be made atomic, and an interrupted swap could lose a tag
-    /// Katamaran cannot rebuild); the user is told how to resolve the conflict.
     ReportUnownedDestination,
-    /// An amd64 tag that cannot be mirrored because `amd64 = "off"`; any
-    /// existing Kubernetes copy is kept.
     ReportEmulationDisabled,
-    /// An amd64 tag that would be mirrored under emulation, but the emulation
-    /// state is unknown (e.g. the emulator failed to register at boot).
     ReportEmulationUnavailable,
-    /// Docker's tag now points to an image Katamaran cannot mirror (no
-    /// linux/arm64 or rewritable linux/amd64 variant); the previous build is
-    /// kept under the tag.
     ReportStaleMirror,
 }
 
@@ -64,10 +46,6 @@ pub(in super::super) fn unowned_destination_message(name: &str) -> String {
     )
 }
 
-/// True when a strict native-content probe is needed to tell whether `moby`
-/// actually has complete `linux/<native_arch>` content locally (rather than
-/// merely advertising a native descriptor in a multi-platform index, or only
-/// having 32-bit `linux/arm/*` blobs).
 pub(in super::super) fn needs_native_probe(
     name: &str,
     moby: &CtrImage,
@@ -88,21 +66,16 @@ pub(in super::super) fn needs_native_probe(
     if !oci_rewrite::has_amd64_platform(platforms) {
         return false;
     }
-    // When `k8s.io` already holds the exact same unlabelled digest, skip the
-    // probe whenever the outcome cannot change the sync action (emulation is
-    // not enabled, or the reference is digest-pinned and never rewritten).
-    // With emulation enabled on a tagged image, keep probing so an unusable
-    // same-digest legacy copy is still reported instead of claimed synced.
     let same_unlabelled =
         k8s.is_some_and(|k| k.label(SOURCE_DIGEST_LABEL).is_none() && k.digest == moby.digest);
     !(same_unlabelled
         && (emulation != EmulationMode::Enabled || oci_rewrite::is_digest_reference(name)))
 }
 
-/// True when a strict native-content probe on `k8s.io` is needed before
-/// deciding whether to preserve an unlabelled destination tag (an unlabelled
-/// multi-platform index can advertise `linux/arm64` in `ctr images ls` even
-/// when only its `amd64` blobs are cached locally).
+// EXTERNAL: True when a strict native-content probe on `k8s.io` is needed before
+// deciding whether to preserve an unlabelled destination tag (an unlabelled
+// multi-platform index can advertise `linux/arm64` in `ctr images ls` even
+// when only its `amd64` blobs are cached locally).
 pub(in super::super) fn needs_dest_native_probe(
     name: &str,
     moby: &CtrImage,
@@ -180,9 +153,6 @@ pub(in super::super) fn classify_dest_native_availability(
     }
 }
 
-/// Decide how to synchronize a single `moby` image into `k8s.io`. Never
-/// claims an image synced when Kubernetes keeps a different image or an
-/// unmirrored amd64 tag under the same name.
 pub(in super::super) fn plan_sync_action(
     name: &str,
     moby: &CtrImage,
@@ -218,8 +188,6 @@ pub(in super::super) fn plan_sync_action(
             let k8s_matches_source =
                 k8s.is_some_and(|k| k.label(SOURCE_DIGEST_LABEL) == Some(moby.digest.as_str()));
 
-            // Digest-pinned references can never be rewritten because rewriting
-            // changes the manifest digest; existing mirrors are kept.
             if is_digest_ref {
                 if emulation == EmulationMode::Disabled && k8s_is_rewritten {
                     return SyncAction::KeepMirrorEmulationOff;
@@ -255,14 +223,8 @@ pub(in super::super) fn plan_sync_action(
                                     Some(_) => SyncAction::MirrorRewrite,
                                 }
                             } else if k8s_is_rewritten {
-                                // Stale Katamaran emulation mirror: update via CAS on `k.digest`.
                                 SyncAction::MirrorRewrite
                             } else {
-                                // Unlabelled `k8s.io` image (a kubelet/`ctr` pull, a
-                                // native mirror, or a copy left by an earlier release):
-                                // never replaced. Stay quiet only when its local native
-                                // arm64 content is verified complete and it matches
-                                // Docker's digest; otherwise report the conflict.
                                 match dest_native {
                                     NativeAvailability::Present if k.digest == moby.digest => {
                                         SyncAction::Skip
@@ -312,9 +274,6 @@ pub(in super::super) fn plan_sync_action(
                 };
             }
 
-            // Resolved non-native, non-amd64 image (e.g. linux/s390x): keep any
-            // existing Kubernetes copy, and report when Docker's tag moved to a
-            // different digest that Katamaran cannot mirror.
             if k8s_is_rewritten {
                 if !k8s_matches_source {
                     SyncAction::ReportStaleMirror
@@ -332,11 +291,11 @@ pub(in super::super) fn plan_sync_action(
     }
 }
 
-/// Strictly verify whether `name` in `namespace` (expected to still point to
-/// `expected_digest`) has a locally complete `linux/<native_arch>` manifest
-/// matching containerd v2.4.2's `images.Manifest` + `platforms.DefaultStrict()`
-/// selection (manifest, config, and all layers present locally; never accepting
-/// 32-bit `linux/arm/*` or non-baseline variants such as `linux/arm64/v8.2`).
+// EXTERNAL: Strictly verify whether `name` in `namespace` (expected to still point to
+// `expected_digest`) has a locally complete `linux/<native_arch>` manifest
+// matching containerd v2.4.2's `images.Manifest` + `platforms.DefaultStrict()`
+// selection (manifest, config, and all layers present locally; never accepting
+// 32-bit `linux/arm/*` or non-baseline variants such as `linux/arm64/v8.2`).
 pub(super) fn probe_native_complete(
     reaper: &Reaper,
     namespace: &str,
@@ -374,10 +333,6 @@ pub(super) fn probe_native_complete(
     })
 }
 
-/// Distinguish a genuine concurrent retag (`Stale` -> re-list) from a dangling
-/// image record whose root manifest blob is missing from `namespace`'s content
-/// store (`Err` -> fail immediately instead of relisting into a misleading
-/// "changed concurrently" error).
 pub(in super::super) fn classify_native_check_outcome(
     namespace: &str,
     expected_digest: &str,

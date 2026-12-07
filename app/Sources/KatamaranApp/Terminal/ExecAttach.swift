@@ -1,14 +1,8 @@
 import Foundation
 
-/// A shell in a container through the Docker Engine API: `POST /containers/{id}/exec` with a
-/// TTY, then `POST /exec/{id}/start` on a connection the daemon hijacks (HTTP 101 UPGRADED,
-/// then raw bytes both ways; with a TTY there is no stdout/stderr framing), resized with
-/// `POST /exec/{id}/resize`, and its exit code from `GET /exec/{id}/json`.
 enum ExecAPI {
-    /// The command: bash when the image has it, else sh.
     static let command = ["sh", "-c", ExecCommand.shell]
 
-    /// The variable that marks a session's processes, for `hangUpBody`.
     static let sessionVariable = "KATAMARAN_SESSION"
 
     static func createBody(cols: Int, rows: Int, session: String) -> Data {
@@ -24,9 +18,9 @@ enum ExecAPI {
         return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
     }
 
-    /// Docker keeps an exec's processes running after its client hangs up. This exec sends
-    /// SIGHUP to the session's processes (found by their environment), as closing a terminal
-    /// would.
+    // EXTERNAL: Docker keeps an exec's processes running after its client hangs up. This exec sends
+    // SIGHUP to the session's processes (found by their environment), as closing a terminal
+    // would.
     static func hangUpBody(session: String) -> Data {
         let script = "for p in /proc/[0-9]*; do tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null"
             + " | grep -Fqx -- \"$1\" && kill -HUP \"${p#/proc/}\"; done"
@@ -44,8 +38,6 @@ enum ExecAPI {
         return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
     }
 
-    /// An HTTP/1.1 request with a JSON body. `upgrade` asks the daemon to hijack the
-    /// connection for the exec's stream.
     static func request(_ method: String, _ path: String, body: Data? = nil, upgrade: Bool = false) throws -> Data {
         try HTTPRequestBuilder.build(method: method, path: path, host: "docker", body: body, close: !upgrade, upgrade: upgrade)
     }
@@ -64,27 +56,20 @@ enum ExecAPI {
         return (obj?["ExitCode"] as? NSNumber)?.intValue
     }
 
-    /// Splits the response to `start`: the parsed head and whatever bytes of the stream came
-    /// in with it. Nil while the head is incomplete.
     static func splitUpgradeResponse(_ raw: Data) throws -> (head: HTTPResponseHead, rest: Data)? {
         guard let sep = raw.range(of: Data("\r\n\r\n".utf8)) else { return nil }
         let head = try DockerClient.parseResponseHead(raw[raw.startIndex..<sep.lowerBound])
         return (head, Data(raw[sep.upperBound...]))
     }
 
-    /// Splits the response to `start`: the status code, and whatever bytes of the stream came
-    /// in with the head. Nil while the head is incomplete.
     static func splitUpgrade(_ raw: Data) throws -> (code: Int, rest: Data)? {
         guard let split = try splitUpgradeResponse(raw) else { return nil }
         return (split.head.code, split.rest)
     }
 }
 
-/// One exec session: create, attach, stream, resize. Output arrives on the reader thread;
-/// `onStart` and `onEnd` on `callbackQueue` (default `.main`), once.
 final class ExecAttach: @unchecked Sendable {
     enum End: Equatable {
-        /// The shell exited (code when Docker knows it).
         case exited(Int?)
         case failed(String)
     }
@@ -99,15 +84,11 @@ final class ExecAttach: @unchecked Sendable {
     private var execID: String?
     private var closed = false
     private var size: (cols: Int, rows: Int)
-    /// Writes go out in order, off the main thread.
     private let writer = DispatchQueue(label: "katamaran.exec.write")
     private var resizeWork: DispatchWorkItem?
-    /// Marks this session's processes in the container.
     let session = UUID().uuidString
 
-    /// Called on the reader thread with each piece of output.
     var onOutput: (Data) -> Void = { _ in }
-    /// Called on `callbackQueue` once the shell runs.
     var onStart: () -> Void = {}
     var onEnd: (End) -> Void = { _ in }
 
@@ -137,7 +118,6 @@ final class ExecAttach: @unchecked Sendable {
         return closed
     }
 
-    /// Bytes for the shell (keys, paste). Ignored until the HTTP 101 upgrade succeeds.
     func send(_ data: Data) {
         guard !data.isEmpty else { return }
         writer.async { [self] in
@@ -148,7 +128,6 @@ final class ExecAttach: @unchecked Sendable {
         }
     }
 
-    /// The terminal's new size (debounced: a live resize sends one request at the end).
     func resize(cols: Int, rows: Int) {
         let clamped = (cols: max(1, cols), rows: max(1, rows))
         lock.lock()
@@ -172,11 +151,8 @@ final class ExecAttach: @unchecked Sendable {
         _ = try? client.request("POST", "/exec/\(encodedID)/resize?h=\(max(1, s.rows))&w=\(max(1, s.cols))", timeout: 5)
     }
 
-    /// Overall deadline covering both sequential socket exchanges of a hang-up request.
     static let hangUpTimeout: TimeInterval = 6
 
-    /// Hangs up: closes the stream and sends the shell (and what it runs) SIGHUP. `wait`
-    /// blocks until the signal went out; `group` runs asynchronously tracked by that group.
     func close(wait: Bool = false, group: DispatchGroup? = nil) {
         lock.lock()
         let wasOpen = !closed && execID != nil
@@ -291,7 +267,6 @@ final class ExecAttach: @unchecked Sendable {
         do {
             let encodedContainer = try PathEncoding.segment(container)
             let (cols, rows) = { lock.lock(); defer { lock.unlock() }; return size }()
-            // Create.
             let create = try HTTPUnixClient.exchange(
                 socketPath: socketPath,
                 host: "docker",
@@ -307,7 +282,6 @@ final class ExecAttach: @unchecked Sendable {
             execID = id
             lock.unlock()
 
-            // Start, on a connection that stays open as the stream.
             let handshakeDeadline = Date().addingTimeInterval(HTTPUnixClient.handshakeTimeout)
             let sock = try UnixSocket(path: socketPath, timeout: HTTPUnixClient.handshakeTimeout)
             lock.lock()
@@ -364,7 +338,6 @@ final class ExecAttach: @unchecked Sendable {
             lock.unlock()
 
             callbackQueue.async { [self] in if !isClosed { onStart() } }
-            // The size may have changed while starting.
             sendResize()
             if !upgraded.rest.isEmpty && !isClosed { onOutput(upgraded.rest) }
             while !isClosed {
@@ -381,7 +354,7 @@ final class ExecAttach: @unchecked Sendable {
     }
 
     private func exitCode(_ encodedID: String) -> Int? {
-        // Docker records the code a moment after the stream ends.
+        // EXTERNAL: Docker records the code a moment after the stream ends.
         for _ in 0..<10 {
             if let (code, body) = try? DockerClient(socketPath: socketPath).request("GET", "/exec/\(encodedID)/json", timeout: 5),
                code == 200 {

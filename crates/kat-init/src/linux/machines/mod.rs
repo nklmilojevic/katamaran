@@ -1,11 +1,3 @@
-//! Linux machines: full distributions (systemd, OpenRC, …) in LXC system
-//! containers, each on its own btrfs subvolume of the data disk, served to
-//! the host on [`kat_proto::MACHINE_PORT`] (see [`kat_proto::machine`]).
-//!
-//! Nothing here runs until a machine is used: the vsock listener is the only
-//! cost of a VM without machines. Machines that were running when the VM
-//! went down start again once Docker is up, so they never delay it.
-
 mod bridge;
 mod exec;
 mod lxc;
@@ -43,8 +35,6 @@ const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_TAR_OUTPUT: usize = 64 << 10;
 const MAX_ERROR_BYTES: usize = 64 << 10;
 
-/// Truncate an error message safely on a UTF-8 boundary so an encoded
-/// `MachineMsg::Error` frame can never exceed `kat_proto::MAX_FRAME`.
 pub(super) fn truncate_error(s: &str) -> String {
     if s.len() <= MAX_ERROR_BYTES {
         return s.to_string();
@@ -99,17 +89,11 @@ pub struct Machines {
     reaper: Reaper,
     dns: Option<Ipv4Addr>,
     bridge: Mutex<Option<bridge::Bridge>>,
-    /// One lifecycle operation per machine at a time.
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// Creates hold this while picking an address; tracks in-flight reserved IPs
-    /// before their metadata is saved on disk.
     alloc: Mutex<HashSet<Ipv4Addr>>,
-    /// Running machines: name → pinned process & netns identity.
     running: Mutex<BTreeMap<String, RunningMachine>>,
 }
 
-/// Ports the machines listen on that the host forwards (see
-/// [`forwarded_ports`]).
 static FORWARDED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 static SERVICE: OnceLock<Arc<Machines>> = OnceLock::new();
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
@@ -122,8 +106,6 @@ fn is_shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::SeqCst)
 }
 
-/// Machine ports currently DNATed from eth0; the port watcher reports them
-/// to the host along with the root namespace's.
 pub fn forwarded_ports() -> BTreeSet<u16> {
     FORWARDED
         .lock()
@@ -131,7 +113,6 @@ pub fn forwarded_ports() -> BTreeSet<u16> {
         .clone()
 }
 
-/// Serve the machine port and start the machines marked for autostart.
 pub fn start(reaper: Reaper, dns: Option<Ipv4Addr>) -> io::Result<Arc<Machines>> {
     fs::create_dir_all(store::DIR)?;
     let m = Arc::new(Machines {
@@ -194,8 +175,6 @@ pub fn start(reaper: Reaper, dns: Option<Ipv4Addr>) -> io::Result<Arc<Machines>>
     Ok(m)
 }
 
-/// Stop every running machine in parallel (VM shutdown). Their autostart
-/// marks stay, so they come back with the VM.
 pub fn stop_all() -> usize {
     begin_shutdown();
     let Some(m) = SERVICE.get() else { return 0 };
@@ -259,7 +238,6 @@ impl Machines {
         prune_lock_in(&self.locks, name, held_lock, |k| store::dir(k).exists());
     }
 
-    /// An empty name is the default machine.
     fn resolve(&self, name: &str) -> Result<String, String> {
         if name.is_empty() {
             return store::default_machine().ok_or_else(|| {
@@ -433,7 +411,6 @@ impl Machines {
         let _ = machine::write(&mut conn, &reply);
     }
 
-    /// Resolve a machine for exec/connect and start it if it is stopped.
     fn prepare(&self, name: &str) -> Result<String, String> {
         let name = self.resolve(name)?;
         if !self.is_running(&name) {
@@ -482,8 +459,6 @@ impl Machines {
         }
     }
 
-    /// The bridge and dnsmasq, set up on first use, with the DHCP table
-    /// refreshed.
     fn network(&self) -> io::Result<u32> {
         let mut b = self.bridge.lock().unwrap_or_else(PoisonError::into_inner);
         let hosts: Vec<(String, Ipv4Addr)> = store::names()
@@ -596,8 +571,6 @@ impl Machines {
         Ok(())
     }
 
-    /// Unpack the image the host streams, set the machine up, boot it and
-    /// run its first-boot setup.
     fn create(
         &self,
         spec: &CreateSpec,
@@ -722,8 +695,6 @@ impl Machines {
         .map_err(|e| e.to_string())
     }
 
-    /// Start the machines that were running when the VM last stopped, once
-    /// Docker is up (or after a while without it).
     fn autostart(&self) {
         if is_shutting_down() {
             return;
@@ -764,9 +735,6 @@ impl Machines {
         });
     }
 
-    /// Forward the TCP ports machines listen on (on every address) from
-    /// eth0, so the Mac reaches them on localhost. The root namespace wins a
-    /// port both use; between machines, the first by name.
     fn watch_ports(&self) {
         let mut active: BTreeMap<u16, Ipv4Addr> = BTreeMap::new();
         loop {
@@ -810,7 +778,7 @@ impl Machines {
                     };
                     ports.extend(super::ports::wildcard_listeners(&table));
                 }
-                // Re-verify liveness after reading /proc/{pid}/net so a recycled
+                // EXTERNAL: Re-verify liveness after reading /proc/{pid}/net so a recycled
                 // PID's listeners can never be forwarded for a dead machine.
                 if !entry.is_alive() {
                     continue;
@@ -943,7 +911,6 @@ fn write_pipe_with_timeout(
     Ok(())
 }
 
-/// Whether dockerd answers `/_ping` (the socket exists well before that).
 fn docker_answers() -> bool {
     let Ok(mut s) = UnixStream::connect(super::service::DOCKER_SOCKET) else {
         return false;
@@ -956,7 +923,6 @@ fn docker_answers() -> bool {
         && resp.ends_with(b" 200")
 }
 
-/// Pipe the `Data` frames on `conn` into `tar -xJ` in `rootfs`.
 fn unpack(reaper: &Reaper, rootfs: &std::path::Path, conn: &mut UnixStream) -> Result<(), String> {
     let mut c = Command::new("tar");
     c.args([
@@ -996,7 +962,7 @@ fn unpack_with_timeouts(
     c.stdin(Stdio::from(in_r))
         .stdout(Stdio::from(out_w.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(out_w));
-    // Put `tar` (and any decompressor grandchild such as `xz`) in its own
+    // EXTERNAL: Put `tar` (and any decompressor grandchild such as `xz`) in its own
     // process group so timeouts and aborts kill descendants too.
     // SAFETY: setpgid is async-signal-safe.
     unsafe {
@@ -1093,7 +1059,6 @@ fn unpack_with_timeouts(
     Ok(())
 }
 
-/// Delete a machine's subvolume (and any nested ones) and its directory.
 fn remove(reaper: &Reaper, name: &str) -> io::Result<()> {
     let rootfs = store::rootfs(name);
     if rootfs.exists() {
@@ -1254,7 +1219,6 @@ mod tests {
     fn unpack_with_timeouts_kills_hanging_child_on_exit_wait_and_stalled_stdin() {
         let reaper = Reaper::shared_for_tests();
 
-        // 1. Child ignores stdin and sleeps past `finish_timeout` after EOF.
         let (mut host, mut guest) = UnixStream::pair().unwrap();
         let writer = thread::spawn(move || {
             machine::write(&mut host, &MachineMsg::Data(b"hello".to_vec())).unwrap();
@@ -1275,7 +1239,6 @@ mod tests {
         assert!(err.contains("timed out"), "{err}");
         assert!(t.elapsed() < Duration::from_secs(2));
 
-        // 2. Child stops reading stdin while large frames are written: write timeout triggers and kills child.
         let (mut host2, mut guest2) = UnixStream::pair().unwrap();
         let writer2 = thread::spawn(move || {
             let big = vec![b'a'; 256 * 1024];

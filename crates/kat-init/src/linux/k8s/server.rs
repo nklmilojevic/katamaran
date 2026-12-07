@@ -56,13 +56,7 @@ impl K8s {
         }
         ensure_no_unreaped_k3s()?;
         ensure_no_pending_boot_migration()?;
-        // Validate extra_args and normalize config_yaml before checking
-        // already-running state so invalid inputs always return their
-        // validation error and the running-settings comparison uses canonical
-        // JSON (comment-only YAML edits match).
         let server_args = build_k3s_server_args(extra_args)?;
-        // k3s reads a canonical JSON rewrite of the host YAML, never the raw
-        // file; see `kat_proto::k3s_config` for the accepted subset and why.
         let managed_config = match config_yaml {
             Some(yaml) => Some(normalize_k3s_config_yaml(yaml)?),
             None => None,
@@ -70,7 +64,6 @@ impl K8s {
         {
             let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if st.phase == "running" && st.api_ready {
-                // Never report success while silently ignoring new settings.
                 let cmp = match st.running.as_ref() {
                     Some(r) => {
                         check_running_settings_match(&r.settings, extra_args, managed_config.as_deref())
@@ -92,7 +85,6 @@ impl K8s {
             "k3s installation is incomplete (missing version marker); restart Kubernetes to reinstall"
                 .to_string()
         })?;
-        // Never copy a malformed tag into the datastore's version files.
         validate_k3s_release_tag(&installed_version).map_err(|e| {
             format!(
                 "installed k3s has an invalid version marker ({e}); restart Kubernetes to reinstall"
@@ -162,14 +154,10 @@ impl K8s {
         let server_db_existed = server_db_dir_exists(Path::new(DATA_DIR))?;
         let wrote_stamp =
             server_db_existed && prev_stamp.as_deref() != Some(installed_version.as_str());
-        // A fresh datastore has no `server/db/` to stamp before launch; stamp it as
-        // soon as k3s creates the directory so even a backup taken after the very
-        // first shutdown carries the version.
         let mut fresh_stamp_pending = !server_db_existed;
         let stamp_fresh_datastore = |pending: &mut bool| {
             stamp_new_datastore(Path::new(DATA_DIR), &installed_version, pending);
         };
-        // Put each version file back exactly as it was (removing ones that did not exist).
         let restore_versions = || {
             if wrote_data_version {
                 restore_data_version(Path::new(DATA_VERSION_FILE), prev_data_version.as_deref());
@@ -205,8 +193,6 @@ impl K8s {
             restore_versions();
             return Err(e);
         }
-        // Mark active before spawning k3s so ports::watch ignores internal
-        // control-plane ports (e.g. 6443) from the moment k3s binds them.
         ACTIVE.store(true, Ordering::SeqCst);
         let (target, pgrp, status_rx) = match self.reaper.spawn_pidfd_pgrp(&mut cmd) {
             Ok(v) => v,
@@ -232,7 +218,10 @@ impl K8s {
             st.running = Some(Running {
                 pid,
                 target: Arc::clone(&target),
-                settings: (extra_args.to_vec(), managed_config),
+                settings: super::StartSettings {
+                    extra_args: extra_args.to_vec(),
+                    normalized_config_json: managed_config,
+                },
                 exit_rx,
                 exited: exited.clone(),
                 sync_stop: sync_stop.clone(),
@@ -241,7 +230,6 @@ impl K8s {
             st.generation
         };
 
-        // Watch process exit asynchronously so crashes are reported to the host.
         {
             let svc_ref = Arc::clone(self);
             let exited2 = exited.clone();
@@ -261,10 +249,6 @@ impl K8s {
                         *exited2.lock().unwrap_or_else(PoisonError::into_inner) = Some(status);
                         sync_stop2.store(true, Ordering::SeqCst);
                         let _ = exit_tx.send(());
-                        // Serialize crash cleanup with start_inner/stop_inner so a
-                        // replacement cluster cannot launch while this watcher is
-                        // tearing down workloads or restoring sysctls. Safe against
-                        // deadlock because exited2 and exit_tx were signaled above.
                         let _op = svc_ref
                             .op_lock
                             .lock()
@@ -272,8 +256,6 @@ impl K8s {
                         let (crashed, running) = {
                             let mut st =
                                 svc_ref.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            // Ignore stale watchers or startup exits already handled
-                            // by start_inner/stop_inner.
                             if st.generation != my_gen || st.phase != "running" {
                                 return;
                             }
@@ -317,7 +299,6 @@ impl K8s {
                             self.reaper.signal_target(&target, libc::SIGKILL);
                             let done = rx.recv_timeout(Duration::from_secs(3)).is_ok();
                             if !done {
-                                // Keep the reaper's own exit channel for this child.
                                 note_unreaped_k3s(pid, move || rx.try_recv().is_ok());
                             }
                             done
@@ -425,9 +406,6 @@ impl K8s {
             Err(err)
         };
 
-        // Stop a running-but-unready k3s and fail the start. Marks stopping first so
-        // the exit watcher does not race us, then reaps k3s and cleans up workloads
-        // before restoring sysctls.
         let fail_running_startup = |err: String| -> Result<K8sInfo, String> {
             let running = {
                 let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -486,8 +464,6 @@ impl K8s {
         if SHUTTING_DOWN.load(Ordering::SeqCst) {
             return abort_for_shutdown();
         }
-        // Never report a cluster ready without its datastore version stamp: k3s's
-        // SQLite datastore lives in server/db/, so it must exist once the API is up.
         stamp_fresh_datastore(&mut fresh_stamp_pending);
         if fresh_stamp_pending {
             return fail_running_startup(format!(
@@ -511,7 +487,6 @@ impl K8s {
             at_ns: sys::boottime_ns(),
         });
 
-        // Start background Docker -> k8s.io image mirror, kubectl proxy, and Service port watcher.
         spawn_image_sync(self.reaper.clone(), sync_stop.clone());
         let proxy_thread = spawn_api_proxy(self.reaper.clone(), sync_stop.clone());
         if let Some(t) = proxy_thread {
@@ -528,12 +503,15 @@ impl K8s {
     }
 
     pub(super) fn stop_inner(&self, conn: Option<&mut UnixStream>) -> Result<(), String> {
-        let _guard = self.op_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        self.stop_locked(conn)
+        let op = self.op_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.stop_locked(&op, conn)
     }
 
-    /// Caller must hold `self.op_lock`.
-    fn stop_locked(&self, conn: Option<&mut UnixStream>) -> Result<(), String> {
+    fn stop_locked(
+        &self,
+        _op: &std::sync::MutexGuard<'_, ()>,
+        conn: Option<&mut UnixStream>,
+    ) -> Result<(), String> {
         match conn {
             Some(c) => self.stop_locked_with_progress(&mut |m| {
                 let _ = k8s::write(&mut *c, &K8sMsg::Progress(m.into()));
@@ -736,7 +714,6 @@ fn terminate_running(reaper: &Reaper, mut r: Running) -> bool {
         }
     };
     if !reaped {
-        // The k3s-watch thread records the reaper's exit status in `exited`.
         let exited = Arc::clone(&r.exited);
         note_unreaped_k3s(r.pid, move || {
             exited
@@ -751,8 +728,6 @@ fn terminate_running(reaper: &Reaper, mut r: Running) -> bool {
     reaped
 }
 
-/// True once the kubeconfig exists, the API port accepts TCP connections, and
-/// `kubectl get serviceaccount default` succeeds.
 fn api_is_ready(reaper: &Reaper) -> bool {
     if !Path::new(KUBECONFIG).is_file() {
         return false;

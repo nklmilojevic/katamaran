@@ -53,7 +53,6 @@ final class LogsTabView: NSView, ContainerTabView, NSSearchFieldDelegate {
         container = c
         if let inspect, inspect.Id == c?.Id { tty = inspect.tty }
         if changed { tty = inspect?.Id == c?.Id ? inspect?.tty : nil }
-        // A container that starts again logs on; reconnect to follow it.
         let running = c?.running ?? false
         if running && !wasRunning && !changed && stream == nil { streamID = nil }
         wasRunning = running
@@ -66,7 +65,7 @@ final class LogsTabView: NSView, ContainerTabView, NSSearchFieldDelegate {
     }
 
     private func update(reset: Bool) {
-        // TTY or not decides how the stream is framed: wait for inspect.
+        // EXTERNAL: TTY or not decides how the stream is framed: wait for inspect.
         let want = active && tty != nil ? container?.Id : nil
         if reset { text.clear() }
         guard want != streamID || reset else { return }
@@ -126,7 +125,6 @@ final class LogsTabView: NSView, ContainerTabView, NSSearchFieldDelegate {
     @objc private func clearText() { text.clear() }
 }
 
-/// A read-only log view that keeps the last lines and can filter them.
 @MainActor
 final class LogTextView {
     let scroll = NSTextView.scrollableTextView()
@@ -251,7 +249,6 @@ final class LogTextView {
 
 private let ansiEscapeRegex: NSRegularExpression? = try? NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]")
 
-/// Drops terminal color codes, which the log view doesn't render.
 func stripANSI(_ s: String) -> String {
     guard s.contains("\u{1B}"), let regex = ansiEscapeRegex else { return s }
     let range = NSRange(s.startIndex..<s.endIndex, in: s)

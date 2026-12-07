@@ -1,10 +1,3 @@
-//! File changes made on the Mac reach inotify watchers in a container, and
-//! the guest's cached attributes for a changed file are dropped. Boots the
-//! system VM; ignored by default, `cargo xtask test-vm` builds everything and
-//! runs it. The test image (Alpine with inotify-tools) is built once on
-//! the host's Docker (KAT_TEST_IMAGE_CONTEXT, default the current context) and
-//! loaded into the VM.
-
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -15,7 +8,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const IMAGE: &str = "katamaran-fsnotify-test:1";
 const BASE: &str =
     "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
-/// Each event must reach the container within this.
 const DEADLINE: Duration = Duration::from_millis(500);
 
 fn root() -> PathBuf {
@@ -90,7 +82,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -108,8 +99,6 @@ impl Drop for Vm {
     }
 }
 
-/// Lines of the child's stdout and stderr, as they come; `echo` also
-/// prints the watcher's trace, shown when the test fails.
 fn lines_of(child: &mut Child, echo: bool) -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel();
     for stream in [
@@ -139,8 +128,6 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// `docker` on the engine that supplies the test images: the context named by
-/// KAT_TEST_IMAGE_CONTEXT, or else the current Docker context.
 fn image_docker() -> Command {
     let mut docker = Command::new("docker");
     if let Ok(ctx) = std::env::var("KAT_TEST_IMAGE_CONTEXT") {
@@ -149,7 +136,6 @@ fn image_docker() -> Command {
     docker
 }
 
-/// The saved test image, built on the host's Docker the first time.
 fn image_tar() -> PathBuf {
     let tar = root().join("target/fsnotify-test-image.tar");
     if !tar.is_file() {
@@ -172,7 +158,6 @@ fn image_tar() -> PathBuf {
     tar
 }
 
-/// `inotifywait -m` in a container, its event lines timestamped on arrival.
 struct Watch {
     child: Child,
     lines: mpsc::Receiver<String>,
@@ -183,7 +168,7 @@ impl Watch {
     fn start(vm: &Vm, dir: &Path) -> Watch {
         let mut child = vm
             .docker()
-            // A terminal, so inotifywait writes each line as it happens.
+            // EXTERNAL: A terminal, so inotifywait writes each line as it happens.
             .args(["run", "--rm", "-t", "--name", "fsnotify-watch"])
             .arg("-v")
             .arg(format!("{0}:{0}", dir.display()))
@@ -204,7 +189,6 @@ impl Watch {
         w
     }
 
-    /// Wait for a line equal to `want`; returns how long it took.
     fn expect(&mut self, want: &str, timeout: Duration) -> Duration {
         let t = Instant::now();
         loop {
@@ -248,7 +232,6 @@ fn mac_changes_reach_inotify_and_drop_cached_attributes() {
     vm.wait_for("docker ready", Duration::from_secs(120));
     run(vm.docker().arg("load").arg("-q").arg("-i").arg(&tar));
 
-    // A second container caches the attributes of `sized` before the watch.
     let stat = |vm: &Vm| -> String {
         run(vm
             .docker()
@@ -306,7 +289,7 @@ fn mac_changes_reach_inotify_and_drop_cached_attributes() {
         &|| std::fs::rename(dir.join("a"), dir.join("b")).unwrap(),
         &["MOVED_FROM a", "MOVED_TO b"],
     );
-    // A rename right after another change: FSEvents' event for that change
+    // EXTERNAL: A rename right after another change: FSEvents' event for that change
     // can name the path once it is already renamed.
     for i in 0..30 {
         let (from, to) = if i % 2 == 0 { ("b", "a") } else { ("a", "b") };
@@ -348,8 +331,6 @@ fn mac_changes_reach_inotify_and_drop_cached_attributes() {
         &["DELETE,ISDIR d"],
     );
 
-    // The guest cached `sized` as 3 bytes, with a 5 s attribute timeout. Once
-    // the change is reported its new size shows at once.
     step(
         &mut w,
         "grow",

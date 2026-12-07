@@ -19,10 +19,6 @@ use super::super::{IMAGE_LS_STDOUT_LIMIT, PATH, PROGRESS_HEARTBEAT_INTERVAL, SHU
 
 pub(super) const IMAGE_LIST_LIMIT: usize = 16 << 20;
 
-/// Stream-inspect `(os, architecture, variant, os.features)` of `digest` in
-/// `ns` directly from `ctr content get`'s stdout pipe using O(1) memory so
-/// platformless native configs larger than `MAX_TOTAL_METADATA_BYTES` never
-/// block native sync or spike guest PID 1 memory.
 pub(super) fn inspect_ctr_config_platform(
     reaper: &Reaper,
     ns: &str,
@@ -143,11 +139,7 @@ pub(super) fn get_ctr_content_blob(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) struct CtrImage {
     pub(in super::super) digest: String,
-    /// Comma-separated `os/arch[/variant]` list from `ctr images ls` when its
-    /// digest matches containerd's `Images.List` target; `None` if the image
-    /// changed concurrently between the two queries.
     pub(in super::super) platforms: Option<String>,
-    /// Authoritative structured labels from containerd's `Images.List` gRPC API.
     pub(in super::super) labels: HashMap<String, String>,
 }
 
@@ -163,9 +155,6 @@ pub(in super::super) struct CtrPlatformRow {
     pub(in super::super) platforms: String,
 }
 
-/// Run one `ctr` command in containerd's `k8s.io` namespace under `reaper`
-/// with bounded stdout, `timeout`, progress heartbeats, and `SHUTTING_DOWN`
-/// abort checks.
 pub(in super::super) fn run_ctr_k8s(
     reaper: &Reaper,
     args: &[&str],
@@ -267,8 +256,6 @@ fn list_ctr_platforms(
     Ok(parse_ctr_platforms(&stdout))
 }
 
-/// Join authoritative gRPC image records (`name`, `target.digest`, structured
-/// `labels`) with digest-matched platform rows from `ctr images ls`.
 pub(in super::super) fn merge_image_inventory(
     grpc_images: Vec<containerd_grpc::ContainerdImage>,
     ctr_platforms: &HashMap<String, CtrPlatformRow>,
@@ -291,9 +278,9 @@ pub(in super::super) fn merge_image_inventory(
     map
 }
 
-/// Parse `ctr images ls` output (`REF TYPE DIGEST SIZE PLATFORMS LABELS`),
-/// extracting only `(REF -> DIGEST, PLATFORMS)` and ignoring the unescaped
-/// `LABELS` column (authoritative labels come from containerd's `Images.List`).
+// EXTERNAL: Parse `ctr images ls` output (`REF TYPE DIGEST SIZE PLATFORMS LABELS`),
+// extracting only `(REF -> DIGEST, PLATFORMS)` and ignoring the unescaped
+// `LABELS` column (authoritative labels come from containerd's `Images.List`).
 pub(in super::super) fn parse_ctr_platforms(stdout: &str) -> HashMap<String, CtrPlatformRow> {
     let mut map = HashMap::new();
     for line in stdout.lines().skip(1) {

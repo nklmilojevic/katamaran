@@ -1,7 +1,3 @@
-//! `katamaran skill`: the guide that teaches coding agents to use katamaran.
-//! Agents get a small stub skill that runs `kat skill show`, so the guide
-//! always matches the installed `katamaran` binary.
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -13,9 +9,7 @@ use clap::Subcommand;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// What `kat skill show` prints.
 pub const GUIDE: &str = include_str!("skill.md");
-/// The stub skill installed into coding agents.
 pub const STUB: &str = include_str!("../../../skills/katamaran/SKILL.md");
 
 #[derive(Subcommand)]
@@ -365,7 +359,6 @@ mod tests {
         assert!(install(&path).is_err());
         assert!(remove(&path).is_err());
 
-        // Prose mentioning `katamaran-stub:` outside YAML frontmatter stays State::Other.
         std::fs::write(
             path.join("SKILL.md"),
             "---\nname: custom\n---\nNotes about katamaran-stub: \"1\"\n",

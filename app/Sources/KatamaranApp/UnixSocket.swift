@@ -20,7 +20,6 @@ enum SocketError: Error, LocalizedError {
     }
 }
 
-/// A blocking stream socket to a Unix-domain path. Call only off the main thread.
 final class UnixSocket {
     let fd: Int32
 
@@ -49,15 +48,15 @@ final class UnixSocket {
             close(s)
             throw SocketError.connect(path, e)
         }
-        // Assign `fd` only after `connect` succeeds so throwing above never runs `deinit` (`close(fd)` twice).
+        // EXTERNAL: Assign `fd` only after `connect` succeeds so throwing above never runs `deinit` (`close(fd)` twice).
         fd = s
     }
 
     deinit { close(fd) }
 
-    /// Converts a timeout in seconds into `timeval`, populating `tv_usec` from the
-    /// fractional part and clamping any `timeout > 0` to at least 1 µs so sub-second
-    /// timeouts never collapse to infinite (`0`).
+    // EXTERNAL: Converts a timeout in seconds into `timeval`, populating `tv_usec` from the
+    // fractional part and clamping any `timeout > 0` to at least 1 µs so sub-second
+    // timeouts never collapse to infinite (`0`).
     static func makeTimeval(_ timeout: TimeInterval) -> timeval {
         guard timeout.isFinite, timeout > 0 else { return timeval(tv_sec: 0, tv_usec: 0) }
         let clamped = min(timeout, Double(Int32.max))
@@ -105,8 +104,6 @@ final class UnixSocket {
     func shutdownWrite() { Darwin.shutdown(fd, SHUT_WR) }
 }
 
-/// JSON-RPC 2.0 over the daemon's socket, one JSON object per line
-/// (`crates/kat-daemon/src/api.rs`). One connection per call keeps it simple.
 struct DaemonClient {
     let socketPath: String
 
@@ -127,9 +124,6 @@ struct DaemonClient {
         )
     }
 
-    /// Like `call`, but consumes JSON-RPC notifications (such as `k8s.progress`)
-    /// until the terminal response for this request arrives, refreshing `idleTimeout`
-    /// on every received notification so healthy long-running operations do not time out.
     func callNotified(
         _ method: String,
         _ params: [String: Any]? = nil,

@@ -1,23 +1,3 @@
-//! Auto-forwarding of unpublished container ports (rules in ../autofwd.rs).
-//!
-//! Container network namespaces are the files Docker (/var/run/docker/netns)
-//! and `ip netns`/CNI (/run/netns) bind-mount. Each gets a sock_diag netlink
-//! socket created inside it, so one dump per address family lists its TCP
-//! listeners without entering it again; a settled namespace is scanned
-//! less often. The host forwards the Mac's
-//! 127.0.0.1:<port> over vsock to [`AUTO_FORWARD_PORT`]; each connection
-//! names its port, and a thread joins the owner's namespace and dials it.
-//! No address in the VM's root namespace is used, so a later `docker run -p`
-//! never finds its port taken, and nothing depends on IP routes.
-//!
-//! Ports Docker published on a loopback address of the VM
-//! (`-p 127.0.0.1:8080:80`) take the same path: their route stays in the
-//! root namespace and dials the container target, as docker-proxy does. Only the
-//! Mac reaches the relay (over vsock), so such a port is never exposed on the
-//! VM's interfaces. This needs Docker's userland proxy, which the guest image
-//! leaves on: without it, a loopback `-p` is an iptables DNAT that only
-//! `route_localnet` traffic in the VM reaches and nothing listens to find.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -41,14 +21,9 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNS: usize = 256;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
-/// A namespace is scanned on every tick while it is new or its listeners
-/// just changed (servers start right after their container), then every
-/// [`SETTLED_INTERVAL`]: each scan costs two netlink round trips, which adds
-/// up with many idle containers.
 const SETTLING: Duration = Duration::from_secs(20);
 const SETTLED_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Off with `kat.autoforward=0` on the kernel command line.
 pub fn enabled(cmdline: &str) -> bool {
     !cmdline.split_whitespace().any(|a| a == "kat.autoforward=0")
 }
@@ -71,30 +46,21 @@ impl Netns {
     }
 }
 
-/// Where the relay dials for one port.
 #[derive(Clone)]
 struct Dial {
-    /// The namespace to dial in; `None` for the root namespace, where the
-    /// relay already runs.
     ns: Option<Arc<OwnedFd>>,
     target: SocketAddr,
 }
 
 type Routes = Arc<Mutex<HashMap<u16, Dial>>>;
 
-/// The running docker-proxy processes' TCP addresses.
 #[derive(Default)]
 struct Proxies {
-    /// `-container-ip`/`-container-port`.
     targets: BTreeSet<(IpAddr, u16)>,
-    /// Every socket a proxy with a loopback `-host-ip` holds, keyed by
-    /// `(addr, port, inode)` (`Listener::key()`), with its container target.
     loopback: BTreeMap<(IpAddr, u16, u32), SocketAddr>,
 }
 
 pub struct AutoForward {
-    /// Scan container namespaces (`auto_forward`); loopback `-p` ports are
-    /// forwarded either way.
     containers: bool,
     by_path: BTreeMap<PathBuf, Netns>,
     routes: BTreeMap<u16, Route>,
@@ -104,10 +70,7 @@ pub struct AutoForward {
     last_root: BTreeSet<u16>,
     last_internal: &'static [u16],
     loopback: Vec<Listener>,
-    /// Loopback listeners no docker-proxy held yet, with when they appeared.
     unmatched: BTreeMap<Listener, Instant>,
-    /// How long new loopback listeners are matched against docker-proxy on
-    /// every tick; after that, every [`SETTLED_INTERVAL`].
     settling: Duration,
     proxies_read_at: Instant,
     next_seen: u64,
@@ -115,8 +78,6 @@ pub struct AutoForward {
     buf: Vec<u8>,
 }
 
-/// What a tick changed, for the caller to send around the root watcher's own
-/// changes: removals before, additions after.
 #[derive(Default)]
 pub struct Changes {
     pub removed: Vec<u16>,
@@ -126,8 +87,6 @@ pub struct Changes {
 }
 
 impl AutoForward {
-    /// Start the relay. Ports are planned by [`Self::tick`]; container ports
-    /// only with `containers`.
     pub fn start(containers: bool) -> io::Result<AutoForward> {
         let shared: Routes = Arc::default();
         serve(shared.clone())?;
@@ -154,8 +113,6 @@ impl AutoForward {
         }
     }
 
-    /// Rescan, given the root namespace's ports listening on every address
-    /// and its loopback listeners.
     pub fn tick(&mut self, root: &BTreeSet<u16>, loopback: &[Listener]) -> Changes {
         self.tick_with_internal_ports(root, loopback, super::k8s::active_internal_ports())
     }
@@ -174,7 +131,6 @@ impl AutoForward {
             let now = match listeners(&ns.diag, &mut self.seq, &mut self.buf) {
                 Ok(now) => now,
                 Err(_) => {
-                    // Preserve prior listeners and recreate the netlink socket.
                     if let Ok(diag) = in_netns(&ns.file, diag_socket) {
                         ns.diag = diag;
                     }
@@ -185,15 +141,13 @@ impl AutoForward {
                 listeners_changed = true;
                 ns.changed_at = t;
                 ns.listeners = now;
-                // Docker joins the interfaces after creating the namespace,
+                // EXTERNAL: Docker joins the interfaces after creating the namespace,
                 // so its addresses are read once something listens.
                 if let Ok(a) = in_netns(&ns.file, addresses) {
                     ns.addrs = a;
                 }
             }
         }
-        // A listener's inode is part of it, so a loopback port that docker-proxy
-        // let go and another VM process bound within one poll is a change too.
         let loopback_changed = loopback != self.loopback.as_slice();
         if loopback_changed {
             let old: BTreeSet<&Listener> = self.loopback.iter().collect();
@@ -206,7 +160,7 @@ impl AutoForward {
             self.unmatched.extend(fresh.into_iter().map(|l| (l, t)));
             self.loopback = loopback.to_vec();
         }
-        // dockerd binds a `-p` port itself and only then starts docker-proxy
+        // EXTERNAL: dockerd binds a `-p` port itself and only then starts docker-proxy
         // (`-use-listen-fd`), so a new loopback listener may have no proxy
         // yet: look again on every tick while it is new, then every
         // SETTLED_INTERVAL in case the proxy was very late. The VM's own
@@ -228,14 +182,8 @@ impl AutoForward {
         {
             return Changes::default();
         }
-        // The proxies are read on every change, by which time a container
-        // that listens has its proxy running.
         self.proxies = (self.read_proxies)();
         self.proxies_read_at = t;
-        // Reconcile `unmatched` against the current loopback set and proxy
-        // table: drop matched/vanished listeners and re-track any still-present
-        // listener that lost its proxy (e.g. a transient /proc miss) without
-        // resetting the first-seen timestamp of already-settled VM services.
         self.unmatched.retain(|l, _| {
             self.loopback.contains(l) && !self.proxies.loopback.contains_key(&l.key())
         });
@@ -304,7 +252,6 @@ impl AutoForward {
         }
     }
 
-    /// Open new namespaces and forget vanished ones. True if any changed.
     fn refresh_namespaces(&mut self) -> bool {
         self.refresh_namespaces_in(&NETNS_DIRS)
     }
@@ -332,7 +279,7 @@ impl AutoForward {
             else {
                 continue;
             };
-            // Not a namespace yet: Docker creates the file, then mounts it.
+            // EXTERNAL: Not a namespace yet: Docker creates the file, then mounts it.
             let Ok(meta) = file.metadata() else { continue };
             if !is_nsfs(&file) {
                 continue;
@@ -371,8 +318,8 @@ fn is_nsfs(file: &File) -> bool {
     unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) == 0 && st.f_type as i64 == NSFS_MAGIC }
 }
 
-/// Run `f` on a short-lived thread that joined `netns`, so no long-lived
-/// thread is ever left in the wrong namespace.
+// EXTERNAL: Run `f` on a short-lived thread that joined `netns`, so no long-lived
+// thread is ever left in the wrong namespace.
 fn in_netns<T: Send>(netns: &OwnedFd, f: impl FnOnce() -> io::Result<T> + Send) -> io::Result<T> {
     thread::scope(|s| {
         thread::Builder::new()
@@ -405,7 +352,6 @@ pub(super) fn diag_socket() -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // A dead namespace's socket must not block the scan.
     let tv = libc::timeval {
         tv_sec: 1,
         tv_usec: 0,
@@ -424,7 +370,6 @@ pub(super) fn diag_socket() -> io::Result<OwnedFd> {
 
 const MAX_DUMP_RETRIES: usize = 4;
 
-/// TCP listeners of the namespace `diag` was created in, sorted.
 pub(super) fn listeners(
     diag: &OwnedFd,
     seq: &mut u32,
@@ -535,7 +480,6 @@ where
     Ok(out)
 }
 
-/// The current thread's namespace's interface addresses.
 fn addresses() -> io::Result<Vec<IpAddr>> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } < 0 {
@@ -566,11 +510,8 @@ fn addresses() -> io::Result<Vec<IpAddr>> {
     Ok(out)
 }
 
-/// Path of Docker's userland proxy in the guest's read-only system image
-/// (`guest/rootfs/build.sh`).
 const DOCKER_PROXY_EXE: &str = "/usr/bin/docker-proxy";
 
-/// The running root-namespace docker-proxy processes' TCP addresses.
 fn docker_proxies() -> Proxies {
     docker_proxies_in(Path::new("/proc"), Path::new(DOCKER_PROXY_EXE), 0)
 }
@@ -610,10 +551,6 @@ fn docker_proxies_in(proc_root: &Path, expected_exe: &Path, expected_uid: u32) -
         if !is_proxy {
             continue;
         }
-        // Only trust the guest's own root-namespace `/usr/bin/docker-proxy`:
-        // containers (including `--network host` and DinD) run in their own
-        // mount namespace and cannot spoof `docker-proxy` to expose VM-internal
-        // loopback services or suppress other containers' auto-forwards.
         if !is_root_docker_proxy(&dir, &self_mnt, &self_net, expected_exe, expected_uid) {
             continue;
         }
@@ -632,8 +569,6 @@ fn docker_proxies_in(proc_root: &Path, expected_exe: &Path, expected_uid: u32) -
             let addr = autofwd::normalize_ip(raw_addr);
             if addr.is_loopback() {
                 let target = SocketAddr::new(ip, target_port);
-                // The sockets it holds: the listener it was handed
-                // (`-use-listen-fd`) is one of them.
                 let Ok(fds) = fs::read_dir(dir.join("fd")) else {
                     continue;
                 };
@@ -647,7 +582,7 @@ fn docker_proxies_in(proc_root: &Path, expected_exe: &Path, expected_uid: u32) -
                 }
             }
         }
-        // Re-verify process identity after reading cmdline and fds to close
+        // EXTERNAL: Re-verify process identity after reading cmdline and fds to close
         // any PID-reuse or mid-exit race.
         if !is_root_docker_proxy(&dir, &self_mnt, &self_net, expected_exe, expected_uid) {
             continue;
@@ -695,9 +630,6 @@ fn serve(routes: Routes) -> io::Result<()> {
     Ok(())
 }
 
-/// One forwarded connection. This thread joins the owner's namespace for
-/// the dial and ends with the connection, so it never runs anything else.
-/// A root namespace route dials from where the thread already is.
 fn relay(conn: OwnedFd, routes: &Routes) {
     relay_with_timeout(conn, routes, FIRST_FRAME_TIMEOUT);
 }
@@ -755,10 +687,6 @@ fn relay_with_timeout(conn: OwnedFd, routes: &Routes, first_frame_timeout: Durat
     let _ = up.join();
 }
 
-/// The messages for a tick's changes. Ports published on the VM's loopback
-/// (`-p 127.0.0.1:...`) use [`Msg::LoopbackPortAdd`]/[`Msg::LoopbackPortRemove`]
-/// so the host allows explicit privileged ports (`< 1024`) while rejecting
-/// unpublished container auto-forwards below `1024`.
 pub fn change_messages(changes: &Changes, add: bool) -> impl Iterator<Item = Msg> + '_ {
     let (ports, loopback) = if add {
         (&changes.added, &changes.loopback_added)
@@ -777,8 +705,6 @@ pub fn change_messages(changes: &Changes, add: bool) -> impl Iterator<Item = Msg
     })
 }
 
-/// `io::copy` with a 64 KiB buffer: larger than std's 8 KiB default to cut
-/// syscall overhead without pinning multi-MiB buffers per idle connection.
 fn copy(r: &mut impl Read, w: &mut impl Write) -> io::Result<u64> {
     let mut buf = vec![0u8; 64 << 10];
     let mut total = 0;
@@ -813,7 +739,6 @@ mod tests {
         }
     }
 
-    /// docker-proxy sockets and the container each forwards to.
     fn set_proxies(sockets: &[(Listener, &str)]) {
         let map = sockets
             .iter()
@@ -835,7 +760,6 @@ mod tests {
         }
     }
 
-    /// (dials in the root namespace, target).
     fn route(shared: &Routes, port: u16) -> Option<(bool, SocketAddr)> {
         let routes = shared.lock().unwrap();
         routes.get(&port).map(|d| (d.ns.is_none(), d.target))
@@ -851,14 +775,10 @@ mod tests {
         let mut fwd = AutoForward::new(shared.clone(), false, fake_proxies);
         let root = BTreeSet::new();
 
-        // dockerd bound 127.0.0.1:18098 but has not started docker-proxy.
         let bound = [lo("127.0.0.1", 18098, 1)];
         set_proxies(&[]);
         assert!(quiet(&fwd.tick(&root, &bound)));
 
-        // The proxy starts with the socket: the next tick finds it although
-        // nothing else changed, and the relay dials its container from the
-        // root namespace.
         set_proxies(&[(bound[0], "172.17.0.2:80")]);
         let c = fwd.tick(&root, &bound);
         assert_eq!((c.added, c.removed), (vec![18098], vec![]));
@@ -868,9 +788,6 @@ mod tests {
         );
         assert!(quiet(&fwd.tick(&root, &bound)));
 
-        // The container stops and a VM service binds the same port before
-        // the next poll: a new socket, so the proxy is looked up again and
-        // the forward goes.
         set_proxies(&[]);
         let c = fwd.tick(&root, &[lo("127.0.0.1", 18098, 2)]);
         assert_eq!((c.added, c.removed), (vec![], vec![18098]));
@@ -882,8 +799,6 @@ mod tests {
     fn vm_loopback_services_are_never_forwarded() {
         let shared = Routes::default();
         let mut fwd = AutoForward::new(shared.clone(), false, fake_proxies);
-        // k3s and kubelet on loopback. Something named docker-proxy claims
-        // kubelet's address, but holds another socket.
         set_proxies(&[(lo("::1", 10248, 99), "172.17.0.9:80")]);
         let listeners = [lo("127.0.0.1", 6444, 1), lo("::1", 10248, 2)];
         for _ in 0..3 {
@@ -907,8 +822,6 @@ mod tests {
         }
         assert_eq!(scans(), before + 1, "then not on every tick");
 
-        // A proxy that started very late is still found, a settled
-        // interval later.
         set_proxies(&[(listeners[1], "172.17.0.2:5432")]);
         fwd.proxies_read_at -= SETTLED_INTERVAL;
         assert_eq!(fwd.tick(&BTreeSet::new(), &listeners).added, [5432]);
@@ -940,20 +853,15 @@ mod tests {
         set_proxies(&[(published, "172.17.0.2:80")]);
         assert_eq!(fwd.tick(&BTreeSet::new(), &listeners).added, [18098]);
 
-        // Settle the VM service so only `published` can trigger fast rescans.
         let old_seen = Instant::now() - SETTLING - Duration::from_secs(1);
         fwd.unmatched.insert(vm_svc, old_seen);
 
-        // An unrelated root change triggers a proxy read that transiently
-        // misses `published` (e.g. a /proc race): `published` is re-tracked
-        // in `unmatched`, while `vm_svc` keeps its settled timestamp.
         set_proxies(&[]);
         let c = fwd.tick(&BTreeSet::from([9999]), &listeners);
         assert_eq!(c.removed, [18098]);
         assert_eq!(fwd.unmatched.get(&vm_svc), Some(&old_seen));
         assert!(fwd.unmatched.contains_key(&published));
 
-        // Next tick sees `published` again and restores the forward immediately.
         set_proxies(&[(published, "172.17.0.2:80")]);
         let c = fwd.tick(&BTreeSet::from([9999]), &listeners);
         assert_eq!(c.added, [18098]);
@@ -999,7 +907,6 @@ mod tests {
             }
         };
 
-        // 101: genuine root-namespace docker-proxy for loopback publish.
         make_proc(
             "101",
             "docker-proxy",
@@ -1021,7 +928,6 @@ mod tests {
             ],
             &[("3", "socket:[1001]"), ("4", "/dev/null")],
         );
-        // 102: genuine wildcard docker-proxy (target recorded, not loopback).
         make_proc(
             "102",
             "docker-proxy",
@@ -1043,7 +949,6 @@ mod tests {
             ],
             &[("3", "socket:[1002]")],
         );
-        // 103: spoofed comm + argv with a different binary (e.g. --network host).
         make_proc(
             "103",
             "docker-proxy",
@@ -1065,7 +970,6 @@ mod tests {
             ],
             &[("3", "socket:[1003]")],
         );
-        // 104: container / DinD docker-proxy in a different mount namespace.
         make_proc(
             "104",
             "docker-proxy",
@@ -1087,7 +991,6 @@ mod tests {
             ],
             &[("3", "socket:[1004]")],
         );
-        // 105: process in a different network namespace.
         make_proc(
             "105",
             "docker-proxy",
@@ -1109,7 +1012,6 @@ mod tests {
             ],
             &[("3", "socket:[1005]")],
         );
-        // 106: loopback container target must be rejected.
         make_proc(
             "106",
             "docker-proxy",
@@ -1131,7 +1033,6 @@ mod tests {
             ],
             &[("3", "socket:[1006]")],
         );
-        // 107: UDP proxy ignored.
         make_proc(
             "107",
             "docker-proxy",
@@ -1153,7 +1054,6 @@ mod tests {
             ],
             &[("3", "socket:[1007]")],
         );
-        // Non-numeric dir ignored.
         make_proc(
             "notapid",
             "docker-proxy",
@@ -1193,7 +1093,6 @@ mod tests {
             )])
         );
 
-        // Wrong expected UID rejects everything.
         let wrong_uid = docker_proxies_in(&dir, Path::new(DOCKER_PROXY_EXE), uid.wrapping_add(1));
         assert!(wrong_uid.targets.is_empty());
         assert!(wrong_uid.loopback.is_empty());
@@ -1212,7 +1111,6 @@ mod tests {
             route(&shared, 8080),
             Some((true, "[fd00::2]:80".parse().unwrap()))
         );
-        // The published forward (gvproxy) has it now.
         let c = fwd.tick(&BTreeSet::from([8080]), &listeners);
         assert_eq!((c.added, c.removed), (vec![], vec![8080]));
         assert_eq!(route(&shared, 8080), None);
@@ -1238,7 +1136,6 @@ mod tests {
         Dial { ns: None, target }
     }
 
-    /// A connection from the Mac for `port`, relayed on its own thread.
     fn connect(routes: &Routes, port: u16) -> (UnixStream, thread::JoinHandle<()>) {
         let (mut mac, guest) = UnixStream::pair().unwrap();
         mac.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1274,10 +1171,7 @@ mod tests {
     #[test]
     fn closes_connections_with_no_route_or_no_listener() {
         let routes = Routes::default();
-        // Not forwarded (any more).
         assert_closed(&routes, 18098);
-        // The container stopped between the forward and this connection.
-        // Port 1 is never handed out as an ephemeral port.
         routes
             .lock()
             .unwrap()
@@ -1392,9 +1286,6 @@ mod tests {
             b
         };
 
-        // Attempt 1 for AF_INET sets NLM_F_DUMP_INTR (stale port 1111 must be discarded);
-        // Attempt 2 for AF_INET succeeds cleanly (port 2222);
-        // AF_INET6 returns empty NLMSG_DONE.
         let req_seqs = std::cell::RefCell::new(Vec::new());
         let mut seq = 0u32;
         let mut buf = vec![0u8; 4096];
@@ -1451,7 +1342,6 @@ mod tests {
             }]
         );
 
-        // Exhausting MAX_DUMP_RETRIES returns Interrupted.
         let mut seq2 = 0u32;
         let last_seq = std::cell::Cell::new(0u32);
         let err = listeners_with(
@@ -1485,10 +1375,8 @@ mod tests {
             (listeners[0], "172.17.0.2:6444"),
             (listeners[1], "172.17.0.2:80"),
         ]);
-        // Before k8s starts, internal_ports is empty; both are planned.
         let c1 = fwd.tick_with_internal_ports(&BTreeSet::new(), &listeners, &[]);
         assert_eq!(c1.added, vec![6444, 18098]);
-        // Once k8s starts, internal_ports changes -> dirty check triggers replanning and removes 6444.
         let c2 = fwd.tick_with_internal_ports(&BTreeSet::new(), &listeners, &[6444]);
         assert_eq!(c2.removed, vec![6444]);
         assert!(c2.added.is_empty());

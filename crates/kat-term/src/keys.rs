@@ -130,7 +130,6 @@ pub struct Encoders {
     mouse_event: ffi::MouseEvent,
 }
 
-// Only used behind the terminal's mutex.
 unsafe impl Send for Encoders {}
 
 impl Drop for Encoders {
@@ -202,7 +201,7 @@ impl Encoders {
             Key::Named(k) => (named_key(k), 0),
         };
         let m = ghostty_mods(ev.mods);
-        // Strip C0/DEL/C1 control characters and macOS PUA function-key codepoints before
+        // EXTERNAL: Strip C0/DEL/C1 control characters and macOS PUA function-key codepoints before
         // computing consumed_mods so Ctrl+Shift+<char> does not misclassify control text as a
         // shifted character and disallowed codepoints never reach ghostty_key_event_set_utf8.
         let clean_text = if ev.text.chars().any(is_disallowed_key_char) {
@@ -210,8 +209,6 @@ impl Encoders {
         } else {
             ev.text.as_str()
         };
-        // Shift is used up producing a shifted character ("A", "!"); the encoder reports it
-        // only where the protocol wants it.
         let consumed = match ev.key {
             Key::Char(c)
                 if ev.mods & mods::SHIFT != 0
@@ -222,7 +219,7 @@ impl Encoders {
             }
             _ => 0,
         };
-        // The key's text as the encoder wants it: the character itself where the app sends
+        // EXTERNAL: The key's text as the encoder wants it: the character itself where the app sends
         // none or disallowed control/PUA characters (Ctrl combinations, etc.).
         let text = match ev.key {
             Key::Char(c) if clean_text.is_empty() => {
@@ -241,7 +238,6 @@ impl Encoders {
         };
         let mut out = unsafe {
             ffi::ghostty_key_encoder_set_from_terminal(self.key, vt.raw());
-            // Option-as-Alt is decided by the app: ALT only arrives when it applies.
             let alt = ffi::OptionAsAlt::TRUE;
             ffi::ghostty_key_encoder_set(
                 self.key,
@@ -268,7 +264,7 @@ impl Encoders {
             );
             encode(|buf, len, out| ffi::ghostty_key_encoder_encode(self.key, ev_, buf, len, out))
         };
-        // Line feed/new line mode (LNM): Return sends CR LF.
+        // EXTERNAL: Line feed/new line mode (LNM): Return sends CR LF.
         if out == b"\r" && vt.mode(vt::mode(20, true)) {
             out.push(b'\n');
         }
@@ -291,7 +287,6 @@ impl Encoders {
             MouseButton::Forward => Some(ffi::MouseButton::NINE),
             MouseButton::None => None,
         };
-        // Within the cell the app put the pointer in (the pixel position may be anywhere).
         let (cw, ch) = (grid.cell_width.max(1), grid.cell_height.max(1));
         let x0 = (ev.col as u32).saturating_mul(cw);
         let y0 = (ev.row as u32).saturating_mul(ch);
@@ -447,7 +442,6 @@ pub fn paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
-/// Runs a libghostty-vt encode call, growing the buffer when it's too small.
 unsafe fn encode(mut f: impl FnMut(*mut u8, usize, *mut usize) -> ffi::Result::Type) -> Vec<u8> {
     let mut buf = vec![0u8; 64];
     let mut len = 0usize;
@@ -480,7 +474,6 @@ fn ghostty_mods(m: u8) -> ffi::Mods {
     g
 }
 
-/// The US-layout physical key producing `c` unshifted.
 fn physical_key(c: char) -> ffi::Key::Type {
     use ffi::Key as K;
     match c {
@@ -596,7 +589,6 @@ mod tests {
         let mut vt = Vt::new(10, 4, 100).expect("vt");
         let mut enc = Encoders::new().expect("encoders");
 
-        // Record what libghostty-vt returns for an unset/cleared UTF-8 slice.
         let unset = unsafe { ffi::ghostty_key_event_get_utf8(enc.key_event) };
         assert_eq!(unset.len, 0);
 
@@ -617,7 +609,6 @@ mod tests {
             "key_event UTF-8 pointer was not reset to cleared state"
         );
 
-        // Verify Encoders::wheel also bypasses mouse reporting on alt-screen with Shift.
         vt.write(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1007h");
         let grid = Grid {
             cols: 10,

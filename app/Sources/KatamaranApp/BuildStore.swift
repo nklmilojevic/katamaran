@@ -1,9 +1,5 @@
 import Foundation
 
-/// The Docker CLI with Buildx, pointed at this VM's engine. BuildKit's history
-/// lives behind its gRPC control API; Buildx already speaks it (HTTP/2,
-/// protobuf, the trace store), so the app asks Buildx instead of carrying its
-/// own HTTP/2 client. Blocking calls: run them off the main thread.
 struct BuildxCLI: Sendable {
     static let maxCommandOutputBytes = 32 * 1024 * 1024
     static let maxLogCaptureBytes = 32 * 1024 * 1024
@@ -11,7 +7,6 @@ struct BuildxCLI: Sendable {
     let docker: String
     let socket: String
 
-    /// The Docker CLI on the user's PATH as a login shell would have it, or in a usual place.
     static func find() -> String? {
         let home = NSHomeDirectory()
         var dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
@@ -22,7 +17,6 @@ struct BuildxCLI: Sendable {
             .first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    /// The default builder of the engine at DOCKER_HOST, whatever builder the user picked elsewhere.
     func process(_ args: [String]) -> Process {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: docker)
@@ -32,7 +26,7 @@ struct BuildxCLI: Sendable {
         env["DOCKER_CONTEXT"] = nil
         env["BUILDX_BUILDER"] = nil
         env["NO_COLOR"] = "1"
-        // Apps start with a bare PATH; credential helpers and plugins look there.
+        // EXTERNAL: Apps start with a bare PATH; credential helpers and plugins look there.
         let dir = (docker as NSString).deletingLastPathComponent
         env["PATH"] = ([dir, "/opt/homebrew/bin", "/usr/local/bin"] + (env["PATH"] ?? "/usr/bin:/bin").split(separator: ":").map(String.init))
             .joined(separator: ":")
@@ -41,8 +35,6 @@ struct BuildxCLI: Sendable {
         return p
     }
 
-    /// Run `docker buildx <args>` to the end; stdout (and stderr, where progress
-    /// printers write, with `progress`), or the CLI's error.
     @discardableResult
     func run(
         _ args: [String],
@@ -69,8 +61,6 @@ struct BuildxCLI: Sendable {
         return progress ? out.stdout + out.stderr : out.stdout
     }
 
-    /// Run `docker buildx <args>` for log output, keeping the tail of both streams
-    /// if output exceeds `maxBytes` and trimming any split leading partial line.
     func runLogs(
         _ args: [String],
         timeout: TimeInterval = 60,
@@ -98,7 +88,6 @@ struct BuildxCLI: Sendable {
         return Data(data[data.index(after: nl)...])
     }
 
-    /// The CLI's last "ERROR: …" line, without the prefix.
     static func message(_ stderr: Data) -> String? {
         let all = String(decoding: stderr, as: UTF8.self)
         if all.contains("is not a docker command") || all.contains("unknown command: docker buildx") {
@@ -113,15 +102,12 @@ struct BuildxCLI: Sendable {
     }
 }
 
-/// A build's progress text, read whole for a finished build or as it comes
-/// for a running one.
 @MainActor
 final class BuildLog {
     nonisolated static let maxLines = 10_000
 
     let maxLines: Int
     private(set) var parser = BuildProgressParser()
-    /// Every line, as `docker build --progress plain` prints them.
     private(set) var lines: [String] = []
     private(set) var truncated = false
     private(set) var trimGeneration = 0
@@ -182,14 +168,6 @@ final class BuildLog {
     }
 }
 
-/// Build history from BuildKit, kept current while something shows it.
-///
-/// Nothing announces that a build started (the engine's events only mention
-/// the image it exports at the end), so the list is polled: every 2 s while
-/// the Builds section is on screen, every 10 s while the window is open for
-/// the sidebar's badge, and not at all otherwise. Image events refresh it at
-/// once. Running builds on screen stream their progress; finished builds'
-/// details and logs are fetched once and kept.
 @MainActor
 final class BuildStore {
     static let shared = BuildStore()
@@ -197,17 +175,13 @@ final class BuildStore {
     private(set) var socket: String?
     private(set) var records: [BuildRecord] = []
     private(set) var loaded = false
-    /// Why the list couldn't be read: no Docker CLI, no Buildx, Docker's answer.
     private(set) var loadError: String?
     private(set) var infos: [String: BuildInfo] = [:]
     private var logs: [String: BuildLog] = [:]
     private var fetchingInfo: Set<String> = []
-    /// Failed `history inspect` attempts mapped to the earliest time they may be retried.
     private var failedInfo: [String: Date] = [:]
     private var prefetchingInfo = false
     private var fetchingList = false
-    /// Monotonic generation incremented on every `follow` socket transition so completions
-    /// from an older connection to the same socket path cannot mutate new fetch state.
     private(set) var connectionEpoch: UInt64 = 0
     static let inspectRetryCooldown: TimeInterval = 30
     private var timer: Timer?
@@ -217,9 +191,7 @@ final class BuildStore {
     private var refreshSoon: DispatchWorkItem?
     private var logChangedWork: DispatchWorkItem?
 
-    /// The Builds section is on screen.
     var visible = false { didSet { if visible != oldValue { activityChanged() } } }
-    /// The main window is open (the sidebar shows a badge for running builds).
     var windowOpen = false { didSet { if windowOpen != oldValue { activityChanged() } } }
 
     func observe(_ f: @escaping (BuildStore) -> Void) { observers.append(f) }
@@ -238,7 +210,7 @@ final class BuildStore {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: w)
     }
 
-    /// Status from `inspect` when known: `ls` calls a canceled build an error.
+    // EXTERNAL: Status from `inspect` when known: `ls` calls a canceled build an error.
     func status(_ r: BuildRecord) -> BuildStatus {
         if r.isRunning { return .running }
         return infos[r.id]?.status ?? r.status
@@ -280,7 +252,6 @@ final class BuildStore {
         changed()
     }
 
-    /// An engine event: an image appearing usually means a build just finished.
     func engineEvent(_ e: DockerEvent) {
         guard e.Type == "image", ["create", "tag", "untag", "delete"].contains(e.Action ?? "") else { return }
         guard windowOpen else { return }
@@ -303,7 +274,6 @@ final class BuildStore {
             RunLoop.main.add(t, forMode: .common)
             timer = t
         }
-        // Running builds' clocks tick while on screen.
         let tick = windowOpen && visible && !running.isEmpty
         if tick, ticker == nil {
             let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
@@ -319,7 +289,6 @@ final class BuildStore {
         if !visible || !windowOpen {
             logChangedWork?.cancel()
             logChangedWork = nil
-            // Live logs only stream while someone watches.
             for (id, log) in logs where !log.finished {
                 log.cancel()
                 logs[id] = nil
@@ -357,7 +326,6 @@ final class BuildStore {
             dirty = true
         }
         let ids = Set(records.map(\.id))
-        // Builds that just finished: their details and logs are final now.
         for id in wasRunning where !(record(id)?.isRunning ?? true) {
             infos[id] = nil
             failedInfo.removeValue(forKey: id)
@@ -371,8 +339,6 @@ final class BuildStore {
         if dirty { changed() }
     }
 
-    /// Selects the next build record (within `limit`) needing an `inspect` fetch,
-    /// skipping builds already fetched, currently in flight, or still in failure cooldown.
     nonisolated static func nextInfoToFetch(
         records: [BuildRecord],
         infos: [String: BuildInfo],
@@ -417,7 +383,6 @@ final class BuildStore {
         }
     }
 
-    /// Details for the latest builds, one at a time, newest first; finished ones are kept.
     private func fetchInfos() {
         guard cli != nil, !prefetchingInfo else { return }
         guard let id = Self.nextInfoToFetch(
@@ -430,7 +395,6 @@ final class BuildStore {
         fetchInfo(for: id, isPrefetch: true)
     }
 
-    /// Details now, for the selected build (even beyond the latest 60).
     func info(_ id: String) -> BuildInfo? {
         if let existing = infos[id] { return existing }
         let now = Date()
@@ -441,7 +405,6 @@ final class BuildStore {
         return nil
     }
 
-    /// The build's progress: streamed while it runs, read once when it's done.
     func log(_ id: String) -> BuildLog? {
         if let l = logs[id] { return l }
         guard let cli, let r = record(id) else { return nil }
@@ -527,7 +490,6 @@ final class BuildStore {
         return log
     }
 
-    /// Finished logs can be large: keep the last few looked at.
     private var recent: [String] = []
     private func trimLogs(keeping id: String) {
         recent.removeAll { $0 == id }
@@ -537,8 +499,6 @@ final class BuildStore {
             if logs[old]?.finished == true { logs[old] = nil }
         }
     }
-
-    // MARK: Actions
 
     var onError: (String, String) -> Void = { _, _ in }
 
@@ -568,9 +528,6 @@ final class BuildStore {
     }
 }
 
-/// Coordinates pipe EOF from `readabilityHandler` and process exit from `terminationHandler`
-/// so tail lines are never dropped regardless of callback ordering, while bounding how long
-/// completion waits for pipe EOF after process exit (in case a descendant inherited the pipe).
 final class StreamCompletion: @unchecked Sendable {
     private let lock = NSLock()
     private var pipeEOF = false

@@ -1,5 +1,3 @@
-//! Starting a `katamaran-vm` process and completing the guest handshake.
-
 use std::fs;
 use std::io::{self, BufRead};
 use std::os::fd::AsRawFd;
@@ -19,12 +17,9 @@ pub struct RunningVm {
     pub conn: UnixStream,
     pub hello: Hello,
     pub t_spawn: Instant,
-    /// Spawn until the guest's `Hello`.
     pub t_hello: Duration,
 }
 
-/// Write `cfg` next to its control socket, listen, spawn the VM process and
-/// wait for the guest's `Hello`. On error the VM process is killed.
 pub fn start(cfg: &VmConfig, vm_bin: &Path, timeout: Duration) -> anyhow::Result<RunningVm> {
     cfg.validate()?;
     let dir = cfg
@@ -34,8 +29,6 @@ pub fn start(cfg: &VmConfig, vm_bin: &Path, timeout: Duration) -> anyhow::Result
     let cfg_path = dir.join("vm.json");
     fs::write(&cfg_path, serde_json::to_vec_pretty(cfg)?)?;
 
-    // Listen before the VM starts, so the guest's first dial succeeds and
-    // neither side has to poll.
     let _ = fs::remove_file(&cfg.control_socket);
     let listener = UnixListener::bind(&cfg.control_socket)
         .with_context(|| format!("bind {}", cfg.control_socket.display()))?;
@@ -71,12 +64,12 @@ pub fn start(cfg: &VmConfig, vm_bin: &Path, timeout: Duration) -> anyhow::Result
     }
 }
 
-/// Enforces a single wall-clock `deadline` across every `read`/`write` syscall
-/// during a handshake using `poll` + nonblocking `recv`/`send`, so an idle or
-/// trickling peer cannot extend the timeout and no persistent socket timeouts
-/// are left on the descriptor (avoiding macOS `EINVAL` on `setsockopt` after
-/// peer close). Sets `O_NONBLOCK` for the guard's lifetime because macOS XNU
-/// ignores `MSG_DONTWAIT` on `AF_UNIX` `SOCK_STREAM` sends.
+// EXTERNAL: Enforces a single wall-clock `deadline` across every `read`/`write` syscall
+// during a handshake using `poll` + nonblocking `recv`/`send`, so an idle or
+// trickling peer cannot extend the timeout and no persistent socket timeouts
+// are left on the descriptor (avoiding macOS `EINVAL` on `setsockopt` after
+// peer close). Sets `O_NONBLOCK` for the guard's lifetime because macOS XNU
+// ignores `MSG_DONTWAIT` on `AF_UNIX` `SOCK_STREAM` sends.
 pub(crate) struct DeadlineStream<'a> {
     conn: &'a mut UnixStream,
     deadline: Instant,
@@ -264,7 +257,7 @@ fn handshake_io(
         },
     )?;
     drop(ds);
-    // `DeadlineStream` sets no socket timeouts; clearing them is best-effort
+    // EXTERNAL: `DeadlineStream` sets no socket timeouts; clearing them is best-effort
     // (macOS `setsockopt` fails with `EINVAL` once the peer has closed).
     let _ = conn.set_read_timeout(None);
     let _ = conn.set_write_timeout(None);
@@ -274,7 +267,6 @@ fn handshake_io(
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl RunningVm {
-    /// Ask the guest to power off and wait for the VM process to exit.
     pub fn shutdown(&mut self, timeout: Duration) -> anyhow::Result<(ExitStatus, Duration)> {
         let t = Instant::now();
         let deadline = t + timeout;
@@ -436,8 +428,6 @@ mod tests {
     fn handshake_enforces_total_deadline_against_trickling_peer() {
         let (mut host, mut guest) = UnixStream::pair().unwrap();
         let trickle = thread::spawn(move || {
-            // Advertise a 100-byte frame, then trickle 1 byte every 40 ms so a
-            // per-read socket timeout would keep resetting indefinitely.
             let header = 100u32.to_le_bytes();
             for &b in &header {
                 if guest.write_all(&[b]).is_err() {
@@ -498,7 +488,6 @@ mod tests {
     #[test]
     fn running_vm_shutdown_times_out_write_and_kills_hung_child() {
         let (host, _unread_guest) = UnixStream::pair().unwrap();
-        // Saturate the host socket's send buffer so `Msg::Shutdown` blocks.
         host.set_nonblocking(true).unwrap();
         let buf = [0u8; 4096];
         loop {
@@ -569,8 +558,6 @@ mod tests {
             .spawn()
             .unwrap();
 
-        // A rogue connection from the test process (pid != child.id()) must be
-        // dropped without being returned, causing accept_guest to time out.
         let _rogue = UnixStream::connect(&sock).unwrap();
         let timeout = Duration::from_millis(40);
         let err =

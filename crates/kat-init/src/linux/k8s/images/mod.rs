@@ -202,16 +202,13 @@ pub(in super::super) fn watch_docker_image_events_with(
     )?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    // HTTP/1.0 avoids chunked framing; Docker streams one JSON object per line.
+    // EXTERNAL: HTTP/1.0 avoids chunked framing; Docker streams one JSON object per line.
     write!(
         stream,
         "GET /events?filters=%7B%22type%22%3A%5B%22image%22%5D%7D HTTP/1.0\r\nHost: docker\r\n\r\n"
     )?;
     stream.flush()?;
     let mut reader = EventLineReader::new(stream);
-    // Read HTTP response status line and headers before running the initial
-    // sync so we never sync against a failed subscription and never miss a
-    // Docker change made while the sync runs.
     let mut saw_status = false;
     let mut header_count = 0usize;
     loop {
@@ -242,8 +239,6 @@ pub(in super::super) fn watch_docker_image_events_with(
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    // Subscribed: run the initial / post-reconnect sync now. Changes made
-    // while this sync runs buffer as events on this stream.
     on_sync();
     loop {
         match reader.read_line(MAX_EVENT_LINE_BYTES, stop, false)? {
@@ -296,11 +291,9 @@ fn is_docker_image_sync_event(line: &str) -> bool {
     matches!(action, "tag" | "pull" | "load" | "import" | "commit")
 }
 
-/// Label recording which `moby` image a re-platformed `k8s.io` copy was made
-/// from, since the copy's own digest differs (see [`crate::oci_rewrite`]).
 pub(super) const SOURCE_DIGEST_LABEL: &str = "io.katamaran.k8s.source-digest";
 
-/// The guest's platform architecture, the only one containerd's CRI accepts.
+// EXTERNAL: The guest's platform architecture, the only one containerd's CRI accepts.
 pub(super) const NATIVE_ARCH: &str = "arm64";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,8 +318,6 @@ pub(super) struct SyncNotice {
     pub(super) digest: String,
 }
 
-/// Deduplicates non-failure informational sync logs (`SkipDigestAmd64`,
-/// `KeepMirrorEmulationOff`) to once per `(kind, image, digest)` while active.
 pub(in super::super) struct SyncLogState {
     logged: BTreeSet<SyncNotice>,
 }
@@ -352,8 +343,6 @@ pub(super) fn current_emulation_mode(logged_unknown: &mut Vec<String>) -> Emulat
         amd64::EmulationStatus::Enabled => EmulationMode::Enabled,
         amd64::EmulationStatus::Disabled => EmulationMode::Disabled,
         amd64::EmulationStatus::Unknown(e) => {
-            // Not a sync failure by itself: native images still mirror
-            // normally, while amd64 tags are held back and reported per image.
             let msg = format!("amd64 emulation state unknown ({e}); not rewriting amd64 images");
             if !logged_unknown.contains(&msg) {
                 log(&msg);

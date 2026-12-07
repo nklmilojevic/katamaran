@@ -1,7 +1,5 @@
 import Foundation
 
-/// Mirrors `crates/kat-daemon/src/api.rs`. Unknown fields are ignored and
-/// optional ones may be missing, so the app tolerates a newer daemon.
 struct DaemonStatus: Decodable, Equatable {
     var state: String
     var error: String?
@@ -122,9 +120,6 @@ struct PortError: Decodable, Equatable, Hashable {
 }
 
 extension DaemonStatus {
-    /// Preferred Mac host for opening a forwarded port in the browser:
-    /// `"localhost"` when `127.0.0.1` is bound (or when no address list is
-    /// reported), otherwise the port's first bound alias address.
     func portHost(proto: String = "tcp", port: UInt16) -> String {
         guard let addrs = ports.first(where: {
             $0.port == port && $0.proto.caseInsensitiveCompare(proto) == .orderedSame
@@ -141,15 +136,10 @@ extension DaemonStatus {
         URL(string: "http://\(portHost(proto: proto, port: port)):\(port)")
     }
 
-    /// Whether this daemon supports configuring the data disk size.
     var supportsDiskResize: Bool {
         disk_gib != nil || disk_target_gib != nil || config.disk_gib != nil
     }
 
-    /// Saved config with only an explicitly configured disk target merged in.
-    /// Leaving `disk_gib` unset when the daemon reports only the implicit 64 GiB
-    /// default lets the user explicitly commit 64 GiB (e.g., to grow a smaller
-    /// foreground image) while unrelated edits keep omitting `disk_gib`.
     var effectiveConfig: Config {
         var c = config
         if let disk_target_gib {
@@ -160,8 +150,6 @@ extension DaemonStatus {
         return c
     }
 
-    /// Disk size shown in the Settings control, falling back to the daemon's
-    /// default display value when no explicit target is saved.
     var displayedDiskGiB: Int? {
         disk_target_gib ?? disk_gib ?? config.disk_gib
     }
@@ -192,7 +180,6 @@ struct LogChunk: Decodable {
     var offset: UInt64
 }
 
-/// What the menu-bar icon shows.
 enum Phase: Equatable {
     case noDaemon, stopped, starting, running, stopping, error
 

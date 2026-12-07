@@ -1,5 +1,3 @@
-//! Bounded, panic-free HTTP/1.1 response framing over a `UnixStream`.
-
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};

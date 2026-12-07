@@ -46,8 +46,6 @@ pub(super) fn sync_moby_images_inner(
         if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
             return Ok(());
         }
-        // Re-read the emulation state on every pass so a retry never acts on
-        // a stale reading.
         let emulation = current_emulation_mode(&mut logged_unknown);
         let moby = match list_ctr_images(reaper, "moby") {
             Ok(m) => m,
@@ -88,7 +86,7 @@ pub(super) fn sync_moby_images_inner(
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                 return Ok(());
             }
-            // `moby-dangling@<digest>` is how Docker's containerd image store
+            // EXTERNAL: `moby-dangling@<digest>` is how Docker's containerd image store
             // keeps untagged images; never mirror or report those.
             if name.starts_with("sha256:")
                 || name.starts_with("moby-dangling@")
@@ -208,8 +206,6 @@ pub(super) fn sync_moby_images_inner(
                     failures.push(msg);
                 }
                 SyncAction::KeepMirrorEmulationOff => {
-                    // Never deleted automatically: a pod may still use it, and
-                    // its Docker source may be gone. Leaking it is acceptable.
                     let notice = SyncNotice {
                         kind: SyncNoticeKind::KeepMirrorEmulationOff,
                         name: name.clone(),
@@ -243,10 +239,6 @@ pub(super) fn sync_moby_images_inner(
                     }
                 }
                 SyncAction::MirrorRewrite => {
-                    // Only a Katamaran publication is ever replaced: the tag
-                    // must carry the source-digest label AND its manifest the
-                    // publication annotation (a stale label on a native import
-                    // is not ownership). Anything else is reported, not touched.
                     if let Some(k) = k8s_img {
                         let owned = k.label(SOURCE_DIGEST_LABEL).is_some()
                             && match is_katamaran_published(reaper, &name, &k.digest) {
@@ -311,9 +303,6 @@ pub(super) fn sync_moby_images_inner(
                             continue;
                         }
                         Ok(oci_rewrite::PrepareRewrite::NotAvailable) => {
-                            // No complete amd64 variant to rewrite. With
-                            // emulation on, never delete an existing mirror
-                            // for this: keep it and report.
                             let msg = format!(
                                 "{name}: no complete local linux/amd64 variant to mirror under emulation"
                             );
@@ -328,8 +317,6 @@ pub(super) fn sync_moby_images_inner(
                         }
                     };
                     let selected_platform = plan.selected_platform.clone();
-                    // `publish_rewritten_image` re-verifies the target digest
-                    // and labels against this evidence before deleting.
                     let expected_k8s = k8s_img.map(|k| containerd_grpc::ExpectedK8sTarget {
                         digest: k.digest.as_str(),
                         is_cri_managed: k.label("io.cri-containerd.image") == Some("managed"),
@@ -352,9 +339,6 @@ pub(super) fn sync_moby_images_inner(
                             retry_refs.insert(name);
                         }
                         Err(containerd_grpc::PublishError::ReplacementUncertain(e)) => {
-                            // Nothing was released; report it and re-list (when
-                            // retries remain) so a missing tag is recreated
-                            // from Docker.
                             log(&format!("mirror image {name}: {e}; re-listing"));
                             failures.push(format!("{name}: {e}"));
                             if attempt < MAX_SYNC_RETRIES {
@@ -383,8 +367,6 @@ pub(super) fn sync_moby_images_inner(
             }
             break;
         }
-        // Brief backoff so a burst of Docker retags can settle before the
-        // next pass re-lists.
         thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
         only_refs = Some(retry_refs);
     }
@@ -399,16 +381,8 @@ pub(super) fn sync_moby_images_inner(
     Ok(())
 }
 
-/// Upper bound for a manifest `publish_rewritten_image` can have written: the
-/// rewriter's whole metadata budget plus room for the publication annotation.
 const PUBLISHED_MANIFEST_MAX_BYTES: usize = oci_rewrite::MAX_TOTAL_METADATA_BYTES + (64 << 10);
 
-/// Whether the `k8s.io` manifest at `digest` was published by Katamaran (it
-/// carries the per-publication annotation). The source-digest label alone is
-/// not proof (a native import whose label clearing failed still carries it).
-/// Content is immutable per digest and every delete is conditional on that
-/// digest, so this check cannot race. A manifest larger than any publication
-/// could be is not ours.
 fn is_katamaran_published(reaper: &Reaper, name: &str, digest: &str) -> Result<bool, String> {
     match get_ctr_content_blob(reaper, "k8s.io", digest, PUBLISHED_MANIFEST_MAX_BYTES) {
         Ok(manifest) => Ok(is_published_mirror_manifest(&manifest)),
@@ -419,8 +393,6 @@ fn is_katamaran_published(reaper: &Reaper, name: &str, digest: &str) -> Result<b
     }
 }
 
-/// True when `manifest` carries [`containerd_grpc::PUBLICATION_ANNOTATION`],
-/// which only `publish_rewritten_image` ever writes.
 pub(in super::super) fn is_published_mirror_manifest(manifest: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(manifest).is_ok_and(|v| {
         v.get("annotations")
@@ -480,14 +452,8 @@ impl MobyContentMeta for GrpcNamespaceMeta<'_> {
     }
 }
 
-/// Upper bound on cached `Content.Info` lookups per `MobyContentStore`.
 const MAX_MOBY_CACHE_ENTRIES: usize = oci_rewrite::MAX_STAT_LOOKUPS;
 
-/// Lazy, caching `moby` content-store adapter that resolves authoritative blob
-/// sizes via direct digest-keyed `Content.Info` lookups (single and bounded
-/// batches; never `Content.List`) so unrelated blobs in `moby` never slow or
-/// block a rewrite. Rejects over-budget metadata blobs before running
-/// `ctr content get`, keeping the bounded stdout read as a backstop.
 pub(in super::super) struct MobyContentStore<M, F, C> {
     cache: HashMap<String, Option<u64>>,
     pub(in super::super) meta: M,
@@ -592,8 +558,6 @@ where
     }
 }
 
-/// Grace periods for `ctr images import` to commit or abort after
-/// `ctr images export` exits.
 const IMPORT_COMMIT_GRACE: Duration = Duration::from_secs(5);
 const IMPORT_ABORT_GRACE: Duration = Duration::from_secs(2);
 
@@ -605,8 +569,6 @@ pub(in super::super) fn import_wait_grace(exp_res: &Result<i32, String>) -> Dura
     }
 }
 
-/// Stream a native image from `moby` to `k8s.io` via two Reaper-managed `ctr`
-/// processes connected by an OS pipe, verifying both exit statuses.
 fn mirror_native_image(reaper: &Reaper, name: &str) -> Result<(), String> {
     let timeout = Duration::from_secs(120);
     let (pipe_r, pipe_w) = pipe().map_err(|e| format!("pipe: {e}"))?;
@@ -615,7 +577,7 @@ fn mirror_native_image(reaper: &Reaper, name: &str) -> Result<(), String> {
     let (exp_wake_r, exp_wake_w) = pipe().map_err(|e| format!("pipe: {e}"))?;
     let (imp_wake_r, imp_wake_w) = pipe().map_err(|e| format!("pipe: {e}"))?;
 
-    // `--local` avoids containerd's transfer-API progress handler writing
+    // EXTERNAL: `--local` avoids containerd's transfer-API progress handler writing
     // status lines onto stdout (the archive stream itself) when exporting to `-`.
     let exp_args = [
         "-a",

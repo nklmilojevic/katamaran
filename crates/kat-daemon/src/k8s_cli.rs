@@ -1,5 +1,3 @@
-//! `kat k8s`: manage the optional single-node Kubernetes (k3s) cluster.
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -179,9 +177,6 @@ fn stop() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sentinel error returned when `k8s reset` has already submitted its failure
-/// diagnostic to its bounded stderr writer, so `main` exits nonzero without
-/// blocking on Rust's synchronous stderr termination handler.
 #[derive(Debug)]
 pub struct ReportedError;
 
@@ -193,8 +188,6 @@ impl std::fmt::Display for ReportedError {
 
 impl std::error::Error for ReportedError {}
 
-/// Unbuffered writer targeting `STDERR_FILENO` directly so the detached
-/// progress worker never holds Rust's global `std::io::stderr()` mutex.
 struct RawStderr;
 
 impl std::io::Write for RawStderr {
@@ -222,9 +215,6 @@ impl std::io::Write for RawStderr {
     }
 }
 
-/// Asynchronous bounded progress writer so a closed (`EPIPE`) or undrained
-/// stderr pipe can never panic or block the CLI while reading daemon RPC
-/// notifications or reporting the terminal reset outcome.
 struct ProgressPrinter {
     tx: Option<std::sync::mpsc::SyncSender<String>>,
     terminal_tx: std::sync::mpsc::SyncSender<String>,
@@ -273,8 +263,6 @@ impl ProgressPrinter {
 
     fn finish(mut self, terminal: Option<String>, flush_timeout: Duration) {
         if self.worker.is_none() {
-            // The worker thread could not be spawned, so nothing would ever
-            // print the terminal line: write it directly, bounded by `poll`.
             if let Some(line) = terminal {
                 write_stderr_bounded(line.as_bytes(), flush_timeout);
             }
@@ -292,20 +280,14 @@ impl ProgressPrinter {
     }
 }
 
-/// Write `buf` to stderr without ever blocking: stderr is switched to
-/// `O_NONBLOCK` for the duration (the CLI is about to exit), so a full or
-/// undrained pipe just loses the rest of the line instead of hanging. Waits
-/// for writability at most until `timeout`.
 fn write_stderr_bounded(mut buf: &[u8], timeout: Duration) {
     let fd = libc::STDERR_FILENO;
-    // SAFETY: fcntl on our own stderr descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return;
     }
     let deadline = std::time::Instant::now() + timeout;
     while !buf.is_empty() {
-        // SAFETY: `buf` is valid for `buf.len()` bytes; the fd is non-blocking.
         let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
         if n > 0 {
             buf = &buf[n as usize..];
@@ -322,10 +304,8 @@ fn write_stderr_bounded(mut buf: &[u8], timeout: Duration) {
             revents: 0,
         };
         let ms = left.as_millis().clamp(1, 50) as i32;
-        // SAFETY: `pfd` is valid for the duration of the call.
         unsafe { libc::poll(&mut pfd, 1, ms) };
     }
-    // SAFETY: restore the original flags on our own stderr descriptor.
     unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
 }
 
@@ -364,7 +344,6 @@ fn reset(images: bool) -> anyhow::Result<()> {
 }
 
 fn mark_version(version: &str) -> anyhow::Result<()> {
-    // Accept the same input as `kat config set k8s_version=...` (leading `v` optional).
     let version = &if version.starts_with(|c: char| c.is_ascii_digit()) {
         format!("v{version}")
     } else {
@@ -800,7 +779,6 @@ mod tests {
         let seen_srv = seen.clone();
 
         let srv = thread::spawn(move || {
-            // Simulate a pre-feature daemon that only implements `k8s.reset`.
             let (mut conn, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(conn.try_clone().unwrap());
             let mut line = String::new();
@@ -905,7 +883,6 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let srv = thread::spawn(move || {
-            // 1. Notified daemon streams progress for plain `k8s.reset`.
             let (mut conn, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(conn.try_clone().unwrap());
             let mut line = String::new();
@@ -933,7 +910,6 @@ mod tests {
             out.push(b'\n');
             conn.write_all(&out).unwrap();
 
-            // 2. Pre-feature daemon ignores `params` and returns only the response.
             let (mut conn, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(conn.try_clone().unwrap());
             line.clear();
@@ -1000,7 +976,6 @@ mod tests {
         let sock = dir.0.join("daemon.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let srv = thread::spawn(move || {
-            // 1. BrokenPipe progress writer still reads notifications through Done.
             let (mut conn, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(conn.try_clone().unwrap());
             let mut line = String::new();
@@ -1022,8 +997,6 @@ mod tests {
             out.push(b'\n');
             conn.write_all(&out).unwrap();
 
-            // 2. Undrained/blocking stderr writer (50 distinct progress messages > channel
-            //    capacity 32) never stalls reading the terminal reset result.
             let (mut conn, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(conn.try_clone().unwrap());
             line.clear();
@@ -1067,9 +1040,6 @@ mod tests {
         drop(unblock_tx);
         srv.join().unwrap();
 
-        // 3. Transient WouldBlock during progress stops progress writes without
-        //    dropping the worker, so restoring writability before `finish` still
-        //    writes the terminal error diagnostic.
         struct TransientWouldBlockWriter {
             writable: Arc<std::sync::atomic::AtomicBool>,
             captured: Arc<Mutex<Vec<u8>>>,
@@ -1095,7 +1065,6 @@ mod tests {
         });
         printer3.send("stopping k3s");
         printer3.send("removing cluster data");
-        // Give the worker time to observe WouldBlock on progress before restoring writability.
         thread::sleep(Duration::from_millis(30));
         writable.store(true, std::sync::atomic::Ordering::SeqCst);
         printer3.finish(

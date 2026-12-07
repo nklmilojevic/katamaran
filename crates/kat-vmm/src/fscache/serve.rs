@@ -162,7 +162,6 @@ pub(super) fn connect_loop(
     }
 }
 
-/// With KATAMARAN_FSCACHE_DEBUG set, a per-batch trace on stderr.
 fn debug_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("KATAMARAN_FSCACHE_DEBUG").is_some())
@@ -261,7 +260,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
         let now = Instant::now();
         let idle_deadline = if stream.is_some() {
             let at = idle_since.map_or(now + idle_stop, |t| t + idle_stop);
-            // Teardown waits for a pending catch-up recheck, so do not wake before it.
             Some(rescan_again.map_or(at, |r| at.max(r)))
         } else {
             stream_retry_at
@@ -339,7 +337,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
         let now = Instant::now();
         let views: Vec<Option<N>> = (0..n_shares).map(&view_of).collect();
 
-        // Check whether any share currently holds non-root nodes or saw new activity.
         let mut any_active = false;
         for (i, view) in views.iter().enumerate() {
             if let Some(v) = view {
@@ -355,7 +352,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                 for i in 0..n_shares {
                     hooks.arm_activity(i);
                 }
-                // Dekker re-check after arming so activity racing with arming is never missed.
                 for (i, view) in views.iter().enumerate() {
                     if let Some(v) = view
                         && (v.len() > 1 || v.activity() != last_activity[i])
@@ -366,7 +362,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                 }
             }
             if !any_active {
-                // Dormant: nothing cached in any share, no FSEvents stream running.
                 stream_retry_at = None;
                 rescan_again = None;
                 if guest_connected && debug_on() {
@@ -412,7 +407,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                     Err(e) => {
                         log::warn!("fscache: start FSEvents stream: {e}");
                         stream_retry_at = Some(now + idle_stop);
-                        // Still invalidate whatever is currently cached so the guest doesn't stay stale.
                         rescan = true;
                         schedule_rescan_recheck = true;
                     }
@@ -423,8 +417,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
             schedule_rescan_recheck = true;
         }
 
-        // While active, track idle time and drop exclusions if the guest looks up
-        // an excluded directory.
         if stream.is_some() {
             let mut active_now = false;
             for (i, view) in views.iter().enumerate() {
@@ -446,8 +438,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
             } else {
                 let since = *idle_since.get_or_insert(now);
                 if now.duration_since(since) >= idle_stop && rescan_again.is_none() && !rescan {
-                    // Drop any root-level negative dentries / cached directory listings
-                    // and root attributes before tearing down the FSEvents stream.
                     let mut root_invals = Vec::new();
                     for (i, view) in views.iter().enumerate() {
                         if let Some(v) = view {
@@ -487,7 +477,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                         for i in 0..n_shares {
                             hooks.arm_activity(i);
                         }
-                        // Dekker re-check: if activity arrived during teardown, wake immediately.
                         let raced = views.iter().enumerate().any(|(i, view)| {
                             view.as_ref()
                                 .is_some_and(|v| v.len() > 1 || v.activity() != last_activity[i])
@@ -503,7 +492,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                 }
             }
 
-            // Dynamically drop any exclusion that the guest has now looked up.
             if !active_exclusions.is_empty() {
                 let mut recheck_exclusions = true;
                 while recheck_exclusions && !active_exclusions.is_empty() {
@@ -523,8 +511,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                             .iter()
                             .map(|ex| ex.path.display().to_string())
                             .collect();
-                        // Start the replacement stream BEFORE dropping the old one so
-                        // there is no coverage gap.
                         match start_stream(&root_strings, &ex_strings) {
                             Ok(new_stream) => {
                                 let old_stream = stream.replace(new_stream);
@@ -551,7 +537,6 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                         for i in 0..n_shares {
                             hooks.arm_dir_change(i);
                         }
-                        // Dekker re-check after arming.
                         if views.iter().enumerate().any(|(i, view)| {
                             view.as_ref()
                                 .is_some_and(|v| v.dir_seq() != last_dir_seq[i])

@@ -169,7 +169,6 @@ fn prepare_cri_config_never_modifies_base_file_or_symlink() {
     assert!(cfg.updated);
     assert_eq!(cfg.path, out_path.to_string_lossy());
 
-    // Managed config symlink, target, contents, and permissions remain untouched.
     assert!(
         fs::symlink_metadata(&base_link)
             .unwrap()
@@ -183,7 +182,6 @@ fn prepare_cri_config_never_modifies_base_file_or_symlink() {
         0o644
     );
 
-    // Runtime override is private and stripped of CRI plugins.
     assert_eq!(
         fs::symlink_metadata(&out_path)
             .unwrap()
@@ -196,7 +194,6 @@ fn prepare_cri_config_never_modifies_base_file_or_symlink() {
     assert!(!generated.contains("disabled_plugins"));
     assert!(generated.contains("address = \"/run/containerd/containerd.sock\""));
 
-    // Second call with unchanged base is idempotent (updated = false).
     let second = prepare_containerd_cri_config(&base_link, &out_path, |_| {
         panic!("validator should not rerun when generated config is already up to date")
     })
@@ -228,7 +225,6 @@ fn prepare_cri_config_rejects_invalid_output_without_committing() {
     assert!(err.contains("invalid containerd config"));
     assert!(!out_path.exists());
 
-    // No leftover temp files in output directory.
     let leftover: Vec<_> = fs::read_dir(out_path.parent().unwrap()).unwrap().collect();
     assert!(leftover.is_empty());
 
@@ -347,7 +343,6 @@ fn prepare_proxy_dir_sets_private_mode_and_rejects_symlinks() {
         0o700
     );
 
-    // Loosened permissions are tightened back to 0700.
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     prepare_proxy_dir(&dir).unwrap();
     assert_eq!(
@@ -355,7 +350,6 @@ fn prepare_proxy_dir_sets_private_mode_and_rejects_symlinks() {
         0o700
     );
 
-    // Symlinked proxy directory is rejected.
     let link = base.join("proxy-link");
     symlink(&dir, &link).unwrap();
     assert!(prepare_proxy_dir(&link).is_err());
@@ -424,7 +418,6 @@ fn commit_installed_binary_invalidates_stale_version_on_write_failure() {
         "stale version marker must not survive after swapping binary"
     );
 
-    // Retry with a working marker write succeeds cleanly even without an existing marker.
     fs::write(&tmp, b"k3s-v1.32-retry").unwrap();
     commit_installed_binary(&tmp, &bin, &version_file, "v1.32.5+k3s1").unwrap();
     assert_eq!(fs::read(&bin).unwrap(), b"k3s-v1.32-retry");
@@ -445,8 +438,6 @@ fn build_k3s_server_args_appends_extra_args_and_rejects_invalid() {
     assert_eq!(with_extra.len(), base.len() + 2);
     assert_eq!(&with_extra[base.len()..], extra.as_slice());
 
-    // Every flag the guest sets itself is rejected in k8s_args (full
-    // coverage lives in kat-proto's validate_k3s_extra_args tests).
     for flag in &base[1..] {
         let name = flag.split_once('=').map_or(flag.as_str(), |(n, _)| n);
         if matches!(name, "--kubelet-arg" | "--tls-san" | "--kube-proxy-arg") {
@@ -463,7 +454,6 @@ fn build_k3s_server_args_appends_extra_args_and_rejects_invalid() {
 fn sync_k3s_config_enforces_0600_and_preserves_unmanaged_default_config() {
     use std::ffi::OsStr;
 
-    // Managed config lives at a Katamaran-owned path separate from k3s's default.
     assert_ne!(K3S_CONFIG_PATH, "/etc/rancher/k3s/config.yaml");
 
     let base = temp_dir("k3s-config");
@@ -472,7 +462,6 @@ fn sync_k3s_config_enforces_0600_and_preserves_unmanaged_default_config() {
     fs::create_dir_all(default_cfg.parent().unwrap()).unwrap();
     fs::write(&default_cfg, "disable:\n  - servicelb\n").unwrap();
 
-    // Removing when managed file is absent is a no-op and never touches default_cfg.
     sync_k3s_config(&managed, None).unwrap();
     assert!(!managed.exists());
     assert_eq!(
@@ -480,8 +469,6 @@ fn sync_k3s_config_enforces_0600_and_preserves_unmanaged_default_config() {
         "disable:\n  - servicelb\n"
     );
 
-    // Replacing an existing 0644 destination forces mode 0600 (unlike write_atomic,
-    // which preserves existing permissions for other callers).
     let preserved = base.join("preserved.txt");
     fs::write(&preserved, "v1\n").unwrap();
     fs::set_permissions(&preserved, fs::Permissions::from_mode(0o644)).unwrap();
@@ -505,7 +492,6 @@ fn sync_k3s_config_enforces_0600_and_preserves_unmanaged_default_config() {
         0o600
     );
 
-    // Passing None (absence or reset) removes only the managed copy.
     sync_k3s_config(&managed, None).unwrap();
     assert!(!managed.exists());
     assert_eq!(
@@ -513,12 +499,10 @@ fn sync_k3s_config_enforces_0600_and_preserves_unmanaged_default_config() {
         "disable:\n  - servicelb\n"
     );
 
-    // Non-NotFound removal failures (e.g. a directory/mountpoint at the managed path) are reported.
     fs::create_dir(&managed).unwrap();
     assert!(sync_k3s_config(&managed, None).is_err());
     fs::remove_dir(&managed).unwrap();
 
-    // K3S_CONFIG_FILE is set only when host YAML is supplied.
     let mut with_cfg = Command::new(BIN);
     configure_k3s_config_env(&mut with_cfg, Some(&managed));
     assert!(
@@ -550,7 +534,6 @@ fn running_settings_compare_normalized_json_and_json_round_trips() {
     assert_eq!(json_a, json_b);
     assert_ne!(json_a, json_c);
 
-    // Verify pure-std JSON emitter produces valid JSON matching serde_json.
     let parsed: serde_json::Value = serde_json::from_str(&json_a).unwrap();
     assert_eq!(parsed["disable"], serde_json::json!(["traefik"]));
     assert_eq!(parsed["kubelet-arg"], serde_json::json!(["max-pods=200"]));
@@ -561,10 +544,11 @@ fn running_settings_compare_normalized_json_and_json_round_trips() {
         serde_json::json!(["a\"b\\c=caf\u{e9}"])
     );
 
-    let running = (vec!["--debug".to_string()], Some(json_a));
-    // Comment/formatting-only YAML edit matches.
+    let running = StartSettings {
+        extra_args: vec!["--debug".to_string()],
+        normalized_config_json: Some(json_a),
+    };
     check_running_settings_match(&running, &["--debug".to_string()], Some(&json_b)).unwrap();
-    // Changed YAML, removed YAML, or changed extra_args are refused.
     assert!(
         check_running_settings_match(&running, &["--debug".to_string()], Some(&json_c)).is_err()
     );
@@ -577,7 +561,6 @@ fn try_lock_with_deadline_emits_heartbeats_and_enforces_deadline_and_shutdown() 
     let m = Mutex::new(());
     let _held = m.lock().unwrap();
 
-    // 1. Times out with heartbeats when lock stays held.
     let mut beats = Vec::new();
     let started = Instant::now();
     let err = try_lock_with_deadline(
@@ -599,7 +582,6 @@ fn try_lock_with_deadline_emits_heartbeats_and_enforces_deadline_and_shutdown() 
     );
     assert!(started.elapsed() < Duration::from_secs(2));
 
-    // 2. Aborts immediately when shutting down.
     let err = try_lock_with_deadline(
         &m,
         Duration::from_secs(5),
@@ -611,7 +593,6 @@ fn try_lock_with_deadline_emits_heartbeats_and_enforces_deadline_and_shutdown() 
     .unwrap_err();
     assert!(err.contains("VM is shutting down"), "{err}");
 
-    // 3. Succeeds immediately once released.
     drop(_held);
     let _g = try_lock_with_deadline(
         &m,
@@ -661,7 +642,6 @@ fn k8s_handshake_negotiates_version_and_rejects_mismatch() {
         }),
     });
 
-    // 1. Valid Hello -> HelloAck -> Status -> StatusInfo
     let (mut client, server) = UnixStream::pair().unwrap();
     let s1 = Arc::clone(&svc);
     let t1 = thread::spawn(move || s1.serve_with_timeout(server, Duration::from_secs(2)));
@@ -687,7 +667,6 @@ fn k8s_handshake_negotiates_version_and_rejects_mismatch() {
     ));
     t1.join().unwrap();
 
-    // 2. Version mismatch -> Error and close
     let (mut client, server) = UnixStream::pair().unwrap();
     let s2 = Arc::clone(&svc);
     let t2 = thread::spawn(move || s2.serve_with_timeout(server, Duration::from_secs(2)));
@@ -705,7 +684,6 @@ fn k8s_handshake_negotiates_version_and_rejects_mismatch() {
     }
     t2.join().unwrap();
 
-    // 3. Non-Hello first frame -> Error and close
     let (mut client, server) = UnixStream::pair().unwrap();
     let s3 = Arc::clone(&svc);
     let t3 = thread::spawn(move || s3.serve_with_timeout(server, Duration::from_secs(2)));

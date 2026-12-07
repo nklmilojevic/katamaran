@@ -37,17 +37,10 @@ use types::{FIRST_DYNAMIC, MAX_DEPTH, fixed};
 pub struct Nodes {
     instance: u64,
     nodes: HashMap<Id, Node>,
-    /// Per-anchor `(ftype, ident) -> Id`, ONLY for directories (`S_IFDIR`) and
-    /// single-link files (`nlink <= 1`).
     by_ident: HashMap<Id, HashMap<(u32, Ident), Id>>,
-    /// Per-anchor `(parent, name) -> Id` for every `Kind::Child` under `anchor`.
     by_path: HashMap<Id, HashMap<(Id, Vec<u8>), Id>>,
-    /// Non-empty set of direct children for each parent `Id` (`Kind::Anchor` or
-    /// `Kind::Child`). Empty sets are removed immediately so
-    /// `!children_of.contains_key(&id)` is an O(1) leaf check.
     children_of: HashMap<Id, HashSet<Id>>,
     anchors: HashMap<AnchorKey, Id>,
-    /// Intrusive O(1) doubly-linked LRU of `Kind::Child` leaves (`!children_of.contains_key(&id)`).
     lru_head: Option<Id>,
     lru_tail: Option<Id>,
     next: Id,
@@ -474,7 +467,6 @@ impl Nodes {
         }
     }
 
-    /// Whether `a` is `b` or one of its ancestors.
     fn is_ancestor(&self, a: Id, mut b: Id) -> bool {
         for _ in 0..MAX_DEPTH {
             if a == b {
@@ -640,7 +632,6 @@ impl Nodes {
                     .or_default()
                     .insert((ftype, ident), id);
             }
-            // Re-home any cached descendants under `id` to `to_anchor`.
             if self.children_of.contains_key(&id) {
                 let mut descendants = Vec::new();
                 if let Some(children) = self.children_of.get(&id) {

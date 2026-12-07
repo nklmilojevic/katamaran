@@ -47,7 +47,6 @@ const MAX_KEY_LEN: usize = 128;
 enum Value {
     Null,
     Str(String),
-    /// List items; `None` is a YAML null item.
     List(Vec<Option<String>>),
 }
 
@@ -63,14 +62,9 @@ pub fn normalize_k3s_config_yaml(yaml: &str) -> Result<String, String> {
     normalize(yaml, true)
 }
 
-/// `check_keys` is false only in tests that exercise the YAML subset itself.
 fn normalize(yaml: &str, check_keys: bool) -> Result<String, String> {
     let entries = parse_subset(yaml)?;
     let (order, values) = merge_like_k3s(entries);
-    // Only allowlisted k3s settings (the same list as `k8s_args`, plus
-    // credential settings) are accepted, and component arguments that would
-    // override a katamaran-managed setting or log inline credentials are
-    // refused.
     for key in order.iter().filter(|_| check_keys) {
         let items: Vec<&str> = match &values[key] {
             Value::Null => Vec::new(),
@@ -132,7 +126,6 @@ fn merge_like_k3s(entries: Vec<(String, Value)>) -> (Vec<String>, HashMap<String
     (order, values)
 }
 
-/// Encode a UTF-8 string as an RFC 8259 JSON string literal.
 fn encode_json_string(v: &str) -> String {
     let mut out = String::with_capacity(v.len() + 2);
     out.push('"');
@@ -214,7 +207,6 @@ fn is_doc_marker(t: &str, marker: &str) -> bool {
         .is_some_and(|r| r.is_empty() || r.starts_with(' '))
 }
 
-/// True when `rest` (text after a complete value) is empty or a comment.
 fn is_trailing_comment_or_empty(rest: &str) -> bool {
     rest.is_empty()
         || (rest.starts_with(' ') && {
@@ -237,7 +229,7 @@ fn parse_key(t: &str) -> Option<(&str, &str)> {
     {
         return None;
     }
-    // go-yaml types some plain keys (`y`, `on`, `null`, `0x1`, ...); k3s
+    // EXTERNAL: go-yaml types some plain keys (`y`, `on`, `null`, `0x1`, ...); k3s
     // would then stringify them differently from how they are written.
     if !matches!(classify_plain(base), Ok(Some(_))) {
         return None;
@@ -300,7 +292,6 @@ fn parse_subset(yaml: &str) -> Result<Vec<(String, Value)>, String> {
         })?;
         i += 1;
         let value = if is_trailing_comment_or_empty(rest) {
-            // Value on following lines: a block sequence, or null.
             let next = (i..lines.len()).find(|&j| !is_skippable(lines[j]));
             match next {
                 Some(j) if is_seq_item(lines[j].trim_start_matches(' ')) => {
@@ -381,7 +372,6 @@ fn parse_flow_sequence(v: &str, no: usize) -> Result<Vec<Option<String>>, String
         rest = rest.trim_start_matches(' ');
         if let Some(after) = rest.strip_prefix(']') {
             if !items.is_empty() {
-                // `[a, ]`: a trailing comma before `]`.
                 return Err(unsupported(
                     no,
                     "trailing commas in flow sequences are not supported",
@@ -417,11 +407,8 @@ fn parse_flow_sequence(v: &str, no: usize) -> Result<Vec<Option<String>>, String
     }
 }
 
-/// Parse one scalar at the start of `s` (no leading spaces). Returns the value
-/// (`None` for YAML null) and the unconsumed text after it.
 fn parse_scalar(s: &str, no: usize, in_flow: bool) -> Result<(Option<String>, &str), String> {
     if s.is_empty() {
-        // Only reachable inside an unclosed flow sequence (`[`, `[a,`).
         return Err(unsupported(
             no,
             "flow sequences must hold single-line scalars and close on the same line",
@@ -509,7 +496,7 @@ fn classify_plain(plain: &str) -> Result<Option<String>, ()> {
     let bytes = plain.as_bytes();
     match bytes[0] {
         b'.' => {
-            // `.5`, `.inf`, `.NaN`, ...: go-yaml tries strconv.ParseFloat.
+            // EXTERNAL: `.5`, `.inf`, `.NaN`, ...: go-yaml tries strconv.ParseFloat.
             if bytes.get(1).is_some_and(|b| b.is_ascii_digit())
                 || matches!(&plain[1..], "inf" | "Inf" | "INF" | "nan" | "NaN" | "NAN")
             {
@@ -594,10 +581,8 @@ fn is_timestamp_prefix(s: &str) -> bool {
     b.len() > 4 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-'
 }
 
-// ---- etcd-s3-proxy URL validation (mirrors Go net/url as used by k3s) ----
-
 pub fn is_valid_etcd_s3_proxy(val: &str) -> bool {
-    // Match k3s `configfilearg.ToString`, which applies Go `strings.TrimSpace`
+    // EXTERNAL: Match k3s `configfilearg.ToString`, which applies Go `strings.TrimSpace`
     // (identical to Rust `str::trim`) before passing the flag to `s3.GetClient`.
     let val = val.trim();
     if val.is_empty() || val == "none" {
@@ -686,7 +671,7 @@ fn is_valid_go_userinfo(s: &str) -> bool {
                     | b';'
                     | b'='
                     | b'%'
-                    // Go's validUserinfo accepts a raw '@' (go.dev/issue/22655);
+                    // EXTERNAL: Go's validUserinfo accepts a raw '@' (go.dev/issue/22655);
                     // parseAuthority splits userinfo from host at the last '@'.
                     | b'@'
             )
@@ -784,8 +769,6 @@ fn is_valid_port(port: &str) -> bool {
         && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
-/// Validate a proxy URL against Go's `net/url.Parse` and k3s's requirement
-/// that both scheme and host are non-empty.
 fn is_valid_go_proxy_url(s: &str) -> bool {
     if s.bytes()
         .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
@@ -865,7 +848,7 @@ fn is_valid_go_proxy_url(s: &str) -> bool {
         }
     }
 
-    // Like Go, check path and fragment escapes but keep the raw query as is.
+    // EXTERNAL: Like Go, check path and fragment escapes but keep the raw query as is.
     let (before_frag, frag) = match tail.split_once('#') {
         Some((b, f)) => (b, Some(f)),
         None => (tail, None),
@@ -886,7 +869,6 @@ fn is_valid_go_proxy_url(s: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Subset parsing only; key allowlisting is covered separately.
     fn norm(yaml: &str) -> String {
         normalize(yaml, false).unwrap_or_else(|e| panic!("{yaml:?}: {e}"))
     }
@@ -912,9 +894,7 @@ mod tests {
         );
         assert_eq!(norm(""), "{}\n");
         assert_eq!(norm("# only comments\n\n"), "{}\n");
-        // Values keep characters JSON must escape; single quotes may hold `"` and `\`.
         assert_eq!(norm("k: 'a\"b\\c'\n"), "{\n  \"k\": \"a\\\"b\\\\c\"\n}\n");
-        // Non-ASCII UTF-8 passes through unescaped, matching RFC 8259 / serde_json.
         assert_eq!(
             norm("k: 'caf\u{e9} \u{2713}'\n"),
             "{\n  \"k\": \"caf\u{e9} \u{2713}\"\n}\n"
@@ -929,7 +909,6 @@ mod tests {
         );
     }
 
-    /// Duplicate keys and `key+` appends follow k3s `readConfigFile`.
     #[test]
     fn merges_duplicate_and_append_keys_like_k3s() {
         assert_eq!(
@@ -941,10 +920,8 @@ mod tests {
             "{\n  \"a\": [\"x\", \"p\", \"q\"]\n}\n"
         );
         assert_eq!(norm("a: [x]\na+: p\n"), "{\n  \"a\": [\"x\", \"p\"]\n}\n");
-        // A null append contributes nothing; a null previous value is dropped.
         assert_eq!(norm("a: x\na+:\n"), "{\n  \"a\": [\"x\"]\n}\n");
         assert_eq!(norm("a:\na+: [p]\n"), "{\n  \"a\": [\"p\"]\n}\n");
-        // `key+` without an earlier value just sets it.
         assert_eq!(norm("a+: x\n"), "{\n  \"a\": \"x\"\n}\n");
     }
 
@@ -969,7 +946,6 @@ mod tests {
             format!(
                 "etcd-s3-proxy: none\netcd-s3-proxy+: [http://proxy.invalid.example:badport/{marker}]\n"
             ),
-            // Every list item is checked, not only the one k3s ends up using.
             format!(
                 "etcd-s3-proxy:\n  - http://proxy.invalid.example:badport/{marker}\n  - none\n"
             ),
@@ -983,13 +959,10 @@ mod tests {
         }
     }
 
-    /// Everything outside the subset is rejected with an error that names the
-    /// line but never echoes the value.
     #[test]
     fn rejects_yaml_outside_the_subset_without_echoing_values() {
         let m = "placeholder-marker-9174";
         let cases = [
-            // anchors, aliases, tags, merges, directives, documents
             format!("a: &x {m}\n"),
             format!("a: *x{m}\n"),
             format!("a: !!int {m}\n"),
@@ -1000,7 +973,6 @@ mod tests {
             format!("a: x\n---\nb: {m}\n"),
             format!("--- {{a: {m}}}\n"),
             format!("a: {m}\n...\n"),
-            // structure
             format!("{{a: {m}}}\n"),
             format!("a:\n  b: {m}\n"),
             format!("a: {{b: {m}}}\n"),
@@ -1029,12 +1001,10 @@ mod tests {
             format!("a: {m}: x\n"),
             format!("a: \"{m}\" x\n"),
             format!("a: x # ok\n{m}\n"),
-            // characters
             format!("a:\t{m}\n"),
             format!("a: {m}\u{2028}x\n"),
             format!("a: {m}\rb: x\n"),
             format!("a: {m}\u{7}\n"),
-            // values go-yaml would type differently from how they are written
             format!("a: yes\nb: {m}x\nc: on\n"),
             "a: 0644\n".to_string(),
             "a: 1_000\n".to_string(),
@@ -1063,16 +1033,13 @@ mod tests {
             "with-node-id: true\n".to_string(),
             "embedded-registry: true\n".to_string(),
             "made-up-flag: x\n".to_string(),
-            // External datastores and experimental VPN are excluded; passwords never appear in errors.
             format!("datastore-endpoint: postgres://ops:{secret}@db.example.com:badport/k3s\n"),
             "datastore-cafile: /etc/ca.pem\n".to_string(),
             format!("vpn-auth: name=tailscale,joinKey={secret}\n"),
             "vpn-auth-file: /etc/vpn-auth\n".to_string(),
-            // etcd-s3-endpoint must not accept schemes or credentials.
             format!("etcd-s3-endpoint: https://ops:{secret}@s3.example.com\n"),
             format!("etcd-s3-endpoint: ops:{secret}@s3.example.com:9000\n"),
             "etcd-s3-endpoint: s3.example.com:badport\n".to_string(),
-            // Managed flags and component args.
             "kube-controller-arg: [cluster-cidr=10.8.0.0/16]\n".to_string(),
             "kube-controller-manager-arg: [kubeconfig=/tmp/kc]\n".to_string(),
             "kube-scheduler-arg: [kubeconfig=/tmp/kc]\n".to_string(),
@@ -1091,27 +1058,22 @@ mod tests {
             "kubelet-arg: max-pods=200\nkubelet-arg+: [container-runtime-endpoint=unix:///x]\n"
                 .to_string(),
             "kube-proxy-arg: proxy-mode=iptables\n".to_string(),
-            // Embedded etcd data/WAL/config overrides.
             "etcd-arg: [data-dir=/tmp/etcd]\n".to_string(),
             "etcd-arg: ['  --data-dir=/tmp/etcd']\n".to_string(),
             "etcd-arg: [wal-dir=/tmp/wal]\n".to_string(),
             "etcd-arg: [config-file=/tmp/etcd.yaml]\n".to_string(),
-            // Leading whitespace trimmed by k3s configfilearg.ToString before forwarding.
             "kube-apiserver-arg: [\"  bind-address=0.0.0.0\"]\n".to_string(),
             "kube-apiserver-arg: \"  --secure-port=7443\"\n".to_string(),
             "kubelet-arg: ['  fail-swap-on=true']\n".to_string(),
-            // Inline kubelet manifest credentials logged at info level by k3s.
             format!("kubelet-arg: ['manifest-url-header=Authorization:Bearer {secret}']\n"),
             format!("kubelet-arg: ['  --manifest-url-header=X-Auth:{secret}']\n"),
             format!("kubelet-arg: ['manifest-url=https://ops:{secret}@example.com/pod.yaml']\n"),
-            // kube-apiserver datastore override.
             format!("kube-apiserver-arg: ['etcd-servers=https://ops:{secret}@etcd:2379']\n"),
         ] {
             let err = normalize_k3s_config_yaml(&yaml).expect_err(&yaml);
             assert!(err.starts_with("k3s-config.yaml: --"), "{yaml:?}: {err}");
             assert!(!err.contains(secret), "{yaml:?} echoed secret: {err}");
         }
-        // Credential-specific diagnostic for manifest-url-header.
         let hdr_err = normalize_k3s_config_yaml(
             "kubelet-arg:\n  - 'manifest-url-header=Authorization:Bearer topsecret'\n",
         )
@@ -1125,10 +1087,6 @@ mod tests {
         .unwrap();
     }
 
-    /// The parser runs in PID 1 (built with `panic = "abort"`), so no input may
-    /// panic: every prefix and single-byte deletion of representative inputs,
-    /// plus a deterministic sweep of short strings over YAML-significant
-    /// characters, must return `Ok` or `Err`.
     #[test]
     fn never_panics_on_truncated_or_arbitrary_input() {
         let samples = [
@@ -1165,11 +1123,6 @@ mod tests {
         }
     }
 
-    /// Each expectation was checked against gopkg.in/yaml.v2 v2.4.0: accepted
-    /// plain scalars decode to a string (or to a bool/int whose `fmt.Sprint`
-    /// is the same text); rejected ones decode to a value that k3s would
-    /// stringify differently, except `2024-01-01`, `1.5` and `1abc`, which are
-    /// rejected conservatively.
     #[test]
     fn classifies_plain_scalars_like_go_yaml() {
         for same in [
@@ -1213,16 +1166,12 @@ mod tests {
             "1234567890123456789",
             "2024-01-01",
             "<<",
-            // go-yaml reads this as a string; rejected by the deliberately
-            // broad numeric check.
             "1abc",
         ] {
             assert_eq!(classify_plain(typed), Err(()), "{typed}");
         }
     }
 
-    /// Expectations match Go `net/url.Parse` plus k3s's need for a scheme and
-    /// host, except that empty, zero and out-of-range ports are also rejected.
     #[test]
     fn validates_proxy_urls_like_go() {
         for ok in [
@@ -1235,9 +1184,7 @@ mod tests {
             "socks5://ops@[::1]:1080",
             "socks5://ops@[fe80::1%25eth0]:1080",
             "socks5://ops@[fe80::1%25en%200]:1080",
-            // Go splits userinfo at the last '@' and accepts a raw '@' in it.
             "http://ops@corp@proxy.example.com:8080",
-            // Go keeps the raw query unvalidated.
             "http://proxy.example.com:8080/?a=%zz",
         ] {
             assert!(is_valid_etcd_s3_proxy(ok), "{ok}");
@@ -1248,7 +1195,6 @@ mod tests {
             "socks5://ops@[fe80::1%25en%0a0]:1080",
             "http://ops%zz@proxy.invalid.example:8080",
             "proxy.invalid.example:8080",
-            // Ports are deliberately stricter than Go: 1-65535 and non-empty.
             "http://proxy.invalid.example:99999",
             "http://proxy.invalid.example:0",
             "http://proxy.invalid.example:/",

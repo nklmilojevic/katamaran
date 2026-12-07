@@ -1,9 +1,6 @@
-//! A packed sparse disk image, so the app bundle carries the 64 GiB data-disk
-//! template as the few MiB it really holds (codesign hashes every byte of a
-//! bundled file, holes included).
-//!
-//! Format: `KATSPRS1`, the logical size as u64 LE, then records of
-//! `offset: u64 LE | len: u64 LE | len bytes` for each data extent.
+// EXTERNAL: A packed sparse disk image, so the app bundle carries the 64 GiB data-disk
+// template as the few MiB it really holds (codesign hashes every byte of a
+// bundled file, holes included).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -50,7 +47,6 @@ pub fn pack_cmd(args: PackArgs) -> anyhow::Result<()> {
     pack(&args.input, &args.output)
 }
 
-/// The data extents of `f`, from SEEK_DATA/SEEK_HOLE.
 fn extents(f: &File, size: u64) -> io::Result<Vec<(u64, u64)>> {
     let fd = f.as_raw_fd();
     let mut out = Vec::new();
@@ -65,7 +61,7 @@ fn extents(f: &File, size: u64) -> io::Result<Vec<(u64, u64)>> {
         let data = unsafe { libc::lseek(fd, pos_i64, libc::SEEK_DATA) };
         if data < 0 {
             let e = io::Error::last_os_error();
-            // ENXIO: no data after pos.
+            // EXTERNAL: ENXIO: no data after pos.
             if e.raw_os_error() == Some(libc::ENXIO) {
                 break;
             }
@@ -129,7 +125,6 @@ pub fn pack(input: &Path, output: &Path) -> anyhow::Result<()> {
     res
 }
 
-/// Expand a packed image to `dest`, sparse, via a temporary file.
 pub fn unpack(packed: &Path, dest: &Path) -> anyhow::Result<()> {
     let mut r =
         BufReader::new(File::open(packed).with_context(|| format!("open {}", packed.display()))?);
@@ -211,7 +206,6 @@ mod tests {
         unpack(&packed, &out).unwrap();
         let m = fs::metadata(&out).unwrap();
         assert_eq!(m.len(), size);
-        // Still sparse: far fewer blocks than the logical size.
         assert!(m.blocks() * 512 < 64 << 20, "{} blocks", m.blocks());
         let mut a = File::open(&src).unwrap();
         let mut b = File::open(&out).unwrap();
@@ -233,11 +227,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // 0 trailing bytes after header is valid EOF.
         let mut empty: &[u8] = &[];
         assert_eq!(read_u64(&mut empty).unwrap(), None);
 
-        // 1..=7 trailing bytes must fail with UnexpectedEof and remove the temp file.
         for trailing in 1..=7usize {
             let packed = dir.join(format!("trunc-{trailing}.sparse"));
             let mut data = Vec::new();
@@ -259,8 +251,6 @@ mod tests {
             .collect();
         assert!(leftover.is_empty(), "leftover temps: {leftover:?}");
 
-        // `pack` also leaves no temp file if `input` fails or succeeds, and `extents`
-        // handles zero-byte and hole-only sparse files cleanly.
         assert!(pack(&dir.join("missing.img"), &dir.join("out.sparse")).is_err());
         let empty = dir.join("empty.img");
         File::create(&empty).unwrap().set_len(1 << 20).unwrap();

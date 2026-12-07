@@ -1,27 +1,6 @@
-//! Auto-forwarding of container ports that were not published: which ports
-//! to forward and to where, from the TCP listeners in each container's
-//! network namespace. Platform independent, so it is tested on the Mac; the
-//! Linux side (linux/autofwd.rs) gathers the inputs and relays connections.
-//!
-//! Rules:
-//! - A port the VM's root namespace listens on (docker-proxy for `-p`, or a
-//!   `--network host` container) is the published forward's, never auto.
-//! - A container port that is the target of a `-p` mapping is not
-//!   auto-forwarded: the user chose another Mac port for it, and taking the
-//!   container port on the Mac too could steal it from a Mac service.
-//! - Listeners bound only to loopback stay private, as `-p` would keep them.
-//! - Two containers on one port: the one that listened first keeps it; the
-//!   other takes over when it goes away.
-//!
-//! The same relay also carries ports Docker published on a loopback address
-//! of the VM (`-p 127.0.0.1:8080:80`, see [`published_loopback`]): gvproxy
-//! reaches only the VM's own interface, never its loopback.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-/// A listening socket: its bound address, port and socket inode. The inode
-/// tells a socket that closed and was bound again apart from the same one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Listener {
     pub addr: IpAddr,
@@ -31,16 +10,11 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// Identity tuple `(addr, port, inode)` used to match a kernel socket with
-    /// `/proc/<pid>/fd` entries (which do not report `IPV6_V6ONLY`).
     pub fn key(&self) -> (IpAddr, u16, u32) {
         (self.addr, self.port, self.inode)
     }
 }
 
-/// Convert IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) into plain IPv4 so
-/// dual-stack sockets, `::ffff:0.0.0.0` wildcards, and `::ffff:127.0.0.0/8`
-/// loopback binds follow the same rules as native IPv4 sockets.
 pub fn normalize_ip(addr: IpAddr) -> IpAddr {
     match addr {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -51,30 +25,21 @@ pub fn normalize_ip(addr: IpAddr) -> IpAddr {
     }
 }
 
-/// The [`Route::ns`] of the VM's root network namespace, where the relay
-/// already runs. Namespace keys are nsfs inodes, which are never 0.
 pub const ROOT_NS: u64 = 0;
 
-/// A container network namespace as the planner sees it.
 #[derive(Debug, Clone, Default)]
 pub struct Namespace {
-    /// Stable identity (the namespace's inode).
     pub key: u64,
-    /// The namespace's own addresses, to match `-p` targets.
     pub addrs: Vec<IpAddr>,
     pub listeners: Vec<Listener>,
 }
 
-/// Where connections to an auto-forwarded port go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     pub ns: u64,
     pub target: SocketAddr,
 }
 
-/// The address to dial inside the namespace for `port`, or `None` if only
-/// loopback listens on it. Dialing loopback reaches wildcard listeners
-/// without depending on the container's interfaces.
 pub fn target(listeners: &[Listener], port: u16) -> Option<SocketAddr> {
     let on_port = || {
         listeners
@@ -110,32 +75,6 @@ pub(crate) fn is_local_or_unspecified(a: &IpAddr) -> bool {
         )
 }
 
-/// Routes for the ports Docker published on a loopback address of the VM
-/// (`-p 127.0.0.1:8080:80`, `-p '[::1]:8080:80'`). docker-proxy listens on
-/// that address in the root namespace, which the gvproxy forward cannot
-/// reach, so the relay dials from inside the VM instead.
-///
-/// `listeners` are the root namespace's loopback listeners and `held` the
-/// sockets running root-namespace TCP `/usr/bin/docker-proxy` processes hold,
-/// each as a listener on the proxy's `-host-ip`/`-host-port`, with the proxy's
-/// `-container-ip`/`-container-port`. A listener counts only if a genuine
-/// root-namespace `docker-proxy` holds that very socket (same non-zero inode)
-/// for that very address, and its container target is neither loopback nor
-/// unspecified: a process merely named `docker-proxy` (in a container, a
-/// `--network host` container, or Docker-in-Docker) cannot spoof a root
-/// `docker-proxy` or redirect forwards to VM-internal loopback services
-/// (containerd, k3s, kubelet), which stay private to the VM. `docker-proxy` is
-/// what Docker runs for a published port with the userland proxy on (the
-/// default, which the guest image keeps).
-///
-/// The route dials the container target, as docker-proxy itself does, not
-/// the loopback address: if the container stops and a VM service binds the
-/// loopback port before the next poll, a connection still never reaches it.
-///
-/// A port the root namespace also listens on for every address is the
-/// published forward's (`root`). The Mac has one 127.0.0.1:<port>, so if
-/// several loopback addresses publish one port, IPv4 and the lowest address
-/// win, as in [`target`].
 pub fn published_loopback(
     root: &BTreeSet<u16>,
     listeners: &[Listener],
@@ -169,14 +108,8 @@ pub fn published_loopback(
     out
 }
 
-/// Automatic forwards skip privileged ports; only explicit `-p` published
-/// loopback ports may bind below this threshold.
 const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
 
-/// The routes for every auto-forwardable port. `namespaces` is in the order
-/// they were first seen; `current` keeps a port with its owner while that
-/// owner still listens. `loopback` ([`published_loopback`]) are `-p` ports
-/// too and win over container ports.
 pub fn plan(
     root: &BTreeSet<u16>,
     published: &BTreeSet<(IpAddr, u16)>,
@@ -232,8 +165,6 @@ pub fn plan(
     out
 }
 
-/// Ports that stopped being forwarded and ports that started. A port that
-/// changed owner is in neither: the relay looks the owner up per connection.
 pub fn diff(before: &BTreeMap<u16, Route>, now: &BTreeMap<u16, Route>) -> (Vec<u16>, Vec<u16>) {
     (
         before
@@ -248,19 +179,14 @@ pub fn diff(before: &BTreeMap<u16, Route>, now: &BTreeMap<u16, Route>) -> (Vec<u
     )
 }
 
-/// The `-p` target in a docker-proxy command line (NUL-separated, as in
-/// /proc/<pid>/cmdline): `(proto, container ip, container port)`.
 pub fn docker_proxy_target(cmdline: &[u8]) -> Option<(String, IpAddr, u16)> {
     docker_proxy_addr(cmdline, "-container-ip", "-container-port")
 }
 
-/// The address a docker-proxy listens on in the VM, from the same command
-/// line: `(proto, host ip, host port)`.
 pub fn docker_proxy_host(cmdline: &[u8]) -> Option<(String, IpAddr, u16)> {
     docker_proxy_addr(cmdline, "-host-ip", "-host-port")
 }
 
-/// The non-zero inode of a `/proc/<pid>/fd/<n>` link to a socket (`socket:[1234]`).
 pub fn socket_inode(link: &[u8]) -> Option<u32> {
     let digits = link.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
     std::str::from_utf8(digits)
@@ -289,7 +215,7 @@ fn docker_proxy_addr(cmdline: &[u8], ip: &str, port: &str) -> Option<(String, Ip
     ))
 }
 
-// Netlink sock_diag (linux/inet_diag.h), in native byte order except the
+// EXTERNAL: Netlink sock_diag (linux/inet_diag.h), in native byte order except the
 // ports in the socket id, which are big endian.
 
 pub const NLMSG_HDR: usize = 16;
@@ -303,17 +229,15 @@ pub const AF_INET: u8 = 2;
 pub const AF_INET6: u8 = 10;
 pub const IPPROTO_TCP: u8 = 6;
 pub const TCP_LISTEN: u32 = 10;
-/// `struct inet_diag_req_v2`.
+// EXTERNAL: `struct inet_diag_req_v2`.
 const REQ_LEN: usize = 56;
-/// `struct inet_diag_msg` (Linux UAPI `include/uapi/linux/inet_diag.h`, 72 bytes):
-/// family(0), state(1), timer(2), retrans(3), inet_diag_sockid(4..52: sport 4..6,
-/// dport 6..8, src 8..24, dst 24..40, if 40..44, cookie 44..52), expires(52..56),
-/// rqueue(56..60), wqueue(60..64), uid(64..68), idiag_inode(68..72).
+// EXTERNAL: `struct inet_diag_msg` (Linux UAPI `include/uapi/linux/inet_diag.h`, 72 bytes):
+// family(0), state(1), timer(2), retrans(3), inet_diag_sockid(4..52: sport 4..6,
+// dport 6..8, src 8..24, dst 24..40, if 40..44, cookie 44..52), expires(52..56),
+// rqueue(56..60), wqueue(60..64), uid(64..68), idiag_inode(68..72).
 const MSG_LEN: usize = 72;
 pub const REQUEST_LEN: usize = NLMSG_HDR + REQ_LEN;
 
-/// A dump request for `protocol` sockets of `family` in the given states
-/// (a bit mask of `1 << TCP_*`).
 pub fn diag_request(family: u8, protocol: u8, states: u32, seq: u32) -> [u8; REQUEST_LEN] {
     let mut b = [0u8; REQUEST_LEN];
     b[0..4].copy_from_slice(&(REQUEST_LEN as u32).to_ne_bytes());
@@ -328,10 +252,8 @@ pub fn diag_request(family: u8, protocol: u8, states: u32, seq: u32) -> [u8; REQ
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DiagEnd {
-    /// More datagrams follow.
     More,
     Done,
-    /// The kernel answered with this errno.
     Error(i32),
 }
 
@@ -357,9 +279,6 @@ fn parse_v6only_attr(mut attrs: &[u8]) -> bool {
     false
 }
 
-/// Append the sockets in one netlink datagram of a dump to `out`, ignoring
-/// messages whose sequence number does not match `expected_seq`. Sets
-/// `*interrupted = true` if any matching message carries [`NLM_F_DUMP_INTR`].
 pub fn parse_diag_checked(
     buf: &[u8],
     expected_seq: u32,
@@ -559,8 +478,6 @@ mod tests {
 
     #[test]
     fn root_namespace_and_published_targets_win() {
-        // 8080 is published as 8080:80 (docker-proxy listens in the root
-        // namespace); 80 is its target and must not be taken on the Mac too.
         let a = ns(1, "172.17.0.2", &[l("0.0.0.0", 80), l("0.0.0.0", 8080)]);
         let b = ns(2, "172.17.0.3", &[l("0.0.0.0", 3000)]);
         let root = BTreeSet::from([8080]);
@@ -608,8 +525,6 @@ mod tests {
             &BTreeMap::new(),
         );
         assert_eq!(first[&8000].ns, 1);
-        // Order changes (b was seen first after a restart of the scan), but
-        // the current owner keeps it.
         let again = plan(
             &none,
             &BTreeSet::new(),
@@ -619,7 +534,6 @@ mod tests {
             &first,
         );
         assert_eq!(again[&8000].ns, 1);
-        // a stops: b takes over, and the port never leaves the Mac.
         let after = plan(&none, &BTreeSet::new(), &BTreeMap::new(), &[], &[b], &again);
         assert_eq!(
             after[&8000],
@@ -642,7 +556,6 @@ mod tests {
         assert_eq!(diff(&before, &now), (vec![1], vec![3]));
     }
 
-    /// A loopback socket docker-proxy holds, at the `-host` address.
     fn held(addr: &str, port: u16, inode: u32) -> Listener {
         Listener {
             inode,
@@ -650,7 +563,6 @@ mod tests {
         }
     }
 
-    /// docker-proxy sockets with the container target each forwards to.
     fn proxies(list: &[(Listener, &str)]) -> BTreeMap<(IpAddr, u16, u32), SocketAddr> {
         list.iter().map(|(l, t)| (l.key(), sa(t))).collect()
     }
@@ -664,9 +576,6 @@ mod tests {
 
     #[test]
     fn forwards_only_docker_published_loopback_listeners() {
-        // 18098 is `-p 127.0.0.1:18098:80` and 18097 `-p [::1]:18097:80`;
-        // 6444 and 10248 are k3s/kubelet on 127.0.0.1 with no docker-proxy;
-        // 5000 is a docker-proxy on a non-loopback address.
         let listeners = [
             held("127.0.0.1", 18098, 1),
             held("::1", 18097, 2),
@@ -678,10 +587,8 @@ mod tests {
             (held("127.0.0.1", 18098, 1), "172.17.0.2:80"),
             (held("::1", 18097, 2), "172.17.0.3:80"),
             (held("192.168.127.2", 5000, 5), "172.17.0.4:5000"),
-            // A proxy whose listener is gone (or not bound yet): nothing.
             (held("127.0.0.1", 18096, 6), "172.17.0.5:80"),
         ]);
-        // The relay dials the container, as docker-proxy does.
         assert_eq!(
             published_loopback(&BTreeSet::new(), &listeners, &proxies),
             BTreeMap::from([
@@ -693,14 +600,9 @@ mod tests {
 
     #[test]
     fn published_loopback_needs_the_proxys_own_socket() {
-        // Something named docker-proxy claims kubelet's 127.0.0.1:10248
-        // (Docker-in-Docker's proxy, or any process in a container) but
-        // does not hold its socket: kubelet stays private.
         let kubelet = [held("127.0.0.1", 10248, 7)];
         let impostor = proxies(&[(held("127.0.0.1", 10248, 99), "172.17.0.9:80")]);
         assert!(published_loopback(&BTreeSet::new(), &kubelet, &impostor).is_empty());
-        // A proxy for 127.0.0.1:8080 says nothing about [::1]:8080 or
-        // 127.0.0.2:8080, which another VM process may hold.
         let proxies = proxies(&[(held("127.0.0.1", 8080, 1), "172.17.0.2:80")]);
         let listeners = [held("::1", 8080, 1), held("127.0.0.2", 8080, 1)];
         assert!(published_loopback(&BTreeSet::new(), &listeners, &proxies).is_empty());
@@ -722,15 +624,11 @@ mod tests {
             published_loopback(&BTreeSet::new(), &listeners, &proxies),
             BTreeMap::from([(80, root_route("172.17.0.4:80"))])
         );
-        // The port is also published on every address: gvproxy has it.
         assert!(published_loopback(&BTreeSet::from([80]), &listeners, &proxies).is_empty());
     }
 
     #[test]
     fn published_loopback_ports_win_over_container_ports() {
-        // A container that listens on 8080 itself had the auto-forward;
-        // `-p 127.0.0.1:8080:80` for another container takes the port, and
-        // gives it back when it stops.
         let a = ns(1, "172.17.0.2", &[l("0.0.0.0", 8080)]);
         let none = BTreeSet::new();
         let before = plan(
@@ -767,8 +665,6 @@ mod tests {
 
     #[test]
     fn published_loopback_routes_go_with_their_proxy() {
-        // The container stops: docker-proxy exits and the route goes, even
-        // if the planner's previous routes still hold it.
         let lo = BTreeMap::from([(18098, root_route("172.17.0.2:80"))]);
         let none = BTreeSet::new();
         let during = plan(&none, &BTreeSet::new(), &lo, &[], &[], &BTreeMap::new());
@@ -981,7 +877,6 @@ mod tests {
         let mut bad = nlmsg(SOCK_DIAG_BY_FAMILY, 1, &diag_msg(AF_INET, &[0; 4], 1));
         bad[0..4].copy_from_slice(&1000u32.to_ne_bytes());
         assert!(matches!(parse_diag(&bad, 1, &mut out), DiagEnd::Error(_)));
-        // Too short to be an inet_diag_msg, and port 0: skipped.
         let mut buf = nlmsg(SOCK_DIAG_BY_FAMILY, 1, &[0; 8]);
         buf.extend(nlmsg(
             SOCK_DIAG_BY_FAMILY,
@@ -1119,7 +1014,7 @@ mod tests {
     #[test]
     fn parse_diag_extracts_inet_diag_skv6only_and_normalizes_v4_mapped() {
         let mut v6_only_body = diag_msg(AF_INET6, &[0u8; 16], 8080);
-        v6_only_body.extend(nlattr(1, &[0; 16])); // unrelated padding attr
+        v6_only_body.extend(nlattr(1, &[0; 16]));
         v6_only_body.extend(nlattr(INET_DIAG_SKV6ONLY, &[1]));
 
         let mut dual_body = diag_msg(AF_INET6, &[0u8; 16], 8081);
@@ -1129,9 +1024,8 @@ mod tests {
         let mut mapped_body = diag_msg(AF_INET6, &mapped_bytes, 8082);
         mapped_body.extend(nlattr(INET_DIAG_SKV6ONLY, &[0]));
 
-        // Truncated/corrupt nlattr must never panic and must default to false.
         let mut bad_attr_body = diag_msg(AF_INET6, &[0u8; 16], 8083);
-        bad_attr_body.extend_from_slice(&[2, 0, 11, 0, 1, 0, 0, 0]); // len < 4
+        bad_attr_body.extend_from_slice(&[2, 0, 11, 0, 1, 0, 0, 0]);
 
         let mut buf = nlmsg(SOCK_DIAG_BY_FAMILY, 11, &v6_only_body);
         buf.extend(nlmsg(SOCK_DIAG_BY_FAMILY, 11, &dual_body));

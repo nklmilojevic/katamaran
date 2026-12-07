@@ -1,11 +1,3 @@
-//! Deadline-aware Unix domain stream socket connect.
-//!
-//! `std::os::unix::net::UnixStream::connect` performs a blocking `connect(2)`
-//! before the caller can install socket timeouts. When a local daemon's Unix
-//! listener backlog is full (returning `EAGAIN` on Linux or waiting in
-//! `EINPROGRESS`), a blocking dial can stall indefinitely while holding locks
-//! such as `k8s::IMAGE_SYNC_LOCK` or during guest shutdown.
-
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -14,12 +6,6 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Connect to a Unix domain stream socket at `path` without blocking past
-/// `deadline`.
-///
-/// Handles `EINTR`, `EAGAIN` (full Linux `AF_UNIX` listener backlog), and
-/// `EINPROGRESS` (`poll(POLLOUT)` + `SO_ERROR`), then clears `O_NONBLOCK` so
-/// subsequent reads and writes honor `SO_RCVTIMEO` / `SO_SNDTIMEO`.
 pub fn connect_unix_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     let bytes = path.as_os_str().as_bytes();
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -81,7 +67,7 @@ pub fn connect_unix_until(path: &Path, deadline: Instant) -> io::Result<UnixStre
         match err.raw_os_error() {
             Some(libc::EINTR) => continue,
             Some(libc::EAGAIN) => {
-                // On Linux, non-blocking AF_UNIX connect returns EAGAIN when
+                // EXTERNAL: On Linux, non-blocking AF_UNIX connect returns EAGAIN when
                 // the listener backlog is full; retry until deadline.
                 thread::sleep(rem.min(Duration::from_millis(10)));
             }
@@ -109,7 +95,7 @@ pub fn connect_unix_until(path: &Path, deadline: Instant) -> io::Result<UnixStre
                         ));
                     };
                     thread::sleep(rem.min(Duration::from_millis(10)));
-                    // A socket whose connect attempt already failed cannot be
+                    // EXTERNAL: A socket whose connect attempt already failed cannot be
                     // reused portably (BSDs return EALREADY/EINVAL), so retry
                     // on a fresh socket.
                     fd = open_nonblocking_unix_socket()?;
@@ -124,7 +110,7 @@ pub fn connect_unix_until(path: &Path, deadline: Instant) -> io::Result<UnixStre
         }
     }
 
-    // Clear O_NONBLOCK so subsequent write/read calls honor SO_SNDTIMEO/SO_RCVTIMEO.
+    // EXTERNAL: Clear O_NONBLOCK so subsequent write/read calls honor SO_SNDTIMEO/SO_RCVTIMEO.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
         || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
@@ -243,8 +229,6 @@ mod tests {
             std::env::temp_dir().join(format!("kat-unix-backlog-{}.sock", std::process::id()));
         let _ = fs::remove_file(&path);
 
-        // Bind a Unix listener with backlog=1 and never accept() so filling the
-        // queue forces subsequent connects to stall on the full backlog.
         let bytes = path.as_os_str().as_bytes();
         let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
@@ -287,7 +271,7 @@ mod tests {
                     break;
                 }
                 Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
-                    // BSD/macOS may immediately reject overflowed AF_UNIX
+                    // EXTERNAL: BSD/macOS may immediately reject overflowed AF_UNIX
                     // backlog with ECONNREFUSED rather than EAGAIN; confirm it
                     // fails promptly without blocking.
                     assert!(start.elapsed() < Duration::from_millis(500));

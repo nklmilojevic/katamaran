@@ -2,8 +2,6 @@ use std::sync::OnceLock;
 
 use tokio::runtime::{Handle, Runtime};
 
-/// Shared multi-threaded Tokio runtime for `kat-daemon` async network relays,
-/// Kubernetes proxies/DNS, and control-socket loops.
 pub(crate) fn handle() -> &'static Handle {
     static RT: OnceLock<Runtime> = OnceLock::new();
     static HANDLE: OnceLock<Handle> = OnceLock::new();
@@ -21,8 +19,6 @@ pub(crate) fn handle() -> &'static Handle {
     })
 }
 
-/// Drive a future to completion from synchronous code, safely handling callers
-/// already inside a multi-thread Tokio worker via `block_in_place`.
 pub(crate) fn block_on<F: std::future::Future>(fut: F) -> F::Output {
     if let Ok(cur) = Handle::try_current() {
         tokio::task::block_in_place(|| cur.block_on(fut))

@@ -12,12 +12,10 @@ use crate::xdr::Reader;
 /// Fuzz ONC RPC record framing, XDR primitives, RPC call parsing, and
 /// stateless MOUNT/NFSv3 decoding against an empty virtual export layout.
 pub fn fuzz_rpc_xdr(data: &[u8]) {
-    // 1. Multi-fragment record reader with fragment/size bounds.
     let mut cur = Cursor::new(data);
     let mut rec = Vec::new();
     while let Ok(Some(())) = rpc::read_record(&mut cur, &mut rec) {}
 
-    // 2. XDR low-level decoding primitives.
     let mut r = Reader::new(data);
     let _ = r.u32();
     let _ = r.u64();
@@ -25,7 +23,6 @@ pub fn fuzz_rpc_xdr(data: &[u8]) {
     let _ = r.opaque(4096);
     let _ = r.fixed(16);
 
-    // 3. Direct RPC + NFS/MOUNT dispatch against a read-only nonexistent export root.
     let _ = rpc::parse_call(data);
     let server = Server::new(Layout {
         volumes: PathBuf::from("/nonexistent"),

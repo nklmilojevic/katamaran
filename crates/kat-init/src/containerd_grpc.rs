@@ -1,27 +1,3 @@
-//! Minimal HTTP/2 (h2c) gRPC client over containerd's Unix domain socket for
-//! operations that `ctr` either does not expose or cannot perform without
-//! duplicating layer payloads or losing structured metadata:
-//!
-//! - `Images.List`: returns structured `map<string, string>` labels and target
-//!   descriptors so label values containing commas can never spoof ownership
-//!   markers.
-//! - `Images.Delete` with `DeleteImageRequest.target`: an atomic
-//!   compare-and-delete inside containerd's BoltDB write transaction, leaving
-//!   any concurrent replacement image untouched.
-//! - `Content.Info`: resolves authoritative blob sizes via direct O(1)
-//!   digest-keyed lookups (never `Content.List`, which scans the entire
-//!   namespace in containerd v2.4.2) so unrelated `moby` blobs never slow or
-//!   block a rewrite.
-//! - Zero-copy rewritten image publication (`Leases.Create`/`Delete`,
-//!   `Content.Info`/`Write`/`Update`, `Images.Get`/`Delete`/`Create`): links
-//!   existing `moby` layer blobs into `k8s.io` through containerd's shared
-//!   content commit path without reading, transmitting, or copying layer bytes
-//!   to disk, writes only the rewritten config and manifest blobs with GC child
-//!   labels, re-checks the `moby` source digest, and publishes the tag via
-//!   guarded `Images.Create` (or atomic compare-and-delete + `Images.Create`
-//!   when replacing an existing Katamaran mirror) so concurrent native kubelet
-//!   pulls and `k8s.io` tags Katamaran does not own are never overwritten.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -62,11 +38,7 @@ const MAX_SERVER_FRAME: usize = 1 << 20;
 const MAX_HEADER_BLOCK: usize = 256 << 10;
 const DEFAULT_DYNAMIC_TABLE_SIZE: usize = 4096;
 const DEFAULT_UNARY_RESPONSE_LIMIT: usize = 1 << 20;
-/// Chunk size for streaming metadata blobs over `Content.Write` (fits well
-/// inside HTTP/2's default 65,535-byte window so each chunk round-trips cleanly).
 const CONTENT_WRITE_CHUNK: usize = 32_768;
-/// Maximum number of digest-keyed `Content.Info` lookups processed per chunk in
-/// [`ContentInfoClient::batch_blob_sizes`].
 pub const CONTENT_INFO_BATCH_SIZE: usize = 64;
 
 const GRPC_OK: &str = "0";
@@ -79,11 +51,8 @@ const LEASE_HEADER: &str = "containerd-lease";
 const LEASE_EXPIRE_LABEL: &str = "containerd.io/gc.expire";
 const LEASE_TTL_SECS: u64 = 600;
 const CRI_MANAGED_LABEL: &str = "io.cri-containerd.image";
-/// Per-RPC timeout sent via `grpc-timeout` on `Images.Delete` when replacing an
-/// existing `k8s.io` tag so a stalled connection fails promptly into recovery.
 const DELETE_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// OCI content descriptor (`containerd.types.Descriptor`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Descriptor {
     pub media_type: String,
@@ -92,7 +61,6 @@ pub struct Descriptor {
     pub annotations: HashMap<String, String>,
 }
 
-/// Structured image record (`containerd.services.images.v1.Image`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContainerdImage {
     pub name: String,
@@ -100,38 +68,23 @@ pub struct ContainerdImage {
     pub target: Descriptor,
 }
 
-/// Content blob metadata (`containerd.services.content.v1.Info`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContentInfo {
     pub digest: String,
     pub size: i64,
 }
 
-/// Outcome of a conditional `Images.Delete` RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeleteOutcome {
-    /// Image existed with the expected target digest and was deleted.
     Deleted,
-    /// Image was already absent, or its target digest changed (for example,
-    /// replaced by a concurrent native kubelet pull) and was left untouched.
     NotFoundOrChanged,
 }
 
-/// Error returned by [`publish_rewritten_image`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublishError {
-    /// The `moby` source image was deleted or retagged before publication
-    /// completed; no `k8s.io` image record was modified.
     SourceChanged { expected: String, actual: String },
-    /// The `k8s.io` destination tag changed concurrently (for example, created
-    /// or replaced by a native kubelet pull); the existing `k8s.io` tag was
-    /// left untouched.
     DestinationChanged { expected: String, actual: String },
-    /// Replacing an existing mirror: `Images.Delete` returned an uncertain
-    /// error. The previous content stays pinned under the lease; the caller
-    /// should report this and re-list.
     ReplacementUncertain(String),
-    /// Any other containerd gRPC, content, or I/O error.
     Failed(String),
 }
 
@@ -170,9 +123,6 @@ struct GrpcResponse {
     messages: Vec<Vec<u8>>,
 }
 
-/// List all images in `namespace` via `/containerd.services.images.v1.Images/List`,
-/// returning authoritative target digests and structured label maps without
-/// text splitting. Fails explicitly if the response exceeds `max_response_bytes`.
 pub fn list_images(
     socket_path: &Path,
     namespace: &str,
@@ -198,10 +148,10 @@ pub fn list_images(
     decode_list_images_response(body)
 }
 
-/// Reusable containerd gRPC client for direct digest-keyed `Content.Info`
-/// metadata lookups over a single deadline-bounded Unix-socket HTTP/2
-/// connection (never calling `Content.List`, which scans the entire namespace
-/// in containerd v2.4.2).
+// HOLD: Reusable containerd gRPC client for direct digest-keyed `Content.Info`
+// metadata lookups over a single deadline-bounded Unix-socket HTTP/2
+// connection (never calling `Content.List`, which scans the entire namespace
+// in containerd v2.4.2).
 pub struct ContentInfoClient {
     conn: GrpcConn,
 }
@@ -214,9 +164,6 @@ impl ContentInfoClient {
         })
     }
 
-    /// Look up the authoritative committed byte size of `digest` in `namespace`.
-    /// Returns `Ok(None)` when containerd reports gRPC `NOT_FOUND`, and `Err` on
-    /// transport or RPC failures.
     pub fn blob_size(&mut self, namespace: &str, digest: &str) -> Result<Option<u64>, String> {
         if !is_valid_oci_digest(digest) {
             return Ok(None);
@@ -229,14 +176,6 @@ impl ContentInfoClient {
         Ok(Some(size))
     }
 
-    /// Look up authoritative committed byte sizes for a batch of digests in
-    /// `namespace` via direct digest-keyed `Content.Info` RPCs in bounded
-    /// chunks of [`CONTENT_INFO_BATCH_SIZE`], returning ONLY the subset of
-    /// digests that exist locally.
-    ///
-    /// Invalid digest strings are skipped locally, duplicates are queried once,
-    /// `NOT_FOUND` omits the digest, and all other RPC or shared-deadline
-    /// failures propagate immediately. Never calls `Content.List`.
     pub fn batch_blob_sizes(
         &mut self,
         namespace: &str,
@@ -260,8 +199,6 @@ impl ContentInfoClient {
         Ok(out)
     }
 
-    /// Look up the current target digest of `name` in `namespace` via
-    /// `Images.Get`, returning `Ok(None)` when absent.
     pub fn image_digest(&mut self, namespace: &str, name: &str) -> Result<Option<String>, String> {
         Ok(self
             .conn
@@ -270,12 +207,6 @@ impl ContentInfoClient {
     }
 }
 
-/// Call containerd's `/containerd.services.images.v1.Images/Delete` RPC in
-/// `namespace` with `DeleteImageRequest.target.digest` set to `target_digest`.
-///
-/// Containerd atomically checks that the stored image still points to
-/// `target_digest` before deleting it, preserving any replacement image if the
-/// tag changed after it was inspected.
 #[cfg(test)]
 fn delete_image_if_target_matches(
     socket_path: &Path,
@@ -289,56 +220,14 @@ fn delete_image_if_target_matches(
     conn.delete_image_if_target_matches(namespace, name, target_digest)
 }
 
-/// Expected destination state in `k8s.io` when replacing an existing
-/// Katamaran mirror.
-///
-/// The caller must have established, for this exact digest, that the tag is a
-/// Katamaran publication: it carries the source-digest label and its manifest
-/// carries [`PUBLICATION_ANNOTATION`] (content is immutable per digest, and the
-/// delete is conditional on that digest, so the check cannot race). No other
-/// existing `k8s.io` tag is ever deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedK8sTarget<'a> {
     pub digest: &'a str,
     pub is_cri_managed: bool,
 }
 
-/// Manifest annotation carrying a unique per-publication identifier (the
-/// server-generated lease ID), so every published mirror manifest has a digest
-/// that no earlier publication (and no delayed conditional `Images.Delete`
-/// targeting an earlier digest) can ever match.
 pub const PUBLICATION_ANNOTATION: &str = "io.katamaran.k8s.publication";
 
-/// Publish a metadata-only [`RewritePlan`] into `k8s.io` without reading,
-/// transmitting, or writing a second copy of any layer blobs.
-///
-/// Existing layer blobs from `moby` are linked into `k8s.io` via containerd's
-/// shared-content `Content.Write` commit (`offset == size`, empty `data`), only
-/// the rewritten config and manifest blobs are written (with containerd GC
-/// child labels on the manifest), and a temporary lease protects in-flight
-/// metadata from GC. The `moby` source digest is verified before writing and
-/// immediately before publishing, and re-read after publishing (a retag then
-/// returns [`PublishError::SourceChanged`] so the caller re-lists; the new tag
-/// is kept).
-///
-/// Every publication stamps the manifest with [`PUBLICATION_ANNOTATION`], so
-/// published digests never recur.
-///
-/// `expected_k8s`:
-/// - `None`: create-only `Images.Create`; an existing tag is never touched
-///   ([`PublishError::DestinationChanged`]).
-/// - `Some(target)`: replaces an existing Katamaran mirror (see
-///   [`ExpectedK8sTarget`]) via conditional `Images.Delete(target)` +
-///   create-only `Images.Create`.
-///
-/// Nothing is deleted, and the lease is not released, unless that is
-/// provably safe. If the delete's outcome is uncertain, the lease stays
-/// pinned (until its `gc.expire` TTL) and [`PublishError::ReplacementUncertain`]
-/// is returned so the caller reports it and re-lists: a missing tag is then
-/// recreated from `moby`, and a delayed delete can never match the new
-/// publication's unique digest. If the delete definitely committed but the
-/// create failed, the previous mirror is restored; if that also fails, the
-/// lease stays pinned.
 pub fn publish_rewritten_image(
     socket_path: &Path,
     name: &str,
@@ -386,10 +275,8 @@ fn publish_rewritten_image_with_delete_timeout(
     let deadline = Instant::now() + timeout;
     let mut conn = GrpcConn::connect(socket_path, deadline).map_err(PublishError::Failed)?;
 
-    // 1. Verify `moby` still maps `name` to `plan.source_digest`.
     verify_moby_source_digest(&mut conn, name, &plan.source_digest)?;
 
-    // 2. Look up authoritative stored sizes for each unique layer in `moby`.
     let mut unique_layers: Vec<(&str, i64)> = Vec::new();
     let mut seen_layers: HashSet<&str> = HashSet::new();
     for digest in &plan.layer_digests {
@@ -400,7 +287,6 @@ fn publish_rewritten_image_with_delete_timeout(
             .content_info("moby", digest)
             .map_err(PublishError::Failed)?;
         let Some(info) = info else {
-            // Re-check whether `moby` retagged or removed the source image.
             verify_moby_source_digest(&mut conn, name, &plan.source_digest)?;
             return Err(PublishError::Failed(format!(
                 "layer blob {digest} missing from moby content store"
@@ -415,9 +301,6 @@ fn publish_rewritten_image_with_delete_timeout(
         unique_layers.push((digest.as_str(), info.size));
     }
 
-    // 3. Create a temporary GC lease in `k8s.io` with a server-generated random
-    //    ID (so lease IDs never repeat across guest boots), a fallback
-    //    expiration timestamp, and guaranteed deletion before returning.
     let expire = rfc3339_utc_after(LEASE_TTL_SECS);
     let lease_id = conn
         .create_lease("k8s.io", &[(LEASE_EXPIRE_LABEL, &expire)])
@@ -455,9 +338,6 @@ fn cleanup_lease_best_effort(
     }
 }
 
-/// Recreate `old_image` (whose content is pinned under `lease_id`) if its tag
-/// is absent. If the connection is broken this fails, and the caller keeps the
-/// lease pinned.
 fn restore_if_absent(
     conn: &mut GrpcConn,
     lease_id: &str,
@@ -471,8 +351,6 @@ fn restore_if_absent(
     }
 }
 
-/// Return `manifest` with [`PUBLICATION_ANNOTATION`] set to `publication_id`,
-/// giving each publication a distinct manifest digest.
 fn stamp_publication_id(manifest: &[u8], publication_id: &str) -> Result<Vec<u8>, String> {
     let mut value: serde_json::Value =
         serde_json::from_slice(manifest).map_err(|e| format!("parse rewritten manifest: {e}"))?;
@@ -509,9 +387,6 @@ fn publish_under_lease(
 ) -> Result<Rewritten, PublishError> {
     let config_digest = format!("sha256:{}", plan.new_config_hex);
 
-    // Stamp the manifest with this publication's unique lease ID so its digest
-    // differs from every earlier publication of the same plan (and from any
-    // `k8s.io` target a delayed conditional delete may still be aimed at).
     let manifest_bytes =
         stamp_publication_id(&plan.new_manifest_bytes, lease_id).map_err(PublishError::Failed)?;
     let manifest_digest = format!("sha256:{}", sha256_hex(&manifest_bytes));
@@ -521,7 +396,6 @@ fn publish_under_lease(
         )));
     }
 
-    // 4. Zero-copy link every existing layer blob into `k8s.io`.
     for (idx, &(digest, size)) in unique_layers.iter().enumerate() {
         let write_ref = format!("kat-link-{lease_id}-{idx}");
         if let Err(e) = conn.link_shared_content("k8s.io", lease_id, &write_ref, digest, size) {
@@ -532,7 +406,6 @@ fn publish_under_lease(
         }
     }
 
-    // 5. Write the rewritten config blob into `k8s.io`.
     let cfg_ref = format!("kat-cfg-{lease_id}");
     if let Err(e) = conn.write_content_blob(
         "k8s.io",
@@ -548,8 +421,6 @@ fn publish_under_lease(
         )));
     }
 
-    // 6. Write the rewritten manifest blob with containerd GC child labels so
-    //    `k8s.io` GC keeps the rewritten config and every linked layer alive.
     let mut gc_labels: Vec<(String, String)> = Vec::with_capacity(1 + plan.layer_digests.len());
     gc_labels.push((
         "containerd.io/gc.ref.content.config".into(),
@@ -587,15 +458,8 @@ fn publish_under_lease(
         }
     }
 
-    // 7. Source-digest guard immediately prior to publishing the `k8s.io` tag:
-    //    if Docker concurrently retagged or deleted the source image, abort
-    //    without touching `k8s.io` so the lease cleanup releases any unused
-    //    rewritten metadata.
     verify_moby_source_digest(conn, name, &plan.source_digest)?;
 
-    // 8. Guarded publication of the `k8s.io` image record (never unconditional
-    //    `Images.Update`, so a concurrent native kubelet pull cannot be
-    //    overwritten).
     let manifest_size = i64::try_from(manifest_bytes.len())
         .map_err(|_| PublishError::Failed("rewritten manifest size overflows i64".into()))?;
     let image = ContainerdImage {
@@ -641,8 +505,6 @@ fn publish_under_lease(
                 Some(cur) => cur,
             };
 
-            // The caller proved this digest is a Katamaran publication; also
-            // require the label still present and no concurrent CRI claim.
             let cur_is_labelled = old_image.labels.contains_key(source_digest_label);
             let cur_is_cri_managed =
                 old_image.labels.get(CRI_MANAGED_LABEL).map(String::as_str) == Some("managed");
@@ -653,8 +515,6 @@ fn publish_under_lease(
                 });
             }
 
-            // Pin the previous mirror's content under the lease before deleting
-            // so it can be restored (and is not collected) if anything fails.
             conn.add_lease_resource("k8s.io", lease_id, &old_image.target.digest, "content")
                 .map_err(|e| {
                     PublishError::Failed(format!(
@@ -680,8 +540,6 @@ fn publish_under_lease(
                     });
                 }
                 Err(e) => {
-                    // The delete may or may not have committed (or may still
-                    // commit). Keep everything pinned and let the caller re-list.
                     *keep_lease = true;
                     return Err(PublishError::ReplacementUncertain(format!(
                         "replace {name}: Images.Delete outcome unknown ({e}); previous content stays pinned under lease {lease_id}"
@@ -692,7 +550,6 @@ fn publish_under_lease(
             match conn.create_image("k8s.io", Some(lease_id), &image) {
                 Ok(CreateOutcome::Created) => {}
                 Ok(CreateOutcome::AlreadyExists) => {
-                    // A competing writer took the tag after our delete.
                     return Err(PublishError::DestinationChanged {
                         expected: expected.digest.to_string(),
                         actual: "<exists>".into(),
@@ -715,10 +572,6 @@ fn publish_under_lease(
         }
     }
 
-    // 9. Non-destructive source re-check: if Docker retagged the source after
-    //    step 7 (e.g. during the startup sync, before the event subscription
-    //    is open), report it so the caller re-lists and replaces this mirror.
-    //    A removal or an unreadable source keeps the new mirror as is.
     match verify_moby_source_digest(conn, name, &plan.source_digest) {
         Err(PublishError::SourceChanged { expected, actual }) if actual != "<deleted>" => {
             Err(PublishError::SourceChanged { expected, actual })
@@ -749,8 +602,6 @@ fn verify_moby_source_digest(
     }
 }
 
-/// Stateful HTTP/2 (h2c) client connection over a Unix domain socket bounded
-/// by a single shared deadline across connect, write, and read operations.
 struct GrpcConn {
     stream: UnixStream,
     deadline: Instant,
@@ -774,9 +625,6 @@ impl GrpcConn {
             .set_write_timeout(Some(left))
             .map_err(|e| format!("set write timeout: {e}"))?;
 
-        // Client connection preface + initial SETTINGS:
-        // - HEADER_TABLE_SIZE = 0 (we still decode server dynamic entries if sent)
-        // - INITIAL_WINDOW_SIZE = 1 MiB for large responses like Images.List
         stream
             .write_all(CLIENT_PREFACE)
             .map_err(|e| format!("write h2 preface: {e}"))?;
@@ -863,7 +711,7 @@ impl GrpcConn {
 
     fn apply_read_timeout(&self, op: &str) -> Result<Duration, String> {
         let left = remaining_or_timeout(self.deadline, op)?;
-        // Best-effort refresh: on macOS/BSD, setsockopt(SO_RCVTIMEO) returns
+        // EXTERNAL: Best-effort refresh: on macOS/BSD, setsockopt(SO_RCVTIMEO) returns
         // EINVAL once the peer closes its half of a Unix socket even while
         // response frames remain buffered in the kernel receive queue.
         let _ = self.stream.set_read_timeout(Some(left));
@@ -985,9 +833,6 @@ impl GrpcConn {
         res
     }
 
-    /// Send `bytes` as HTTP/2 DATA frames on `state.sid`, respecting peer
-    /// connection and stream flow-control windows. If the peer closes `sid`
-    /// early (for example, `AlreadyExists` trailers-only), stops sending cleanly.
     fn send_stream_data(
         &mut self,
         state: &mut StreamState,
@@ -1136,9 +981,6 @@ impl GrpcConn {
                             _ => {}
                         }
                     }
-                    // Best-effort ACK: a peer that already sent the full
-                    // response and closed its socket may return EPIPE while
-                    // response frames remain buffered for us to read.
                     self.send_control_frame(FRAME_SETTINGS, FLAG_ACK, 0, &[], op, true)?;
                 }
             }
@@ -1346,7 +1188,7 @@ impl GrpcConn {
         )?;
         match resp.grpc_status.as_str() {
             GRPC_OK => Ok(DeleteOutcome::Deleted),
-            // gRPC status 5 = NOT_FOUND: returned both when the image does not
+            // EXTERNAL: gRPC status 5 = NOT_FOUND: returned both when the image does not
             // exist and when DeleteImageRequest.target.digest does not match.
             GRPC_NOT_FOUND => Ok(DeleteOutcome::NotFoundOrChanged),
             code => Err(format!(
@@ -1556,15 +1398,15 @@ impl GrpcConn {
         }
     }
 
-    /// Link an already-committed shared content blob (from `moby`) into
-    /// `namespace` (`k8s.io`) with zero disk writes and zero payload bytes.
-    ///
-    /// In containerd's shared content store (`core/metadata/content.go`),
-    /// passing `expected = digest` and `total = size` causes `Writer` to open a
-    /// shared `namespacedWriter` (`nw.w == nil`, `ws.Offset == size`) without
-    /// creating any ingest file. Sending `action = COMMIT`, `offset = size`,
-    /// `data = &[]` matches `ws.Offset`, skips `Truncate`/`createAndCopy`, and
-    /// commits the BoltDB reference directly.
+    // HOLD: Link an already-committed shared content blob (from `moby`) into
+    // `namespace` (`k8s.io`) with zero disk writes and zero payload bytes.
+    //
+    // In containerd's shared content store (`core/metadata/content.go`),
+    // passing `expected = digest` and `total = size` causes `Writer` to open a
+    // shared `namespacedWriter` (`nw.w == nil`, `ws.Offset == size`) without
+    // creating any ingest file. Sending `action = COMMIT`, `offset = size`,
+    // `data = &[]` matches `ws.Offset`, skips `Truncate`/`createAndCopy`, and
+    // commits the BoltDB reference directly.
     fn link_shared_content(
         &mut self,
         namespace: &str,
@@ -1599,10 +1441,6 @@ impl GrpcConn {
         }
     }
 
-    /// Write a metadata blob (`new_config` or `new_manifest`) into `namespace`
-    /// over bidirectional-streaming `/containerd.services.content.v1.Content/Write`,
-    /// chunking at [`CONTENT_WRITE_CHUNK`] bytes so multi-megabyte configs
-    /// respect HTTP/2 flow control without deadlock.
     fn write_content_blob(
         &mut self,
         namespace: &str,
@@ -1679,9 +1517,6 @@ impl GrpcConn {
                     .map_err(|e| format!("flush h2 Content.Write chunk: {e}"))?;
 
                 if !is_last {
-                    // Wait for the server's per-chunk WriteContentResponse (or
-                    // early stream termination such as ALREADY_EXISTS) so both
-                    // sides stay synchronized under HTTP/2 flow control.
                     let target_msgs = state.messages.len() + 1;
                     while state.messages.len() < target_msgs && !state.ended {
                         self.read_one_frame(&mut state, op)?;
@@ -1822,8 +1657,6 @@ fn strip_data_padding(payload: &[u8], flags: u8) -> Result<&[u8], String> {
     Ok(&rest[..rest.len() - pad_len])
 }
 
-/// Format `now + delta_secs` as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) for
-/// containerd's `containerd.io/gc.expire` lease label.
 fn rfc3339_utc_after(delta_secs: u64) -> String {
     let unix_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1840,7 +1673,6 @@ fn format_rfc3339_utc(unix_secs: u64) -> String {
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
 
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
@@ -1854,16 +1686,9 @@ fn format_rfc3339_utc(unix_secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-// ---------------------------------------------------------------------------
-// Proto3 encoders and decoders for containerd v2.4.2 gRPC services
-// ---------------------------------------------------------------------------
-
 const WRITE_ACTION_WRITE: u64 = 1;
 const WRITE_ACTION_COMMIT: u64 = 2;
 
-/// True when `digest` matches the OCI `<algorithm>:<encoded>` grammar
-/// (`[a-z0-9+._-]+:[a-zA-Z0-9=_-]+`). Invalid digests cannot exist in
-/// containerd's content store and are skipped locally without an RPC.
 fn is_valid_oci_digest(digest: &str) -> bool {
     let Some((algo, encoded)) = digest.split_once(':') else {
         return false;
@@ -1878,10 +1703,6 @@ fn is_valid_oci_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'_' | b'-'))
 }
 
-/// Encode `containerd.services.images.v1.DeleteImageRequest`:
-/// - field 1 (string): `name`
-/// - field 3 (message `containerd.types.Descriptor`): `target`
-///   - field 2 (string): `digest`
 fn encode_delete_image_request(name: &str, target_digest: &str) -> Vec<u8> {
     let mut target = Vec::with_capacity(target_digest.len() + 4);
     encode_proto_bytes(&mut target, 2, target_digest.as_bytes());
@@ -1935,9 +1756,6 @@ fn encode_create_image_request(img: &ContainerdImage) -> Vec<u8> {
     out
 }
 
-/// `containerd.services.leases.v1.AddResourceRequest`:
-/// - field 1 (string): `id`
-/// - field 2 (message `Resource`): `id = 1`, `type = 2`
 fn encode_add_lease_resource_request(
     lease_id: &str,
     resource_id: &str,
@@ -1958,9 +1776,9 @@ fn encode_add_lease_resource_request(
     out
 }
 
-/// `containerd.services.leases.v1.CreateRequest`:
-/// - field 1 (string): `id` (omitted so containerd generates a unique random ID)
-/// - field 3 (map<string, string>): `labels`
+// EXTERNAL: `containerd.services.leases.v1.CreateRequest`:
+// - field 1 (string): `id` (omitted so containerd generates a unique random ID)
+// - field 3 (map<string, string>): `labels`
 fn encode_create_lease_request(labels: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for &(k, v) in labels {
@@ -1969,9 +1787,6 @@ fn encode_create_lease_request(labels: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// `containerd.services.content.v1.UpdateRequest`:
-/// - field 1 (message `Info`): `digest = 1`, `labels = 5`
-/// - field 2 (message `FieldMask`): `paths = 1`
 fn encode_update_content_labels_request(digest: &str, labels: &[(String, String)]) -> Vec<u8> {
     let mut info = Vec::new();
     encode_proto_bytes(&mut info, 1, digest.as_bytes());
@@ -1987,14 +1802,6 @@ fn encode_update_content_labels_request(digest: &str, labels: &[(String, String)
     out
 }
 
-/// `containerd.services.content.v1.WriteContentRequest`:
-/// - field 1 (enum): `action`
-/// - field 2 (string): `ref`
-/// - field 3 (int64): `total`
-/// - field 4 (string): `expected`
-/// - field 5 (int64): `offset`
-/// - field 6 (bytes): `data`
-/// - field 7 (map<string, string>): `labels`
 fn encode_write_content_request(
     action: u64,
     write_ref: &str,
@@ -2269,9 +2076,6 @@ fn decode_content_info_response(mut data: &[u8]) -> Result<Option<ContentInfo>, 
     Ok(info)
 }
 
-/// Decode `containerd.services.leases.v1.CreateResponse`:
-/// - field 1 (message `Lease`):
-///   - field 1 (string): `id`
 fn decode_create_lease_response(mut data: &[u8]) -> Result<String, String> {
     let mut lease_id = String::new();
     while !data.is_empty() {
@@ -2300,14 +2104,10 @@ fn decode_create_lease_response(mut data: &[u8]) -> Result<String, String> {
     Ok(lease_id)
 }
 
-// ---------------------------------------------------------------------------
-// HTTP/2 framing & RFC 7541 HPACK
-// ---------------------------------------------------------------------------
-
 fn frame_grpc_message(payload: &[u8]) -> Result<Vec<u8>, String> {
     let len = u32::try_from(payload.len()).map_err(|_| "gRPC message too large".to_string())?;
     let mut framed = Vec::with_capacity(5 + payload.len());
-    framed.push(0); // uncompressed
+    framed.push(0);
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(payload);
     Ok(framed)
@@ -2381,7 +2181,6 @@ fn strip_headers_framing(payload: &[u8], flags: u8) -> Result<Vec<u8>, String> {
     Ok(slice[..slice.len() - pad_len].to_vec())
 }
 
-/// Encode headers using RFC 7541 §6.2.2 literal header fields without indexing.
 fn encode_request_headers(headers: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for &(name, value) in headers {
@@ -2440,8 +2239,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// RFC 7541 HPACK decoder supporting static table, dynamic table with eviction,
-/// table size updates, and Appendix B Huffman decoding.
 struct HpackDecoder {
     dynamic: VecDeque<(String, String)>,
     dynamic_bytes: usize,
@@ -2473,20 +2270,17 @@ impl HpackDecoder {
         while !input.is_empty() {
             let b = input[0];
             if b & 0x80 != 0 {
-                // Indexed Header Field (§6.1)
                 saw_header = true;
                 let (idx, rest) = decode_hpack_int(input, 7)?;
                 input = rest;
                 out.push(self.lookup(idx)?);
             } else if b & 0x40 != 0 {
-                // Literal Header Field with Incremental Indexing (§6.2.1)
                 saw_header = true;
                 let (name, val, rest) = self.decode_literal(input, 6)?;
                 input = rest;
                 self.insert(name.clone(), val.clone());
                 out.push((name, val));
             } else if b & 0x20 != 0 {
-                // Dynamic Table Size Update (§6.3 / §4.2)
                 if saw_header {
                     return Err("HPACK dynamic table size update after header field".into());
                 }
@@ -2501,7 +2295,6 @@ impl HpackDecoder {
                 self.max_size = new_max;
                 self.evict();
             } else {
-                // Literal without Indexing (§6.2.2) or Never Indexed (§6.2.3)
                 saw_header = true;
                 let (name, val, rest) = self.decode_literal(input, 4)?;
                 input = rest;
@@ -2657,7 +2450,6 @@ fn huffman_decode(src: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// RFC 7541 Appendix A static table (1-based indices 1..=61).
 const STATIC_TABLE: [(&str, &str); 61] = [
     (":authority", ""),
     (":method", "GET"),
@@ -2722,7 +2514,6 @@ const STATIC_TABLE: [(&str, &str); 61] = [
     ("www-authenticate", ""),
 ];
 
-/// RFC 7541 Appendix B Huffman codes for bytes 0..=255.
 #[rustfmt::skip]
 const HUFFMAN_CODES: [u32; 256] = [
     0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,
@@ -2759,7 +2550,6 @@ const HUFFMAN_CODES: [u32; 256] = [
     0x7ffffeb, 0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee,
 ];
 
-/// RFC 7541 Appendix B Huffman code lengths (in bits) for bytes 0..=255.
 #[rustfmt::skip]
 const HUFFMAN_CODE_LEN: [u8; 256] = [
     13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
@@ -2842,7 +2632,7 @@ mod tests {
     }
 
     fn send_grpc_ok(conn: &mut UnixStream, sid: u32, resp_proto: &[u8]) {
-        let mut hdr = vec![0x88]; // :status 200
+        let mut hdr = vec![0x88];
         encode_hpack_huffman_header(&mut hdr, "content-type", "application/grpc", false);
         write_frame(conn, FRAME_HEADERS, FLAG_END_HEADERS, sid, &hdr).unwrap();
         let framed = frame_grpc_message(resp_proto).unwrap();
@@ -2863,7 +2653,7 @@ mod tests {
     }
 
     fn send_grpc_err(conn: &mut UnixStream, sid: u32, status: &str, msg: &str) {
-        let mut trl = vec![0x88]; // :status 200
+        let mut trl = vec![0x88];
         encode_hpack_huffman_header(&mut trl, "content-type", "application/grpc", false);
         encode_hpack_huffman_header(&mut trl, "grpc-status", status, false);
         encode_hpack_huffman_header(&mut trl, "grpc-message", msg, false);
@@ -3201,10 +2991,10 @@ mod tests {
         assert_eq!(huffman_decode(&rfc_vec).unwrap(), b"www.example.com");
 
         let mut block = Vec::new();
-        block.push(0x88); // static index 8 -> :status: 200
+        block.push(0x88);
         encode_hpack_huffman_header(&mut block, "grpc-status", "5", true);
         encode_hpack_huffman_header(&mut block, "grpc-message", "image%20not%20found", false);
-        block.push(0xbe); // dynamic index 62 -> grpc-status: 5
+        block.push(0xbe);
 
         let mut dec = HpackDecoder::new(4096);
         let hdrs = dec.decode(&block).unwrap();
@@ -3217,10 +3007,6 @@ mod tests {
         assert_eq!(hdrs[3], ("grpc-status".into(), "5".into()));
     }
 
-    /// Regression test: if kubelet replaces a rewritten tag with a native pull
-    /// between `list_ctr_images` and `retire_rewritten_image`, containerd's
-    /// conditional `Images.Delete` RPC (`DeleteImageRequest.target`) returns
-    /// NOT_FOUND and leaves the newly pulled native image intact.
     #[test]
     fn conditional_delete_preserves_native_replacement_on_digest_mismatch() {
         let (dir, sock) = temp_sock("delete");
@@ -3357,10 +3143,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: `Images.List` decodes structured protobuf label maps so
-    /// a comma-separated ownership marker embedded inside another label's value
-    /// cannot impersonate `io.katamaran.k8s.source-digest`, and enforces
-    /// `max_response_bytes` explicitly instead of silently truncating.
     #[test]
     fn list_images_decodes_structured_labels_with_commas_and_enforces_limit() {
         let (dir, sock) = temp_sock("list");
@@ -3401,7 +3183,6 @@ mod tests {
         };
         encode_proto_bytes(&mut list_resp, 1, &encode_image(&unrelated));
         encode_proto_bytes(&mut list_resp, 1, &encode_image(&genuine));
-        // Add enough filler images to exceed HTTP/2's default 64 KiB window.
         for i in 0..200 {
             let filler = ContainerdImage {
                 name: format!("docker.io/library/filler-{i:03}:latest"),
@@ -3497,7 +3278,6 @@ mod tests {
             Some("sha256:real-source")
         );
 
-        // Tighter response cap must fail explicitly rather than returning a partial list.
         let err = list_images(&sock, "k8s.io", 4096, Duration::from_secs(5)).unwrap_err();
         assert!(err.contains("exceeded"), "{err}");
 
@@ -3507,59 +3287,28 @@ mod tests {
 
     #[derive(Default)]
     struct MockContainerdState {
-        /// Shared underlying content store: digest -> size (represents blobs on
-        /// disk; huge layer sizes need zero RAM allocation here).
         shared_store: HashMap<String, i64>,
-        /// Per-namespace committed content metadata: (ns, digest) -> (size, labels).
         ns_content: HashMap<(String, String), (i64, HashMap<String, String>)>,
-        /// Per-namespace images: (ns, name) -> ContainerdImage.
         images: HashMap<(String, String), ContainerdImage>,
-        /// Active leases: (ns, lease_id) -> labels.
         leases: HashMap<(String, String), HashMap<String, String>>,
-        /// Pinned resources recorded via `Leases.AddResource`: (ns, lease_id, resource_type, resource_id).
         lease_resources: Vec<(String, String, String, String)>,
-        /// Server-side counter for generating unique lease IDs when `CreateRequest.id` is omitted.
         next_lease_seq: u64,
-        /// Simulated remaining disk headroom on the shared data disk (bytes).
         remaining_disk_bytes: i64,
-        /// Total raw payload bytes written into ingest files across all Content.Write calls.
         total_disk_bytes_written: i64,
-        /// Optional hook: mutate `moby` target right after manifest write commits.
         mutate_moby_after_manifest: Option<(String, String)>,
-        /// Optional hook: insert or replace a `k8s.io` image right after manifest write commits.
         mutate_k8s_after_manifest: Option<ContainerdImage>,
-        /// Optional hook: fail the next `k8s.io` `Images.Create` RPC with gRPC INTERNAL.
         fail_next_k8s_create: bool,
-        /// Optional hook: after committing a `k8s.io` `Images.Delete`, drop the
-        /// connection without replying (making Delete outcome uncertain) and
-        /// optionally insert a competing `k8s.io` image.
         drop_after_k8s_delete: Option<Option<ContainerdImage>>,
-        /// Optional hook: on a `k8s.io` `Images.Delete`, drop Connection 1
-        /// WITHOUT deleting yet, then run the conditional delete asynchronously
-        /// after `Duration` and notify the `Sender<bool>` (true iff it deleted)
-        /// — modelling an in-flight BoltDB delete that executes EVEN AFTER
-        /// `publish_rewritten_image` returns and releases its lease.
         delayed_k8s_delete: Option<(Duration, std::sync::mpsc::Sender<bool>)>,
-        /// Optional hook: once `k8s.io` `Images.Delete` commits, fail subsequent
-        /// `k8s.io` `Images.Get` RPCs (to verify recovery keeps the lease pinned
-        /// when recovery itself fails).
         fail_k8s_get_after_delete: bool,
-        /// Optional hook: when the next `k8s.io` `Images.Delete` arrives,
-        /// retarget this `moby` image to `Some(digest)` or remove it (`None`),
-        /// modelling Docker changing the source while the delete is in flight.
         mutate_moby_on_k8s_delete: Option<(String, Option<String>)>,
         k8s_create_calls: usize,
-        /// Optional hook: retarget this `moby` image right after the next
-        /// successful `k8s.io` `Images.Create` (Docker retagging mid-publish).
         retarget_moby_after_k8s_create: Option<(String, String)>,
         k8s_delete_committed: bool,
         k8s_delete_calls: usize,
         last_delete_grpc_timeout: Option<String>,
-        /// Count of `Images.Update` RPCs received (must remain 0 under CAS publish).
         images_update_calls: usize,
-        /// Optional image name that triggers a gRPC INTERNAL error on `Images.Get`.
         fail_get_image: Option<String>,
-        /// Call counters for verifying direct `Content.Info` vs `Content.List`.
         content_info_calls: usize,
         content_list_calls: usize,
     }
@@ -3651,7 +3400,6 @@ mod tests {
                                 .unwrap_or_default();
 
                             if path == "/containerd.services.content.v1.Content/Write" {
-                                // Process every complete gRPC WriteContentRequest message as it arrives.
                                 while buf.len() >= 5 {
                                     let mlen = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]])
                                         as usize;
@@ -3684,10 +3432,6 @@ mod tests {
                                         break;
                                     }
 
-                                    // Emulate containerd's shared-content fast path:
-                                    // only when `expected` exists in shared_store with matching
-                                    // size AND `offset == size` AND `data.is_empty()` does
-                                    // containerd skip `createAndCopy` / ingest writes.
                                     let shared_size = st.shared_store.get(&expected).copied();
                                     let is_zero_copy_shared = shared_size.is_some_and(|ss| {
                                         (wreq.total == 0 || wreq.total == ss)
@@ -3697,12 +3441,11 @@ mod tests {
                                     });
 
                                     if !is_zero_copy_shared {
-                                        // Non-shared write or Truncate/createAndCopy consumes disk headroom.
                                         let write_bytes = if let Some(ss) = shared_size
                                             && wreq.offset == 0
                                             && wreq.data.is_empty()
                                         {
-                                            ss // models wr.Truncate(0) -> createAndCopy!
+                                            ss
                                         } else {
                                             wreq.data.len() as i64
                                         };
@@ -3790,7 +3533,6 @@ mod tests {
                                         }
                                         active_write.remove(&sid);
                                     } else {
-                                        // Intermediate WRITE response.
                                         drop(st);
                                         if entry.3.len() == wreq.data.len() {
                                             let mut hdr = vec![0x88];
@@ -3905,7 +3647,6 @@ mod tests {
                                                 }
                                                 let _ = done_tx.send(still_matches);
                                             });
-                                            // Drop socket without replying while the delete is still in flight.
                                             break;
                                         }
                                         st.images.remove(&key);
@@ -3922,7 +3663,6 @@ mod tests {
                                                 );
                                             }
                                             drop(st);
-                                            // Drop socket without replying so client sees uncertain delete outcome.
                                             break;
                                         }
                                         send_grpc_ok(&mut conn, sid, &[]);
@@ -4058,8 +3798,6 @@ mod tests {
                                         continue;
                                     }
 
-                                    // Stream multiple batched ListContentResponse messages like containerd,
-                                    // or trailers-only with zero DATA frames when no blobs match.
                                     let mut items: Vec<(String, i64, HashMap<String, String>)> = st
                                         .ns_content
                                         .iter()
@@ -4242,19 +3980,13 @@ mod tests {
         }
     }
 
-    /// Regression test: mirroring a 10 GiB amd64 image when remaining disk
-    /// headroom is only 1 MiB (enough for rewritten metadata, far less than a
-    /// second copy of the layer) must succeed by linking the shared layer blob
-    /// with zero bytes copied, setting GC child labels, and cleaning up its
-    /// temporary lease. Also exercises idempotent re-publish and guarded CAS
-    /// replacement without calling `Images.Update`.
     #[test]
     fn publish_rewritten_image_links_10gib_layer_zero_copy_under_1mib_disk_headroom() {
         let (dir, sock) = temp_sock("zero-copy");
         let listener = UnixListener::bind(&sock).unwrap();
 
         let huge_layer_digest = format!("sha256:{}", "a".repeat(64));
-        let huge_layer_size: i64 = 10 << 30; // 10 GiB
+        let huge_layer_size: i64 = 10 << 30;
         let plan = sample_plan(
             &huge_layer_digest,
             br#"{"architecture":"arm64","os":"linux"}"#.to_vec(),
@@ -4279,8 +4011,6 @@ mod tests {
                     },
                 },
             )]),
-            // Only 1 MiB of free disk space: writing a second copy of the 10 GiB
-            // layer would fail immediately with RESOURCE_EXHAUSTED ("no space").
             remaining_disk_bytes: 1 << 20,
             ..Default::default()
         }));
@@ -4296,8 +4026,6 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        // The published manifest is the plan's manifest stamped with a unique
-        // publication ID, so its digest differs from the canonical rewrite.
         assert_ne!(
             rewritten.manifest,
             format!("sha256:{}", plan.new_manifest_hex)
@@ -4317,14 +4045,12 @@ mod tests {
                 st.leases.is_empty(),
                 "temporary lease must be deleted after publish"
             );
-            // Layer is linked into k8s.io with its full 10 GiB size.
             assert_eq!(
                 st.ns_content
                     .get(&("k8s.io".into(), huge_layer_digest.clone()))
                     .map(|(sz, _)| *sz),
                 Some(huge_layer_size)
             );
-            // Manifest carries GC labels keeping config + layer pinned.
             let (_, m_labels) = &st.ns_content[&("k8s.io".into(), rewritten.manifest.clone())];
             assert_eq!(
                 m_labels
@@ -4338,7 +4064,6 @@ mod tests {
                     .map(String::as_str),
                 Some(huge_layer_digest.as_str())
             );
-            // k8s.io image points to the rewritten manifest with source-digest label.
             let k8s_img = &st.images[&("k8s.io".into(), "docker.io/library/huge:dev".into())];
             assert_eq!(k8s_img.target.digest, rewritten.manifest);
             assert_eq!(
@@ -4350,8 +4075,6 @@ mod tests {
             );
         }
 
-        // Second publish over the existing mirror (config/layers already in
-        // k8s.io) swaps to a fresh publication digest via guarded CAS.
         let republished = publish_rewritten_image(
             &sock,
             "docker.io/library/huge:dev",
@@ -4364,8 +4087,6 @@ mod tests {
         assert_ne!(republished.manifest, rewritten.manifest);
         assert_eq!(republished.config, rewritten.config);
 
-        // Third publish replacing an older Katamaran mirror digest uses atomic
-        // compare-and-delete + Create (never unconditional Images.Update).
         {
             let mut st = state.lock().unwrap();
             let k8s_img = st
@@ -4398,9 +4119,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: a concurrent native kubelet pull in `k8s.io` must NEVER
-    /// be overwritten by `publish_rewritten_image` (neither when `k8s.io` was
-    /// initially absent nor when replacing a prior mirror digest).
     #[test]
     fn publish_rewritten_image_preserves_concurrent_native_k8s_tag_without_update() {
         let (dir, sock) = temp_sock("dest-changed");
@@ -4445,8 +4163,6 @@ mod tests {
 
         let server = spawn_mock_containerd(listener, Arc::clone(&state), 2, 65_535);
 
-        // Case 1: k8s.io tag was absent when sync listed it, and kubelet pulled
-        // a native arm64 tag before Images.Create ran -> DestinationChanged!
         let err = publish_rewritten_image(
             &sock,
             "docker.io/library/app:dev",
@@ -4473,8 +4189,6 @@ mod tests {
             );
         }
 
-        // Case 2: sync expected to replace `sha256:old-mirror`, but kubelet
-        // already replaced it with `sha256:native-kubelet-arm64` -> DestinationChanged!
         let err = publish_rewritten_image(
             &sock,
             "docker.io/library/app:dev",
@@ -4507,9 +4221,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: if Docker retags the `moby` source image before the
-    /// pre-publish guard runs, `publish_rewritten_image` returns `SourceChanged`,
-    /// leaves `k8s.io` images untouched, and deletes its temporary lease.
     #[test]
     fn publish_rewritten_image_aborts_on_concurrent_source_change_and_cleans_lease() {
         let (dir, sock) = temp_sock("source-changed");
@@ -4576,8 +4287,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: multi-chunk metadata blobs exceeding HTTP/2's 64 KiB
-    /// flow-control window upload cleanly over `Content.Write`.
     #[test]
     fn publish_rewritten_image_streams_large_config_with_http2_flow_control() {
         let (dir, sock) = temp_sock("large-cfg");
@@ -4611,7 +4320,6 @@ mod tests {
             ..Default::default()
         }));
 
-        // Small initial window (40 KiB) forces multiple HTTP/2 WINDOW_UPDATE round-trips.
         let server = spawn_mock_containerd(listener, Arc::clone(&state), 1, 40_960);
         let rewritten = publish_rewritten_image(
             &sock,
@@ -4648,10 +4356,6 @@ mod tests {
         assert!(err.to_string().contains("digest-qualified"), "{err}");
     }
 
-    /// Regression test: an unexpired lease left behind by an earlier guest boot
-    /// (for example after an unexpected VM restart while `/var/lib/containerd`
-    /// survived) must not collide with a subsequent rewrite publish or be
-    /// deleted by it.
     #[test]
     fn publish_rewritten_image_uses_server_generated_lease_id_across_restarts() {
         let (dir, sock) = temp_sock("lease-restart");
@@ -4722,8 +4426,6 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
 
         let mut ns_content = HashMap::new();
-        // Populate thousands of unrelated blobs with large labels to mirror a
-        // busy `moby` store; per-digest `Content.Info` only touches queried keys.
         for i in 0..500u64 {
             ns_content.insert(
                 ("moby".into(), format!("sha256:{i:064x}")),
@@ -4756,19 +4458,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: `ContentInfoClient::batch_blob_sizes` uses direct
-    /// digest-keyed `Content.Info` lookups (NEVER `Content.List`) for both small
-    /// batches (such as a one-layer manifest's config + layer) and large runs of
-    /// 511+ absent index siblings, preserving deduplication, `NOT_FOUND`
-    /// omission, and explicit propagation of non-`NOT_FOUND` RPC errors.
     #[test]
     fn content_info_client_batch_blob_sizes_uses_direct_info_without_content_list() {
         let (dir, sock) = temp_sock("batch");
         let listener = UnixListener::bind(&sock).unwrap();
 
         let mut ns_content = HashMap::new();
-        // Populate 500 unrelated blobs with padded labels; direct Content.Info
-        // lookups must never scan them or call Content.List.
         for i in 0..500u64 {
             ns_content.insert(
                 ("moby".into(), format!("sha256:0000{i:060x}")),
@@ -4796,8 +4491,6 @@ mod tests {
 
         let mut client = ContentInfoClient::connect(&sock, Duration::from_secs(5)).unwrap();
 
-        // 1. Small multi-digest batch (e.g. a 1-layer manifest's config + layer):
-        //    resolves via direct Content.Info with zero Content.List calls.
         let small = client
             .batch_blob_sizes("moby", &[hit_a.as_str(), hit_b.as_str()])
             .unwrap();
@@ -4813,9 +4506,6 @@ mod tests {
             assert_eq!(st.content_info_calls, 2);
         }
 
-        // 2. Large batch with 511 absent digests + 3 present digests + duplicate
-        //    + invalid digest strings -> 514 unique valid Content.Info calls,
-        //    zero Content.List calls.
         let absent: Vec<String> = (0..511u64)
             .map(|i| format!("sha256:eeee{i:060x}"))
             .collect();
@@ -4827,7 +4517,7 @@ mod tests {
         }
         query.push(&hit_a);
         query.push(&hit_b);
-        query.push(&hit_b); // duplicate should be deduplicated
+        query.push(&hit_b);
         for d in &absent[256..] {
             query.push(d.as_str());
         }
@@ -4839,7 +4529,6 @@ mod tests {
         assert_eq!(got.get(&hit_b).copied(), Some(222));
         assert_eq!(got.get(&hit_c).copied(), Some(333));
 
-        // 3. All-absent batch returns empty map cleanly with zero Content.List calls.
         let absent_only: Vec<&str> = absent[..4].iter().map(String::as_str).collect();
         assert!(
             client
@@ -4848,7 +4537,6 @@ mod tests {
                 .is_empty()
         );
 
-        // 4. Non-NOT_FOUND RPC errors propagate explicitly.
         let err = client
             .batch_blob_sizes("moby", &[hit_a.as_str(), "sha256:trigger-rpc-error"])
             .unwrap_err();
@@ -4861,7 +4549,6 @@ mod tests {
             st.content_list_calls, 0,
             "batch_blob_sizes must never trigger a full-namespace Content.List scan"
         );
-        // 2 (small) + 514 (large unique valid) + 4 (absent_only) + 2 (error test)
         assert_eq!(st.content_info_calls, 522);
         drop(st);
 
@@ -4869,12 +4556,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: when replacing an existing `k8s.io` mirror and
-    /// `Images.Delete` commits but the following `Images.Create` fails,
-    /// `publish_rewritten_image` pins the old target under the lease before
-    /// deleting and restores the full previous image record (target,
-    /// annotations, and all labels) over a fresh bounded create-only connection
-    /// so pods never lose a previously working tag.
     #[test]
     fn publish_rewritten_image_restores_old_tag_when_replacement_create_fails() {
         let (dir, sock) = temp_sock("restore");
@@ -4933,8 +4614,6 @@ mod tests {
             ..Default::default()
         }));
 
-        // One connection: delete commits, create fails, and the previous
-        // mirror is restored on the same connection (Get -> NOT_FOUND -> Create).
         let server = spawn_mock_containerd(listener, Arc::clone(&state), 1, 65_535);
 
         let err = publish_rewritten_image(
@@ -4979,12 +4658,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: if `Images.Delete`'s outcome is uncertain (connection
-    /// drops after the delete commits) and a competing writer (e.g. a native
-    /// kubelet pull) creates a new tag, publication stops: nothing is created,
-    /// the competing tag is untouched, the lease pinning the previous content
-    /// is NOT released, and `ReplacementUncertain` is returned for the caller
-    /// to report and re-list.
     #[test]
     fn publish_rewritten_image_uncertain_delete_keeps_lease_and_reports() {
         let (dir, sock) = temp_sock("uncertain");
@@ -5047,8 +4720,6 @@ mod tests {
             ..Default::default()
         }));
 
-        // Connection 1: publish (drops after the delete commits, inserting a
-        // competing image). Nothing else runs: no recovery connection.
         let server = spawn_mock_containerd(listener, Arc::clone(&state), 1, 65_535);
 
         let err = publish_rewritten_image(
@@ -5088,10 +4759,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: if recovery itself fails after deleting an existing tag,
-    /// `publish_rewritten_image` MUST NOT delete the temporary lease (leaving
-    /// `old_image.target.digest` pinned until `gc.expire`) and must report the
-    /// recovery error.
     #[test]
     fn publish_rewritten_image_keeps_lease_pinned_when_recovery_fails() {
         let (dir, sock) = temp_sock("keep-lease");
@@ -5201,11 +4868,6 @@ mod tests {
         }
     }
 
-    /// Regression test: an UNLABELLED `k8s.io` tag (a native kubelet/`ctr`
-    /// pull or a native mirror, possibly a multi-platform index whose arm64
-    /// blobs are still being filled in) is never deleted or replaced, even if
-    /// the caller passes it as the expected target, because an interrupted
-    /// Delete→Create swap could lose a tag Katamaran cannot rebuild.
     #[test]
     fn publish_rewritten_image_never_replaces_unlabelled_k8s_tag() {
         let (dir, sock) = temp_sock("unowned");
@@ -5275,12 +4937,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test: a replacement whose `Images.Delete` stays in flight
-    /// (uncertain) is reported and keeps its lease; the caller's re-list then
-    /// replaces the still-present old mirror under a FRESH publication digest,
-    /// so when the delayed delete of the old digest finally executes it cannot
-    /// remove the current tag (every publication's digest is unique, even for
-    /// a byte-identical plan).
     #[test]
     fn publish_rewritten_image_delayed_delete_cannot_hit_later_republication() {
         let (dir, sock) = temp_sock("recycle");
@@ -5302,7 +4958,6 @@ mod tests {
                 moby_source(name, "sha256:source-amd64"),
                 (
                     ("k8s.io".into(), name.into()),
-                    // The existing mirror uses the canonical (unstamped) digest.
                     katamaran_mirror(name, &canonical, "sha256:older-outer-index"),
                 ),
             ]),
@@ -5311,8 +4966,6 @@ mod tests {
             ..Default::default()
         }));
 
-        // Connection 1: first replacement (delete held in flight, uncertain).
-        // Connection 2: the re-list's replacement.
         let server = spawn_mock_containerd(listener, Arc::clone(&state), 2, 65_535);
         let err = publish_rewritten_image(
             &sock,
@@ -5363,10 +5016,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Regression test (startup-sync race): if Docker retags the source right
-    /// after the mirror is created, the non-destructive post-publish re-check
-    /// returns `SourceChanged` (so the caller re-lists) and keeps the new tag;
-    /// nothing is deleted.
     #[test]
     fn publish_rewritten_image_rechecks_source_after_publishing() {
         let (dir, sock) = temp_sock("post-check");
@@ -5432,11 +5081,6 @@ mod tests {
         assert!(stamp_publication_id(b"[]", "x").is_err());
     }
 
-    /// Regression test: if `moby` wraps the identical amd64 leaf manifest under
-    /// a new outer index digest (so `plan.new_manifest_hex` happens to match the
-    /// existing `k8s.io` mirror digest while `source-digest` changed),
-    /// `publish_rewritten_image` produces a distinct valid JSON manifest digest
-    /// so conditional `Delete(old_digest)` neutralization still holds.
     #[test]
     fn publish_rewritten_image_uses_distinct_manifest_digest_when_relabelled() {
         let (dir, sock) = temp_sock("relabel");
@@ -5539,7 +5183,6 @@ mod tests {
                     break;
                 }
             }
-            // Expect RST_STREAM cancel from client, then EOF (no second RPC headers).
             while let Ok((ft, _, sid, _)) = read_frame(&mut s) {
                 assert_ne!(
                     (ft, sid),
@@ -5591,22 +5234,18 @@ mod tests {
             write_frame(&mut s, FRAME_SETTINGS, FLAG_ACK, 0, &[]).unwrap();
             s.flush().unwrap();
 
-            // Wait for stream 1 request DATA.
             loop {
                 let (ft, fl, sid, _) = read_frame(&mut s).unwrap();
                 if ft == FRAME_DATA && sid == 1 && (fl & FLAG_END_STREAM != 0) {
                     break;
                 }
             }
-            // Send an ignored HEADERS (literal without indexing: `x-ignored: 1`)
-            // and 64-byte DATA on unrelated stream 99 before replying on stream 1.
             let ignored_hdrs = encode_request_headers(&[(":status", "200"), ("x-ignored", "1")]);
             write_frame(&mut s, FRAME_HEADERS, FLAG_END_HEADERS, 99, &ignored_hdrs).unwrap();
             let data_payload = vec![b'z'; 64];
             write_frame(&mut s, FRAME_DATA, FLAG_END_STREAM, 99, &data_payload).unwrap();
             s.flush().unwrap();
 
-            // Client must emit a stream-0 WINDOW_UPDATE(64) for the ignored DATA.
             loop {
                 let (ft, _, sid, payload) = read_frame(&mut s).unwrap();
                 if ft == FRAME_WINDOW_UPDATE && sid == 0 && payload.len() == 4 {
@@ -5616,7 +5255,6 @@ mod tests {
                 }
             }
 
-            // Now reply cleanly on stream 1.
             let ok_hdrs = encode_request_headers(&[(":status", "200"), ("grpc-status", "0")]);
             write_frame(
                 &mut s,
@@ -5649,20 +5287,15 @@ mod tests {
     #[test]
     fn hpack_rejects_dynamic_table_size_update_above_settings_limit_and_after_headers() {
         let mut dec = HpackDecoder::new(DEFAULT_DYNAMIC_TABLE_SIZE);
-        // 4096 = 0x20 | 31, 0xe1, 0x1f (5-bit prefix: 31 + 4065 = 4096) -> allowed before ACK.
         assert!(dec.decode(&[0x3f, 0xe1, 0x1f]).is_ok());
 
-        // 4097 = 31 + 4066 -> exceeds max_allowed (4096).
         let err = dec.decode(&[0x3f, 0xe2, 0x1f]).unwrap_err();
         assert!(err.contains("exceeds limit"), "{err}");
 
-        // After SETTINGS ACK, max_allowed drops to 0: size update to 1 must fail.
         dec.cap_to(0);
         let err_zero = dec.decode(&[0x21]).unwrap_err();
         assert!(err_zero.contains("exceeds limit"), "{err_zero}");
 
-        // Size update (even 0) appearing AFTER a header field violates RFC 7541 §4.2.
-        // Indexed static header #2 (`:method: GET` = 0x82) followed by size update 0 (0x20).
         let err_order = dec.decode(&[0x82, 0x20]).unwrap_err();
         assert!(err_order.contains("after header field"), "{err_order}");
     }
@@ -5684,7 +5317,6 @@ mod tests {
         });
 
         let mut conn = GrpcConn::connect(&sock, Instant::now() + Duration::from_secs(5)).unwrap();
-        // Force an expired deadline before sending a control frame.
         conn.deadline = Instant::now() - Duration::from_millis(1);
         let err = conn
             .send_control_frame(FRAME_PING, FLAG_ACK, 0, &[0; 8], "test ping ack", true)

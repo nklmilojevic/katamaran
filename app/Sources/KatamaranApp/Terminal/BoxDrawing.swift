@@ -1,23 +1,15 @@
 import Foundation
 
-/// A solid rectangle inside a cell, in pixels relative to the cell's top-left corner.
 struct BoxRect {
     var x: Int
     var y: Int
     var w: Int
     var h: Int
     var alpha: Float
-    /// Non-nil: a quarter-circle stroke inside this rect (rounded corners), as
-    /// (radius, thickness, center x, center y) in pixels relative to the rect.
     var arc: SIMD4<Float>? = nil
 }
 
-/// Procedural rendering of box drawing (U+2500–U+257F) and block elements (U+2580–U+259F),
-/// so that lines connect seamlessly across cells regardless of the font.
 enum BoxDrawing {
-    /// Arm weights per box drawing character, as four digits "URDL":
-    /// 0 = none, 1 = light, 2 = heavy, 3 = double. "-" = leave it to the font
-    /// (dashed lines and diagonals).
     private static let table: [String] = """
     0101 0202 1010 2020 - - - - - - - - \
     0110 0210 0120 0220 0011 0012 0021 0022 1100 1200 2100 2200 1001 1002 2001 2002 \
@@ -31,14 +23,12 @@ enum BoxDrawing {
     0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010
     """.split(separator: " ").map { String($0) }
 
-    /// Decoded arms (up, right, down, left) or nil.
     private static let arms: [(Int, Int, Int, Int)?] = table.map { entry in
         let digits = entry.compactMap { $0.wholeNumberValue }
         guard digits.count == 4 else { return nil }
         return (digits[0], digits[1], digits[2], digits[3])
     }
 
-    /// Dashed lines: (horizontal, heavy, dashes).
     private static func dashed(_ ch: UInt32) -> (Bool, Bool, Int)? {
         switch ch {
         case 0x2504: return (true, false, 3)
@@ -57,7 +47,6 @@ enum BoxDrawing {
         }
     }
 
-    /// True when `ch` is drawn procedurally (and must therefore be excluded from shaping).
     static func isProcedural(_ ch: UInt32) -> Bool {
         if ch >= 0x2580 && ch <= 0x259F { return true }
         if dashed(ch) != nil || (ch >= 0x256D && ch <= 0x2570) { return true }
@@ -68,7 +57,6 @@ enum BoxDrawing {
         return false
     }
 
-    /// Rectangles for `ch` in a `width`×`height` cell. `light` is the light line thickness.
     static func rects(for ch: UInt32, width: Int, height: Int, light: Int) -> [BoxRect] {
         if ch >= 0x2580 && ch <= 0x259F {
             return blockRects(ch, width, height)
@@ -84,8 +72,6 @@ enum BoxDrawing {
         guard i < arms.count, let a = arms[i] else { return [] }
         return lineRects(up: a.0, right: a.1, down: a.2, left: a.3, width, height, light)
     }
-
-    // MARK: Lines
 
     private static func lineRects(up: Int, right: Int, down: Int, left: Int,
                                   _ W: Int, _ H: Int, _ lightIn: Int) -> [BoxRect] {
@@ -108,7 +94,6 @@ enum BoxDrawing {
         let vStart = cx - vSpan / 2
         let hStart = cy - hSpan / 2
 
-        // Where horizontal arms end/start near the center.
         let fullEndX = vSpan > 0 ? vStart + vSpan : cx + 1
         let fullStartX = vSpan > 0 ? vStart : cx
         let fullEndY = hSpan > 0 ? hStart + hSpan : cy + 1
@@ -125,7 +110,6 @@ enum BoxDrawing {
             if xe > x && ye > y { out.append(BoxRect(x: x, y: y, w: xe - x, h: ye - y, alpha: 1)) }
         }
 
-        // Left arm.
         if left == 1 || left == 2 {
             let end = (up == 3 && down == 3 && right == 0) ? vStart + l : fullEndX
             let y = start(cy, left)
@@ -135,7 +119,6 @@ enum BoxDrawing {
             add(0, s, up > 0 ? innerEndX(up) : fullEndX, s + l)
             add(0, s + 2 * l, down > 0 ? innerEndX(down) : fullEndX, s + 3 * l)
         }
-        // Right arm.
         if right == 1 || right == 2 {
             let begin = (up == 3 && down == 3 && left == 0) ? vStart + 2 * l : fullStartX
             let y = start(cy, right)
@@ -145,7 +128,6 @@ enum BoxDrawing {
             add(up > 0 ? innerStartX(up) : fullStartX, s, W, s + l)
             add(down > 0 ? innerStartX(down) : fullStartX, s + 2 * l, W, s + 3 * l)
         }
-        // Up arm.
         if up == 1 || up == 2 {
             let end = (left == 3 && right == 3 && down == 0) ? hStart + l : fullEndY
             let x = start(cx, up)
@@ -155,7 +137,6 @@ enum BoxDrawing {
             add(s, 0, s + l, left > 0 ? innerEndY(left) : fullEndY)
             add(s + 2 * l, 0, s + 3 * l, right > 0 ? innerEndY(right) : fullEndY)
         }
-        // Down arm.
         if down == 1 || down == 2 {
             let begin = (left == 3 && right == 3 && up == 0) ? hStart + 2 * l : fullStartY
             let x = start(cx, down)
@@ -173,8 +154,6 @@ enum BoxDrawing {
         return heavy ? max(l + 1, l * 2) : l
     }
 
-    /// `count` dashes per cell, the gap split across both ends so neighbouring cells tile
-    /// into an evenly dashed line.
     private static func dashRects(horizontal: Bool, heavy: Bool, count: Int,
                                   _ W: Int, _ H: Int, _ light: Int) -> [BoxRect] {
         let t = lineWidth(W, H, light, heavy: heavy)
@@ -196,21 +175,17 @@ enum BoxDrawing {
         return out
     }
 
-    /// ╭ ╮ ╯ ╰: a quarter circle through the cell center with straight arms to the edges.
     private static func roundedCorner(_ ch: UInt32, _ W: Int, _ H: Int, _ light: Int) -> [BoxRect] {
         let t = lineWidth(W, H, light, heavy: false)
         let cx = W / 2
         let cy = H / 2
-        // Line centers, matching the straight box lines (which start at cx - t/2).
         let lx = Float(cx - t / 2) + Float(t) / 2
         let ly = Float(cy - t / 2) + Float(t) / 2
         let r = Float(min(W, H)) / 2
-        let right = ch == 0x256D || ch == 0x2570   // arms towards the right edge
-        let down = ch == 0x256D || ch == 0x256E    // arms towards the bottom edge
-        // Circle center, on the side of the arms.
+        let right = ch == 0x256D || ch == 0x2570
+        let down = ch == 0x256D || ch == 0x256E
         let ccx = right ? lx + r : lx - r
         let ccy = down ? ly + r : ly - r
-        // The quadrant square between the line centers and the circle center (+ half a line).
         let half = Float(t) / 2 + 1
         let qx0 = right ? lx - half : ccx
         let qx1 = right ? ccx : lx + half
@@ -221,7 +196,6 @@ enum BoxDrawing {
         let x1 = Int(ceil(qx1)), y1 = Int(ceil(qy1))
         out.append(BoxRect(x: x0, y: y0, w: x1 - x0, h: y1 - y0, alpha: 1,
                            arc: SIMD4<Float>(r, Float(t), ccx - Float(x0), ccy - Float(y0))))
-        // Straight arms from the arc's ends to the cell edges.
         let hy = cy - t / 2
         let vx = cx - t / 2
         if right {
@@ -241,8 +215,6 @@ enum BoxDrawing {
         return out
     }
 
-    // MARK: Block elements
-
     private static func blockRects(_ ch: UInt32, _ W: Int, _ H: Int) -> [BoxRect] {
         func eighthsY(_ n: Int) -> Int { (H * n + 4) / 8 }
         func eighthsX(_ n: Int) -> Int { (W * n + 4) / 8 }
@@ -253,21 +225,21 @@ enum BoxDrawing {
         }
         func quadrants(_ mask: Int) -> [BoxRect] {
             var out: [BoxRect] = []
-            if mask & 1 != 0 { out.append(r(0, 0, hx, hy)) }         // upper left
-            if mask & 2 != 0 { out.append(r(hx, 0, W - hx, hy)) }    // upper right
-            if mask & 4 != 0 { out.append(r(0, hy, hx, H - hy)) }    // lower left
-            if mask & 8 != 0 { out.append(r(hx, hy, W - hx, H - hy)) } // lower right
+            if mask & 1 != 0 { out.append(r(0, 0, hx, hy)) }
+            if mask & 2 != 0 { out.append(r(hx, 0, W - hx, hy)) }
+            if mask & 4 != 0 { out.append(r(0, hy, hx, H - hy)) }
+            if mask & 8 != 0 { out.append(r(hx, hy, W - hx, H - hy)) }
             return out
         }
         switch ch {
         case 0x2580: return [r(0, 0, W, hy)]
         case 0x2581...0x2587:
-            let n = Int(ch - 0x2580) // 1/8 ... 7/8 from the bottom
+            let n = Int(ch - 0x2580)
             let h = eighthsY(n)
             return [r(0, H - h, W, h)]
         case 0x2588: return [r(0, 0, W, H)]
         case 0x2589...0x258F:
-            let n = Int(0x2590 - ch) // 7/8 ... 1/8 from the left
+            let n = Int(0x2590 - ch)
             return [r(0, 0, eighthsX(n), H)]
         case 0x2590: return [r(hx, 0, W - hx, H)]
         case 0x2591: return [r(0, 0, W, H, 0.25)]

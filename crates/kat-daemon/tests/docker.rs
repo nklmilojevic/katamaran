@@ -1,7 +1,3 @@
-//! Runs the full system VM (system image, data disk, containerd, dockerd)
-//! and talks to the Docker API over the forwarded socket. Ignored by
-//! default; `cargo xtask test-vm` builds everything and runs it.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -12,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 fn root() -> PathBuf {
-    // Canonical, so the control socket path stays under SUN_LEN.
+    // EXTERNAL: Canonical, so the control socket path stays under SUN_LEN.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
@@ -56,7 +52,6 @@ impl Vm {
         }
     }
 
-    /// Wait for a line containing `needle`; panic on timeout with all output.
     fn wait_for(&mut self, needle: &str, timeout: Duration) {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -89,7 +84,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -107,7 +101,6 @@ impl Drop for Vm {
     }
 }
 
-/// Send a raw HTTP request, optionally half-closing before reading.
 fn http(socket: &Path, request: &str, half_close: bool) -> String {
     let mut s = UnixStream::connect(socket).expect("connect docker socket");
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -142,8 +135,6 @@ fn docker_api_is_served_and_survives_half_close() {
     assert!(info.contains("\"Driver\":\"overlayfs\""), "info: {info}");
     assert!(info.contains("\"CgroupVersion\":\"2\""), "info: {info}");
 
-    // The docker CLI half-closes its side of attach and exec streams. The
-    // response must still arrive (libkrun used to turn this into a reset).
     let half = http(
         &sock,
         "GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n",
@@ -157,7 +148,6 @@ fn docker_api_is_served_and_survives_half_close() {
     vm.stop();
 }
 
-/// Build a valid POSIX ustar header for a single regular file `name` of `size` bytes.
 fn tar_header(name: &str, size: u64) -> [u8; 512] {
     let mut hdr = [0u8; 512];
     hdr[..name.len()].copy_from_slice(name.as_bytes());
@@ -177,7 +167,6 @@ fn tar_header(name: &str, size: u64) -> [u8; 512] {
     hdr
 }
 
-/// Read an HTTP response header up to `\r\n\r\n`, returning `(header, leftover_body_bytes)`.
 fn read_http_header(stream: &mut UnixStream) -> (String, Vec<u8>) {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
@@ -197,8 +186,6 @@ fn read_http_header(stream: &mut UnixStream) -> (String, Vec<u8>) {
     }
 }
 
-/// Split an HTTP response into `(header, decoded_body)`, decoding `chunked`
-/// transfer encoding when present.
 fn decode_http_response(resp: &str) -> (&str, String) {
     let (hdr, raw_body) = resp
         .split_once("\r\n\r\n")
@@ -232,8 +219,6 @@ fn decode_http_response(resp: &str) -> (&str, String) {
     (hdr, out)
 }
 
-/// Verify a Docker `POST /images/create` response succeeded at both the HTTP
-/// and streamed JSON layers, returning the created image ID (`sha256:...`).
 fn assert_import_succeeded(label: &str, resp: &str) -> String {
     let (hdr, body) = decode_http_response(resp);
     assert!(
@@ -256,12 +241,6 @@ fn assert_import_succeeded(label: &str, resp: &str) -> String {
     image_id.unwrap_or_else(|| panic!("{label}: no imported image ID in stream: {body}"))
 }
 
-/// Regression test for the virtio-vsock blocking-send deadlock:
-/// 1. A stalled host reader on a >12 MiB guest->host Docker stream must not
-///    freeze the VMM event loop or starve other Docker / control-channel I/O.
-/// 2. Piping a >16 MiB guest->host Docker stream (`images/get`) directly into a
-///    concurrent host->guest Docker stream (`images/create?fromSrc=-`) over
-///    `docker.sock` must complete without deadlocking on vsock credit updates.
 #[test]
 #[ignore = "boots the system VM; run with `cargo xtask test-vm`"]
 fn concurrent_bidirectional_docker_streams_do_not_deadlock() {
@@ -269,8 +248,6 @@ fn concurrent_bidirectional_docker_streams_do_not_deadlock() {
     vm.wait_for("docker ready", Duration::from_secs(120));
     let sock = vm.docker_socket();
 
-    // Import an incompressible 16 MiB image so both host socket buffers (4 MiB)
-    // and the vsock per-connection credit window (8 MiB) overflow.
     const BLOB_BYTES: usize = 16 * 1024 * 1024;
     let tar_len = 512 + BLOB_BYTES + 1024;
     {
@@ -308,7 +285,7 @@ fn concurrent_bidirectional_docker_streams_do_not_deadlock() {
         assert_import_succeeded("seed import", &resp);
     }
 
-    // Connection A: stream the 16 MiB image guest -> host (HTTP/1.0 avoids chunking).
+    // EXTERNAL: Connection A: stream the 16 MiB image guest -> host (HTTP/1.0 avoids chunking).
     let mut export = UnixStream::connect(&sock).expect("connect docker socket for export");
     export
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -322,9 +299,6 @@ fn concurrent_bidirectional_docker_streams_do_not_deadlock() {
         "export header: {export_hdr}"
     );
 
-    // Pause reading Connection A so the guest fills its 4 MiB host socket buffer
-    // and overflows into the non-blocking vsock TX queue. A concurrent /_ping on
-    // a separate socket must still succeed promptly instead of hanging.
     thread::sleep(Duration::from_millis(500));
     let ping_while_stalled = http(
         &sock,
@@ -336,8 +310,6 @@ fn concurrent_bidirectional_docker_streams_do_not_deadlock() {
         "ping stalled while export reader was paused: {ping_while_stalled:?}"
     );
 
-    // Connection B: pipe Connection A directly into a concurrent host -> guest
-    // import over docker.sock, mirroring `docker export | docker run -i`.
     let mut import = UnixStream::connect(&sock).expect("connect docker socket for pipe import");
     import
         .set_read_timeout(Some(Duration::from_secs(60)))
@@ -422,11 +394,6 @@ fn concurrent_bidirectional_docker_streams_do_not_deadlock() {
     vm.stop();
 }
 
-/// Regression test for Landlock LSM support inside default (unprivileged)
-/// containers: verifies the kernel exposes Landlock ABI >= 7, Docker's
-/// default seccomp profile allows the Landlock syscalls, and filesystem
-/// (including virtio-fs bind mounts and truncate) plus TCP bind rules are
-/// enforced.
 #[test]
 #[ignore = "boots the system VM and uses the internet; run with `cargo xtask test-vm`"]
 fn landlock_sandboxes_containers() {

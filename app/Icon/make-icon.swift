@@ -1,6 +1,3 @@
-// Draws the Katamaran app icon with Core Graphics and writes an .iconset.
-// Usage: swift make-icon.swift <out.iconset>
-
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -16,7 +13,6 @@ func rgb(_ hex: UInt32, _ alpha: CGFloat = 1) -> CGColor {
         alpha: alpha)
 }
 
-/// Apple's icon grid: an 824 pt superellipse centred on a 1024 pt canvas.
 func squircle(in rect: CGRect) -> CGPath {
     let p = CGMutablePath()
     let (cx, cy, a) = (rect.midX, rect.midY, rect.width / 2)
@@ -48,7 +44,6 @@ func draw(_ ctx: CGContext) {
 
     ctx.setFillColor(boat)
 
-    // Mainsail: tall, aft of the mast, with a curved leech.
     let mastX: CGFloat = 500
     let main = CGMutablePath()
     main.move(to: CGPoint(x: mastX + 22, y: 790))
@@ -60,7 +55,6 @@ func draw(_ ctx: CGContext) {
     ctx.addPath(main)
     ctx.fillPath()
 
-    // Jib: smaller, forward of the mast.
     let jib = CGMutablePath()
     jib.move(to: CGPoint(x: mastX - 22, y: 725))
     jib.addLine(to: CGPoint(x: mastX - 22, y: 480))
@@ -72,10 +66,8 @@ func draw(_ ctx: CGContext) {
     ctx.addPath(jib)
     ctx.fillPath()
 
-    // Mast.
     ctx.fill(CGRect(x: mastX - 9, y: 450, width: 18, height: 360))
 
-    // Hull: flat deck, rounded bottom.
     let hull = CGMutablePath()
     hull.move(to: CGPoint(x: 270, y: 452))
     hull.addLine(to: CGPoint(x: 754, y: 452))
@@ -90,7 +82,6 @@ func draw(_ ctx: CGContext) {
     ctx.addPath(hull)
     ctx.fillPath()
 
-    // Two waves.
     ctx.setStrokeColor(water)
     ctx.setLineWidth(26)
     ctx.setLineCap(.round)
@@ -105,7 +96,6 @@ func draw(_ ctx: CGContext) {
         ctx.strokePath()
     }
 
-    // Hairline border so the tile holds up on dark backgrounds.
     ctx.addPath(shape)
     ctx.setStrokeColor(rgb(0xffffff, 0.12))
     ctx.setLineWidth(2)

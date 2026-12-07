@@ -13,8 +13,6 @@ use kat_vmm::{InProcess, Network};
 
 use super::{GATEWAY, GUEST, GUEST_MAC, HOST, SUBNET, SUN_PATH_MAX};
 
-/// A running gvproxy and a thread that reports if it dies, or gvproxy's
-/// command line for the VM process to run it in-process.
 pub struct Gvproxy {
     child: Option<Arc<Mutex<Child>>>,
     in_process: Option<InProcess>,
@@ -27,8 +25,6 @@ pub struct Gvproxy {
 }
 
 impl Gvproxy {
-    /// Start gvproxy with its sockets in `run_dir`. Returns at once; the VM
-    /// process waits for the vfkit socket, so startup overlaps the VM's.
     pub fn start(bin: &Path, run_dir: &Path, log: &Path, mtu: u16) -> anyhow::Result<Gvproxy> {
         if !bin.is_file() {
             bail!(
@@ -36,7 +32,6 @@ impl Gvproxy {
                 bin.display()
             );
         }
-        // Unix socket paths are limited to 104 bytes on macOS.
         let run_dir =
             &fs::canonicalize(run_dir).with_context(|| format!("resolve {}", run_dir.display()))?;
         let pid_file = run_dir.join("gvproxy.pid");
@@ -49,7 +44,7 @@ impl Gvproxy {
             }
             let _ = fs::remove_file(p);
         }
-        // The forwarder API is also served to the guest on the gateway's port
+        // EXTERNAL: The forwarder API is also served to the guest on the gateway's port
         // 80. A token only we know keeps containers from opening ports on the
         // Mac; the host-side `-services` socket needs none.
         let token = run_dir.join("gvproxy.token");
@@ -98,10 +93,6 @@ impl Gvproxy {
         })
     }
 
-    /// gvproxy for the VM process to load from `library` (built with
-    /// `cargo xtask gvproxy`) and run in-process: frames then pass by
-    /// function call instead of over a socket. Nothing runs until the VM
-    /// starts; the services API appears in `run_dir` as with [`Self::start`].
     pub fn in_process(
         library: &Path,
         run_dir: &Path,
@@ -148,7 +139,6 @@ impl Gvproxy {
         }
     }
 
-    /// SIGTERM (gvproxy removes its sockets and pid file), then SIGKILL.
     pub fn stop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
         if let Some(child) = &self.child {
@@ -167,7 +157,6 @@ impl Gvproxy {
             let _ = w.join();
         }
         if self.in_process.is_some() {
-            // It went with the VM process, which could not remove it.
             let _ = fs::remove_file(&self.api_socket);
         }
         let _ = fs::remove_file(&self.token);
@@ -180,7 +169,6 @@ impl Drop for Gvproxy {
     }
 }
 
-/// gvproxy's network and services options, shared by both modes.
 pub(super) fn stack_args(api_socket: &Path, token: &Path, mtu: u16) -> Vec<String> {
     [
         "-services".into(),
@@ -203,8 +191,8 @@ pub(super) fn stack_args(api_socket: &Path, token: &Path, mtu: u16) -> Vec<Strin
     .into()
 }
 
-/// gvproxy cannot be restarted under a running VM: libkrun's datagram socket
-/// stays connected to the old one. So a crash is reported, not retried.
+// EXTERNAL: gvproxy cannot be restarted under a running VM: libkrun's datagram socket
+// stays connected to the old one. So a crash is reported, not retried.
 fn watch(child: &Mutex<Child>, stopping: &AtomicBool, log: &Path) {
     loop {
         if stopping.load(Ordering::SeqCst) {
@@ -228,9 +216,6 @@ fn watch(child: &Mutex<Child>, stopping: &AtomicBool, log: &Path) {
     }
 }
 
-/// A gvproxy left behind by a daemon that was killed still holds its
-/// sockets and forwarded ports. Kill it, but only if the pid belongs to
-/// our UID, runs gvproxy (matching `bin` if given), and serves this `api_socket`.
 pub(super) fn kill_stale(pid_file: &Path, api_socket: &Path, bin: Option<&Path>) {
     let Some(pid) = fs::read_to_string(pid_file)
         .ok()
@@ -368,7 +353,7 @@ pub(super) fn parse_procargrs2(buf: &[u8]) -> Option<(PathBuf, Vec<String>)> {
 
 static TOKEN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// 32 random bytes as hex, in a 0600 file (gvproxy refuses other modes).
+// HOLD: 32 random bytes as hex, in a 0600 file (gvproxy refuses other modes).
 pub(super) fn write_token(path: &Path) -> anyhow::Result<()> {
     let mut raw = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut raw)?;

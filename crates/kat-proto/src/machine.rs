@@ -271,7 +271,6 @@ impl MachineMsg {
         let r = &mut r;
         let count = |r: &mut Cursor, min: usize| -> Result<usize, ProtoError> {
             let n = r.u32()? as usize;
-            // A bogus count fails here instead of reserving memory for it.
             if n > r.buf.len() / min.max(1) {
                 return Err(ProtoError::Truncated);
             }

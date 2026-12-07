@@ -1,8 +1,6 @@
 import AppKit
 import CKatTerm
 
-/// The terminal engine (crates/kat-term) for one shell. Thread-safe: output is fed from the
-/// session's reader thread, everything else happens on the main thread.
 final class KatTerminal: @unchecked Sendable {
     let handle: OpaquePointer
 
@@ -16,7 +14,6 @@ final class KatTerminal: @unchecked Sendable {
 
     deinit { kat_term_free(handle) }
 
-    /// Takes ownership of bytes the library returned.
     static func take(_ b: kat_bytes) -> Data {
         guard let p = b.ptr, b.len > 0 else { return Data() }
         let d = Data(bytes: p, count: b.len)
@@ -33,7 +30,6 @@ final class KatTerminal: @unchecked Sendable {
     func takeReplies() -> Data { Self.take(kat_term_take_replies(handle)) }
     func takeBell() -> Bool { kat_term_take_bell(handle) }
 
-    /// The title the program set, when it changed.
     func titleChange() -> String? {
         var changed = false
         let t = String(decoding: Self.take(kat_term_title(handle, &changed)), as: UTF8.self)
@@ -85,7 +81,6 @@ final class KatTerminal: @unchecked Sendable {
     func reset() { kat_term_reset(handle) }
 }
 
-/// Terminal colors for the app's light and dark appearance.
 struct TerminalTheme: Equatable {
     var foreground: UInt32
     var background: UInt32

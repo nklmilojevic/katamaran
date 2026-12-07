@@ -39,10 +39,6 @@ void kat_term_reset(const kat_term *term);
 void kat_term_resize(const kat_term *term, uint16_t cols, uint16_t rows, uint32_t cell_width,
                      uint32_t cell_height);
 
-/* ---------------------------------------------------------------------------------------
- * Colors
- * ------------------------------------------------------------------------------------- */
-
 typedef struct {
     uint32_t foreground; /* 0x00RRGGBB */
     uint32_t background;
@@ -55,10 +51,6 @@ typedef struct {
 } kat_theme;
 
 void kat_term_set_theme(const kat_term *term, const kat_theme *theme);
-
-/* ---------------------------------------------------------------------------------------
- * Screen contents (the layout of Thurm's thurm_cell / thurm_grid_info)
- * ------------------------------------------------------------------------------------- */
 
 enum {
     KAT_CELL_BOLD = 1 << 0,
@@ -146,10 +138,6 @@ size_t kat_term_clusters(const kat_term *term, kat_cluster *out, size_t max);
 
 /* The active screen as plain text. */
 kat_bytes kat_term_screen_text(const kat_term *term);
-
-/* ---------------------------------------------------------------------------------------
- * Input: every call returns the bytes to send to the program (maybe none).
- * ------------------------------------------------------------------------------------- */
 
 enum {
     KAT_MOD_SHIFT = 1,
@@ -257,10 +245,6 @@ kat_bytes kat_term_wheel(const kat_term *term, int32_t lines, uint16_t col, uint
 
 enum { KAT_SCROLL_LINES = 0, KAT_SCROLL_PAGES = 1, KAT_SCROLL_TOP = 2, KAT_SCROLL_BOTTOM = 3 };
 void kat_term_scroll(const kat_term *term, uint8_t kind, int32_t n);
-
-/* ---------------------------------------------------------------------------------------
- * Selection
- * ------------------------------------------------------------------------------------- */
 
 kat_bytes kat_term_selection_text(const kat_term *term);
 bool kat_term_has_selection(const kat_term *term);

@@ -18,7 +18,6 @@ impl State {
         self.process(batch, &[], Instant::now())
     }
 
-    /// As if the hold ran out with no further events.
     fn later(&mut self) -> Vec<FsEvent> {
         self.process(vec![], &[], Instant::now() + HOLD)
     }
@@ -41,7 +40,6 @@ impl Drop for Tmp {
     }
 }
 
-/// A state sharing `root` at /g in the guest, with /g watched as id 1.
 fn state(root: &Path) -> State {
     let mut st = State::new(vec![("/g".into(), root.to_path_buf())]);
     assert!(st.watch(1, true, "/g").is_some());
@@ -87,7 +85,6 @@ fn create_modify_attrib_delete() {
     assert!(out[3].dir && !out[0].dir);
     assert_eq!(out[0].ino, fs::metadata(t.0.join("a")).unwrap().ino());
 
-    // Repeated or stale events change nothing.
     assert!(st.batch(vec![ev(&t.0, "a", 0x100)]).is_empty());
 
     fs::OpenOptions::new()
@@ -117,7 +114,6 @@ fn create_modify_attrib_delete() {
     assert_eq!(ops(&out), [op(1, "a", FsOp::Delete)]);
     assert_eq!(out[0].ino, ino);
 
-    // Changes below a child directory are not the watched directory's.
     fs::write(t.0.join("d/deep"), "x").unwrap();
     assert!(st.batch(vec![ev(&t.0, "d/deep", 0x100)]).is_empty());
 }
@@ -138,7 +134,6 @@ fn renames_pair_up() {
     assert!(out[0].cookie != 0 && out[0].cookie == out[1].cookie);
     assert_eq!(out[0].ino, out[1].ino);
 
-    // Destination named first: moved-from still comes first.
     fs::rename(t.0.join("new"), t.0.join("again")).unwrap();
     let out = st.batch(vec![ev(&t.0, "again", 0x800), ev(&t.0, "new", 0x800)]);
     assert_eq!(
@@ -146,12 +141,10 @@ fn renames_pair_up() {
         [op(1, "new", FsOp::MovedFrom), op(1, "again", FsOp::MovedTo)]
     );
 
-    // Removed after a rename: the path still says renamed.
     fs::remove_file(t.0.join("again")).unwrap();
     let out = st.batch(vec![ev(&t.0, "again", 0xa00)]);
     assert_eq!(ops(&out), [op(1, "again", FsOp::Delete)]);
 
-    // An editor's atomic save: a temporary file renamed over the target.
     fs::write(t.0.join(".target.swp"), "new content").unwrap();
     st.batch(vec![ev(&t.0, ".target.swp", 0x100)]);
     fs::rename(t.0.join(".target.swp"), t.0.join("target")).unwrap();
@@ -167,15 +160,12 @@ fn renames_pair_up() {
         ]
     );
 
-    // The temporary file never seen: the target is replaced.
     fs::write(t.0.join("tmp2"), "v3").unwrap();
     fs::rename(t.0.join("tmp2"), t.0.join("target")).unwrap();
     let out = st.batch(vec![ev(&t.0, "tmp2", 0x900), ev(&t.0, "target", 0x800)]);
     assert_eq!(ops(&out), [op(1, "target", FsOp::MovedTo)]);
 }
 
-/// Flags from a VM test run: an event from before a rename (a chmod)
-/// naming the source after it was renamed, then the rename's own events.
 const STALE: u32 = 0x1d500;
 const RENAMED_FROM: u32 = 0x1dd00;
 const RENAMED_TO: u32 = 0x10800;
@@ -204,19 +194,16 @@ fn a_late_event_for_a_renamed_path_waits_for_the_rename() {
     assert!(st.held_until().is_none());
     assert!(st.later().is_empty());
 
-    // The destination named first.
     fs::rename(t.0.join("b"), t.0.join("c")).unwrap();
     assert!(st.batch(vec![ev(&t.0, "b", STALE)]).is_empty());
     let out = st.batch(vec![ev(&t.0, "c", RENAMED_TO), ev(&t.0, "b", RENAMED_FROM)]);
     moved(&out, "b", "c");
 
-    // The destination alone, the source's own event in a later batch.
     fs::rename(t.0.join("c"), t.0.join("d")).unwrap();
     assert!(st.batch(vec![ev(&t.0, "c", STALE)]).is_empty());
     moved(&st.batch(vec![ev(&t.0, "d", RENAMED_TO)]), "c", "d");
     assert!(st.batch(vec![ev(&t.0, "c", RENAMED_FROM)]).is_empty());
 
-    // The source's own event alone, the destination in a later batch.
     fs::rename(t.0.join("d"), t.0.join("e")).unwrap();
     assert!(st.batch(vec![ev(&t.0, "d", STALE)]).is_empty());
     let from = st.batch(vec![ev(&t.0, "d", RENAMED_FROM)]);
@@ -232,25 +219,21 @@ fn renames_split_across_batches_keep_their_cookie() {
     fs::write(t.0.join("a"), "x").unwrap();
     let mut st = state(&t.0);
 
-    // Source in one batch, destination in the next.
     fs::rename(t.0.join("a"), t.0.join("b")).unwrap();
     let from = st.batch(vec![ev(&t.0, "a", RENAMED_FROM)]);
     let to = st.batch(vec![ev(&t.0, "b", RENAMED_TO)]);
     moved(&[from, to].concat(), "a", "b");
 
-    // Destination first: the source is found by inode.
     fs::rename(t.0.join("b"), t.0.join("c")).unwrap();
     moved(&st.batch(vec![ev(&t.0, "c", RENAMED_TO)]), "b", "c");
     assert!(st.batch(vec![ev(&t.0, "b", RENAMED_FROM)]).is_empty());
 
-    // Renamed over another file, the source's event still to come.
     fs::write(t.0.join("tmp"), "new").unwrap();
     st.batch(vec![ev(&t.0, "tmp", 0x10100)]);
     fs::rename(t.0.join("tmp"), t.0.join("c")).unwrap();
     moved(&st.batch(vec![ev(&t.0, "c", RENAMED_TO)]), "tmp", "c");
     assert!(st.batch(vec![ev(&t.0, "tmp", RENAMED_FROM)]).is_empty());
 
-    // An atomic save with the target named before the temporary file.
     fs::write(t.0.join("tmp"), "newer").unwrap();
     st.batch(vec![ev(&t.0, "tmp", 0x10100)]);
     fs::rename(t.0.join("tmp"), t.0.join("c")).unwrap();
@@ -260,7 +243,6 @@ fn renames_split_across_batches_keep_their_cookie() {
     ]);
     moved(&out, "tmp", "c");
 
-    // A moved-out cookie is not kept forever.
     fs::rename(t.0.join("c"), t.0.join("f")).unwrap();
     let from = st.batch(vec![ev(&t.0, "c", RENAMED_FROM)]);
     assert_eq!(ops(&from), [op(1, "c", FsOp::MovedFrom)]);
@@ -279,25 +261,21 @@ fn a_late_event_for_a_path_moved_out_or_deleted() {
     }
     let mut st = state(&t.0);
 
-    // Moved out of the watched tree.
     fs::rename(t.0.join("a"), away.0.join("a")).unwrap();
     assert!(st.batch(vec![ev(&t.0, "a", STALE)]).is_empty());
     let out = st.batch(vec![ev(&t.0, "a", RENAMED_FROM)]);
     assert_eq!(ops(&out), [op(1, "a", FsOp::MovedFrom)]);
     assert_ne!(out[0].cookie, 0);
 
-    // Deleted: the following event says so.
     fs::remove_file(t.0.join("b")).unwrap();
     assert!(st.batch(vec![ev(&t.0, "b", STALE)]).is_empty());
     let out = st.batch(vec![ev(&t.0, "b", 0x1d700)]);
     assert_eq!(ops(&out), [op(1, "b", FsOp::Delete)]);
 
-    // A delete that says so goes out at once.
     fs::remove_file(t.0.join("c")).unwrap();
     let out = st.batch(vec![ev(&t.0, "c", 0x10200)]);
     assert_eq!(ops(&out), [op(1, "c", FsOp::Delete)]);
 
-    // Gone, and nothing ever says why: deleted once the hold is up.
     fs::remove_file(t.0.join("d")).unwrap();
     assert!(st.batch(vec![ev(&t.0, "d", STALE)]).is_empty());
     assert!(st.batch(vec![ev(&t.0, "d", STALE)]).is_empty());
@@ -305,7 +283,6 @@ fn a_late_event_for_a_path_moved_out_or_deleted() {
     assert_eq!(ops(&st.later()), [op(1, "d", FsOp::Delete)]);
     assert!(st.held_until().is_none());
 
-    // Gone and back as another file before its next event.
     fs::write(t.0.join("e"), "x").unwrap();
     st.batch(vec![ev(&t.0, "e", 0x10100)]);
     fs::remove_file(t.0.join("e")).unwrap();
@@ -346,7 +323,6 @@ fn changes_between_the_guest_watch_and_the_snapshot_are_not_lost() {
     fs::write(t.0.join("touched"), "x").unwrap();
     std::thread::sleep(Duration::from_millis(100));
     let mut st = State::new(vec![("/g".into(), t.0.clone())]);
-    // The guest watched just now; these happened before the host's snapshot.
     fs::write(t.0.join("new"), "").unwrap();
     fs::write(t.0.join("touched"), "xy").unwrap();
     st.watch(1, true, "/g");
@@ -359,10 +335,8 @@ fn changes_between_the_guest_watch_and_the_snapshot_are_not_lost() {
         ops(&out),
         [op(1, "new", FsOp::Create), op(1, "touched", FsOp::Modify)]
     );
-    // Only the first look counts.
     assert!(st.batch(vec![ev(&t.0, "new", 0x100)]).is_empty());
 
-    // Made after the watch, then changed after the snapshot: still new.
     let mut st = State::new(vec![("/g".into(), t.0.clone())]);
     fs::write(t.0.join("newer"), "").unwrap();
     st.watch(1, true, "/g");
@@ -380,8 +354,6 @@ fn a_new_watch_is_looked_at_again_without_events() {
     let t = Tmp::new("again");
     std::thread::sleep(Duration::from_millis(100));
     let mut st = State::new(vec![("/g".into(), t.0.clone())]);
-    // Made after the guest's watch, before the host's snapshot, and
-    // delivered by FSEvents before the stream was up: no event comes.
     fs::write(t.0.join("early"), "").unwrap();
     let path = st.watch(1, true, "/g").unwrap();
     fs::write(t.0.join("late"), "").unwrap();
@@ -443,7 +415,6 @@ fn roots_cover_nested_watches_once() {
     assert_eq!(st.roots(), [root("a"), root("c")]);
     assert!(st.host_path("/elsewhere/x").is_none());
     assert!(st.host_path("/gx").is_none());
-    // A re-sent watch id moves; a reset forgets everything.
     st.watch(2, true, "/g/c");
     assert_eq!(st.roots(), [root("a/b"), root("c")]);
     assert!(st.reset());
@@ -483,7 +454,6 @@ fn host_path_rejects_traversal_and_symlink_escapes() {
 
     let st = State::new(vec![("/g".into(), share.0.clone())]);
 
-    // Valid paths inside the share root.
     assert_eq!(st.host_path("/g"), Some(share.0.clone()));
     assert_eq!(
         st.host_path("/g/sub/ok.txt"),
@@ -498,13 +468,11 @@ fn host_path_rejects_traversal_and_symlink_escapes() {
         Some(share.0.join("sub/ok.txt"))
     );
 
-    // ParentDir / RootDir traversal rejected.
     assert_eq!(st.host_path("/g/.."), None);
     assert_eq!(st.host_path("/g/../outside"), None);
     assert_eq!(st.host_path("/g/sub/../../outside"), None);
     assert_eq!(st.host_path("/g//etc/passwd"), None);
 
-    // Symlinks escaping outside the share root rejected (existing, non-existent leaf, dangling).
     assert_eq!(st.host_path("/g/escape_dir"), None);
     assert_eq!(st.host_path("/g/escape_dir/secret.txt"), None);
     assert_eq!(st.host_path("/g/escape_dir/nonexistent"), None);
@@ -526,8 +494,6 @@ fn watcher_sends_events_from_fsevents() {
         dir: true,
         path: "/g".into(),
     });
-    // The stream starts from the event id at the watch, so a change made
-    // before the stream is up is not lost.
     std::thread::sleep(Duration::from_millis(5));
     fs::write(t.0.join("hello"), "").unwrap();
     guest
@@ -549,7 +515,6 @@ fn dir_upgrade_from_file_watch_populates_children_and_rescan_flags() {
     assert!(st.watch(1, false, "/g/sub").is_some());
     assert_eq!(st.roots(), [t.0.display().to_string()]);
 
-    // Upgrading same path from dir=false to dir=true must populate children and return Some(path).
     assert_eq!(st.watch(2, true, "/g/sub"), Some(t.0.join("sub")));
     assert_eq!(st.roots(), [t.0.join("sub").display().to_string()]);
 
@@ -557,7 +522,6 @@ fn dir_upgrade_from_file_watch_populates_children_and_rescan_flags() {
     let out = ops(&st.batch(vec![(t.0.join("sub/child_mnt"), flag::MOUNT)]));
     assert!(out.contains(&op(2, "added", FsOp::Create)));
 
-    // EVENT_IDS_WRAPPED with arbitrary path triggers rescan across all watched nodes.
     fs::write(t.0.join("sub/wrapped"), "2").unwrap();
     let out = ops(&st.batch(vec![(PathBuf::from("/"), flag::EVENT_IDS_WRAPPED)]));
     assert!(out.contains(&op(2, "wrapped", FsOp::Create)));
@@ -623,7 +587,6 @@ fn hold_overflow_emits_delete_for_children_and_self() {
     assert_eq!(out[0].id, 1);
     assert_eq!(out[0].op, FsOp::Delete);
 
-    // With `held` at MAX_HELD, deleting a standalone watched file must emit Delete immediately.
     fs::remove_file(t.0.join("other/solo")).unwrap();
     let self_out = st.process(
         vec![ev(&t.0, "other/solo", STALE)],
@@ -747,7 +710,7 @@ fn truncated_dir_preserves_modify_attrib_delete_and_caps_children() {
     );
     assert!(st.nodes[&t.0].children.len() <= 4);
 
-    // Pre-existing unindexed entries must never emit Create on rescan.
+    // EXTERNAL: Pre-existing unindexed entries must never emit Create on rescan.
     // `brand_new` has `born >= node.since` and remains unindexed, so APFS
     // `readdir` order determines whether the capped rescan visits it.
     let rescan_out = ops(&st.batch(vec![(t.0.clone(), flag::MUST_SCAN_SUB_DIRS)]));
@@ -819,20 +782,17 @@ fn fswatch_survives_saturated_control_queue_while_paused_and_resumes_delivery() 
     });
     std::thread::sleep(Duration::from_millis(60));
 
-    // Trigger events while paused and control queue is full: watcher must not exit.
     fs::write(t.0.join("during_pause"), "x").unwrap();
     w.queue
         .push_fs(vec![ev(&t.0, "during_pause", flag::ITEM_CREATED)]);
     std::thread::sleep(Duration::from_millis(60));
 
-    // Also exercise unpaused `TimedOut` while queue is full before draining.
     c.set_paused(false);
     fs::write(t.0.join("during_timeout"), "x").unwrap();
     w.queue
         .push_fs(vec![ev(&t.0, "during_timeout", flag::ITEM_CREATED)]);
     std::thread::sleep(Duration::from_millis(2300));
 
-    // Drain peer socket and verify watcher is still alive for new file events.
     let (tx_seen, rx_seen) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         while let Ok(Some(msg)) = read_msg(&mut b) {
@@ -847,7 +807,6 @@ fn fswatch_survives_saturated_control_queue_while_paused_and_resumes_delivery() 
         }
     });
 
-    // Wait briefly for the saturated queue to drain once `reader` starts reading.
     std::thread::sleep(Duration::from_millis(100));
     fs::write(t.0.join("after_resume"), "x").unwrap();
     w.queue

@@ -176,7 +176,6 @@ fn assert_invariants(n: &Nodes) {
         }
     }
 
-    // Verify leaf_lru forward, backward, and exact leaf membership.
     let mut forward = Vec::new();
     let mut in_lru = HashSet::new();
     let mut prev = None;
@@ -256,7 +255,7 @@ fn dynamic_handles_are_per_instance() {
     let (v, h) = a.anchor(vol("db"), dummy_target(), (1, 2), DIR);
     assert_eq!(a.resolve(&h), Ok(v));
     assert_eq!(Nodes::new(8).resolve(&h), Err(HandleError::Stale));
-    a.forget(v); // anchors are not forgotten via Child forget
+    a.forget(v);
     assert_eq!(a.resolve(&h), Ok(v));
     assert_invariants(&a);
 }
@@ -286,13 +285,11 @@ fn same_inode_keeps_its_node_and_follows_renames() {
     let (d1, _) = n.child(v, b"d1", DIR, (1, 2), 2).unwrap();
     let (d2, _) = n.child(v, b"d2", DIR, (1, 3), 2).unwrap();
     let (f, _) = n.child(d1, b"f", REG, (1, 4), 1).unwrap();
-    // Renamed by someone else and looked up again under the new name.
     assert_eq!(n.child(d2, b"g", REG, (1, 4), 1).unwrap().0, f);
     assert_eq!(
         n.path(f).unwrap().names,
         vec![b"d2".to_vec(), b"g".to_vec()]
     );
-    // A rename we made moves the whole subtree.
     n.moved_child(v, b"d2", d1, b"inner", DIR, (1, 3));
     assert_eq!(
         n.path(f).unwrap().names,
@@ -308,7 +305,6 @@ fn moves_that_would_make_cycles_are_ignored() {
     let (v, _) = n.anchor(vol("a"), dummy_target(), (1, 1), DIR);
     let (d, _) = n.child(v, b"d", DIR, (1, 2), 2).unwrap();
     let (sub, _) = n.child(d, b"sub", DIR, (1, 3), 2).unwrap();
-    // `d` seen again inside its own subtree (a bind mount of itself).
     assert_eq!(n.child(sub, b"again", DIR, (1, 2), 2).unwrap().0, d);
     assert_eq!(n.path(d).unwrap().names, vec![b"d".to_vec()]);
     n.moved_child(v, b"d", sub, b"x", DIR, (1, 2));
@@ -323,7 +319,6 @@ fn recreating_anchor_retires_old_handles() {
     let (d1, hd1) = n.child(v1, b"sub", DIR, (1, 11), 2).unwrap();
     let (_, hf1) = n.child(d1, b"file", REG, (1, 12), 1).unwrap();
 
-    // Recreating volume with a new inode retires v1 and all its children.
     let (v2, hv2) = n.anchor(vol("data"), dummy_target(), (1, 10), DIR);
     assert_ne!(v2, v1);
     assert_ne!(hv2, hv1);
@@ -332,7 +327,6 @@ fn recreating_anchor_retires_old_handles() {
     assert_eq!(n.resolve(&hf1), Err(HandleError::Stale));
     assert_eq!(n.resolve(&hv2), Ok(v2));
 
-    // Recreating container with same inode but new instance_tag also retires old anchor.
     let (c1, hc1) = n.anchor(
         AnchorKey::Container("web".into()),
         tagged_target("id-old"),
@@ -364,19 +358,16 @@ fn by_ident_isolated_across_anchors_and_hard_links() {
         (2, 1),
         DIR,
     );
-    // Container mounts the volume at /data: must NOT reuse volume anchor Id!
     let (c_data, hc_data) = n.child(c, b"data", DIR, (1, 9), 2).unwrap();
     assert_ne!(c_data, v);
     assert_eq!(n.parent(c_data), Some(c));
     assert!(matches!(n.kind(v), Some(Kind::Anchor { .. })));
 
-    // Retiring container leaves volume intact.
     n.retire_anchor_id(c);
     assert_eq!(n.resolve(&hc), Err(HandleError::Stale));
     assert_eq!(n.resolve(&hc_data), Err(HandleError::Stale));
     assert_eq!(n.resolve(&hv), Ok(v));
 
-    // Hard links (nlink > 1) keep independent (parent, name) entries.
     let (a, ha) = n.child(v, b"a", REG, (1, 50), 2).unwrap();
     let (b, hb) = n.child(v, b"b", REG, (1, 50), 2).unwrap();
     assert_ne!(a, b);
@@ -384,7 +375,6 @@ fn by_ident_isolated_across_anchors_and_hard_links() {
     assert_eq!(n.resolve(&hb), Err(HandleError::Stale));
     assert_eq!(n.resolve(&ha), Ok(a));
 
-    // Same (dev, ino) reused with a different ftype retires old node.
     let (f, hf) = n.child(v, b"reused", REG, (1, 99), 1).unwrap();
     let (d, hd) = n.child(v, b"reused", DIR, (1, 99), 2).unwrap();
     assert_ne!(f, d);
@@ -414,7 +404,6 @@ fn leaf_lru_evicts_leaves_without_breaking_parents_or_anchors() {
     let (f2, hf2) = n.child(v, b"f2", REG, (1, 4), 1).unwrap();
     assert_eq!(n.len(), 4);
 
-    // Inserting f3 evicts oldest leaf f1, leaving anchor v, interior dir d, f2, and f3 valid.
     let (f3, hf3) = n.child(v, b"f3", REG, (1, 5), 1).unwrap();
     assert_eq!(n.len(), 4);
     assert_eq!(n.instance(), 1);
@@ -439,7 +428,6 @@ fn subtree_forget_and_type_replacement_return_parent_to_leaf_lru() {
     assert!(!lru_ids(&n).contains(&sub));
     assert_invariants(&n);
 
-    // Forgetting `sub` recursively removes `sub`, `deep`, and `f`; `d` becomes a leaf again.
     n.forget_child(d, b"sub");
     assert_eq!(n.resolve(&hsub), Err(HandleError::Stale));
     assert_eq!(n.resolve(&hdeep), Err(HandleError::Stale));
@@ -449,7 +437,6 @@ fn subtree_forget_and_type_replacement_return_parent_to_leaf_lru() {
     assert!(!n.children_of.contains_key(&d));
     assert_invariants(&n);
 
-    // Build nested dir under `d`, then replace `d` via type mismatch in `child()`.
     let (sub2, hsub2) = n.child(d, b"sub2", DIR, (1, 6), 2).unwrap();
     let (_, hf2) = n.child(sub2, b"f2", REG, (1, 7), 1).unwrap();
     let (d_reg, hd_reg) = n.child(v, b"d", REG, (1, 8), 1).unwrap();
@@ -470,20 +457,17 @@ fn same_directory_rename_preserves_sole_child_parent_lru_state() {
     assert!(!lru_ids(&n).contains(&d));
     assert_eq!(lru_ids(&n), vec![f]);
 
-    // `moved_child` within the same parent directory (`from == to`).
     n.moved_child(d, b"f", d, b"g", REG, (1, 3));
     assert_eq!(n.path(f).unwrap().names, vec![b"d".to_vec(), b"g".to_vec()]);
     assert!(!lru_ids(&n).contains(&d));
     assert_eq!(lru_ids(&n), vec![f]);
     assert_invariants(&n);
 
-    // No-op rename (`from == to`, `fname == tname`).
     n.moved_child(d, b"g", d, b"g", REG, (1, 3));
     assert_eq!(n.path(f).unwrap().names, vec![b"d".to_vec(), b"g".to_vec()]);
     assert!(!lru_ids(&n).contains(&d));
     assert_invariants(&n);
 
-    // External same-directory rename matched via `by_ident` (`old_parent == parent`).
     assert_eq!(n.child(d, b"h", REG, (1, 3), 1).unwrap().0, f);
     assert_eq!(n.path(f).unwrap().names, vec![b"d".to_vec(), b"h".to_vec()]);
     assert!(!lru_ids(&n).contains(&d));
@@ -516,13 +500,11 @@ fn cross_anchor_moved_child_rehomes_descendants_and_survives_source_retire() {
         vec![b"moved_dir".to_vec(), b"sub".to_vec(), b"file".to_vec()]
     );
 
-    // `by_ident` entries moved from `a1` to `a2`.
     assert_eq!(n.child(a2, b"moved_dir", DIR, (1, 3), 2).unwrap().0, dir);
     assert_eq!(n.child(dir, b"sub", DIR, (1, 4), 2).unwrap().0, sub);
     assert_eq!(n.child(sub, b"file", REG, (1, 5), 1).unwrap().0, file);
     assert_invariants(&n);
 
-    // Retiring `a1` invalidates `keep` and `a1`, leaving `a2` and moved subtree intact.
     n.retire_anchor_id(a1);
     assert_eq!(n.resolve(&ha1), Err(HandleError::Stale));
     assert_eq!(n.resolve(&hkeep), Err(HandleError::Stale));
@@ -533,7 +515,6 @@ fn cross_anchor_moved_child_rehomes_descendants_and_survives_source_retire() {
     assert_eq!(n.resolve(&n.handle(keep)), Err(HandleError::Stale));
     assert_invariants(&n);
 
-    // Retiring `a2` invalidates the moved subtree and cleans `children_of`.
     n.retire_anchor_id(a2);
     assert_eq!(n.resolve(&ha2), Err(HandleError::Stale));
     assert_eq!(n.resolve(&hdir), Err(HandleError::Stale));
@@ -555,8 +536,6 @@ fn moved_child_displaced_ancestor_of_source_does_not_leak_target_from_lru() {
     assert!(!lru_ids(&n).contains(&to));
     assert_invariants(&n);
 
-    // Forgetting `displaced` also forgets `from` and `id`, returning `to` to `leaf_lru`.
-    // `moved_child` must bail cleanly instead of re-linking `to`.
     n.moved_child(from, b"item", to, b"target", REG, (1, 5));
     assert_eq!(n.resolve(&hdisp), Err(HandleError::Stale));
     assert_eq!(n.resolve(&hfrom), Err(HandleError::Stale));
@@ -581,13 +560,11 @@ fn large_subtree_forget_and_cross_anchor_move_scale_cleanly() {
         (1, ino)
     };
 
-    // 4,000 direct siblings under `a1`.
     for i in 0..4_000u32 {
         let name = format!("sib-{i}");
         n.child(a1, name.as_bytes(), REG, alloc_ino(), 1).unwrap();
     }
 
-    // 1,000-node subtree to forget (50 dirs x 19 files + 50 dirs = 1,000, nested under root_forget).
     let (root_forget, h_root_forget) = n.child(a1, b"forget_root", DIR, alloc_ino(), 2).unwrap();
     let mut forget_leaf_handles = Vec::with_capacity(950);
     let mut cur_dir = root_forget;
@@ -604,7 +581,6 @@ fn large_subtree_forget_and_cross_anchor_move_scale_cleanly() {
         cur_dir = sub;
     }
 
-    // 1,000-node subtree to move across anchors (50 nested dirs x 19 files + 50 dirs + root_move).
     let (root_move, h_root_move) = n.child(a1, b"move_root", DIR, alloc_ino(), 2).unwrap();
     let mut deep_leaf = 0;
     let mut cur_move_dir = root_move;
@@ -624,7 +600,6 @@ fn large_subtree_forget_and_cross_anchor_move_scale_cleanly() {
     assert!(n.len() > 6_000);
     assert_invariants(&n);
 
-    // Forget the 1,000+ node subtree.
     n.forget(root_forget);
     assert_eq!(n.resolve(&h_root_forget), Err(HandleError::Stale));
     for hf in &forget_leaf_handles {
@@ -632,7 +607,6 @@ fn large_subtree_forget_and_cross_anchor_move_scale_cleanly() {
     }
     assert_invariants(&n);
 
-    // Cross-anchor move the 1,000+ node subtree to `a2`.
     let move_ident = n.ident(root_move).unwrap();
     n.moved_child(a1, b"move_root", a2, b"moved_root", DIR, move_ident);
     assert_eq!(n.resolve(&h_root_move), Ok(root_move));
@@ -642,13 +616,11 @@ fn large_subtree_forget_and_cross_anchor_move_scale_cleanly() {
     assert_eq!(deep_path.names.len(), 52);
     assert_invariants(&n);
 
-    // Retire `a1` and verify `a2` + moved subtree remain intact.
     n.retire_anchor_id(a1);
     assert_eq!(n.resolve(&h_root_move), Ok(root_move));
     assert_eq!(n.path(deep_leaf).unwrap().anchor, a2);
     assert_invariants(&n);
 
-    // Retire `a2` and verify total cleanup.
     n.retire_anchor_id(a2);
     assert!(n.is_empty());
     assert!(n.children_of.is_empty());

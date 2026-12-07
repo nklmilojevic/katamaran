@@ -1,6 +1,5 @@
 import AppKit
 
-/// A shell in one container: the terminal, its exec session, and a bar for when it ended.
 @MainActor
 final class ContainerTerminal: NSView {
     enum State: Equatable {
@@ -36,7 +35,6 @@ final class ContainerTerminal: NSView {
     private let banner = NSView()
     private let bannerLabel = label(font: .systemFont(ofSize: NSFont.smallSystemFontSize))
     private let reconnect = NSButton(title: "Reconnect", target: nil, action: nil)
-    /// Called when the shell is up (automation hooks).
     var onRunning: () -> Void = {}
 
     init?(containerID: String, socket: @escaping () -> String?) {
@@ -97,7 +95,6 @@ final class ContainerTerminal: NSView {
         }
     }
 
-    /// Starts (or restarts) the shell.
     func start() {
         _ = sessionGate.bump()
         attach?.close()
@@ -107,7 +104,6 @@ final class ContainerTerminal: NSView {
             return
         }
         if state != .connecting {
-            // Leave whatever full-screen program was running, and start below the old output.
             term.feed(Data("\u{1B}[?1049l\u{1B}[!p\r\n".utf8))
         }
         setState(.connecting)
@@ -140,7 +136,6 @@ final class ContainerTerminal: NSView {
         a.start()
     }
 
-    /// Hangs up (the window closed, or the app quits: `wait` / `group`).
     func close(wait: Bool = false, group: DispatchGroup? = nil) {
         _ = sessionGate.bump()
         attach?.close(wait: wait, group: group)
@@ -170,8 +165,6 @@ final class ContainerTerminal: NSView {
     }
 }
 
-/// The Terminal tab: a shell in the selected container, embedded. Each container keeps its
-/// session while the window is open (switching containers or tabs leaves it running).
 @MainActor
 final class EmbeddedTerminalTabView: NSView, ContainerTabView {
     private let store: DockerStore
@@ -219,7 +212,7 @@ final class EmbeddedTerminalTabView: NSView, ContainerTabView {
             line.topAnchor.constraint(equalTo: bar.bottomAnchor),
             line.leadingAnchor.constraint(equalTo: leadingAnchor),
             line.trailingAnchor.constraint(equalTo: trailingAnchor),
-            // Without a height the separator could stand up as a tall vertical
+            // EXTERNAL: Without a height the separator could stand up as a tall vertical
             // line, and its hugging would squeeze the whole detail column.
             line.heightAnchor.constraint(equalToConstant: 1),
             host.topAnchor.constraint(equalTo: line.bottomAnchor),
@@ -240,9 +233,6 @@ final class EmbeddedTerminalTabView: NSView, ContainerTabView {
         guard !active.isEmpty else { return }
         let group = DispatchGroup()
         for t in active { t.close(group: group) }
-        // Run all hang-up requests concurrently with a finite overall deadline longer than
-        // ExecAttach.hangUpTimeout so normal/slow hang-ups finish cleanly while a stalled
-        // or trickling daemon can never prevent app termination.
         _ = group.wait(timeout: .now() + ExecAttach.hangUpTimeout + 0.5)
     }
 
@@ -277,7 +267,6 @@ final class EmbeddedTerminalTabView: NSView, ContainerTabView {
         }
     }
 
-    /// Sessions live as long as the window: closing it hangs them up.
     @objc private func windowWillClose() {
         for t in terminals.values {
             t.close()
@@ -363,11 +352,6 @@ final class EmbeddedTerminalTabView: NSView, ContainerTabView {
         }
     }
 
-    // MARK: Automation
-
-    /// `--terminal-input <text>` types into the first shell once it runs (`\r`, `\n`, `\t`
-    /// and `\e` escapes are understood); `--terminal-latency <n>` types n keys and prints how
-    /// long each took to reach the screen.
     private func automate(_ t: ContainerTerminal) {
         let args = CommandLine.arguments
         func option(_ name: String) -> String? {
@@ -388,7 +372,6 @@ final class EmbeddedTerminalTabView: NSView, ContainerTabView {
     }
 }
 
-/// Types keys through the view's own key handling and reports keystroke-to-screen times.
 @MainActor
 final class LatencyProbe {
     private let view: TerminalView
@@ -424,7 +407,6 @@ final class LatencyProbe {
 
     private func report() {
         view.onLatency = nil
-        // Clear the typed line.
         view.send(Data("\u{15}".utf8))
         let s = samples.sorted()
         guard !s.isEmpty else {

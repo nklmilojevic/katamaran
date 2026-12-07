@@ -1,11 +1,5 @@
 import Foundation
 
-// MARK: - Engine API models
-//
-// Only the fields the app shows. Docker adds fields freely and leaves some
-// out (or null), so nearly everything is optional.
-
-/// One container from `GET /containers/json?all=1`.
 struct ContainerSummary: Decodable, Identifiable, Equatable {
     var Id: String
     var Names: [String]
@@ -28,7 +22,6 @@ struct ContainerSummary: Decodable, Identifiable, Equatable {
     var service: String? { Labels?[ComposeLabel.service] }
     var createdDate: Date? { Created.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
 
-    /// Published TCP ports, once each (Docker lists IPv4 and IPv6 separately).
     var publishedPorts: [UInt16] {
         var seen = Set<UInt16>()
         return (Ports ?? []).compactMap { p in
@@ -40,7 +33,6 @@ struct ContainerSummary: Decodable, Identifiable, Equatable {
     var networkNames: [String] { (NetworkSettings?.Networks ?? [:]).keys.sorted() }
     var volumeNames: [String] { (Mounts ?? []).filter { $0.type == "volume" }.compactMap(\.Name) }
 
-    /// How the row's dot looks: running, paused, failed or stopped.
     var health: ContainerHealth {
         switch State {
         case "running": Status.contains("(unhealthy)") ? .failed : .running
@@ -50,7 +42,6 @@ struct ContainerSummary: Decodable, Identifiable, Equatable {
         }
     }
 
-    /// The code in "Exited (1) 5 minutes ago".
     static func exitCode(_ status: String) -> Int? {
         guard status.hasPrefix("Exited ("), let close = status.firstIndex(of: ")") else { return nil }
         return Int(status[status.index(status.startIndex, offsetBy: 8)..<close])
@@ -102,7 +93,6 @@ struct ContainerMount: Decodable, Equatable {
     }
 }
 
-/// `GET /containers/{id}/json`.
 struct ContainerInspect: Decodable, Equatable {
     var Id: String
     var Name: String
@@ -119,12 +109,10 @@ struct ContainerInspect: Decodable, Equatable {
     var name: String { Name.hasPrefix("/") ? String(Name.dropFirst()) : Name }
     var tty: Bool { Config.Tty ?? false }
 
-    /// The command line, as `docker ps --no-trunc` would show it.
     var commandLine: String {
         ([Path ?? ""] + (Args ?? [])).filter { !$0.isEmpty }.map(shellQuote).joined(separator: " ")
     }
 
-    /// `KEY=value` pairs split once, in Docker's order.
     var environment: [(String, String)] {
         (Config.Env ?? []).map { line in
             guard let eq = line.firstIndex(of: "=") else { return (line, "") }
@@ -132,7 +120,6 @@ struct ContainerInspect: Decodable, Equatable {
         }
     }
 
-    /// Published ports as "host → container/proto", sorted by host port.
     var portBindings: [PortBinding] {
         var out: [PortBinding] = []
         var seen = Set<String>()
@@ -199,7 +186,6 @@ struct HostBinding: Decodable, Equatable {
     var HostPort: String?
 }
 
-/// A volume from `GET /system/df?type=volume`, which also carries sizes.
 struct VolumeInfo: Decodable, Identifiable, Equatable {
     var Name: String
     var Driver: String?
@@ -223,7 +209,6 @@ struct SystemDF: Decodable {
     var Volumes: [VolumeInfo]?
 }
 
-/// `GET /images/json`.
 struct ImageInfo: Decodable, Identifiable, Equatable {
     var Id: String
     var RepoTags: [String]?
@@ -244,7 +229,6 @@ struct ImageInfo: Decodable, Identifiable, Equatable {
     var createdDate: Date? { Created.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
 }
 
-/// `GET /networks`.
 struct NetworkInfo: Decodable, Identifiable, Equatable {
     var Name: String
     var Id: String
@@ -257,7 +241,6 @@ struct NetworkInfo: Decodable, Identifiable, Equatable {
 
     var id: String { Id }
     var shortID: String { String(Id.prefix(12)) }
-    /// Docker's own networks, which can't be removed.
     var builtIn: Bool { ["bridge", "host", "none"].contains(Name) }
     var subnets: [String] { (IPAM?.Config ?? []).compactMap(\.Subnet) }
     var gateways: [String] { (IPAM?.Config ?? []).compactMap(\.Gateway) }
@@ -274,7 +257,6 @@ struct IPAMConfig: Decodable, Equatable {
     var Gateway: String?
 }
 
-/// One line of `GET /events`.
 struct DockerEvent: Decodable, Equatable {
     var `Type`: String?
     var Action: String?
@@ -284,15 +266,12 @@ struct DockerEvent: Decodable, Equatable {
         var ID: String?
     }
 
-    /// Events that change what the lists show; exec and attach chatter doesn't.
     var isRelevant: Bool {
         guard let a = Action else { return false }
         return !(a.hasPrefix("exec_") || ["attach", "detach", "resize", "top", "archive-path", "copy", "export"].contains(a))
     }
 }
 
-/// One reading of `GET /containers/{id}/stats`: cumulative counters, so rates
-/// need two of them.
 struct StatsSample: Equatable {
     var read: Date
     var cpuTotal: UInt64
@@ -306,7 +285,6 @@ struct StatsSample: Equatable {
     var blockWrite: UInt64
     var pids: UInt64
 
-    /// Percent of one CPU, as `docker stats` shows it (400% = four busy CPUs).
     func cpuPercent(since prev: StatsSample) -> Double {
         guard cpuTotal >= prev.cpuTotal, systemTotal > prev.systemTotal else { return 0 }
         let cpu = Double(cpuTotal - prev.cpuTotal)
@@ -314,18 +292,16 @@ struct StatsSample: Equatable {
         return cpu / system * Double(max(onlineCPUs, 1)) * 100
     }
 
-    /// Bytes per second of each counter since `prev`.
     func rates(since prev: StatsSample) -> (rx: Double, tx: Double, read: Double, write: Double) {
         let dt = max(read.timeIntervalSince(prev.read), 0.001)
         func r(_ a: UInt64, _ b: UInt64) -> Double { a >= b ? Double(a - b) / dt : 0 }
         return (r(netRx, prev.netRx), r(netTx, prev.netTx), r(blockRead, prev.blockRead), r(blockWrite, prev.blockWrite))
     }
 
-    /// The reading and, when Docker included one, the reading before it.
     static func parse(_ data: Data) throws -> (current: StatsSample, previous: StatsSample?) {
         let raw = try JSONDecoder().decode(RawStats.self, from: data)
         let mem = raw.memory_stats
-        // Page cache doesn't count, as in `docker stats` (cgroup v2, then v1).
+        // EXTERNAL: Page cache doesn't count, as in `docker stats` (cgroup v2, then v1).
         let cache = mem?.stats?["inactive_file"] ?? mem?.stats?["total_inactive_file"] ?? 0
         let used = (mem?.usage ?? 0) >= cache ? (mem?.usage ?? 0) - cache : 0
         var rx: UInt64 = 0, tx: UInt64 = 0
@@ -350,12 +326,11 @@ struct StatsSample: Equatable {
         }
         let now = raw.read.flatMap(parseDockerDate) ?? Date()
         let current = sample(raw.cpu_stats, read: now)
-        var previous: StatsSample? = nil
+        let previous: StatsSample?
         if let pre = raw.precpu_stats, (pre.system_cpu_usage ?? 0) > 0 {
             previous = sample(pre, read: raw.preread.flatMap(parseDockerDate) ?? now.addingTimeInterval(-1))
-            // Only the CPU counters are in the previous reading.
-            previous?.netRx = rx; previous?.netTx = tx
-            previous?.blockRead = rd; previous?.blockWrite = wr
+        } else {
+            previous = nil
         }
         return (current, previous)
     }
@@ -417,21 +392,14 @@ private final class DockerDateFormatterCache: @unchecked Sendable {
 
     func parse(_ s: String) -> Date? {
         guard !s.hasPrefix("0001-") else { return nil }
-        // Foundation reads at most milliseconds; drop the rest of the fraction.
-        if let dot = s.firstIndex(of: "."),
-           let end = s[dot...].firstIndex(where: { $0 == "Z" || $0 == "+" || $0 == "-" }) {
-            var t = s
-            let frac = t[t.index(after: dot)..<end]
-            t.replaceSubrange(dot..<end, with: "." + frac.prefix(3).padding(toLength: 3, withPad: "0", startingAt: 0))
-            lock.lock(); defer { lock.unlock() }
-            return fractional.date(from: t)
-        }
         lock.lock(); defer { lock.unlock() }
+        if s.contains(".") {
+            return fractional.date(from: s)
+        }
         return whole.date(from: s)
     }
 }
 
-/// Docker's RFC 3339 timestamps, with or without nanoseconds.
 func parseDockerDate(_ s: String) -> Date? {
     DockerDateFormatterCache.shared.parse(s)
 }
@@ -442,9 +410,6 @@ func shellQuote(_ s: String) -> String {
     return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }
 
-// MARK: - Streaming decoders
-
-/// Splits a byte stream into lines, keeping a partial last line for later.
 struct LineSplitter {
     private var pending = Data()
 
@@ -466,7 +431,6 @@ struct LineSplitter {
         return lines
     }
 
-    /// Like `feed(_:)`, but caps each buffered line at `maxLineBytes` before appending.
     mutating func feedBounded(_ data: Data, maxLineBytes: Int) throws -> [Data] {
         var lines: [Data] = []
         var pos = data.startIndex
@@ -501,16 +465,12 @@ struct LineSplitter {
         return lines
     }
 
-    /// What's left after the stream ended.
     mutating func flush() -> Data? {
         defer { pending = Data() }
         return pending.isEmpty ? nil : pending
     }
 }
 
-/// Splits the logs of a container without a TTY into its stdout and stderr
-/// frames: an 8-byte header (stream, 0, 0, 0, big-endian length), then the
-/// payload. With a TTY, the stream is the raw output.
 struct LogDemuxer {
     enum Stream: UInt8 { case stdin = 0, stdout = 1, stderr = 2 }
     let multiplexed: Bool
@@ -535,10 +495,6 @@ struct LogDemuxer {
     }
 }
 
-// MARK: - Client
-
-/// Just enough HTTP/1.1 for the Docker Engine API on a Unix socket. Blocking:
-/// call it off the main thread.
 struct DockerClient: Sendable {
     let socketPath: String
 
@@ -546,7 +502,6 @@ struct DockerClient: Sendable {
         try DockerClient.exchange(socketPath, host: "docker", method, path, timeout: timeout)
     }
 
-    /// One HTTP request over a Unix socket, bounded by framing and `timeout`.
     static func exchange(_ socketPath: String, host: String, _ method: String, _ path: String,
                          timeout: TimeInterval) throws -> (Int, Data) {
         try HTTPUnixClient.exchange(socketPath: socketPath, host: host, method: method, path: path, timeout: timeout)
@@ -556,23 +511,19 @@ struct DockerClient: Sendable {
         try HTTPRequestBuilder.buildHead(method: method, path: path, host: host, close: close)
     }
 
-    /// Status code and body of a complete response (chunked or not).
     static func parse(_ raw: Data) throws -> (Int, Data) {
         try HTTPUnixClient.parse(raw)
     }
 
-    /// Parses the status code and framing headers from an HTTP response head.
     static func parseResponseHead(_ head: Data) throws -> HTTPResponseHead {
         try HTTPResponseHead.parse(head)
     }
 
-    /// The status code, and whether the body is chunked.
     static func parseHead(_ head: Data) throws -> (Int, Bool) {
         let parsed = try parseResponseHead(head)
         return (parsed.code, parsed.chunked)
     }
 
-    /// Reads an HTTP error body without blocking indefinitely on keep-alive sockets.
     static func readErrorBody(
         from sock: UnixSocket,
         head: HTTPResponseHead,
@@ -618,7 +569,6 @@ struct DockerClient: Sendable {
         return rest
     }
 
-    /// API error `{"message": …}`, or the status code.
     static func failure(_ code: Int, _ body: Data, service: String = "Docker") -> SocketError {
         let msg = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["message"] as? String
         return SocketError.protocolError(msg ?? "\(service) answered HTTP \(code)")
@@ -647,7 +597,7 @@ struct DockerClient: Sendable {
         try get("/system/df?type=volume", as: SystemDF.self, timeout: 60).Volumes ?? []
     }
 
-    /// One reading, without the second Docker would wait for to fill in `precpu`.
+    // EXTERNAL: One reading, without the second Docker would wait for to fill in `precpu`.
     func stats(_ id: String) throws -> StatsSample {
         let seg = try PathEncoding.segment(id)
         let (code, body) = try request("GET", "/containers/\(seg)/stats?stream=false&one-shot=true", timeout: 10)
@@ -671,13 +621,12 @@ struct DockerClient: Sendable {
     }
     func removeNetwork(_ id: String) throws { try send("DELETE", "/networks/\(try PathEncoding.segment(id))") }
 
-    /// Remove everything of `kind` that nothing uses; returns the bytes freed.
     @discardableResult
     func prune(_ kind: DockerKind) throws -> Int64 {
         let path: String = switch kind {
-        // Named volumes too, as `docker volume prune --all` does.
+        // EXTERNAL: Named volumes too, as `docker volume prune --all` does.
         case .volumes: "/volumes/prune?filters=" + (try PathEncoding.queryValue(#"{"all":["true"]}"#))
-        // Every image no container uses, as `docker image prune --all`.
+        // EXTERNAL: Every image no container uses, as `docker image prune --all`.
         case .images: "/images/prune?filters=" + (try PathEncoding.queryValue(#"{"dangling":["false"]}"#))
         case .networks: "/networks/prune"
         case .containers: "/containers/prune"

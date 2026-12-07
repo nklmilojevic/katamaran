@@ -1,12 +1,3 @@
-//! macOS sleep and wake notifications (IOKit `IORegisterForSystemPower`),
-//! which work from a process without a GUI or an NSApplication.
-//!
-//! The notifications arrive on a CFRunLoop on a thread of their own. Sleep
-//! waits for the handler: the system goes to sleep only after
-//! `IOAllowPowerChange`, which is called once the handler returns, so the
-//! handler can pause the VM first. Constants and signatures are from the SDK
-//! headers `IOKit/IOMessage.h` and `IOKit/pwr_mgt/IOPMLib.h`.
-
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,23 +8,19 @@ use anyhow::bail;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEvent {
-    /// The Mac is about to sleep.
     WillSleep,
-    /// The Mac woke and is running again.
     Woke,
 }
 
-// iokit_common_msg(x) = sys_iokit (0x38 << 26) | sub_iokit_common (0) | x
+// EXTERNAL: iokit_common_msg(x) = sys_iokit (0x38 << 26) | sub_iokit_common (0) | x
 const IOKIT_COMMON: u32 = 0x38 << 26;
 const CAN_SYSTEM_SLEEP: u32 = IOKIT_COMMON | 0x270;
 const SYSTEM_WILL_SLEEP: u32 = IOKIT_COMMON | 0x280;
 const SYSTEM_HAS_POWERED_ON: u32 = IOKIT_COMMON | 0x300;
 
-/// What a power message means for the VM, and whether IOKit waits for an
-/// acknowledgement.
 fn classify(message: u32) -> (Option<PowerEvent>, bool) {
     match message {
-        // Idle sleep may still be vetoed; nothing to do yet.
+        // EXTERNAL: Idle sleep may still be vetoed; nothing to do yet.
         CAN_SYSTEM_SLEEP => (None, true),
         SYSTEM_WILL_SLEEP => (Some(PowerEvent::WillSleep), true),
         SYSTEM_HAS_POWERED_ON => (Some(PowerEvent::Woke), false),
@@ -119,8 +106,6 @@ extern "C" fn on_message(refcon: *mut c_void, _service: IoObject, message: u32, 
     if refcon.is_null() {
         return;
     }
-    // SAFETY: `refcon` is the `Context` boxed on the power thread and freed
-    // only after `IODeregisterForSystemPower` completes and the run loop stops.
     let ctx = unsafe { &*(refcon as *const Context) };
     handle_message(ctx, message, arg, |port, id| {
         // SAFETY: the notification id is the message argument, as documented.
@@ -130,7 +115,6 @@ extern "C" fn on_message(refcon: *mut c_void, _service: IoObject, message: u32, 
 
 extern "C" fn wakeup_perform(_info: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: called on the power thread's CFRunLoop while it is running.
         let rl = unsafe { CFRunLoopGetCurrent() };
         if !rl.is_null() {
             unsafe { CFRunLoopStop(rl) };
@@ -143,9 +127,6 @@ struct WatchHooks {
     release: Box<dyn FnOnce() + Send>,
 }
 
-/// RAII handle for an active IOKit power notification listener. Dropping it
-/// stops the run loop, joins the `"power"` thread, and releases all IOKit and
-/// CoreFoundation registrations.
 pub struct Watcher {
     stop: Arc<AtomicBool>,
     hooks: Option<WatchHooks>,
@@ -204,7 +185,6 @@ impl PowerBackend for RealPowerBackend {
         port: &mut *mut c_void,
         notifier: &mut IoObject,
     ) -> IoConnect {
-        // SAFETY: `ctx` outlives `IODeregisterForSystemPower` and out-pointers are valid.
         unsafe { IORegisterForSystemPower(ctx.cast(), port, on_message, notifier) }
     }
 
@@ -300,8 +280,6 @@ impl PowerBackend for RealPowerBackend {
     }
 }
 
-/// Call `handler` on every sleep and wake, from a dedicated thread, until the
-/// returned [`Watcher`] is dropped. Sleep proceeds when the handler returns.
 pub fn watch(handler: impl Fn(PowerEvent) + Send + 'static) -> anyhow::Result<Watcher> {
     watch_with(RealPowerBackend, handler)
 }
@@ -326,12 +304,10 @@ fn watch_with<B: PowerBackend + 'static>(
             if !port.is_null() {
                 backend.destroy_notification_port(port);
             }
-            // SAFETY: registration failed, so IOKit holds no reference to `ctx`.
             unsafe { drop(Box::from_raw(ctx)) };
             let _ = tx.send(Err("IORegisterForSystemPower failed"));
             return;
         }
-        // SAFETY: `ctx` is uniquely owned by this thread until deregistration.
         unsafe { (*ctx).root_port = root };
 
         let mut fail = |msg: &'static str, wakeup: *mut c_void| {
@@ -343,7 +319,6 @@ fn watch_with<B: PowerBackend + 'static>(
             if !port.is_null() {
                 backend.destroy_notification_port(port);
             }
-            // SAFETY: `deregister_power` has completed and the run loop never started.
             unsafe { drop(Box::from_raw(ctx)) };
             let _ = tx.send(Err(msg));
         };
@@ -389,8 +364,6 @@ fn watch_with<B: PowerBackend + 'static>(
         backend.deregister_power(&mut notifier);
         backend.close_service(root);
         backend.destroy_notification_port(port);
-        // SAFETY: run loop exited and `IODeregisterForSystemPower` completed, so
-        // no callback can access `ctx`.
         unsafe { drop(Box::from_raw(ctx)) };
     })?;
 
@@ -435,7 +408,7 @@ mod tests {
             classify(SYSTEM_HAS_POWERED_ON),
             (Some(PowerEvent::Woke), false)
         );
-        // kIOMessageSystemWillPowerOn: too early, devices are still off.
+        // EXTERNAL: kIOMessageSystemWillPowerOn: too early, devices are still off.
         assert_eq!(classify(IOKIT_COMMON | 0x320), (None, false));
     }
 
@@ -650,7 +623,6 @@ mod tests {
 
     #[test]
     fn on_message_catches_panic_and_still_allows_power_change() {
-        // Null refcon is a safe no-op.
         on_message(
             std::ptr::null_mut(),
             0,

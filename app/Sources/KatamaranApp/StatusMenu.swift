@@ -1,13 +1,10 @@
 import AppKit
 
-/// The menu-bar item and its short menu: the VM's state, start and stop, and
-/// the way into the window. Containers live in the window.
 @MainActor
 final class StatusMenu: NSObject, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let menu = NSMenu()
     private let model: AppModel
-    /// What the menu was last built from.
     private var signature = ""
     var openWindow: () -> Void = {}
     var openSettings: () -> Void = {}

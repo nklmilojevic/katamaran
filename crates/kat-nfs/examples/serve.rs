@@ -1,9 +1,3 @@
-//! Serve a Docker-style volumes directory over a Unix socket, for trying the
-//! server with the Mac's own NFS client:
-//!
-//!     cargo run -p kat-nfs --example serve -- <volumes-dir> <socket>
-//!     mount_nfs -o vers=3,proto=ticotsord,port=<socket>,mountport=<socket> '<>:/' <dir>
-
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
 

@@ -1,16 +1,10 @@
 import AppKit
 
-/// What Docker has, kept current from its event stream: a change refetches
-/// the affected list once, however many events arrive together. Volume sizes
-/// cost Docker a walk of every volume, so volumes, images and networks are
-/// only fetched while something shows them.
 @MainActor
 final class DockerStore {
     static let shared = DockerStore(active: false)
 
     private(set) var socket: String?
-    /// Monotonic generation incremented on every socket transition so completions from an
-    /// older connection to the same socket path are rejected.
     private(set) var connectionEpoch: UInt64 = 0
     private(set) var active: Bool
     private var kindSeq: [DockerKind: UInt64] = [:]
@@ -18,13 +12,10 @@ final class DockerStore {
     private(set) var volumes: [VolumeInfo] = []
     private(set) var images: [ImageInfo] = []
     private(set) var networks: [NetworkInfo] = []
-    /// The lists fetched at least once since Docker came up.
     private(set) var loaded: Set<DockerKind> = []
     private(set) var loadError: String?
-    /// Kinds with a fetch running, for spinners.
     private(set) var loading: Set<DockerKind> = []
 
-    /// Kinds a visible view shows; containers always.
     var interest: Set<DockerKind> = [.containers] {
         didSet {
             let fresh = interest.subtracting(oldValue).subtracting(loading)
@@ -36,7 +27,6 @@ final class DockerStore {
         self.active = active
     }
 
-    /// Shown to the user when an action fails.
     var onError: (String, String) -> Void = { _, _ in }
 
     private var observers: [(DockerStore) -> Void] = []
@@ -44,22 +34,18 @@ final class DockerStore {
     private var eventLines = LineSplitter()
     private var pending: Set<DockerKind> = []
     private var flush: DispatchWorkItem?
-    /// Containers an event named since the last flush, for open detail views.
     private var touched: Set<String> = []
     private var retry: DispatchWorkItem?
 
     var client: DockerClient? { socket.map(DockerClient.init) }
 
     func observe(_ f: @escaping (DockerStore) -> Void) { observers.append(f) }
-    /// Every relevant engine event, as it arrives.
     var onEvent: (DockerEvent) -> Void = { _ in }
     var onRefreshSettled: (() -> Void)?
     private func changed() { observers.forEach { $0(self) } }
 
-    /// Containers whose details may have changed; observers read it during the callback.
     private(set) var changedContainers: Set<String> = []
 
-    /// Follow the daemon: connect when Docker is ready, forget everything when it isn't.
     func follow(_ status: DaemonStatus?) {
         let ready = status?.docker.state == "ready" && status?.state == "running"
         let sock = ready ? status?.docker.socket : nil
@@ -112,7 +98,6 @@ final class DockerStore {
         s.onData = { [weak self] data in self?.received(data) }
         s.onEnd = { [weak self, weak s] _ in
             guard let self, let s, self.events === s else { return }
-            // Docker restarted or the VM is going away; try again while it's up.
             let w = DispatchWorkItem { [weak self] in
                 guard let self, self.events === s, self.active, self.socket != nil else { return }
                 self.connectEvents()
@@ -131,7 +116,6 @@ final class DockerStore {
             onEvent(e)
             switch e.Type {
             case "container":
-                // Creating or removing a container changes what uses volumes, images and networks.
                 pending.formUnion([.containers, .volumes, .images, .networks])
                 if let id = e.Actor?.ID { touched.insert(id) }
             case "image": pending.insert(.images)
@@ -151,7 +135,6 @@ final class DockerStore {
             let kinds = self.pending
             self.pending = []
             guard self.active else { return }
-            // The rest is fetched when it's shown again.
             let wanted = kinds.intersection(self.interest)
             self.loaded.subtract(kinds.subtracting(self.interest))
             self.refresh(wanted)
@@ -160,7 +143,6 @@ final class DockerStore {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: w)
     }
 
-    /// Refetch `kinds` (all four by default) off the main thread.
     func refresh(_ kinds: Set<DockerKind> = Set(DockerKind.allCases)) {
         guard let client, !kinds.isEmpty else { return }
         let ids = touched
@@ -227,8 +209,6 @@ final class DockerStore {
         }
     }
 
-    // MARK: Questions the views ask
-
     func container(_ id: String) -> ContainerSummary? { containers.first { $0.Id == id } }
 
     func volumeInUse(_ v: VolumeInfo) -> Bool {
@@ -251,9 +231,6 @@ final class DockerStore {
 
     func networkInUse(_ n: NetworkInfo) -> Bool { n.builtIn || !containers(onNetwork: n).isEmpty }
 
-    // MARK: Actions
-
-    /// Run `body` against Docker off the main thread; a failure is reported as `what`.
     func perform(_ what: String, _ body: @escaping @Sendable (DockerClient) throws -> Void) {
         guard let client else { return }
         let sock = socket
@@ -265,12 +242,10 @@ final class DockerStore {
         } completion: { [weak self] err in
             guard let self, self.connectionEpoch == epoch, self.socket == sock else { return }
             if let err { self.onError(what, err) }
-            // Events cover most changes; prunes of unused things send few.
             self.refresh(self.interest)
         }
     }
 
-    /// Containers with an action in flight, so rows can show it until Docker is done.
     private(set) var busy: [String: ContainerAction] = [:]
 
     private func finished(_ id: String, epoch: UInt64, socket sock: String?) {
@@ -293,8 +268,6 @@ final class DockerStore {
         }
         let what = containers.count == 1 ? "Couldn’t \(verb) \(containers[0].name)" : "Couldn’t \(verb) all containers"
         perform(what) { client in
-            // Compose projects: one at a time keeps dependency order roughly right
-            // and Docker's per-container errors readable.
             var errors: [String] = []
             for id in ids {
                 do { try client.act(id, action) } catch { errors.append(error.localizedDescription) }

@@ -1,10 +1,3 @@
-//! Cache invalidations for the shares, from the VM process (which watches
-//! the Mac's files and knows what the guest caches) to the guest kernel. The
-//! shares are registered with `/dev/kat_fsnotify` by index first, in the
-//! order the host lists them; the agent then listens on [`FSCACHE_PORT`],
-//! verifies host connections, writes the `KATF` ready handshake, and writes
-//! each frame from the host to the device as one write.
-
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -122,7 +115,6 @@ mod tests {
 
         host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         read_ready(&mut host).unwrap();
-        // Frame length 3 is not a multiple of 8 -> InvalidData.
         host.write_all(&3u32.to_le_bytes()).unwrap();
         let err = h.join().unwrap().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);

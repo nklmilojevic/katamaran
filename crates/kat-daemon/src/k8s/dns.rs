@@ -11,7 +11,6 @@ use super::{DEFAULT_DNS_PORT, DNS_DOMAIN, ISOLATED_DNS_ENV, RESOLVER_PATH};
 
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Minimal UDP DNS responder for `k8s.kat.local` and `*.k8s.kat.local` -> `127.0.0.1`.
 pub struct DnsServer {
     pub port: u16,
     pub isolated: bool,
@@ -38,9 +37,6 @@ impl DnsServer {
         Self::start_with_installed_port(installed())
     }
 
-    /// Bind an ephemeral loopback port, ignoring `/etc/resolver/k8s.kat.local`
-    /// and `DEFAULT_DNS_PORT`, so a throwaway daemon never contends with the
-    /// developer's real daemon for the installed resolver port.
     pub(super) fn start_ephemeral() -> io::Result<DnsServer> {
         let sock = UdpSocket::bind(("127.0.0.1", 0)).map_err(|e| {
             io::Error::new(
@@ -127,7 +123,6 @@ impl Drop for DnsServer {
     }
 }
 
-/// Parse the configured port from an installed Katamaran resolver file, if present.
 pub fn installed_dns_port() -> Option<u16> {
     let text = fs::read_to_string(RESOLVER_PATH).ok()?;
     parse_resolver_port(&text)
@@ -145,8 +140,6 @@ fn parse_resolver_port(text: &str) -> Option<u16> {
     })
 }
 
-/// Whether `/etc/resolver/k8s.kat.local` is installed and matches `active_port`
-/// (when a DNS listener is running).
 pub fn dns_resolver_installed(active_port: Option<u16>) -> bool {
     let Some(installed) = installed_dns_port() else {
         return false;
@@ -161,22 +154,30 @@ pub fn dns_resolver_content(port: u16) -> String {
     format!("# Managed by katamaran for *.{DNS_DOMAIN}\nnameserver 127.0.0.1\nport {port}\n")
 }
 
-/// Build a standard DNS response for a single-question UDP query.
-/// Resolves `k8s.kat.local` and `*.k8s.kat.local` `A` queries to `ip`,
-/// returns `NODATA` for `AAAA` on the same domain, and `NXDOMAIN` otherwise.
 pub fn build_dns_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
-    if query.len() < 12 {
+    const DNS_HEADER_LEN: usize = 12;
+    const FLAG_QR_AND_OPCODE_MASK: u8 = 0xF8;
+    const FLAG_QR_AND_AA: u8 = 0x84;
+    const FLAG_RD: u8 = 0x01;
+    const RCODE_NOERROR: u8 = 0;
+    const RCODE_NXDOMAIN: u8 = 3;
+    const TYPE_A: u16 = 1;
+    const CLASS_IN: u16 = 1;
+    const NAME_PTR_TO_HEADER_END: [u8; 2] = [0xC0, 0x0C];
+    const ANSWER_TTL_SECS: u32 = 30;
+    const IPV4_RDATA_LEN: u16 = 4;
+
+    if query.len() < DNS_HEADER_LEN {
         return None;
     }
-    // Reject DNS responses (QR != 0) and non-standard opcodes (OPCODE != 0).
-    if query[2] & 0xF8 != 0 {
+    if query[2] & FLAG_QR_AND_OPCODE_MASK != 0 {
         return None;
     }
     let qdcount = u16::from_be_bytes([query[4], query[5]]);
     if qdcount < 1 {
         return None;
     }
-    let (name, qend) = parse_dns_name(query, 12)?;
+    let (name, qend) = parse_dns_name(query, DNS_HEADER_LEN)?;
     if qend + 4 > query.len() {
         return None;
     }
@@ -186,32 +187,29 @@ pub fn build_dns_response(query: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
     let matches_domain = lower == DNS_DOMAIN || lower.ends_with(&format!(".{DNS_DOMAIN}"));
 
     let mut resp = Vec::with_capacity(qend + 20);
-    // Header: copy ID, set QR=1, AA=1, copy RD, set RA=0.
     resp.extend_from_slice(&query[0..2]);
-    let rd = query[2] & 0x01;
-    resp.push(0x84 | rd); // QR=1, AA=1, RD
+    let rd = query[2] & FLAG_RD;
+    resp.push(FLAG_QR_AND_AA | rd);
     let (rcode, ancount): (u8, u16) = if !matches_domain {
-        (3, 0) // NXDOMAIN
-    } else if qclass == 1 && qtype == 1 {
-        (0, 1) // NOERROR + 1 A record
+        (RCODE_NXDOMAIN, 0)
+    } else if qclass == CLASS_IN && qtype == TYPE_A {
+        (RCODE_NOERROR, 1)
     } else {
-        (0, 0) // NOERROR NODATA (e.g. AAAA)
+        (RCODE_NOERROR, 0)
     };
     resp.push(rcode);
-    resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
-    resp.extend_from_slice(&ancount.to_be_bytes()); // ANCOUNT
-    resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
-    resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
-    // Echo the question section verbatim.
-    resp.extend_from_slice(&query[12..qend + 4]);
+    resp.extend_from_slice(&1u16.to_be_bytes());
+    resp.extend_from_slice(&ancount.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&query[DNS_HEADER_LEN..qend + 4]);
 
     if ancount == 1 {
-        // Pointer to name at offset 12 (0xC00C).
-        resp.extend_from_slice(&[0xC0, 0x0C]);
-        resp.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
-        resp.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
-        resp.extend_from_slice(&30u32.to_be_bytes()); // TTL 30s
-        resp.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH 4
+        resp.extend_from_slice(&NAME_PTR_TO_HEADER_END);
+        resp.extend_from_slice(&TYPE_A.to_be_bytes());
+        resp.extend_from_slice(&CLASS_IN.to_be_bytes());
+        resp.extend_from_slice(&ANSWER_TTL_SECS.to_be_bytes());
+        resp.extend_from_slice(&IPV4_RDATA_LEN.to_be_bytes());
         resp.extend_from_slice(&ip.octets());
     }
     Some(resp)

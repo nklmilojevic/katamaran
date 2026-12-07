@@ -1,6 +1,3 @@
-//! Resource usage for the host's status view: `/proc/meminfo` and the
-//! aggregate `cpu` line of `/proc/stat`.
-
 use kat_proto::GuestStats;
 
 pub fn read() -> GuestStats {
@@ -10,7 +7,10 @@ pub fn read() -> GuestStats {
         st.mem_available_kib = meminfo_kib(&m, "MemAvailable:").unwrap_or(0);
     }
     if let Ok(s) = std::fs::read_to_string("/proc/stat") {
-        (st.cpu_busy_ticks, st.cpu_total_ticks, st.cpus) = cpu_ticks(&s);
+        let ticks = cpu_ticks(&s);
+        st.cpu_busy_ticks = ticks.busy;
+        st.cpu_total_ticks = ticks.total;
+        st.cpus = ticks.cpus;
     }
     st
 }
@@ -22,8 +22,18 @@ pub(super) fn meminfo_kib(meminfo: &str, key: &str) -> Option<u64> {
         .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
 }
 
-/// `(busy, total, cpus)`; busy is everything but idle (4th) and iowait (5th).
-fn cpu_ticks(stat: &str) -> (u64, u64, u32) {
+#[derive(Debug, PartialEq, Eq)]
+struct CpuTicks {
+    busy: u64,
+    total: u64,
+    cpus: u32,
+}
+
+fn cpu_ticks(stat: &str) -> CpuTicks {
+    const IDLE_COL: usize = 3;
+    const IOWAIT_COL: usize = 4;
+    const NON_GUEST_COL_COUNT: usize = 8;
+
     let mut busy = 0;
     let mut total = 0;
     let mut cpus = 0;
@@ -32,12 +42,12 @@ fn cpu_ticks(stat: &str) -> (u64, u64, u32) {
         match fields.next() {
             Some("cpu") => {
                 for (i, v) in fields.filter_map(|f| f.parse::<u64>().ok()).enumerate() {
-                    // guest and guest_nice are already counted in user and nice.
-                    if i >= 8 {
+                    // EXTERNAL: guest and guest_nice are already counted in user and nice.
+                    if i >= NON_GUEST_COL_COUNT {
                         break;
                     }
                     total += v;
-                    if i != 3 && i != 4 {
+                    if i != IDLE_COL && i != IOWAIT_COL {
                         busy += v;
                     }
                 }
@@ -46,7 +56,7 @@ fn cpu_ticks(stat: &str) -> (u64, u64, u32) {
             _ => {}
         }
     }
-    (busy, total, cpus)
+    CpuTicks { busy, total, cpus }
 }
 
 #[cfg(test)]
@@ -64,7 +74,13 @@ mod tests {
     #[test]
     fn parses_cpu_ticks() {
         let s = "cpu  10 2 30 400 5 6 7 8 9 10\ncpu0 5 1 15 200 2 3 3 4 0 0\ncpu1 5 1 15 200 3 3 4 4 0 0\nintr 1 2\n";
-        // user nice system irq softirq steal = 10+2+30+6+7+8
-        assert_eq!(cpu_ticks(s), (63, 468, 2));
+        assert_eq!(
+            cpu_ticks(s),
+            CpuTicks {
+                busy: 63,
+                total: 468,
+                cpus: 2,
+            }
+        );
     }
 }

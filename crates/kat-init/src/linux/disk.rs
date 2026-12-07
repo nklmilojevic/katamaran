@@ -1,14 +1,3 @@
-//! Grow the btrfs data filesystem at boot when the host requested a disk
-//! target via `kat.disk_gib=<gib>` on the kernel command line.
-//!
-//! Comparing `/sys/block/<dev>/size` and the requested target against
-//! `BTRFS_IOC_DEV_INFO`'s recorded `total_bytes` (aligned down to
-//! `BTRFS_IOC_FS_INFO`'s `sectorsize`, matching `btrfs_ioctl_resize` in the
-//! kernel) avoids false positives on replicated profiles such as DUP where
-//! `statvfs` divides total blocks by the replication factor. When growth is
-//! needed, `BTRFS_IOC_RESIZE` expands it online in a few milliseconds before
-//! containerd, dockerd, machines, or k3s start.
-
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -20,17 +9,17 @@ use crate::disk::{
     sysfs_live_devids_in,
 };
 
-/// `_IOW(0x94, 3, struct btrfs_ioctl_vol_args)` (4096-byte argument).
+// EXTERNAL: `_IOW(0x94, 3, struct btrfs_ioctl_vol_args)` (4096-byte argument).
 const BTRFS_IOC_RESIZE: libc::c_ulong = 0x5000_9403;
-/// `_IOW(0x94, 14, struct btrfs_ioctl_vol_args)` (4096-byte argument).
+// EXTERNAL: `_IOW(0x94, 14, struct btrfs_ioctl_vol_args)` (4096-byte argument).
 const BTRFS_IOC_SUBVOL_CREATE: libc::c_ulong = 0x5000_940E;
-/// `_IOW(0x94, 15, struct btrfs_ioctl_vol_args)` (4096-byte argument).
+// EXTERNAL: `_IOW(0x94, 15, struct btrfs_ioctl_vol_args)` (4096-byte argument).
 const BTRFS_IOC_SNAP_DESTROY: libc::c_ulong = 0x5000_940F;
-/// `_IOW(0x94, 23, struct btrfs_ioctl_vol_args_v2)` (4096-byte argument).
+// EXTERNAL: `_IOW(0x94, 23, struct btrfs_ioctl_vol_args_v2)` (4096-byte argument).
 const BTRFS_IOC_SNAP_CREATE_V2: libc::c_ulong = 0x5000_9417;
-/// `_IOWR(0x94, 30, struct btrfs_ioctl_dev_info_args)` (4096-byte argument).
+// EXTERNAL: `_IOWR(0x94, 30, struct btrfs_ioctl_dev_info_args)` (4096-byte argument).
 const BTRFS_IOC_DEV_INFO: libc::c_ulong = 0xD000_941E;
-/// `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)` (1024-byte argument).
+// EXTERNAL: `_IOR(0x94, 31, struct btrfs_ioctl_fs_info_args)` (1024-byte argument).
 const BTRFS_IOC_FS_INFO: libc::c_ulong = 0x8400_941F;
 
 const BTRFS_FIRST_FREE_OBJECTID: u64 = 256;
@@ -94,10 +83,6 @@ const _: () = assert!(std::mem::size_of::<BtrfsIoctlFsInfoArgs>() == 1024);
 const _: () = assert!(std::mem::offset_of!(BtrfsIoctlFsInfoArgs, fsid) == 16);
 const _: () = assert!(std::mem::offset_of!(BtrfsIoctlFsInfoArgs, sectorsize) == 36);
 
-/// Grow the btrfs filesystem mounted at `mount_point` up to `requested_bytes`
-/// (capped at `dev_path`'s block-device size) if `requested_bytes` is `Some`
-/// and exceeds Btrfs's recorded device size. Returns
-/// `Ok(Some((before_bytes, after_bytes)))` when a resize ran.
 pub fn grow_if_needed(
     dev_path: &str,
     mount_point: &str,
@@ -425,9 +410,6 @@ mod tests {
         let src = dir.join("check.c");
         let bin = dir.join("check");
 
-        // Compile and run against the host Linux UAPI `<linux/btrfs.h>` header
-        // so every hand-written ioctl number, struct size, and field offset is
-        // verified directly against the kernel ABI on Linux CI.
         let program = r#"
 #include <linux/btrfs.h>
 #include <linux/btrfs_tree.h>

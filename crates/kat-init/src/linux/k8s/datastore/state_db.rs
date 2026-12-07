@@ -7,45 +7,24 @@ use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::linux::reaper::RunBoundedOpts;
+use crate::linux::reaper::{DEFAULT_OUTPUT_LIMIT, RunBoundedOpts};
 
 use super::super::{K8s, TMP_SEQ, log};
 use super::version::parse_strict_k3s_tag;
 
 pub(in super::super) const SQLITE3_BIN: &str = "/usr/bin/sqlite3";
-/// Scratch root for WAL/journal inspection copies of `state.db`. `/run` is a
-/// tmpfs, so a copy (which contains cluster secrets) never reaches the
-/// persistent data disk and cannot outlive the VM or survive `kat k8s reset`.
 const STATE_DB_SCRATCH_ROOT: &str = "/run/katamaran";
-/// Upper bound on the bytes copied into `STATE_DB_SCRATCH_ROOT` (database plus
-/// sidecars); larger unmarked datastores fall back to `kat k8s mark-version`.
 pub(in super::super) const STATE_DB_MAX_SCRATCH_BYTES: u64 = 256 << 20;
-/// katamaran runs a single node; allow a few stale rows but no more.
 const STATE_DB_MAX_NODE_ROWS: usize = 4;
-/// A real Node object is a few KiB. The query's hex output for every row must
-/// fit the 1 MiB stdout capture of `run_reaped_split`, or the trailing `END`
-/// would be cut off and detection would fail silently.
 const STATE_DB_MAX_BLOB_BYTES: usize = 96 << 10;
-// The query returns up to one extra row to detect overflow.
-const _: () =
-    assert!((STATE_DB_MAX_NODE_ROWS + 1) * (2 * STATE_DB_MAX_BLOB_BYTES + 32) + 64 < 1 << 20);
-/// Every k3s release a pre-tracking katamaran release (v0.5.0 through v0.10.0)
-/// could run: those releases always ran their pinned build and never wrote
-/// `.katamaran-version`, while every tracking-enabled release writes the
-/// marker before launching k3s. An unmarked datastore that katamaran itself
-/// created, and whose `server/` carries no `SERVER_VERSION_STAMP` (written before
-/// every tracking-era launch), can therefore only have been opened by one of these builds, so a
-/// `state.db` node version matching one of them is corroborated by both the
-/// datastore and katamaran's release history. Any other detected version is
-/// only a lower bound (a newer server may have opened the datastore before its
-/// kubelet reported status) and requires an explicit `kat k8s mark-version`.
+const _: () = assert!(
+    (STATE_DB_MAX_NODE_ROWS + 1) * (2 * STATE_DB_MAX_BLOB_BYTES + 32) + 64 < DEFAULT_OUTPUT_LIMIT
+);
 pub(super) const PRE_TRACKING_K3S_VERSIONS: &[&str] = &["v1.37.2+k3s1"];
 
-/// Tools and scratch space used to inspect an unmarked `state.db`.
 pub(in super::super) struct StateDbProbe<'a> {
     pub(in super::super) sqlite3_bin: &'a Path,
     pub(in super::super) scratch_root: &'a Path,
-    /// Bound on the WAL-recovery copy (`STATE_DB_MAX_SCRATCH_BYTES` in production).
     pub(in super::super) max_copy_bytes: u64,
 }
 
@@ -57,7 +36,6 @@ pub(in super::super) fn state_db_probe() -> StateDbProbe<'static> {
     }
 }
 
-/// Private scratch directory for a `state.db` inspection copy; removed on drop.
 struct ScratchDir(PathBuf);
 
 impl Drop for ScratchDir {
@@ -79,8 +57,6 @@ pub(in super::super) fn encode_sqlite_uri_path(path: &Path) -> String {
     out
 }
 
-/// Copy the regular file `src` to a new `dst`, refusing symlinks, non-regular
-/// files, and anything that would push `*budget` below zero.
 pub(in super::super) fn copy_regular_file_bounded(
     src: &Path,
     dst: &Path,
@@ -102,7 +78,6 @@ pub(in super::super) fn copy_regular_file_bounded(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dst)?;
-    // Read at most one byte past the budget so growth after the size check is caught.
     let copied = io::copy(&mut src_file.take(budget.saturating_add(1)), &mut dst_file)?;
     if copied > *budget {
         return Err(io::Error::other(format!(
@@ -217,9 +192,9 @@ fn for_each_proto_field<'a>(
     Some(())
 }
 
-/// Extract `status.nodeInfo.kubeletVersion` from a serialized Kubernetes
-/// `core/v1.Node` protobuf message (`Node.status = 3`, `NodeStatus.nodeInfo = 7`,
-/// `NodeSystemInfo.kubeletVersion = 7`).
+// EXTERNAL: Extract `status.nodeInfo.kubeletVersion` from a serialized Kubernetes
+// `core/v1.Node` protobuf message (`Node.status = 3`, `NodeStatus.nodeInfo = 7`,
+// `NodeSystemInfo.kubeletVersion = 7`).
 fn extract_kubelet_version_from_node_proto(buf: &[u8]) -> Option<String> {
     let mut kubelet_version: Option<String> = None;
     for_each_proto_field(buf, |field, val| {
@@ -251,11 +226,11 @@ fn extract_kubelet_version_from_node_proto(buf: &[u8]) -> Option<String> {
     kubelet_version.filter(|s| !s.is_empty())
 }
 
-/// Extract `status.nodeInfo.kubeletVersion` from a Kubernetes `Node` object
-/// stored in kine's `value` column. Only the encoding kube-apiserver uses for
-/// core types is accepted: the `k8s\0` prefix and an uncompressed
-/// `runtime.Unknown` protobuf envelope with `apiVersion: v1`, `kind: Node`, and
-/// a protobuf body. Anything else (JSON, compression, other kinds) is rejected.
+// EXTERNAL: Extract `status.nodeInfo.kubeletVersion` from a Kubernetes `Node` object
+// stored in kine's `value` column. Only the encoding kube-apiserver uses for
+// core types is accepted: the `k8s\0` prefix and an uncompressed
+// `runtime.Unknown` protobuf envelope with `apiVersion: v1`, `kind: Node`, and
+// a protobuf body. Anything else (JSON, compression, other kinds) is rejected.
 pub(in super::super) fn extract_kubelet_version_from_node_blob(blob: &[u8]) -> Option<String> {
     if let Some(body) = blob.strip_prefix(b"k8s\0") {
         let mut api_version = "";
@@ -322,14 +297,6 @@ pub(in super::super) fn extract_kubelet_version_from_node_blob(blob: &[u8]) -> O
     None
 }
 
-/// Inspect `data_dir/server/db/state.db` read-only (never modifying any file in
-/// `data_dir/server/`) to detect the k3s version recorded in live Kubernetes
-/// `Node` objects (`/registry/minions/*`).
-///
-/// Fails closed (returns `None`) if `sqlite3` is unavailable, any path component
-/// is a symlink or non-regular file, `kine` is not a plain table, output is
-/// truncated, or live node versions are missing, unparseable, or disagree on
-/// `(major, minor)`.
 pub(in super::super) fn detect_datastore_version_from_state_db_with(
     data_dir: &Path,
     probe: &StateDbProbe<'_>,
@@ -369,7 +336,7 @@ pub(in super::super) fn detect_datastore_version_from_state_db_with(
         log(&format!("skip state.db detection: {e}"));
         return None;
     }
-    // kine runs SQLite in WAL mode; a non-empty rollback journal means an
+    // EXTERNAL: kine runs SQLite in WAL mode; a non-empty rollback journal means an
     // interrupted non-WAL write that only a writable open would recover, so fail
     // closed instead of emulating it.
     match inspect_regular_companion(&journal_path) {
@@ -384,7 +351,7 @@ pub(in super::super) fn detect_datastore_version_from_state_db_with(
         }
     }
 
-    // A checkpointed database (no WAL content) is read in place with SQLite's
+    // EXTERNAL: A checkpointed database (no WAL content) is read in place with SQLite's
     // `immutable=1`, which opens it read-only, takes no locks, and never creates
     // sidecar files, so any size works. Callers only probe with k3s stopped.
     // WAL content is only visible through a writable open, so that case reads

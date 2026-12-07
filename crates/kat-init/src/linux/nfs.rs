@@ -1,13 +1,3 @@
-//! The guest's files on the Mac: an NFSv3 server (`kat-nfs`) on vsock
-//! [`NFS_PORT`], which libkrun relays to a Unix socket only the Mac's kernel
-//! NFS client may connect to.
-//!
-//! The server runs as a child process (`/init nfsd`, the same binary), so a
-//! bug in it can never take down PID 1 and with it the VM. PID 1 owns the
-//! listening socket and hands it to each child as fd 3: connections queue
-//! while a crashed server restarts, and the Mac's client reconnects to the
-//! new one.
-
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -24,7 +14,6 @@ use kat_proto::{Msg, NFS_PORT};
 use super::service::{ChildTarget, Notifier, Reaper, describe_status};
 use super::sys;
 
-/// The listening socket's descriptor in the server process.
 const LISTEN_FD: i32 = 3;
 const LOG: &str = "/var/log/nfsd.log";
 const MAX_CONNS: usize = 64;
@@ -42,7 +31,6 @@ pub struct Nfsd {
 }
 
 impl Nfsd {
-    /// Listen on vsock and keep a server process running until [`Nfsd::stop`].
     pub fn start(reaper: Reaper, notifier: Notifier) -> io::Result<Nfsd> {
         let listener = sys::vsock_listen(NFS_PORT)?;
         let nfsd = Nfsd {
@@ -92,7 +80,6 @@ fn supervise(listener: &OwnedFd, reaper: &Reaper, notifier: &Notifier, state: &M
             }
         };
         if !announced {
-            // The socket listens already; the Mac may connect right away.
             notifier.send(&Msg::ServiceReady {
                 name: "nfs".into(),
                 at_ns: sys::boottime_ns(),
@@ -149,9 +136,7 @@ fn spawn(
     reaper.spawn_pidfd(&mut cmd)
 }
 
-/// `/init nfsd`: serve NFS on the inherited listener until killed.
 pub fn main() -> ! {
-    // Modes from the Mac are applied as given.
     unsafe { libc::umask(0) };
     let listener = unsafe { OwnedFd::from_raw_fd(LISTEN_FD) };
     let server = Arc::new(kat_nfs::Server::new(kat_nfs::Layout::docker()));
@@ -206,10 +191,6 @@ pub fn main() -> ! {
     }
 }
 
-/// The connection's receive buffer, which is also the window the host may
-/// send into before it waits for a credit update. The default 256 KiB holds a
-/// quarter of a 1 MiB WRITE, and makes the host send a credit update for
-/// every 128 KiB of READ data it relays.
 const VSOCK_BUFFER: u64 = 4 << 20;
 
 fn widen_window(conn: &OwnedFd) -> io::Result<()> {

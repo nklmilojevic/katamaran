@@ -1,13 +1,3 @@
-//! x86-64 programs (amd64 images). The host picks the emulator with
-//! `kat.amd64=` on the kernel command line:
-//! - `rosetta`: Apple's Rosetta for Linux, served by the host on the
-//!   read-only virtio-fs tag `rosetta`, which also answers its ioctls;
-//! - `qemu`: qemu-user from the system image.
-//!
-//! Either is registered with binfmt_misc with the F flag, so the kernel opens
-//! the interpreter now and every container can run x86-64 binaries without
-//! having it in its file system.
-
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -20,21 +10,18 @@ const ROSETTA_TAG: &str = "rosetta";
 const ROSETTA_DIR: &str = "/run/rosetta";
 const QEMU: &str = "/usr/bin/qemu-x86_64";
 
-/// Set once [`setup`] has successfully registered an x86-64 binfmt_misc handler.
 static REGISTERED: OnceLock<Emulator> = OnceLock::new();
-/// Emulator requested on the kernel command line, recorded before setup is
-/// attempted so a failed registration is never mistaken for `amd64 = "off"`.
 static REQUESTED: OnceLock<Emulator> = OnceLock::new();
 
-/// An x86-64 ELF executable: class 64-bit, little endian, `e_type` EXEC or
-/// DYN, `e_machine` 0x3e. The mask ignores the OS ABI and padding bytes.
+// EXTERNAL: An x86-64 ELF executable: class 64-bit, little endian, `e_type` EXEC or
+// DYN, `e_machine` 0x3e. The mask ignores the OS ABI and padding bytes.
 const MAGIC: &[u8] = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00";
 const MASK: &[u8] =
     b"\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff";
 
-/// P keeps argv[0] (both handle AT_FLAGS_PRESERVE_ARGV0), O and C give
-/// set-user-ID binaries their credentials, F opens the interpreter at
-/// registration.
+// EXTERNAL: P keeps argv[0] (both handle AT_FLAGS_PRESERVE_ARGV0), O and C give
+// set-user-ID binaries their credentials, F opens the interpreter at
+// registration.
 const FLAGS: &str = "POCF";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +51,6 @@ impl Emulator {
     }
 }
 
-/// Register the emulator the command line asks for, if any.
 pub fn setup(cmdline: &str) -> io::Result<()> {
     let Some(emulator) = Emulator::from_cmdline(cmdline) else {
         return Ok(());
@@ -94,23 +80,13 @@ pub fn setup(cmdline: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Live status of x86-64 `binfmt_misc` emulation in the guest kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmulationStatus {
-    /// An emulator was registered at boot and both `binfmt_misc/status` and
-    /// the registered handler entry currently report `enabled`.
     Enabled,
-    /// No emulator was requested on the kernel command line (`amd64 = "off"`).
     Disabled,
-    /// An emulator was requested, but it failed to register at boot, its
-    /// handler is now missing or disabled, or `binfmt_misc` state could not be
-    /// read; callers must distinguish this from `amd64 = "off"`.
     Unknown(String),
 }
 
-/// Query whether an x86-64 emulator was registered at boot and its
-/// `binfmt_misc` handler is currently enabled, distinguishing I/O errors or a
-/// missing/disabled handler (`Unknown`) from `amd64 = "off"` (`Disabled`).
 pub fn status() -> EmulationStatus {
     status_from(
         REQUESTED.get().copied(),
@@ -126,8 +102,6 @@ fn status_from(
 ) -> EmulationStatus {
     match (requested, registered) {
         (_, Some(emu)) => binfmt_handler_status(binfmt_dir, emu.name()),
-        // Requested but registration failed at boot: not a user choice to turn
-        // emulation off, so callers must report unavailability rather than off.
         (Some(req), None) => EmulationStatus::Unknown(format!(
             "amd64 emulation ({}) was requested but failed to register at boot",
             req.name()
@@ -136,11 +110,6 @@ fn status_from(
     }
 }
 
-/// Live state of the handler registered at boot. Only `Enabled` or `Unknown`:
-/// a handler that was registered at boot and is now missing or disabled
-/// (e.g. removed by a `binfmt --uninstall` / `qemu-user-static --reset`
-/// container) is not the user turning emulation off in katamaran's config, so
-/// callers must report it as unavailable rather than `Disabled`.
 fn binfmt_handler_status(binfmt_dir: &Path, name: &str) -> EmulationStatus {
     let read =
         |path: &Path| fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()));
@@ -171,8 +140,8 @@ fn binfmt_handler_status(binfmt_dir: &Path, name: &str) -> EmulationStatus {
     }
 }
 
-/// `:name:M:offset:magic:mask:interpreter:flags`, with magic and mask
-/// hex-escaped so no byte can be read as a separator.
+// EXTERNAL: `:name:M:offset:magic:mask:interpreter:flags`, with magic and mask
+// hex-escaped so no byte can be read as a separator.
 fn registration(name: &str, interpreter: &str) -> String {
     format!(
         ":{name}:M:0:{}:{}:{interpreter}:{FLAGS}",
@@ -228,13 +197,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // Missing status and handler files after registration -> Unknown.
         assert!(matches!(
             binfmt_handler_status(&dir, "rosetta"),
             EmulationStatus::Unknown(_)
         ));
 
-        // Enabled global status and handler -> Enabled.
         fs::write(dir.join("status"), "enabled\n").unwrap();
         fs::write(
             dir.join("rosetta"),
@@ -250,7 +217,6 @@ mod tests {
             EmulationStatus::Unknown(_)
         ));
 
-        // Handler disabled after registration -> Unknown (never Disabled).
         fs::write(
             dir.join("rosetta"),
             "disabled\ninterpreter /run/rosetta/rosetta\n",
@@ -261,7 +227,6 @@ mod tests {
             EmulationStatus::Unknown(_)
         ));
 
-        // Global binfmt_misc disabled -> Unknown even if handler says enabled.
         fs::write(dir.join("status"), "disabled\n").unwrap();
         fs::write(
             dir.join("rosetta"),
@@ -273,7 +238,6 @@ mod tests {
             EmulationStatus::Unknown(_)
         ));
 
-        // Non-NotFound read failure (e.g. EISDIR) on handler -> Unknown (never Disabled).
         fs::write(dir.join("status"), "enabled\n").unwrap();
         fs::remove_file(dir.join("rosetta")).unwrap();
         fs::create_dir(dir.join("rosetta")).unwrap();
@@ -282,7 +246,6 @@ mod tests {
             EmulationStatus::Unknown(_)
         ));
 
-        // Non-NotFound read failure on global status -> Unknown (never Disabled).
         fs::remove_file(dir.join("status")).unwrap();
         fs::create_dir(dir.join("status")).unwrap();
         assert!(matches!(
@@ -290,7 +253,6 @@ mod tests {
             EmulationStatus::Unknown(_)
         ));
 
-        // Nothing registered in this test process -> Disabled.
         assert_eq!(status(), EmulationStatus::Disabled);
 
         let _ = fs::remove_dir_all(&dir);

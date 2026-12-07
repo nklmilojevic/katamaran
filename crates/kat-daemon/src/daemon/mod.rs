@@ -1,12 +1,3 @@
-//! `katamaran daemon`: owns the VM lifecycle in the background and serves
-//! the control API (see [`crate::api`]) on `<home>/run/daemon.sock`.
-//!
-//! One daemon per home: it holds `<home>/run/katamaran.lock` for its whole
-//! life, the same lock `katamaran run` takes. The VM runs on a supervisor
-//! thread through [`run::run_vm`]; its events update the status that API
-//! clients read. SIGTERM (launchd's bootout) and SIGINT stop the VM cleanly
-//! before the daemon exits.
-
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -34,7 +25,6 @@ use crate::power::{self, PowerEvent};
 use crate::run::{self, Control, Event, RunArgs};
 use crate::state::{Transition, Trigger, VmState};
 
-/// Write a timestamped line to the daemon log.
 macro_rules! dlog {
     ($($arg:tt)*) => {
         eprintln!("{} {}", $crate::daemon::timestamp(), format_args!($($arg)*))
@@ -49,21 +39,15 @@ mod tests;
 mod vm;
 
 pub use status::{proc_usage, timestamp, unix_ms};
-/// How often the daemon samples the guest's and the VM process's usage.
 pub const STATS_INTERVAL: Duration = Duration::from_secs(2);
-/// Five minutes of samples.
 const STATS_HISTORY: usize = 150;
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long `kat pause` waits for the guest to give back memory.
 const RECLAIM_TIMEOUT: Duration = Duration::from_secs(20);
-/// How long `kat pause` and `kat resume` wait for the vCPUs.
 const PAUSE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const PROGRESS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const KUBECONFIG_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Rotate `daemon.log` at startup beyond this size.
 const LOG_ROTATE_BYTES: u64 = 4 << 20;
-/// Maximum concurrent client connections served by the daemon socket.
 const MAX_CLIENTS: usize = 128;
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
@@ -113,21 +97,16 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
     if !args.no_log_file {
         status::redirect_output(&logs.join("daemon.log"))?;
     }
-    // A panic anywhere must not leave a daemon that answers but cannot
-    // act; aborting lets launchd's KeepAlive restart it.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         default_hook(info);
         std::process::abort();
     }));
-    // Before any thread is spawned.
+    // EXTERNAL: Before any thread is spawned.
     let signals = run::block_and_watch_signals()?;
-    // Lift launchd's 256-fd soft limit before opening sockets or spawning
-    // gvproxy / katamaran-vm so forwarding gets its full default budget.
     crate::autofwd::raise_nofile_limit();
 
     let sock_path = run_dir.join(api::SOCKET_NAME);
-    // Holding the lock means any socket left there is stale.
     let _ = fs::remove_file(&sock_path);
     let listener =
         UnixListener::bind(&sock_path).with_context(|| format!("bind {}", sock_path.display()))?;
@@ -179,7 +158,7 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
         .set_nonblocking(true)
         .with_context(|| format!("set_nonblocking {}", sock_path.display()))?;
     let active_clients = Arc::new(AtomicUsize::new(0));
-    crate::runtime::block_on(async move {
+    let res: anyhow::Result<std::convert::Infallible> = crate::runtime::block_on(async move {
         let tokio_listener = tokio::net::UnixListener::from_std(listener)
             .with_context(|| format!("tokio UnixListener {}", sock_path.display()))?;
         loop {
@@ -216,28 +195,24 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
                 }
             }
         }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    })?;
+    });
     drop(lock);
-    Ok(())
+    match res {
+        Ok(never) => match never {},
+        Err(e) => Err(e),
+    }
 }
 
 pub struct Daemon {
     home: PathBuf,
     inner: Mutex<Inner>,
-    /// Serializes config read-modify-write updates in [`Self::set_config`].
     config_lock: Mutex<()>,
     k8s: Mutex<K8sRuntime>,
-    /// Serializes Kubernetes start/stop/reset/toggle operations so rapid
-    /// preference changes cannot race or overwrite newer user choices.
     k8s_op: Mutex<()>,
-    /// Serializes [`Self::pause`] and [`Self::resume`] across concurrent RPC callers.
     pause_op: Mutex<()>,
     changed: Condvar,
     started: SystemTime,
     launchd_label: Option<String>,
-    /// Shared process-wide relay descriptor budget preserved across VM restarts.
     relay_budget: crate::autofwd::RelayBudget,
     #[cfg(test)]
     test_user_home: Option<PathBuf>,
@@ -261,8 +236,6 @@ struct K8sRuntime {
     kubeconfig: Option<PathBuf>,
     started_settings: Option<crate::k8s::K8sStartSettings>,
     error: Option<String>,
-    /// Set while `k8s_reset` temporarily boots a stopped VM so Docker
-    /// readiness does not auto-start k3s before the reset runs.
     suppress_autostart: bool,
 }
 
@@ -307,28 +280,18 @@ struct Inner {
     control: Option<mpsc::Sender<Control>>,
     run: Option<Run>,
     samples: VecDeque<Sample>,
-    /// Counts runs, so a late event from a finished run is ignored.
     generation: u64,
     exiting: bool,
 }
 
-/// What the daemon knows about the current VM run.
 struct Run {
     applied: Config,
-    /// Exact attached size of `data.img` in bytes (may exceed `applied.disk_gib`
-    /// when `data.img` was already grown larger, or be fractional GiB for a
-    /// custom foreground template).
     attached_disk_bytes: u64,
-    /// True from [`Daemon::start`] until [`Event::DiskPrepared`] reports that
-    /// `data.img` preparation finished for this run.
     disk_preparing: bool,
-    /// True when the guest reported a `data-disk` resize failure on this boot,
-    /// keeping `restart_required` set so the user is prompted to retry.
     disk_resize_failed: bool,
     requested: Instant,
     kernel: Option<String>,
     vm_pid: Option<u32>,
-    /// Frozen by `kat pause` (cleared by `kat resume` or a new session).
     paused: bool,
     boot: Option<Duration>,
     booted_at: Option<Instant>,
@@ -338,8 +301,6 @@ struct Run {
     mounted: bool,
     mount_error: Option<String>,
     problem: Option<String>,
-    /// Active forwards keyed by `(proto, port, origin)` so removing one origin
-    /// never erases a live forward from the other origin during a handoff.
     ports: BTreeMap<(PortProto, u16, run::PortOrigin), Vec<std::net::Ipv4Addr>>,
     port_errors: BTreeMap<(PortProto, u16, run::PortOrigin), String>,
     prev_guest: Option<GuestStats>,
@@ -376,20 +337,14 @@ impl Run {
         }
     }
 
-    /// Merge published and automatic forwards into one status entry per
-    /// `(proto, port)`, preferring a live published forward when both exist.
     fn merged_ports(&self) -> BTreeMap<(PortProto, u16), Vec<std::net::Ipv4Addr>> {
         let mut merged = BTreeMap::new();
-        // `PortOrigin::Published < PortOrigin::Automatic`, so `Published` is
-        // visited first and wins when both origins are momentarily active.
         for (&(proto, port, _origin), addrs) in &self.ports {
             merged.entry((proto, port)).or_insert_with(|| addrs.clone());
         }
         merged
     }
 
-    /// Merge port errors per `(proto, port)`, suppressing errors for ports
-    /// that currently have a live forward from either origin.
     fn merged_port_errors(
         &self,
         live: &BTreeMap<(PortProto, u16), Vec<std::net::Ipv4Addr>>,

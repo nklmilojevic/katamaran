@@ -1,7 +1,3 @@
-//! Boots a real VM. Needs Hypervisor.framework, a signed `katamaran-vm` and
-//! the guest artefacts, so it is ignored by default; `cargo xtask test-vm`
-//! builds everything and runs it.
-
 use std::path::PathBuf;
 use std::process::Command;
 

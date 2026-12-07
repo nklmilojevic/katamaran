@@ -1,5 +1,3 @@
-//! Subprocess tests for `kat k8s reset` stderr backpressure and error exit handling.
-
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -59,8 +57,6 @@ fn make_full_pipe() -> (File, File) {
             break;
         }
     }
-    // Restore blocking mode on the write end so the child sees a normal blocking pipe
-    // whose kernel buffer is already full and unread.
     assert_eq!(unsafe { libc::fcntl(fds[1], libc::F_SETFL, flags) }, 0);
     (read_end, write_end)
 }
@@ -68,7 +64,6 @@ fn make_full_pipe() -> (File, File) {
 fn make_broken_pipe_writer() -> File {
     let mut fds: [RawFd; 2] = [-1, -1];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-    // Close the read end immediately so writes to the write end fail with EPIPE.
     assert_eq!(unsafe { libc::close(fds[0]) }, 0);
     unsafe { File::from_raw_fd(fds[1]) }
 }
@@ -123,7 +118,6 @@ fn k8s_reset_exits_nonzero_on_rpc_error_even_when_stderr_pipe_is_full_and_unread
         }
     });
 
-    // 1. Full, unread stderr pipe: CLI must still exit nonzero promptly without draining it.
     let (_unread_pipe_read, full_pipe_write) = make_full_pipe();
     let mut child = Command::new(env!("CARGO_BIN_EXE_katamaran"))
         .args(["k8s", "reset"])
@@ -152,7 +146,6 @@ fn k8s_reset_exits_nonzero_on_rpc_error_even_when_stderr_pipe_is_full_and_unread
     );
     drop(_unread_pipe_read);
 
-    // 2. Writable stderr pipe: CLI still exits nonzero and preserves progress + error diagnostic.
     let mut child2 = Command::new(env!("CARGO_BIN_EXE_katamaran"))
         .args(["k8s", "reset"])
         .env("KATAMARAN_HOME", &home.0)
@@ -180,8 +173,6 @@ fn k8s_reset_exits_nonzero_on_rpc_error_even_when_stderr_pipe_is_full_and_unread
         "missing terminal error diagnostic in stderr: {stderr_buf}"
     );
 
-    // 3. Successful reset whose stdout confirmation fails (closed pipe / EPIPE):
-    //    CLI must NOT exit zero and must report the stdout write error.
     let broken_stdout = make_broken_pipe_writer();
     let mut child_stdout_err = Command::new(env!("CARGO_BIN_EXE_katamaran"))
         .args(["k8s", "reset"])
@@ -210,8 +201,6 @@ fn k8s_reset_exits_nonzero_on_rpc_error_even_when_stderr_pipe_is_full_and_unread
         "missing stdout write failure diagnostic: {stderr_buf_stdout}"
     );
 
-    // 4. Daemon connection failure with a full, unread stderr pipe also exits
-    //    nonzero promptly without hanging on stderr.
     let missing_home = TempDirGuard::create("kat-rst-no");
     let (_unread_pipe_read3, full_pipe_write3) = make_full_pipe();
     let mut child3 = Command::new(env!("CARGO_BIN_EXE_katamaran"))

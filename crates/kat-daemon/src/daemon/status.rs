@@ -310,8 +310,6 @@ pub(super) fn send_bounded<T: serde::Serialize>(
     Ok(())
 }
 
-/// Wait up to `timeout` for the client to hang up (or send anything, which
-/// a following client must not do).
 pub(super) fn client_gone(s: &UnixStream, timeout: Duration) -> bool {
     let mut pfd = libc::pollfd {
         fd: s.as_raw_fd(),
@@ -322,10 +320,8 @@ pub(super) fn client_gone(s: &UnixStream, timeout: Duration) -> bool {
     n > 0 && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
 }
 
-/// Most of a log to return at once; older bytes are skipped.
 pub(super) const MAX_CHUNK: u64 = 512 << 10;
 
-/// The tail of a log by lines, or everything after an offset.
 pub fn read_log(path: &Path, p: &LogsParams) -> anyhow::Result<LogChunk> {
     let mut f = match File::open(path) {
         Ok(f) => f,
@@ -340,7 +336,6 @@ pub fn read_log(path: &Path, p: &LogsParams) -> anyhow::Result<LogChunk> {
     };
     let len = f.metadata()?.len();
     let (start, keep_lines) = match p.offset {
-        // The file was recreated (the console log is, at every start).
         Some(off) if off > len => (len.saturating_sub(MAX_CHUNK), None),
         Some(off) => (off.max(len.saturating_sub(MAX_CHUNK)), None),
         None => (len.saturating_sub(MAX_CHUNK), Some(p.lines.unwrap_or(200))),
@@ -360,7 +355,6 @@ pub fn read_log(path: &Path, p: &LogsParams) -> anyhow::Result<LogChunk> {
     })
 }
 
-/// The last `n` lines of `buf` (a trailing newline does not count as a line).
 pub(super) fn tail_lines(buf: &[u8], n: usize) -> &[u8] {
     if n == 0 {
         return &[];
@@ -377,7 +371,6 @@ pub(super) fn tail_lines(buf: &[u8], n: usize) -> &[u8] {
     }
     buf
 }
-/// Busy share of the guest's CPUs between two samples, 0–100.
 pub fn cpu_percent(prev: &GuestStats, now: &GuestStats) -> f64 {
     let total = now.cpu_total_ticks.saturating_sub(prev.cpu_total_ticks);
     let busy = now.cpu_busy_ticks.saturating_sub(prev.cpu_busy_ticks);
@@ -397,7 +390,6 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut MachTimebase) -> libc::c_int;
 }
 
-/// CPU time (ns) and physical footprint (bytes) of a process.
 pub fn proc_usage(pid: u32) -> Option<(u64, u64)> {
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
     let rc = unsafe {
@@ -410,7 +402,7 @@ pub fn proc_usage(pid: u32) -> Option<(u64, u64)> {
     if rc != 0 {
         return None;
     }
-    // On Apple silicon these are Mach absolute-time ticks, not ns.
+    // EXTERNAL: On Apple silicon these are Mach absolute-time ticks, not ns.
     let mut tb = MachTimebase { numer: 0, denom: 0 };
     unsafe { mach_timebase_info(&mut tb) };
     let ticks = u128::from(info.ri_user_time + info.ri_system_time);
@@ -427,7 +419,6 @@ pub fn unix_ms(t: SystemTime) -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Local time as `2026-11-18 17:03:12.345`.
 pub fn timestamp() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -447,7 +438,6 @@ pub fn timestamp() -> String {
     )
 }
 
-/// Send stdout and stderr to `path`, keeping one rotated copy.
 pub(super) fn redirect_output(path: &Path) -> anyhow::Result<()> {
     if fs::metadata(path).is_ok_and(|m| m.len() > LOG_ROTATE_BYTES) {
         fs::rename(path, path.with_extension("log.1"))?;

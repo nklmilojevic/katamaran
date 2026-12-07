@@ -12,7 +12,7 @@ fn fast_config() -> WatchConfig {
     WatchConfig {
         connect_timeout: Duration::from_secs(2),
         list_timeout: Duration::from_secs(2),
-        poll_interval: Duration::from_millis(25),
+        stop_check_interval: Duration::from_millis(25),
         watch_timeout_secs: 30,
         watch_read_timeout: Duration::from_secs(2),
         min_clean_watch_duration: Duration::from_millis(50),
@@ -142,7 +142,6 @@ fn table_applies_list_watch_events_uid_guard_and_errors() {
     assert_eq!(rv.as_deref(), Some("10"));
     assert_eq!(ports, Some(BTreeSet::from([8080, 31080])));
 
-    // ADDED NodePort service adds its nodePort.
     let added = serde_json::json!({
         "type": "ADDED",
         "object": {
@@ -159,7 +158,6 @@ fn table_applies_list_watch_events_uid_guard_and_errors() {
         }
     );
 
-    // BOOKMARK advances RV without publishing duplicate ports.
     let bm =
         r#"{"type":"BOOKMARK","object":{"kind":"Service","metadata":{"resourceVersion":"12"}}}"#;
     assert_eq!(
@@ -170,7 +168,6 @@ fn table_applies_list_watch_events_uid_guard_and_errors() {
         }
     );
 
-    // MODIFIED switching LoadBalancer -> ClusterIP drops its forwarded ports.
     let downgrade = serde_json::json!({
         "type": "MODIFIED",
         "object": {
@@ -187,7 +184,6 @@ fn table_applies_list_watch_events_uid_guard_and_errors() {
         }
     );
 
-    // DELETED with stale UID does not remove current service.
     let stale_del = serde_json::json!({
         "type": "DELETED",
         "object": {
@@ -204,7 +200,6 @@ fn table_applies_list_watch_events_uid_guard_and_errors() {
         }
     );
 
-    // DELETED with matching UID removes its port.
     let del = serde_json::json!({
         "type": "DELETED",
         "object": {
@@ -220,7 +215,6 @@ fn table_applies_list_watch_events_uid_guard_and_errors() {
         }
     );
 
-    // ERROR 410 -> Expired; non-410 -> Error.
     let expired = r#"{"type":"ERROR","object":{"kind":"Status","code":410,"reason":"Expired","message":"too old"}}"#;
     assert_eq!(
         table.apply_watch_line(expired.as_bytes(), &TEST_INTERNAL_PORTS),
@@ -282,13 +276,11 @@ fn http_head_and_chunked_decoder_validate_framing_and_bounds() {
     reader.finish_eof().unwrap();
     assert_eq!(out, b"hello world");
 
-    // Truncated chunked response fails finish_eof().
     let mut trunc = BodyReader::new(BodyFraming::Chunked, None);
     trunc.feed(b"3\r\nabc\r\n", &mut |_| Ok(())).unwrap();
     assert!(!trunc.is_finished());
     assert!(trunc.finish_eof().is_err());
 
-    // Bounded chunked body rejects overflow.
     let mut capped = BodyReader::new(BodyFraming::Chunked, Some(4));
     assert!(capped.feed(b"5\r\n12345\r\n", &mut |_| Ok(())).is_err());
 }
@@ -303,7 +295,6 @@ fn watch_loop_lists_once_streams_updates_and_resumes_from_bookmark() {
     let stop_srv = Arc::clone(&stop);
 
     let server = thread::spawn(move || {
-        // 1. Initial LIST (rv=10)
         let (mut c1, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c1));
         let list = serde_json::json!({
@@ -318,7 +309,6 @@ fn watch_loop_lists_once_streams_updates_and_resumes_from_bookmark() {
         c1.write_all(http_json("200 OK", &list).as_bytes()).unwrap();
         drop(c1);
 
-        // 2. Watch #1 (rv=10): ADDED api (30080) + BOOKMARK (rv=15) + clean chunked EOF
         let (mut c2, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c2));
         let ev1 = format!(
@@ -340,7 +330,6 @@ fn watch_loop_lists_once_streams_updates_and_resumes_from_bookmark() {
         c2.write_all(resp2.as_bytes()).unwrap();
         drop(c2);
 
-        // 3. Watch #2 must resume directly at rv=15 with NO extra LIST: DELETED web
         let (mut c3, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c3));
         let ev_del = format!(
@@ -429,26 +418,22 @@ fn watch_loop_relists_on_410_dropped_connection_and_read_timeout() {
                 .unwrap();
         };
 
-        // 1. LIST #1 -> rv=1, port 30001
         let (mut c, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c));
         send_list(&mut c, "1", 30001);
         drop(c);
 
-        // 2. Watch #1 -> HTTP 410 Gone
         let (mut c, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c));
         c.write_all(http_json("410 Gone", r#"{"code":410,"reason":"Expired"}"#).as_bytes())
             .unwrap();
         drop(c);
 
-        // 3. LIST #2 -> rv=2, port 30002
         let (mut c, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c));
         send_list(&mut c, "2", 30002);
         drop(c);
 
-        // 4. Watch #2 -> in-stream ERROR 410 Expired
         let (mut c, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c));
         let err_ev = "{\"type\":\"ERROR\",\"object\":{\"code\":410,\"reason\":\"Expired\"}}\n";
@@ -456,32 +441,27 @@ fn watch_loop_relists_on_410_dropped_connection_and_read_timeout() {
             .unwrap();
         drop(c);
 
-        // 5. LIST #3 -> rv=3, port 30003
         let (mut c, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c));
         send_list(&mut c, "3", 30003);
         drop(c);
 
-        // 6. Watch #3 -> abrupt EOF without `0\r\n\r\n` (dropped connection)
         let (mut c, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c));
         c.write_all(CHUNKED_HEAD.as_bytes()).unwrap();
         drop(c);
 
-        // 7. LIST #4 -> rv=4, port 30004
         let (mut c, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c));
         send_list(&mut c, "4", 30004);
         drop(c);
 
-        // 8. Watch #4 -> stays silent past watch_read_timeout (150ms)
         let (mut c_silent, _) = listener.accept().unwrap();
         reqs_srv
             .lock()
             .unwrap()
             .push(read_http_req_target(&mut c_silent));
         c_silent.write_all(CHUNKED_HEAD.as_bytes()).unwrap();
-        // Hold c_silent open in background while accepting LIST #5.
         let stop_hold = Arc::clone(&stop_srv);
         let holder = thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -491,7 +471,6 @@ fn watch_loop_relists_on_410_dropped_connection_and_read_timeout() {
             drop(c_silent);
         });
 
-        // 9. LIST #5 -> rv=5, port 30005 (final target state!)
         let (mut c, _) = listener.accept().unwrap();
         reqs_srv.lock().unwrap().push(read_http_req_target(&mut c));
         send_list(&mut c, "5", 30005);

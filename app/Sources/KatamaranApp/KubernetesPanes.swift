@@ -1,6 +1,5 @@
 import AppKit
 
-/// What a section shows instead of its list while it can't work yet.
 struct BlockedState: Equatable {
     var symbol: String
     var title: String
@@ -9,7 +8,6 @@ struct BlockedState: Equatable {
     var busy: Bool = false
 }
 
-/// Pods and services share their empty states and namespace grouping.
 @MainActor
 class KubernetesPane: SectionPane, ResourceSource {
     let store: K8sStore
@@ -61,7 +59,6 @@ class KubernetesPane: SectionPane, ResourceSource {
         if active { store.interest.insert(kind) } else { store.interest.remove(kind) }
     }
 
-    // Overridden by panes with detail tabs.
     var tabs: [String] { [] }
     var enabledTabs: Set<Int> { [] }
     var selectedTab: Int {
@@ -69,9 +66,7 @@ class KubernetesPane: SectionPane, ResourceSource {
         set {}
     }
 
-    /// Rows of the namespaces shown, before the search.
     func rows() -> [ResourceRow] { [] }
-    /// Each row's namespace, for grouping.
     func namespace(_ key: String) -> String { String(key.split(separator: "/", maxSplits: 1).first ?? "") }
     func searchable(_ row: ResourceRow) -> [String] { [row.title, row.subtitle, namespace(row.key)] }
     func row(_ key: String) -> ResourceRow? { rows().first { $0.key == key } }
@@ -125,9 +120,7 @@ class KubernetesPane: SectionPane, ResourceSource {
     }
 }
 
-/// The pure parts of the Kubernetes panes, for tests.
 enum K8sGrouping {
-    /// Rows by namespace (sorted, `default` first), filtered by `query`.
     static func byNamespace(_ rows: [ResourceRow], query: String, namespace: (String) -> String,
                             search: (ResourceRow) -> [String]) -> [(title: String, rows: [ResourceRow])] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -190,7 +183,6 @@ enum K8sGrouping {
         }
     }
 
-    /// "Running · 1/1 · 3 restarts · 2h"
     static func podSubtitle(_ p: K8sPod, now: Date = Date()) -> String {
         var parts = [p.displayStatus, "\(p.readyCount)/\(p.containerCount)"]
         let r = p.restarts
@@ -199,20 +191,16 @@ enum K8sGrouping {
         return parts.joined(separator: " · ")
     }
 
-    /// "LoadBalancer · 80:30080/TCP"
     static func serviceSubtitle(_ s: K8sService) -> String {
         [s.type, s.portsLabel].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    /// First local port that macOS did not refuse to bind, or nil if every port failed.
     static func firstReachableLocalPort(_ localPorts: [Int], status: DaemonStatus?) -> Int? {
         localPorts.first { port in
             UInt16(exactly: port).flatMap { status?.portError(proto: "tcp", port: $0) } == nil
         }
     }
 }
-
-// MARK: - Pods
 
 @MainActor
 final class PodsPane: KubernetesPane {
@@ -226,9 +214,6 @@ final class PodsPane: KubernetesPane {
         store.observeTick { [weak self] in self?.refreshAges() }
     }
 
-    /// Re-render visible pod rows on timer ticks so `compactAge` advances even
-    /// when the API response is unchanged. `ResourceListViewController.reload()`
-    /// diffs rows and skips work when no displayed age unit changed.
     func refreshAges() {
         guard isActive, !store.pods.isEmpty else { return }
         listVC.reload()
@@ -306,7 +291,6 @@ final class PodsPane: KubernetesPane {
         store.perform("Couldn’t delete \(name)") { try $0.deletePod(namespace: ns, name: name) }
     }
 
-    // Tabs: Info and Logs.
     override var tabs: [String] { ["Info", "Logs"] }
     override var enabledTabs: Set<Int> { selectedPod == nil ? [] : [0, 1] }
     override var selectedTab: Int {
@@ -330,7 +314,6 @@ final class PodsPane: KubernetesPane {
     }
 }
 
-/// A pod's log, followed, with a container picker for multi-container pods.
 @MainActor
 final class PodLogsView: NSView, NSSearchFieldDelegate {
     private let store: K8sStore
@@ -339,7 +322,6 @@ final class PodLogsView: NSView, NSSearchFieldDelegate {
     private let picker = NSPopUpButton()
     private let follow = NSButton(checkboxWithTitle: "Follow", target: nil, action: nil)
     private var stream: DockerStream?
-    /// What the stream follows: pod key and container.
     private var streaming: String?
     private var lines = LineSplitter()
     private var pod: K8sPod?
@@ -388,10 +370,6 @@ final class PodLogsView: NSView, NSSearchFieldDelegate {
             if let keep, names.contains(keep) { picker.selectItem(withTitle: keep) }
         }
         picker.isHidden = names.count < 2
-        // Restart following when the pod is replaced (UID changes) or its
-        // selected container restarts, cancelling any previous stream via
-        // update(). Also retry a finished/failed stream when the container's
-        // state transitions (e.g. ContainerCreating -> Running).
         if let p, let old = pod, old.key == p.key {
             let selected = picker.titleOfSelectedItem
             let oldStatus = old.statuses.first { $0.name == selected }
@@ -470,8 +448,6 @@ final class PodLogsView: NSView, NSSearchFieldDelegate {
     var renderedLogText: String { text.renderedText }
 }
 
-// MARK: - Services
-
 @MainActor
 final class ServicesPane: KubernetesPane {
     init(store: K8sStore, model: AppModel) {
@@ -482,7 +458,6 @@ final class ServicesPane: KubernetesPane {
     override var emptySymbol: String { "network" }
     override var emptyMessage: String { "Services expose pods. LoadBalancer and NodePort services open on localhost." }
 
-    /// A service's details list the pods it selects.
     override func setActive(_ active: Bool) {
         if active { store.interest.formUnion([.services, .pods]) } else { store.interest.subtract([.services, .pods]) }
     }
@@ -576,7 +551,6 @@ final class ServicesPane: KubernetesPane {
     }
 }
 
-/// Localhost service URLs, marking any port that macOS refused to bind.
 @MainActor
 final class ServicePortLinks: NSStackView {
     private let urls: [URL]

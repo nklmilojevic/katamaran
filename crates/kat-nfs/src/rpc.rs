@@ -7,9 +7,7 @@ use crate::xdr::{Garbage, Reader, Writer};
 
 /// Largest record accepted: a 1 MiB WRITE plus headers, with room to spare.
 pub const MAX_RECORD: usize = (2 << 20) + 4096;
-/// Bound on consecutive zero-length non-final fragments in one record.
 const MAX_EMPTY_FRAGMENTS: usize = 16;
-/// Bound on total fragments in one record.
 const MAX_FRAGMENTS: usize = 1024;
 
 const LAST_FRAGMENT: u32 = 1 << 31;
@@ -157,7 +155,6 @@ pub fn parse_call(record: &[u8]) -> Result<Call<'_>, Reject> {
         AUTH_SYS => auth_sys(body).map_err(|_| Reject::BadCred(xid))?,
         _ => return Err(Reject::BadCred(xid)),
     };
-    // The verifier is ignored, but must be there.
     r.u32().map_err(|_| Reject::BadCred(xid))?;
     r.opaque(400).map_err(|_| Reject::BadCred(xid))?;
     Ok(Call {
@@ -172,8 +169,8 @@ pub fn parse_call(record: &[u8]) -> Result<Call<'_>, Reject> {
 
 fn auth_sys(body: &[u8]) -> Result<Cred, Garbage> {
     let mut r = Reader::new(body);
-    r.u32()?; // stamp
-    r.opaque(255)?; // machine name
+    r.u32()?;
+    r.opaque(255)?;
     let uid = r.u32()?;
     let gid = r.u32()?;
     let n = r.u32()?;
@@ -192,9 +189,9 @@ pub fn accepted(xid: u32, stat: u32) -> Writer {
 pub fn accepted_in(mut buf: Vec<u8>, xid: u32, stat: u32) -> Writer {
     buf.clear();
     let mut w = Writer { buf };
-    w.u32(0); // record mark, filled in by write_record
+    w.u32(0);
     w.u32(xid).u32(REPLY).u32(MSG_ACCEPTED);
-    w.u32(AUTH_NONE).u32(0); // verifier
+    w.u32(AUTH_NONE).u32(0);
     w.u32(stat);
     w
 }
@@ -353,7 +350,6 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         }
 
-        // > MAX_FRAGMENTS alternating 1-byte non-empty fragments must be rejected.
         let mut too_many = Vec::new();
         for _ in 0..MAX_FRAGMENTS {
             too_many.extend_from_slice(&1u32.to_be_bytes());
@@ -364,7 +360,6 @@ mod tests {
         let err = read_record(&mut too_many.as_slice(), &mut buf).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // Exactly MAX_FRAGMENTS succeeds.
         let mut ok_many = Vec::new();
         for _ in 0..(MAX_FRAGMENTS - 1) {
             ok_many.extend_from_slice(&1u32.to_be_bytes());

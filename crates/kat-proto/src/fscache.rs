@@ -287,19 +287,16 @@ mod tests {
         assert_eq!(wire.len(), 8);
         read_ready(&mut wire.as_slice()).unwrap();
 
-        // Truncated EOF
         for n in 0..8 {
             let err = read_ready(&mut &wire[..n]).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "len {n}");
         }
 
-        // Wrong magic
         let mut bad_magic = wire.clone();
         bad_magic[0] = b'X';
         let err = read_ready(&mut bad_magic.as_slice()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // Wrong version
         let mut bad_ver = wire;
         bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
         let err = read_ready(&mut bad_ver.as_slice()).unwrap_err();

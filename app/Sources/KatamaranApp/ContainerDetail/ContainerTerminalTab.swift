@@ -1,7 +1,5 @@
 import AppKit
 
-/// `docker exec -it` against this VM's Docker, in a `.command` file the
-/// system opens with the user's terminal app.
 enum ExecCommand {
     static let shell = "command -v bash >/dev/null 2>&1 && exec bash || exec sh"
 
@@ -9,7 +7,6 @@ enum ExecCommand {
         "docker exec -it \(shellQuote(container)) sh -c \(shellQuote(shell))"
     }
 
-    /// The script for `container`, with the Docker CLI's path when one was found.
     static func script(container: String, socket: String, docker: String?) -> String {
         """
         #!/bin/sh
@@ -20,7 +17,6 @@ enum ExecCommand {
         """
     }
 
-    /// The Docker CLI: on the user's PATH as a login shell would have it, or in a usual place.
     static func dockerPath() -> String? {
         let home = NSHomeDirectory()
         var dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)

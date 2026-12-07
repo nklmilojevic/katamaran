@@ -202,8 +202,6 @@ impl K8sMsg {
             }
             K8sMsg::Stop => kind::STOP,
             K8sMsg::Reset { images } => {
-                // Omit payload when `images` is false so older guests still decode default resets;
-                // send `1` when true so older guests reject `--images` rather than silently keeping images.
                 if *images {
                     b.push(1);
                 }
@@ -405,8 +403,6 @@ pub fn read<R: Read>(mut r: R) -> io::Result<Option<K8sMsg>> {
     Ok(Some(decode_frame_body(&body)?))
 }
 
-/// Parse one Go `flag` / `urfave/cli` style token (`-flag`, `--flag`,
-/// `-flag=val`, `--flag=val`) into `(name, inline value)`.
 fn parse_k3s_flag(arg: &str) -> Option<(&str, Option<&str>)> {
     let stripped = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
     if stripped.is_empty() || stripped.starts_with('-') {
@@ -418,14 +414,6 @@ fn parse_k3s_flag(arg: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// `k3s server` flags (k3s v1.31–v1.37 names) accepted in `k8s_args` and
-/// `k3s-config.yaml`: logging, component arguments, labels/taints/SANs,
-/// optional components and features. Everything else is rejected, because
-/// the guest sets or depends on it (data dir, kubeconfig, API listener and
-/// ports, node identity, networking, container runtime, control-plane
-/// components, joining other servers, external datastores, experimental VPN)
-/// or because it is not useful in the single-node guest. An allowlist, so new
-/// or obscure k3s flags fail closed.
 const ALLOWED_K3S_FLAGS: &[&str] = &[
     "debug",
     "v",
@@ -509,15 +497,6 @@ const DATASTORE_K3S_FLAGS: &[&str] = &[
     "agent-token",
 ];
 
-/// Component settings that would override something katamaran manages,
-/// directly or through the component's own config file: the kubelet root
-/// that stop/reset unmount, swap tolerance (the guest runs zram swap), the
-/// embedded etcd data/WAL directories that reset deletes, the node IP and
-/// resolver config, the component kubeconfigs and TLS credentials k3s
-/// generates, the shared containerd, the node name, the pod and service CIDRs
-/// and cluster DNS, kube-proxy's nftables mode (stop/reset only delete its
-/// nftables table), and internal control-plane ports/addresses.
-/// Other component arguments pass through unchecked.
 const MANAGED_COMPONENT_ARGS: &[(&str, &[&str])] = &[
     (
         "kubelet-arg",
@@ -746,9 +725,6 @@ fn component_arg_key(value: &str) -> String {
     key.trim_end_matches(['+', '-']).replace('_', "-")
 }
 
-/// Known k3s flags that Katamaran intentionally rejects so error messages can
-/// name them without echoing arbitrary typoed flag names (which could carry
-/// mistyped credentials such as `--token:secret` or `-secret`).
 const KNOWN_UNSUPPORTED_K3S_FLAGS: &[&str] = &[
     "advertise-address",
     "advertise-port",
@@ -786,10 +762,6 @@ const KNOWN_UNSUPPORTED_K3S_FLAGS: &[&str] = &[
     "write-kubeconfig-mode",
 ];
 
-/// Check one k3s setting (`name` without dashes; `values` are the values it
-/// is given) against the allowlist and the reserved component settings.
-/// Errors name known flags but mask unrecognized flag names so secret typos
-/// are never echoed.
 fn check_k3s_setting(name: &str, values: &[&str], in_args: bool) -> Result<(), String> {
     let allowed = ALLOWED_K3S_FLAGS.contains(&name) || DATASTORE_K3S_FLAGS.contains(&name);
     if !allowed {
@@ -893,7 +865,7 @@ pub fn validate_k3s_extra_args(args: &[String]) -> Result<(), String> {
                     .into(),
             );
         };
-        // Like Go's flag parser, a non-boolean flag without `=value` takes
+        // EXTERNAL: Like Go's flag parser, a non-boolean flag without `=value` takes
         // the next argument as its value even if it starts with `-`.
         let takes_next = inline.is_none() && !BOOL_K3S_FLAGS.contains(&name);
         let value = if takes_next {
@@ -927,20 +899,15 @@ mod tests {
             "--kubelet-arg=max-pods=200",
         ])
         .unwrap();
-        // Positional values that merely look like names are not flags.
         v(&["--node-label", "token=x"]).unwrap();
-        // A split value may start with a dash; it is checked as the value.
         v(&["--kubelet-arg", "--max-pods=200"]).unwrap();
         v(&["--kubelet-arg", "--root-dir=/x"]).unwrap_err();
-        // A boolean flag does not consume the next argument.
         v(&["--debug", "--bind-address=0.0.0.0"]).unwrap_err();
-        // Bare positional tokens and missing values for non-bool flags are rejected without echoing.
         let bare_err = v(&["placeholder-bare-secret"]).unwrap_err();
         assert!(!bare_err.contains("placeholder-bare-secret"), "{bare_err}");
         assert!(v(&["--debug", "true"]).is_err());
         assert!(v(&["--", "--debug"]).is_err());
         assert!(v(&["--kubelet-arg"]).is_err());
-        // Valid etcd-s3-endpoint forms pass; schemes, paths and credentials are rejected.
         v(&["--etcd-s3-endpoint=s3.amazonaws.com"]).unwrap();
         v(&["--etcd-s3-endpoint=minio.local:9000"]).unwrap();
         v(&["--etcd-s3-endpoint=[::1]:9000"]).unwrap();
@@ -952,7 +919,6 @@ mod tests {
 
         let marker = "placeholder-marker-3310";
         for flag in [
-            // managed by the guest / conflicts with how it runs the cluster
             "data-dir",
             "d",
             "write-kubeconfig",
@@ -986,7 +952,6 @@ mod tests {
             "vpn-auth",
             "vpn-auth-file",
             "made-up-flag",
-            // credentials (YAML-only)
             "token",
             "t",
             "agent-token",
@@ -1006,7 +971,6 @@ mod tests {
                 assert!(!err.contains(marker), "{args:?} echoed its value: {err}");
             }
         }
-        // etcd-s3-endpoint with scheme/credentials/bad port is rejected without echoing.
         for bad_ep in [
             format!("https://ops:{marker}@s3.example.com"),
             format!("ops:{marker}@s3.example.com:9000"),
@@ -1020,14 +984,12 @@ mod tests {
             assert!(!yerr.contains(marker), "{bad_ep} echoed value: {yerr}");
         }
 
-        // Credentials are fine in k3s-config.yaml; unknown/managed/excluded keys are not.
         super::check_k3s_config_setting("token", &["x"]).unwrap();
         super::check_k3s_config_setting("etcd-s3-proxy", &["none"]).unwrap();
         super::check_k3s_config_setting("etcd-s3-endpoint", &["  minio.local:9000  "]).unwrap();
         super::check_k3s_config_setting("bind-address", &["x"]).unwrap_err();
         super::check_k3s_config_setting("embedded-registry", &["true"]).unwrap_err();
         super::check_k3s_config_setting("kube-controller-arg", &["cluster-cidr=x"]).unwrap_err();
-        // External datastores and VPN auth are excluded even in YAML, with no secret echoed.
         let pg_err = super::check_k3s_config_setting(
             "datastore-endpoint",
             &[&format!("postgres://ops:{marker}@db:badport/k3s")],
@@ -1040,8 +1002,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(!vpn_err.contains(marker), "{vpn_err}");
-        // Leading/trailing whitespace in YAML component args (trimmed by k3s
-        // configfilearg.ToString) is caught for managed and credential keys.
         super::check_k3s_config_setting("kube-apiserver-arg", &["  bind-address=0.0.0.0"])
             .unwrap_err();
         super::check_k3s_config_setting("kubelet-arg", &["  fail-swap-on=true"]).unwrap_err();
@@ -1056,7 +1016,6 @@ mod tests {
         assert!(yaml_hdr_err.contains("credentials"), "{yaml_hdr_err}");
         assert!(!yaml_hdr_err.contains(marker), "{yaml_hdr_err}");
 
-        // CLI credential component arg gives a credential-specific error and never echoes secrets.
         let cli_hdr_err = v(&[&format!(
             "--kubelet-arg=manifest-url-header=Authorization:Bearer {marker}"
         )])
@@ -1303,7 +1262,6 @@ mod tests {
         );
         assert_eq!(read(frame.as_slice()).unwrap(), Some(empty));
 
-        // Corrupt count that claims millions of args in a 4-byte payload.
         let bogus = u32::MAX.to_le_bytes();
         assert!(matches!(
             K8sMsg::decode(kind::START, &bogus),
@@ -1313,7 +1271,6 @@ mod tests {
 
     #[test]
     fn reset_wire_compatibility_and_validation() {
-        // Default reset keeps an empty payload for backwards compatibility.
         let default_frame = K8sMsg::Reset { images: false }.encode();
         assert_eq!(&default_frame[HEADER..], &[]);
         assert_eq!(
@@ -1412,7 +1369,6 @@ mod tests {
             assert!(!err.contains(secret), "{key} echoed secret: {err}");
             assert!(err.starts_with("--<unsupported>"), "{key}: {err}");
         }
-        // Known rejected flags still identify themselves.
         let bind_err = check_k3s_config_setting("bind-address", &["0.0.0.0"]).unwrap_err();
         assert!(bind_err.contains("--bind-address"), "{bind_err}");
     }

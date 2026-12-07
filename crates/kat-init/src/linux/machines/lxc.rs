@@ -1,7 +1,3 @@
-//! LXC: each machine is a privileged system container with its own init,
-//! network namespace (a veth on the machine bridge) and cgroup, and the
-//! Mac's /Users bind-mounted at the same path.
-
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
@@ -13,10 +9,8 @@ use super::super::reaper::{DEFAULT_PATH, Reaper, RunBoundedOpts};
 use super::{bridge, provision, store};
 
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-/// What a clean halt gets before lxc-stop kills the machine.
 pub const STOP_SECS: u64 = 8;
 
-/// The signal that makes the machine's init power off cleanly.
 pub fn halt_signal(rootfs: &Path) -> &'static str {
     let init_path = provision::resolve_in_rootfs(rootfs, "sbin")
         .map(|sbin| sbin.join("init"))
@@ -27,7 +21,7 @@ pub fn halt_signal(rootfs: &Path) -> &'static str {
     if init.contains("systemd") {
         "SIGRTMIN+3"
     } else if init.contains("busybox") {
-        // busybox init: SIGUSR2 is poweroff (SIGUSR1 halt, SIGTERM reboot).
+        // EXTERNAL: busybox init: SIGUSR2 is poweroff (SIGUSR1 halt, SIGTERM reboot).
         "SIGUSR2"
     } else {
         "SIGPWR"
@@ -63,8 +57,6 @@ lxc.log.level = WARN
     )
 }
 
-/// `/etc/hostname` and `/etc/hosts`, the two files the image's LXC
-/// templates fill in.
 pub fn write_identity(rootfs: &Path, name: &str) -> io::Result<()> {
     let hostname = provision::resolve_in_rootfs(rootfs, "etc/hostname")?;
     let hosts = provision::resolve_in_rootfs(rootfs, "etc/hosts")?;
@@ -101,7 +93,6 @@ pub fn start(reaper: &Reaper, name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Halt cleanly, kill after [`STOP_SECS`]; `kill` skips the halt.
 pub fn stop(reaper: &Reaper, name: &str, kill: bool) -> io::Result<()> {
     let mut c = lxc("lxc-stop", name);
     if kill {
@@ -114,7 +105,7 @@ pub fn stop(reaper: &Reaper, name: &str, kill: bool) -> io::Result<()> {
         RunBoundedOpts::combined(Duration::from_secs(STOP_SECS + 10)),
     )?;
     match out.code {
-        // 2: the container was not running.
+        // EXTERNAL: 2: the container was not running.
         0 | 2 => Ok(()),
         _ => Err(io::Error::other(format!(
             "lxc-stop: {}",
@@ -123,8 +114,6 @@ pub fn stop(reaper: &Reaper, name: &str, kill: bool) -> io::Result<()> {
     }
 }
 
-/// (state, init pid) as lxc-info reports them; `STOPPED` and no pid when
-/// lxc knows nothing about it.
 pub fn info(reaper: &Reaper, name: &str) -> (String, Option<i32>) {
     let mut c = lxc("lxc-info", name);
     c.args(["-s", "-p", "-H"]);
@@ -134,8 +123,8 @@ pub fn info(reaper: &Reaper, name: &str) -> (String, Option<i32>) {
     }
 }
 
-/// `lxc-info -s -p -H` prints `State: RUNNING` and `PID: 123` (older
-/// releases print the bare values).
+// EXTERNAL: `lxc-info -s -p -H` prints `State: RUNNING` and `PID: 123` (older
+// releases print the bare values).
 pub fn parse_info(out: &str) -> (String, Option<i32>) {
     let (mut state, mut pid) = (None, None);
     for (i, line) in out
@@ -168,8 +157,6 @@ fn log_hint(name: &str) -> String {
     }
 }
 
-/// The lxc-attach command line that runs `script` as `user` through a
-/// login `su`, with `env` exported first.
 pub fn attach_args(name: &str, user: &str, term: Option<&str>, script: &str) -> Vec<String> {
     let mut a: Vec<String> = ["lxc-attach", "-n", name, "-P", store::DIR, "--clear-env"]
         .iter()
@@ -187,7 +174,6 @@ pub fn attach_args(name: &str, user: &str, term: Option<&str>, script: &str) -> 
     a
 }
 
-/// Quote for a POSIX shell.
 pub fn quote(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
@@ -209,9 +195,6 @@ fn is_valid_env_name(k: &str) -> bool {
 
 const LOGIN_SHELL_SCRIPT: &str = "_sh=\"\"; _un=\"${USER:-}\"; if [ -n \"$_un\" ] && [ -r /etc/passwd ]; then while IFS=: read -r _u _ _ _ _ _ _s; do [ \"$_u\" = \"$_un\" ] && { _sh=\"$_s\"; break; }; done < /etc/passwd; fi; [ -n \"$_sh\" ] && [ -x \"$_sh\" ] || _sh=/bin/sh; SHELL=\"$_sh\" exec \"$_sh\" -l";
 
-/// The script `su -s /bin/sh -c` runs: export the environment, change to `cwd`
-/// if it exists (else stay in the home `su -l` chose), then run `argv`, or
-/// the user's `/etc/passwd` login shell (falling back to `/bin/sh`).
 pub fn script(cwd: &str, env: &[(String, String)], argv: &[String]) -> String {
     let mut s = String::new();
     for (k, v) in env {

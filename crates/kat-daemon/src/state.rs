@@ -1,15 +1,3 @@
-//! The VM lifecycle as the daemon sees it.
-//!
-//! ```text
-//!   stopped ──start──▶ starting ──ready──▶ running
-//!      ▲                  │                  │
-//!      │                stop               stop
-//!      │                  ▼                  ▼
-//!      └──exited ok── stopping ◀─────────────┘
-//!   error ◀── exited with an error, from starting, running or stopping
-//!   error ──start──▶ starting
-//! ```
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,28 +7,21 @@ pub enum VmState {
     Starting,
     Running,
     Stopping,
-    /// The last run failed; the VM is not running.
     Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
     Start,
-    /// Docker is up (or failed for good while the VM stays up).
     Ready,
     Stop,
-    /// The VM's supervisor returned: `ok` after a requested shutdown.
-    Exited {
-        ok: bool,
-    },
-    /// The VM died and is being started again.
+    Exited { ok: bool },
     Restarting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transition {
     To(VmState),
-    /// Already where the trigger leads (start while running, stop while stopped).
     Unchanged,
     Invalid(String),
 }
@@ -56,7 +37,6 @@ impl VmState {
             (Starting, Trigger::Ready) => To(Running),
             (Running, Trigger::Ready) => Unchanged,
             (Starting | Running, Trigger::Restarting) => To(Starting),
-            // A stop is already on its way; the restart will not happen.
             (Stopping, Trigger::Restarting) => Unchanged,
             (Starting | Running, Trigger::Stop) => To(Stopping),
             (Stopping | Stopped | Error, Trigger::Stop) => Unchanged,
@@ -66,7 +46,6 @@ impl VmState {
         }
     }
 
-    /// The VM process exists in these states.
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -122,7 +101,6 @@ mod tests {
         assert_eq!(Running.on(Trigger::Exited { ok: false }), To(Error));
         assert_eq!(Stopping.on(Trigger::Exited { ok: false }), To(Error));
         assert_eq!(Error.on(Trigger::Start), To(Starting));
-        // Stop during boot is honoured once the guest is up.
         assert_eq!(Starting.on(Trigger::Stop), To(Stopping));
     }
 

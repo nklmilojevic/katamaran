@@ -123,9 +123,6 @@ fn image_reset_sync_lock_timeout_leaves_cluster_data_untouched() {
         "expected sync-lock heartbeat, got: {progress:?}"
     );
 
-    // Also verify that an unresponsive containerd RPC preflight failure leaves
-    // cluster data untouched once the sync lock is acquired, while a transient
-    // non-zero startup error retries and succeeds.
     drop(_held);
     let mut attempts = 0;
     wait_containerd_rpc_with(
@@ -202,7 +199,6 @@ fn strict_submount_selection_never_unmounts_k3s_data_subvol_itself() {
 104 100 0:44 / /var/lib/kubelet/pods/p2 rw - tmpfs tmpfs rw\n\
 105 100 0:45 / /run/containerd/io.containerd.runtime.v2.task/k8s.io/c1/rootfs rw - overlay overlay rw\n";
 
-    // Strict on DATA_DIR: detaches nested kubelet pod submount, preserves DATA_DIR itself.
     let stop_mounts = sys::submounts_for_shutdown(mountinfo, &[DATA_DIR], &[LEGACY_KUBELET_DIR]);
     assert_eq!(
         stop_mounts,
@@ -216,7 +212,6 @@ fn strict_submount_selection_never_unmounts_k3s_data_subvol_itself() {
         "DATA_DIR subvolume mount must stay mounted across k8s stop"
     );
 
-    // Shutdown detach: same strict rule on DATA_DIR plus inclusive K8S_TASK_STATE_DIR.
     let shutdown_mounts = sys::submounts_for_shutdown(
         mountinfo,
         &[DATA_DIR],
@@ -294,8 +289,6 @@ fn btrfs_reset_sequence_orders_unmount_destroy_create_remount_and_recovers_on_er
         ]
     );
 
-    // Error during destroy_k3s_subvol detaches the temporary btrfs root mount,
-    // attempts best-effort remount of DATA_DIR, and never calls create_k3s_subvol.
     let ops_err = std::cell::RefCell::new(Vec::new());
     let err = reset_btrfs_subvolume_with(
         true,
@@ -345,8 +338,6 @@ fn btrfs_reset_sequence_orders_unmount_destroy_create_remount_and_recovers_on_er
         ]
     );
 
-    // Error during create_k3s_subvol also detaches the temporary btrfs root mount via Drop
-    // and attempts best-effort remount of DATA_DIR.
     let ops_create_err = std::cell::RefCell::new(Vec::new());
     let err_create = reset_btrfs_subvolume_with(
         true,
@@ -405,7 +396,6 @@ fn btrfs_reset_sequence_orders_unmount_destroy_create_remount_and_recovers_on_er
 
 #[test]
 fn btrfs_reset_remounts_data_dir_on_guard_unmount_dir_and_stale_umount_errors() {
-    // Error during guard.unmount() detaches btrfs root and remounts DATA_DIR.
     let ops_unmount_err = std::cell::RefCell::new(Vec::new());
     let err = reset_btrfs_subvolume_with(
         true,
@@ -461,7 +451,6 @@ fn btrfs_reset_remounts_data_dir_on_guard_unmount_dir_and_stale_umount_errors() 
         ]
     );
 
-    // Error during ensure_btrfs_root_dir() remounts DATA_DIR when data_mounted is true.
     let ops_dir_err = std::cell::RefCell::new(Vec::new());
     let err = reset_btrfs_subvolume_with(
         true,
@@ -496,7 +485,6 @@ fn btrfs_reset_remounts_data_dir_on_guard_unmount_dir_and_stale_umount_errors() 
         ]
     );
 
-    // Error during stale umount_btrfs_root() remounts DATA_DIR when data_mounted is true.
     let ops_stale_umount_err = std::cell::RefCell::new(Vec::new());
     let err = reset_btrfs_subvolume_with(
         true,
@@ -540,7 +528,6 @@ fn btrfs_reset_remounts_data_dir_on_guard_unmount_dir_and_stale_umount_errors() 
 
 #[test]
 fn btrfs_reset_skips_error_remount_when_data_not_mounted_and_mounts_on_success() {
-    // Success with data_mounted=false skips umount_data_dir and mounts DATA_DIR at the end.
     let ops_ok = std::cell::RefCell::new(Vec::new());
     reset_btrfs_subvolume_with(
         false,
@@ -586,8 +573,6 @@ fn btrfs_reset_skips_error_remount_when_data_not_mounted_and_mounts_on_success()
         ]
     );
 
-    // Failure at every post-umount_data_dir step with data_mounted=false never calls
-    // remount_data_dir, and detaches btrfs root whenever BtrfsRootGuard was created.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum FailAt {
         MayDestroy,
@@ -715,8 +700,6 @@ fn finalize_boot_migration_copies_renames_and_cleans_stale_artifacts() {
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
 
-    // Legacy trash + stale cleanup dirs (including numbered fallbacks) are
-    // always swept even when no migration is pending.
     let cleanup_fallback = root.join(format!("{DATA_MIGRATED_CLEANUP_NAME}.1"));
     fs::create_dir_all(root.join(".katamaran-reset-trash/old")).unwrap();
     fs::create_dir_all(root.join(DATA_MIGRATED_CLEANUP_NAME).join("old")).unwrap();
@@ -745,9 +728,6 @@ fn finalize_boot_migration_copies_renames_and_cleans_stale_artifacts() {
     assert!(!root.join(DATA_MIGRATED_CLEANUP_NAME).exists());
     assert!(!cleanup_fallback.exists());
 
-    // Pending `DATA_MIGRATING_NAME` clears partial `data` files, copies into
-    // `data`, renames `DATA_MIGRATING_NAME` -> `DATA_MIGRATED_CLEANUP_NAME`,
-    // and removes cleanup dir.
     fs::write(data.join("partial-leftover"), b"stale").unwrap();
     let migrating = root.join(DATA_MIGRATING_NAME);
     fs::create_dir_all(migrating.join("server")).unwrap();
@@ -802,7 +782,6 @@ fn clear_pending_migration_removes_dir_before_ack_and_prevents_boot_restore() {
         Ok(())
     };
 
-    // Failure to remove `.data-migrating` aborts without calling `on_active_data_cleared`.
     let err = clear_pending_migration_and_kubeconfig_at(
         &root,
         &kubeconfig,
@@ -817,8 +796,6 @@ fn clear_pending_migration_removes_dir_before_ack_and_prevents_boot_restore() {
     assert!(!kubeconfig.exists());
     assert!(migrating.exists());
 
-    // Recreate kubeconfig and run real removal: `.data-migrating` must already be gone
-    // when `on_active_data_cleared` runs, and subsequent boot migration must not restore it.
     fs::write(&kubeconfig, b"kubeconfig-data").unwrap();
     let ack_called = std::sync::atomic::AtomicBool::new(false);
     clear_pending_migration_and_kubeconfig_at(&root, &kubeconfig, &rm_fn, &|| {
@@ -866,7 +843,6 @@ fn pending_boot_migration_blocks_k8s_ops_until_cleared_or_retried() {
         }
     };
 
-    // Simulate a partial copy failure during boot migration.
     let err = finalize_boot_migration_at(
         &root,
         &data,
@@ -880,11 +856,9 @@ fn pending_boot_migration_blocks_k8s_ops_until_cleared_or_retried() {
     assert!(err.contains("simulated cp failure"), "{err}");
     assert!(migrating.exists());
 
-    // While `.data-migrating` exists, k8s start/install/version-mark guard must reject.
     let guard_err = ensure_no_pending_boot_migration_at(&root).unwrap_err();
     assert!(guard_err.contains("migration is incomplete"), "{guard_err}");
 
-    // Clearing `.data-migrating` (via reset) unblocks operations immediately.
     clear_pending_migration_and_kubeconfig_at(&root, &kubeconfig, &rm_fn, &|| Ok(())).unwrap();
     ensure_no_pending_boot_migration_at(&root).unwrap();
 }

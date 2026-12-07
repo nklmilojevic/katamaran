@@ -1,6 +1,3 @@
-//! Serves a guest Unix socket on a vsock port. libkrun listens on a Unix
-//! socket on the Mac and connects each client to this port.
-
 use super::sys::{self, ConnGuard};
 use std::io;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -66,7 +63,6 @@ fn relay(conn: OwnedFd, target: &str) -> io::Result<()> {
 }
 
 fn relay_with_timeout(conn: OwnedFd, target: &str, dial_timeout: Duration) -> io::Result<()> {
-    // A vsock fd supports read, write and shutdown like any stream socket.
     let client = UnixStream::from(conn);
     let upstream =
         crate::unix_connect::connect_unix_until(Path::new(target), Instant::now() + dial_timeout)?;
@@ -84,7 +80,6 @@ fn relay_with_timeout(conn: OwnedFd, target: &str, dial_timeout: Duration) -> io
     Ok(())
 }
 
-/// Serves a guest TCP endpoint (e.g. `127.0.0.1:6443`) on a vsock port.
 pub fn serve_tcp_on_vsock(port: u32, target: &'static str) -> io::Result<()> {
     serve_vsock(port, format!("relay-tcp-{port}"), move |conn| {
         let _ = relay_tcp(conn, target);

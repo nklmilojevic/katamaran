@@ -1,8 +1,6 @@
 // swift-tools-version:6.0
 import PackageDescription
 
-// The terminal engine (crates/kat-term) is a Rust static library: `cargo xtask app` builds it
-// into this directory first. KAT_TERM_LIB_DIR overrides it.
 let katTermLib = Context.environment["KAT_TERM_LIB_DIR"]
     ?? (Context.packageDirectory + "/../target/aarch64-apple-darwin/release")
 
@@ -11,8 +9,6 @@ let package = Package(
     platforms: [.macOS(.v15)],
     targets: [
         .systemLibrary(name: "CKatTerm", path: "Sources/CKatTerm"),
-        // Automatic updates. `cargo xtask app` embeds the framework in Contents/Frameworks.
-        // The archive also carries Sparkle's CLI tools (`generate_keys`, `sign_update`).
         .binaryTarget(
             name: "Sparkle",
             url: "https://github.com/sparkle-project/Sparkle/releases/download/2.10.0/Sparkle-for-Swift-Package-Manager.zip",
