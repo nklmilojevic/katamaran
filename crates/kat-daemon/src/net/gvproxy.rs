@@ -353,7 +353,7 @@ pub(super) fn parse_procargrs2(buf: &[u8]) -> Option<(PathBuf, Vec<String>)> {
 
 static TOKEN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-// HOLD: 32 random bytes as hex, in a 0600 file (gvproxy refuses other modes).
+// HOLD: gvproxy rejects -api-token-file unless its mode is 0600.
 pub(super) fn write_token(path: &Path) -> anyhow::Result<()> {
     let mut raw = [0u8; 32];
     File::open("/dev/urandom")?.read_exact(&mut raw)?;

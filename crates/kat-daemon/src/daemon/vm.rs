@@ -2,9 +2,10 @@ use super::status::{cpu_percent, ms, proc_usage};
 use super::*;
 
 struct StartupLocks<'a> {
-    _config_lock: std::sync::MutexGuard<'a, ()>,
-    _config_file_lock: File,
     inner: std::sync::MutexGuard<'a, Inner>,
+    _config_file_lock: File,
+    _config_lock: std::sync::MutexGuard<'a, ()>,
+    home: &'a std::path::Path,
 }
 
 impl<'a> StartupLocks<'a> {
@@ -14,14 +15,15 @@ impl<'a> StartupLocks<'a> {
             crate::config::lock_config(&daemon.home).map_err(|e| format!("{e:#}"))?;
         let inner = daemon.lock();
         Ok(Self {
-            _config_lock: config_lock,
-            _config_file_lock: config_file_lock,
             inner,
+            _config_file_lock: config_file_lock,
+            _config_lock: config_lock,
+            home: &daemon.home,
         })
     }
 
-    fn lock_disk(&self, home: &std::path::Path) -> Result<File, String> {
-        crate::config::lock_disk(home).map_err(|e| format!("{e:#}"))
+    fn lock_disk(&self) -> Result<File, String> {
+        crate::config::lock_disk(self.home).map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -60,7 +62,7 @@ impl Daemon {
         }
         let cfg = Config::load(&self.home).map_err(|e| format!("{e:#}"))?;
         let args = build_args(&cfg).map_err(|e| format!("{e:#}"))?;
-        let disk_lock = locks.lock_disk(&self.home)?;
+        let disk_lock = locks.lock_disk()?;
         let g = &mut locks.inner;
         let mount_path = if args.no_mount {
             None

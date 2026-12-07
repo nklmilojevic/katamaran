@@ -93,7 +93,7 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
     for d in [&run_dir, &logs] {
         crate::ensure_private_dir(d)?;
     }
-    let lock = run::lock(&run_dir.join("katamaran.lock"))?;
+    let _lock = run::lock(&run_dir.join("katamaran.lock"))?;
     if !args.no_log_file {
         status::redirect_output(&logs.join("daemon.log"))?;
     }
@@ -196,7 +196,6 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
             }
         }
     });
-    drop(lock);
     match res {
         Ok(never) => match never {},
         Err(e) => Err(e),
@@ -339,8 +338,15 @@ impl Run {
 
     fn merged_ports(&self) -> BTreeMap<(PortProto, u16), Vec<std::net::Ipv4Addr>> {
         let mut merged = BTreeMap::new();
-        for (&(proto, port, _origin), addrs) in &self.ports {
-            merged.entry((proto, port)).or_insert_with(|| addrs.clone());
+        for (&(proto, port, origin), addrs) in &self.ports {
+            match origin {
+                run::PortOrigin::Published => {
+                    merged.insert((proto, port), addrs.clone());
+                }
+                run::PortOrigin::Automatic => {
+                    merged.entry((proto, port)).or_insert_with(|| addrs.clone());
+                }
+            }
         }
         merged
     }

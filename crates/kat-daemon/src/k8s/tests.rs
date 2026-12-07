@@ -275,7 +275,10 @@ fn dns_answers_wildcard_k8s_kat_local() {
     assert_eq!(&resp[0..2], &[0x12, 0x34]);
     assert_eq!(resp[3] & 0x0F, 0);
     assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
-    assert_eq!(&resp[resp.len() - 4..], &[127, 0, 0, 1]);
+    assert_eq!(
+        &resp[q.len()..],
+        &[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]
+    );
 
     let q_aaaa = make_query("app.k8s.kat.local", 28);
     let resp_aaaa = build_dns_response(&q_aaaa, Ipv4Addr::LOCALHOST).unwrap();

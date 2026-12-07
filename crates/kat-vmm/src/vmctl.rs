@@ -185,7 +185,8 @@ fn init_signals_with(
 }
 
 /// Install the async-signal-safe self-pipe handlers for the control signals so
-/// no thread (including GCD worker threads) can ever terminate on `SIG_DFL`.
+/// no thread (including GCD worker threads) can ever terminate on `SIG_DFL`,
+/// and unblock supervisor-inherited pause/resume signals on the VM main thread.
 /// Must run before libkrun or FSEvents starts its threads.
 pub fn install_signal_handlers() -> io::Result<()> {
     if HANDLERS_INSTALLED.load(Ordering::Acquire) {

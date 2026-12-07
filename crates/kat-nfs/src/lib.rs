@@ -90,6 +90,7 @@ fn serve_inner(server: Arc<Server>, stream: UnixStream) -> io::Result<(io::Resul
                 })?,
         );
     }
+    // EXTERNAL: sync_channel reports disconnection to blocked senders only after the last Receiver is dropped.
     drop(rx);
     let mut reader = io::BufReader::with_capacity(256 << 10, stream);
     let mut reply_buf = Vec::new();

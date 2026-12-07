@@ -2019,7 +2019,7 @@ fn probe_ready(path: &Path, deadline: Instant) -> Probe {
     }
 }
 
-fn submit_exec(
+fn submit_exec_once(
     mut conn: UnixStream,
     spec: &ExecSpec,
     deadline: Instant,
@@ -2175,7 +2175,7 @@ fn connect_and_start(spec: &ExecSpec) -> anyhow::Result<(UnixStream, [u8; 16], P
 
     match probe_ready(&path, Instant::now() + PROBE_ATTEMPT_TIMEOUT) {
         Probe::Ready(conn) => {
-            let (conn, token) = submit_exec(conn, spec, Instant::now() + HANDSHAKE_TIMEOUT)?;
+            let (conn, token) = submit_exec_once(conn, spec, Instant::now() + HANDSHAKE_TIMEOUT)?;
             return Ok((conn, token, path));
         }
         Probe::Failed(e) => return Err(e),
@@ -2189,7 +2189,7 @@ fn connect_and_start(spec: &ExecSpec) -> anyhow::Result<(UnixStream, [u8; 16], P
             let conn = wait_for_ready_socket(&path, Instant::now() + HANDSHAKE_TIMEOUT, || {
                 c.status().map(Some)
             })?;
-            let (conn, token) = submit_exec(conn, spec, Instant::now() + HANDSHAKE_TIMEOUT)?;
+            let (conn, token) = submit_exec_once(conn, spec, Instant::now() + HANDSHAKE_TIMEOUT)?;
             return Ok((conn, token, path));
         }
         VmState::Stopped | VmState::Error => {
@@ -2223,7 +2223,7 @@ fn connect_and_start(spec: &ExecSpec) -> anyhow::Result<(UnixStream, [u8; 16], P
     let conn = wait_for_ready_socket(&path, Instant::now() + VM_START_TIMEOUT, || {
         c.status().map(Some)
     })?;
-    let (conn, token) = submit_exec(conn, spec, Instant::now() + HANDSHAKE_TIMEOUT)?;
+    let (conn, token) = submit_exec_once(conn, spec, Instant::now() + HANDSHAKE_TIMEOUT)?;
     Ok((conn, token, path))
 }
 
@@ -3644,7 +3644,7 @@ mod tests {
     fn test_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        // EXTERNAL: Keep paths short so Unix socket paths stay well under macOS SUN_LEN (104).
+        // EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
         let dir = PathBuf::from(format!("/tmp/kve-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3962,7 +3962,8 @@ mod tests {
         let ready =
             wait_for_ready_socket(&sock, Instant::now() + Duration::from_secs(2), || Ok(None))
                 .unwrap();
-        let err = submit_exec(ready, &spec, Instant::now() + Duration::from_secs(2)).unwrap_err();
+        let err =
+            submit_exec_once(ready, &spec, Instant::now() + Duration::from_secs(2)).unwrap_err();
         assert!(err.to_string().contains("unknown"), "{err:#}");
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
 
@@ -3970,7 +3971,7 @@ mod tests {
             wait_for_ready_socket(&sock, Instant::now() + Duration::from_secs(2), || Ok(None))
                 .unwrap();
         let (conn, token) =
-            submit_exec(ready, &spec, Instant::now() + Duration::from_secs(2)).unwrap();
+            submit_exec_once(ready, &spec, Instant::now() + Duration::from_secs(2)).unwrap();
         assert_eq!(token, [7; 16]);
         assert_eq!(conn.read_timeout().unwrap(), None);
         assert_eq!(conn.write_timeout().unwrap(), None);
@@ -4141,7 +4142,7 @@ mod tests {
             _ => panic!("expected Ready"),
         };
         let t = Instant::now();
-        let err = submit_exec(
+        let err = submit_exec_once(
             ready,
             &ExecSpec {
                 argv: vec!["true".into()],

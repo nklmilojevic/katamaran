@@ -73,6 +73,7 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
     Ok((net, Starting(starting)))
 }
 
+// SAFETY: `handle` must be a live dlopen handle and `T` must match the resolved symbol's exact C ABI and signature.
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &CStr) -> anyhow::Result<T> {
     // SAFETY: handle is a live dlopen handle and name a C string.
     let p = unsafe { libc::dlsym(handle, name.as_ptr()) };

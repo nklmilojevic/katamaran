@@ -35,7 +35,7 @@ katamaran caches entries, attributes, negative lookups, file pages, and unchange
 1. Drops stale entries, attributes, page caches, and directory listings in the guest by FUSE node ID so containers see host edits immediately.
 2. Delivers Linux inotify events (`IN_CREATE`, `IN_DELETE`, `IN_MODIFY`, `IN_MOVED_FROM`, `IN_MOVED_TO`) to watchers inside containers (such as Vite, Webpack, Jest, and `cargo watch`).
 
-You do not need polling watchers (`CHOKIDAR_USEPOLLING`) for projects mounted under `/Users`.
+You do not need polling watchers (`CHOKIDAR_USEPOLLING`) for projects mounted under `/Users`. When a new watch is registered, the host watcher schedules a short catch-up rescan so edits made while FSEvents is starting are still delivered.
 
 ### Case sensitivity note
 

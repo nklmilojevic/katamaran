@@ -519,14 +519,16 @@ impl Daemon {
             Ok(())
         };
 
-        let outcome_unknown = reset_res.is_err()
+        let cluster_data_may_have_been_deleted = reset_res.is_err()
             && guest_replied
             && guest_reset_attempted
             && !guest_data_deleted
             && !guest_reply_terminal;
         let persist_res = match persist_res {
             Some(Ok(())) => Ok(()),
-            _ if guest_data_deleted || outcome_unknown => self.persist_k8s_enabled(false),
+            _ if guest_data_deleted || cluster_data_may_have_been_deleted => {
+                self.persist_k8s_enabled(false)
+            }
             _ => Ok(()),
         };
 
@@ -577,7 +579,7 @@ impl Daemon {
             }
             if guest_reset_attempted {
                 let mut msg = reset_err.message;
-                if outcome_unknown {
+                if cluster_data_may_have_been_deleted {
                     match &persist_res {
                         Ok(()) => msg.push_str(
                             " (the guest may have deleted Kubernetes cluster data; Kubernetes auto-start was disabled, run `kat k8s start` to start it again)",

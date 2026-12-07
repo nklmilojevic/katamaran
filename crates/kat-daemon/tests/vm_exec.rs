@@ -12,7 +12,7 @@ const BOOT_CMD_TIMEOUT: Duration = Duration::from_secs(180);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn root() -> PathBuf {
-    // EXTERNAL: Canonical, so socket paths stay under SUN_LEN.
+    // EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 

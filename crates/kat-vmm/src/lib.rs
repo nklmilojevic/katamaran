@@ -359,6 +359,7 @@ pub mod run {
         console.add_console_port("", output);
         let console = console.build().map_err(err)?;
 
+        // EXTERNAL: libkrun `TsiFlags::empty()` disables TSI socket hijacking; `listen = true` ports accept only host-initiated connections and reset guest connects.
         let mut vsock = VsockDevice::new(GUEST_CID, TsiFlags::empty()).map_err(err)?;
         let control = cfg
             .control_socket

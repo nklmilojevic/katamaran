@@ -588,3 +588,36 @@ fn ffi_guard_catches_panics() {
     assert_eq!(ffi_guard(42, || panic!("boom")), 42);
     assert_eq!(ffi_guard(42, || 7), 7);
 }
+
+#[test]
+fn scrollback_retains_requested_lines_across_page_pruning() {
+    let limit = 200u32;
+    let t = T(kat_term_new(120, 4, limit));
+    unsafe { kat_term_resize(t.0, 120, 4, 10, 20) };
+    let mut saw_prune = false;
+    let mut prev_history = 0u32;
+    for i in 0..1500 {
+        t.feed(&format!("line-{i:04}\r\n"));
+        let (info, _) = t.snapshot();
+        if info.history_size < prev_history {
+            saw_prune = true;
+            assert!(
+                info.history_size >= limit,
+                "pruned below requested scrollback: got {}, expected at least {limit}",
+                info.history_size
+            );
+        }
+        prev_history = info.history_size;
+    }
+    assert!(saw_prune, "expected at least one page eviction");
+    let (info, _) = t.snapshot();
+    assert!(info.history_size >= limit);
+
+    let zero = T(kat_term_new(120, 4, 0));
+    unsafe { kat_term_resize(zero.0, 120, 4, 10, 20) };
+    for i in 0..20 {
+        zero.feed(&format!("line-{i}\r\n"));
+    }
+    let (zero_info, _) = zero.snapshot();
+    assert_eq!(zero_info.history_size, 0);
+}

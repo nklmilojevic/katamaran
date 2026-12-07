@@ -50,6 +50,8 @@ pub struct Vt {
     release: ffi::SelectionGestureEvent,
 }
 
+// SAFETY: Vt exclusively owns its raw terminal and Effects allocation; callers synchronize access
+// (via KatTerm's mutex), and Drop frees raw before reclaiming Effects.
 // HOLD: libghostty-vt terminals have no thread affinity (verify against upstream Ghostty `src/terminal/c/terminal.zig`).
 unsafe impl Send for Vt {}
 
@@ -726,8 +728,16 @@ pub fn from_rgb(c: ColorRgb) -> u32 {
     (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
 }
 
+const SCROLLBACK_PRUNE_HEADROOM: usize = 512;
+
 fn set_scrollback(raw: ffi::Terminal, lines: usize) {
-    let max_lines = lines.min(MAX_SCROLLBACK_LINES);
+    let lines = lines.min(MAX_SCROLLBACK_LINES);
+    // EXTERNAL: libghostty-vt evicts whole historical pages when exceeding SCROLLBACK_MAX_LINES and can undershoot the limit without page headroom.
+    let max_lines = if lines == 0 {
+        0
+    } else {
+        lines.saturating_add(SCROLLBACK_PRUNE_HEADROOM)
+    };
     unsafe {
         ffi::ghostty_terminal_set(
             raw,

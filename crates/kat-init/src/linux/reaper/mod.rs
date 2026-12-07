@@ -134,7 +134,7 @@ impl Reaper {
         Ok(r)
     }
 
-    // EXTERNAL: POSIX waitid(P_ALL) steals exit statuses from children spawned by unrelated parallel tests.
+    // EXTERNAL: waitid(P_ALL, WNOWAIT) can report any child; reaping that PID with waitpid consumes its status, even if another test spawned it.
     #[cfg(test)]
     pub fn shared_for_tests() -> Reaper {
         static TEST_REAPER: std::sync::LazyLock<Reaper> = std::sync::LazyLock::new(|| {

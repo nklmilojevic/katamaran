@@ -18,7 +18,7 @@ use state::{State, unix_time};
 
 const LATENCY: f64 = 0.01;
 const RESTART_DELAY: Duration = Duration::from_millis(5);
-const RESCAN_DELAY: Duration = Duration::from_millis(30);
+const NEW_WATCH_CATCHUP_DELAY: Duration = Duration::from_millis(30);
 const HOLD: Duration = Duration::from_millis(50);
 const MAX_EVENT_BYTES: usize = kat_proto::MAX_FRAME - kat_proto::HEADER;
 const MAX_INPUT_QUEUE: usize = 2048;
@@ -275,7 +275,7 @@ fn run(queue: &Arc<FsQueue>, mut st: State, out: Control) {
                 ControlMsg::Watch { id, dir, path } => {
                     debug(format_args!("watch {id} {path}"));
                     if let Some(new) = st.watch(id, dir, &path) {
-                        rescans.push((Instant::now() + RESCAN_DELAY, new));
+                        rescans.push((Instant::now() + NEW_WATCH_CATCHUP_DELAY, new));
                         changed = true;
                     }
                 }
