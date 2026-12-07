@@ -30,12 +30,12 @@ When running the VM directly with `katamaran run`, you can override `--permissio
 
 ### Host changes and inotify
 
-katamaran caches entries, attributes, negative lookups, file pages, and unchanged directory listings inside the Linux guest for up to 3,600 seconds. A macOS FSEvents watcher in `katamaran-vm` tracks changes on the Mac and performs two actions:
+katamaran caches entries, attributes, negative lookups, file pages, and unchanged directory listings inside the Linux guest for up to 3,600 seconds. Two macOS FSEvents watchers keep the guest in sync:
 
-1. Drops stale entries, attributes, page caches, and directory listings in the guest by FUSE node ID so containers see host edits immediately.
-2. Delivers Linux inotify events (`IN_CREATE`, `IN_DELETE`, `IN_MODIFY`, `IN_MOVED_FROM`, `IN_MOVED_TO`) to watchers inside containers (such as Vite, Webpack, Jest, and `cargo watch`).
+1. `katamaran-vm` (`fscache`) drops stale entries, attributes, page caches, and directory listings in the guest by FUSE node ID so containers see host edits immediately.
+2. `katamaran daemon` (`fswatch`) delivers Linux inotify events (`IN_CREATE`, `IN_DELETE`, `IN_MODIFY`, `IN_MOVED_FROM`, `IN_MOVED_TO`) to watchers inside containers (such as Vite, Webpack, Jest, and `cargo watch`).
 
-You do not need polling watchers (`CHOKIDAR_USEPOLLING`) for projects mounted under `/Users`. When a new path begins being tracked, the host watcher schedules a short catch-up scan for that newly watched directory and compares current entries against its initial snapshot so additions, removals, or metadata changes still present at scan time (that landed while FSEvents was starting) are reported.
+You do not need polling watchers (`CHOKIDAR_USEPOLLING`) for projects mounted under `/Users`. Whenever a new file or directory path begins being tracked (or an existing file watch expands to a directory), `katamaran daemon` schedules a short catch-up check that verifies file metadata or rescans directory entries against its initial snapshot so additions, removals, or metadata changes still present at scan time (that landed while FSEvents was starting) are reported.
 
 ### Case sensitivity note
 
