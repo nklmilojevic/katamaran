@@ -72,10 +72,7 @@ pub(in super::super) fn needs_native_probe(
         && (emulation != EmulationMode::Enabled || oci_rewrite::is_digest_reference(name)))
 }
 
-// EXTERNAL: True when a strict native-content probe on `k8s.io` is needed before
-// deciding whether to preserve an unlabelled destination tag (an unlabelled
-// multi-platform index can advertise `linux/arm64` in `ctr images ls` even
-// when only its `amd64` blobs are cached locally).
+// EXTERNAL: `ctr images ls` can advertise `linux/arm64` from an OCI index even when only `amd64` blobs are cached locally.
 pub(in super::super) fn needs_dest_native_probe(
     name: &str,
     moby: &CtrImage,
@@ -291,11 +288,7 @@ pub(in super::super) fn plan_sync_action(
     }
 }
 
-// EXTERNAL: Strictly verify whether `name` in `namespace` (expected to still point to
-// `expected_digest`) has a locally complete `linux/<native_arch>` manifest
-// matching containerd v2.4.2's `images.Manifest` + `platforms.DefaultStrict()`
-// selection (manifest, config, and all layers present locally; never accepting
-// 32-bit `linux/arm/*` or non-baseline variants such as `linux/arm64/v8.2`).
+// EXTERNAL: containerd v2.4.2 `images.Manifest` with `platforms.DefaultStrict()` requires a locally complete `linux/<native_arch>` manifest and rejects 32-bit or non-baseline variants.
 pub(super) fn probe_native_complete(
     reaper: &Reaper,
     namespace: &str,

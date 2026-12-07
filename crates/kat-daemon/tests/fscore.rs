@@ -297,8 +297,7 @@ fn blocking_open_fsync_and_clone() {
     assert!(wall < Duration::from_secs(20), "{wall:?}");
     assert_eq!(std::fs::read(dir.join("created")).unwrap(), b"new\n");
 
-    // EXTERNAL: Release the open: the blocked reader finishes once a writer appears.
-    // The open succeeds only while a host reader (the guest's open) waits.
+    // EXTERNAL: POSIX `open(2)` with `O_WRONLY | O_NONBLOCK` on a FIFO fails with `ENXIO` until a reader opens it.
     let started = Instant::now();
     let w = loop {
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };

@@ -256,9 +256,7 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     assert_ne!(before.c_lflag & libc::ICANON, 0);
     assert_ne!(before.c_lflag & libc::ECHO, 0);
 
-    // EXTERNAL: A wrapper shell is the session leader (as a login shell would be), so
-    // kat's exit neither revokes the controlling tty (letting us inspect the
-    // restored termios afterwards) nor waits for its output to drain.
+    // EXTERNAL: macOS XNU revokes the controlling tty when a session leader exits, so a wrapper shell keeps the PTY open for termios inspection.
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "\"$0\" vm shell; echo KAT_EXIT=$?; read _"])
         .arg(katamaran())
@@ -280,9 +278,7 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     let deadline = Instant::now() + CMD_TIMEOUT;
     let mut output = String::new();
 
-    // EXTERNAL: 1. Confirm auto-PTY allocation inside the guest. Split the marker across
-    // printf arguments so terminal echo of the command line cannot satisfy the
-    // check before the guest actually runs `test -t 0 && test -t 1`.
+    // EXTERNAL: PTY echo outputs the command line before execution, so the marker is split across printf arguments.
     write_all_fd(
         master.as_raw_fd(),
         b"test -t 0 && test -t 1 && printf '%s%s\\n' HOST_PTY _OK\n",
@@ -354,9 +350,7 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     assert_eq!(after.c_iflag, before.c_iflag, "host c_iflag not restored");
     assert_eq!(after.c_oflag, before.c_oflag, "host c_oflag not restored");
     assert_eq!(after.c_cflag, before.c_cflag, "host c_cflag not restored");
-    // EXTERNAL: Let the wrapper's `read` return, and keep reading the master until it is
-    // reaped: on macOS an exiting session leader waits (`ttywait`) for its
-    // controlling tty's output (here, the echoed newline) to drain.
+    // EXTERNAL: macOS XNU `ttywait` blocks an exiting session leader until its controlling PTY output drains.
     write_all_fd(master.as_raw_fd(), b"\n");
     let mut buf = [0u8; 4096];
     while child.try_wait().unwrap().is_none() {
@@ -372,10 +366,7 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     }
 }
 
-// EXTERNAL: Reset `signals` to `SIG_DFL` and unblock them in a spawned child so
-// signal-forwarding tests do not depend on the parent shell's dispositions
-// (e.g., POSIX non-interactive background shells set `SIGINT` to `SIG_IGN`,
-// which `kat vm exec` intentionally respects).
+// EXTERNAL: POSIX non-interactive background shells set `SIGINT` to `SIG_IGN`.
 fn reset_signals_in_child(cmd: &mut Command, signals: &'static [libc::c_int]) {
     unsafe {
         cmd.pre_exec(move || {

@@ -185,6 +185,7 @@ extern "C" fn on_usr1(_: libc::c_int) {
     let saved = unsafe { *errno() };
     let fd = WAKE.load(Acquire);
     if fd >= 0 {
+        // SAFETY: write() is async-signal-safe and the byte is on the stack.
         unsafe { libc::write(fd, [1u8].as_ptr().cast(), 1) };
     }
     unsafe { *errno() = saved };
@@ -195,21 +196,26 @@ extern "C" fn on_usr1(_: libc::c_int) {
 /// not wake up for it.
 pub fn report_on_sigusr1() {
     let mut fds = [0; 2];
+    // SAFETY: pipe() fills the two descriptors.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return;
     }
     let [read_fd, write_fd] = fds;
     for fd in fds {
+        // SAFETY: the descriptor was just created.
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
+    // SAFETY: the descriptor was just created; a full pipe only drops wakeups.
     unsafe { libc::fcntl(write_fd, libc::F_SETFL, libc::O_NONBLOCK) };
     WAKE.store(write_fd, Release);
+    // SAFETY: the handler only writes to the pipe.
     unsafe { libc::signal(libc::SIGUSR1, on_usr1 as *const () as libc::sighandler_t) };
     let _ = thread::Builder::new()
         .name("nfs-stats".into())
         .spawn(move || {
             let mut buf = [0u8; 64];
             loop {
+                // SAFETY: reads into a local buffer of that length.
                 let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
                 if n > 0 {
                     eprint!("nfsd: stats\n{}", report());

@@ -97,10 +97,7 @@ fn bits<const N: usize>(set: &[u32]) -> [u32; N] {
     b
 }
 
-// EXTERNAL: The XDR arguments `mount(2)` takes for our NFS mount: what `mount_nfs`
-// builds from [`options`], but with the server named [`SERVER`] at
-// 127.0.0.1 and [`source`] as the mount's source. Attributes follow the
-// order of their bits, as the kernel reads them.
+// EXTERNAL: Apple kernel NFS client decodes XDR mount attributes in ascending bit order (`<nfs/nfs.h>`).
 pub fn mount_args(port: u16) -> Vec<u8> {
     let attrs = [
         NFS_MATTR_FLAGS,
@@ -139,9 +136,9 @@ pub fn mount_args(port: u16) -> Vec<u8> {
     const FS_LOCATIONS_COUNT: u32 = 1;
     const FS_SERVERS_COUNT: u32 = 1;
     const FS_ADDRESSES_COUNT: u32 = 1;
-    const FS_ROOT_PATH_COMPONENTS: u32 = 0;
-    const FS_MOUNT_PATH_COMPONENTS: u32 = 0;
-    const FS_LOCATIONS_MAIN_PATH_COMPONENTS: u32 = 0;
+    const FS_SERVER_INFO_LEN: u32 = 0;
+    const FS_PATH_COMPONENTS: u32 = 0;
+    const FS_LOCATION_INFO_LEN: u32 = 0;
     const ROOTDIR_ATTRCACHE_SECS: u32 = 1;
 
     let flags = bits::<1>(&[NFS_MFLAG_SOFT, NFS_MFLAG_INTR, NFS_MFLAG_NFC]);
@@ -175,9 +172,9 @@ pub fn mount_args(port: u16) -> Vec<u8> {
     x.string(SERVER);
     x.u32(FS_ADDRESSES_COUNT);
     x.string(ADDRESS);
-    x.u32(FS_ROOT_PATH_COMPONENTS);
-    x.u32(FS_MOUNT_PATH_COMPONENTS);
-    x.u32(FS_LOCATIONS_MAIN_PATH_COMPONENTS);
+    x.u32(FS_SERVER_INFO_LEN);
+    x.u32(FS_PATH_COMPONENTS);
+    x.u32(FS_LOCATION_INFO_LEN);
     x.u32(MNT_FLAGS as u32);
     x.string(&source());
     x.time(ROOTDIR_ATTRCACHE_SECS);

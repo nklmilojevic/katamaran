@@ -10,7 +10,7 @@ struct BoxRect {
 }
 
 enum BoxDrawing {
-    private static let table: [String] = """
+    private static let armWeightsUpRightDownLeft: [String] = """
     0101 0202 1010 2020 - - - - - - - - \
     0110 0210 0120 0220 0011 0012 0021 0022 1100 1200 2100 2200 1001 1002 2001 2002 \
     1110 1210 2110 1120 2120 2210 1220 2220 1011 1012 2011 1021 2021 2012 1022 2022 \
@@ -23,10 +23,10 @@ enum BoxDrawing {
     0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010
     """.split(separator: " ").map { String($0) }
 
-    private static let arms: [(Int, Int, Int, Int)?] = table.map { entry in
+    private static let arms: [(up: Int, right: Int, down: Int, left: Int)?] = armWeightsUpRightDownLeft.map { entry in
         let digits = entry.compactMap { $0.wholeNumberValue }
         guard digits.count == 4 else { return nil }
-        return (digits[0], digits[1], digits[2], digits[3])
+        return (up: digits[0], right: digits[1], down: digits[2], left: digits[3])
     }
 
     private static func dashed(_ ch: UInt32) -> (Bool, Bool, Int)? {
@@ -70,7 +70,7 @@ enum BoxDrawing {
         }
         let i = Int(ch - 0x2500)
         guard i < arms.count, let a = arms[i] else { return [] }
-        return lineRects(up: a.0, right: a.1, down: a.2, left: a.3, width, height, light)
+        return lineRects(up: a.up, right: a.right, down: a.down, left: a.left, width, height, light)
     }
 
     private static func lineRects(up: Int, right: Int, down: Int, left: Int,

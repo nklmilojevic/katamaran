@@ -115,9 +115,7 @@ fn fake_per_port_server(dir: &Path, port: u16) -> MockUnixServer {
     })
 }
 
-// EXTERNAL: Bind a fresh port outside macOS's ephemeral range (49152..=65535)
-// directly via `fwd.add`, avoiding a throwaway probe listener whose fd
-// could briefly be inherited by a parallel test subprocess on macOS.
+// EXTERNAL: macOS ephemeral port range is `49152..=65535` and `socket()` + `FIOCLEX` is non-atomic across parallel test spawns.
 fn add_free_port(fwd: &mut AutoForwards) -> u16 {
     use std::sync::atomic::AtomicU16;
     static NEXT: AtomicU16 = AtomicU16::new(0);
@@ -248,9 +246,7 @@ fn remove_shuts_down_promptly_and_enforces_concurrency_cap() {
         "remove took {:?}",
         t.elapsed()
     );
-    // EXTERNAL: The listening socket is closed once remove() returns. Poll briefly on
-    // AddrInUse in case a parallel test subprocess briefly inherited the fd
-    // during macOS's non-atomic socket()+FIOCLEX window.
+    // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so a parallel test subprocess can briefly inherit a closed listener fd and cause transient `AddrInUse`.
     let bind_deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         match TcpListener::bind(("127.0.0.1", port)) {

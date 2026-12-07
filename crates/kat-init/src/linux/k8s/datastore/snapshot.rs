@@ -16,9 +16,7 @@ pub(in super::super) enum DatastoreEntryKind {
         hash_fnv: u64,
     },
     Dir,
-    // EXTERNAL: A symlink whose resolved target stays strictly inside `data_dir/server`
-    // (such as k3s's normal `server/agent-token -> token` link), so its target
-    // is fingerprinted by the directory walk itself.
+    // EXTERNAL: k3s creates relative internal symlinks such as `server/agent-token -> token` inside `data_dir/server`.
     InternalSymlink(PathBuf),
     Other(u32),
 }

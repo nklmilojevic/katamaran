@@ -778,8 +778,7 @@ impl Machines {
                     };
                     ports.extend(super::ports::wildcard_listeners(&table));
                 }
-                // EXTERNAL: Re-verify liveness after reading /proc/{pid}/net so a recycled
-                // PID's listeners can never be forwarded for a dead machine.
+                // EXTERNAL: Linux `/proc/<pid>/net` can belong to a recycled PID after exit, so liveness is re-verified after reading it.
                 if !entry.is_alive() {
                     continue;
                 }
@@ -962,8 +961,7 @@ fn unpack_with_timeouts(
     c.stdin(Stdio::from(in_r))
         .stdout(Stdio::from(out_w.try_clone().map_err(|e| e.to_string())?))
         .stderr(Stdio::from(out_w));
-    // EXTERNAL: Put `tar` (and any decompressor grandchild such as `xz`) in its own
-    // process group so timeouts and aborts kill descendants too.
+    // EXTERNAL: `tar -xJ` spawns an `xz` decompressor grandchild, so placing `tar` in its own process group kills descendants on abort.
     // SAFETY: setpgid is async-signal-safe.
     unsafe {
         c.pre_exec(|| {

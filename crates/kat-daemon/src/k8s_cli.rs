@@ -282,12 +282,14 @@ impl ProgressPrinter {
 
 fn write_stderr_bounded(mut buf: &[u8], timeout: Duration) {
     let fd = libc::STDERR_FILENO;
+    // SAFETY: fcntl on our own stderr descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return;
     }
     let deadline = std::time::Instant::now() + timeout;
     while !buf.is_empty() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes; the fd is non-blocking.
         let n = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
         if n > 0 {
             buf = &buf[n as usize..];
@@ -304,8 +306,10 @@ fn write_stderr_bounded(mut buf: &[u8], timeout: Duration) {
             revents: 0,
         };
         let ms = left.as_millis().clamp(1, 50) as i32;
+        // SAFETY: `pfd` is valid for the duration of the call.
         unsafe { libc::poll(&mut pfd, 1, ms) };
     }
+    // SAFETY: restore the original flags on our own stderr descriptor.
     unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
 }
 

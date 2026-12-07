@@ -38,12 +38,17 @@ unsafe fn errno() -> *mut libc::c_int {
 }
 
 extern "C" fn on_signal(sig: libc::c_int) {
+    // SAFETY: save and restore thread-local errno across async-signal-safe write().
     let saved = unsafe { *errno() };
     if sig == PAUSE_SIGNAL || sig == RESUME_SIGNAL {
         DESIRED_SIGNAL.store(sig, Ordering::SeqCst);
         let fd = SIGNAL_WRITE_FD.load(Ordering::Acquire);
         if fd >= 0 {
             let byte = sig as u8;
+            // SAFETY: write() is async-signal-safe and `byte` is on the stack.
+            // The pipe acts as a wakeup; EAGAIN is safe because `DESIRED_SIGNAL`
+            // already holds the latest request and unread pipe bytes will wake
+            // the reader to reconcile it.
             unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
         }
     }
@@ -72,6 +77,7 @@ fn parse_balloon_mode(v: Option<&str>) -> Option<FreePageReportingMode> {
 }
 
 fn make_action() -> libc::sigaction {
+    // SAFETY: sigaction struct is zeroed and initialized with our async-signal-safe handler.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_signal as *const () as libc::sighandler_t;
@@ -87,6 +93,7 @@ fn sys_sigaction(
     old: Option<&mut libc::sigaction>,
 ) -> io::Result<()> {
     let old_ptr = old.map_or(std::ptr::null_mut(), |o| o as *mut libc::sigaction);
+    // SAFETY: `act` is a valid initialized sigaction, `old_ptr` is either null or valid.
     if unsafe { libc::sigaction(sig, act, old_ptr) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -94,6 +101,7 @@ fn sys_sigaction(
 }
 
 fn unblock_control_signals() -> io::Result<()> {
+    // SAFETY: the set is initialized by sigemptyset before use.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
@@ -118,6 +126,7 @@ fn init_signals_with(
         return Ok(());
     }
     let mut fds = [0; 2];
+    // SAFETY: pipe() fills the two descriptors.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -127,12 +136,15 @@ fn init_signals_with(
         libc::close(write_fd);
     };
     for fd in fds {
+        // SAFETY: the descriptors were just created.
         if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
             let e = io::Error::last_os_error();
             close_pipe();
             return Err(e);
         }
     }
+    // SAFETY: the write descriptor was just created; non-blocking avoids
+    // deadlocking inside the signal handler if the pipe is ever full.
     if unsafe { libc::fcntl(write_fd, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
         let e = io::Error::last_os_error();
         close_pipe();
@@ -140,11 +152,13 @@ fn init_signals_with(
     }
 
     let sa = make_action();
+    // SAFETY: zeroed storage populated by sigaction's oldact out-parameter.
     let mut old_pause: libc::sigaction = unsafe { std::mem::zeroed() };
     if let Err(e) = set_action(PAUSE_SIGNAL, &sa, Some(&mut old_pause)) {
         close_pipe();
         return Err(e);
     }
+    // SAFETY: zeroed storage populated by sigaction's oldact out-parameter.
     let mut old_resume: libc::sigaction = unsafe { std::mem::zeroed() };
     if let Err(e) = set_action(RESUME_SIGNAL, &sa, Some(&mut old_resume)) {
         let _ = set_action(PAUSE_SIGNAL, &old_pause, None);
@@ -164,6 +178,7 @@ fn init_signals_with(
     installed.store(true, Ordering::Release);
     if DESIRED_SIGNAL.load(Ordering::SeqCst) != 0 {
         let byte = 1u8;
+        // SAFETY: write_fd is valid and non-blocking.
         unsafe { libc::write(write_fd, (&byte as *const u8).cast(), 1) };
     }
     Ok(())
@@ -192,6 +207,7 @@ fn serve_loop(read_fd: libc::c_int, mut apply: impl FnMut(i32)) {
         while let Some(sig) = take_desired_signal() {
             apply(sig);
         }
+        // SAFETY: reads into a local stack buffer of that length.
         let n = unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -245,6 +261,7 @@ mod tests {
     use super::*;
 
     fn control_signals_blocked() -> (bool, bool) {
+        // SAFETY: queries the calling thread's mask into initialized storage.
         unsafe {
             let mut cur: libc::sigset_t = std::mem::zeroed();
             libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut cur);
@@ -258,6 +275,7 @@ mod tests {
     #[test]
     fn init_unblocks_control_signals_inherited_from_the_supervisor() {
         let t = thread::spawn(|| {
+            // SAFETY: blocks two signals on this test thread only.
             unsafe {
                 let mut set: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut set);

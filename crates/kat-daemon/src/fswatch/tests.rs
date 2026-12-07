@@ -710,9 +710,7 @@ fn truncated_dir_preserves_modify_attrib_delete_and_caps_children() {
     );
     assert!(st.nodes[&t.0].children.len() <= 4);
 
-    // EXTERNAL: Pre-existing unindexed entries must never emit Create on rescan.
-    // `brand_new` has `born >= node.since` and remains unindexed, so APFS
-    // `readdir` order determines whether the capped rescan visits it.
+    // EXTERNAL: APFS `readdir` order is unspecified and determines whether a capped rescan visits `brand_new`.
     let rescan_out = ops(&st.batch(vec![(t.0.clone(), flag::MUST_SCAN_SUB_DIRS)]));
     assert!(
         rescan_out

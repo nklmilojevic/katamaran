@@ -940,6 +940,7 @@ fn in_process_gvproxy_addresses_api_round_trip() {
         !start_sym.is_null() && !tx_sym.is_null(),
         "missing inproc gvproxy symbols"
     );
+    // SAFETY: exported by cmd/gvproxy/inproc.go with these exact C signatures.
     let start_fn: StartFn = unsafe { std::mem::transmute(start_sym) };
     let tx_fn: TxFn = unsafe { std::mem::transmute(tx_sym) };
 
@@ -1422,8 +1423,7 @@ fn tcp_echo(addr: Ipv4Addr, port: u16, msg: &str) -> String {
     out
 }
 
-// EXTERNAL: Hand out distinct high ports across parallel tests outside macOS's
-// ephemeral port range (`49152..=65535`).
+// EXTERNAL: macOS ephemeral port range is `49152..=65535`.
 fn free_high_port() -> u16 {
     static NEXT: Mutex<u16> = Mutex::new(0);
     let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1443,9 +1443,7 @@ fn free_high_port() -> u16 {
     }
 }
 
-// EXTERNAL: Confirm `port` can be rebound once closed, polling briefly on
-// `AddrInUse` in case a parallel test subprocess briefly inherited the fd
-// during macOS's non-atomic `socket()` + `FIOCLEX` window.
+// EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so a parallel test subprocess can briefly inherit a closed socket fd and cause transient `AddrInUse`.
 fn assert_port_rebindable(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -1534,9 +1532,7 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
         !busy_sock.exists(),
         "removing a refused port after rollback failure must clean up its Unix socket"
     );
-    // EXTERNAL: After freeing the Mac port and re-adding, forwarding works cleanly.
-    // Retry briefly in case a parallel test subprocess transiently inherited
-    // `busy`'s fd during macOS's non-atomic `socket()` + `FIOCLEX` window.
+    // EXTERNAL: macOS socket()+FIOCLEX is non-atomic, so a parallel test subprocess can briefly inherit `busy`'s fd.
     drop(busy);
     let deadline = Instant::now() + Duration::from_secs(3);
     let readded = loop {

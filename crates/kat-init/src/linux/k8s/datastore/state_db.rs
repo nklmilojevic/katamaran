@@ -192,9 +192,7 @@ fn for_each_proto_field<'a>(
     Some(())
 }
 
-// EXTERNAL: Extract `status.nodeInfo.kubeletVersion` from a serialized Kubernetes
-// `core/v1.Node` protobuf message (`Node.status = 3`, `NodeStatus.nodeInfo = 7`,
-// `NodeSystemInfo.kubeletVersion = 7`).
+// EXTERNAL: Kubernetes `core/v1.Node` protobuf wire field numbers: `Node.status = 3`, `NodeStatus.nodeInfo = 7`, `NodeSystemInfo.kubeletVersion = 7`.
 fn extract_kubelet_version_from_node_proto(buf: &[u8]) -> Option<String> {
     let mut kubelet_version: Option<String> = None;
     for_each_proto_field(buf, |field, val| {
@@ -226,11 +224,7 @@ fn extract_kubelet_version_from_node_proto(buf: &[u8]) -> Option<String> {
     kubelet_version.filter(|s| !s.is_empty())
 }
 
-// EXTERNAL: Extract `status.nodeInfo.kubeletVersion` from a Kubernetes `Node` object
-// stored in kine's `value` column. Only the encoding kube-apiserver uses for
-// core types is accepted: the `k8s\0` prefix and an uncompressed
-// `runtime.Unknown` protobuf envelope with `apiVersion: v1`, `kind: Node`, and
-// a protobuf body. Anything else (JSON, compression, other kinds) is rejected.
+// EXTERNAL: kube-apiserver stores `core/v1.Node` in kine with a `k8s\0` prefix and an uncompressed `runtime.Unknown` protobuf envelope.
 pub(in super::super) fn extract_kubelet_version_from_node_blob(blob: &[u8]) -> Option<String> {
     if let Some(body) = blob.strip_prefix(b"k8s\0") {
         let mut api_version = "";
@@ -351,12 +345,7 @@ pub(in super::super) fn detect_datastore_version_from_state_db_with(
         }
     }
 
-    // EXTERNAL: A checkpointed database (no WAL content) is read in place with SQLite's
-    // `immutable=1`, which opens it read-only, takes no locks, and never creates
-    // sidecar files, so any size works. Callers only probe with k3s stopped.
-    // WAL content is only visible through a writable open, so that case reads
-    // a bounded private copy on the /run tmpfs instead; the copy never reaches
-    // the disk and the live files are never opened by sqlite3.
+    // EXTERNAL: SQLite `immutable=1` skips locks and sidecars and ignores `-wal`, so uncheckpointed WAL content requires a writable open on a private copy.
     let mut _scratch = None;
     let sqlite_target = if wal_len.unwrap_or(0) == 0 {
         if !db_path.is_absolute() {

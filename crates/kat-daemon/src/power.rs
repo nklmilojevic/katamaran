@@ -106,6 +106,8 @@ extern "C" fn on_message(refcon: *mut c_void, _service: IoObject, message: u32, 
     if refcon.is_null() {
         return;
     }
+    // SAFETY: `refcon` is the `Context` boxed on the power thread and freed
+    // only after `IODeregisterForSystemPower` completes and the run loop stops.
     let ctx = unsafe { &*(refcon as *const Context) };
     handle_message(ctx, message, arg, |port, id| {
         // SAFETY: the notification id is the message argument, as documented.
@@ -115,6 +117,7 @@ extern "C" fn on_message(refcon: *mut c_void, _service: IoObject, message: u32, 
 
 extern "C" fn wakeup_perform(_info: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
+        // SAFETY: called on the power thread's CFRunLoop while it is running.
         let rl = unsafe { CFRunLoopGetCurrent() };
         if !rl.is_null() {
             unsafe { CFRunLoopStop(rl) };
@@ -185,6 +188,7 @@ impl PowerBackend for RealPowerBackend {
         port: &mut *mut c_void,
         notifier: &mut IoObject,
     ) -> IoConnect {
+        // SAFETY: `ctx` outlives `IODeregisterForSystemPower` and out-pointers are valid.
         unsafe { IORegisterForSystemPower(ctx.cast(), port, on_message, notifier) }
     }
 
@@ -304,10 +308,12 @@ fn watch_with<B: PowerBackend + 'static>(
             if !port.is_null() {
                 backend.destroy_notification_port(port);
             }
+            // SAFETY: registration failed, so IOKit holds no reference to `ctx`.
             unsafe { drop(Box::from_raw(ctx)) };
             let _ = tx.send(Err("IORegisterForSystemPower failed"));
             return;
         }
+        // SAFETY: `ctx` is uniquely owned by this thread until deregistration.
         unsafe { (*ctx).root_port = root };
 
         let mut fail = |msg: &'static str, wakeup: *mut c_void| {
@@ -319,6 +325,7 @@ fn watch_with<B: PowerBackend + 'static>(
             if !port.is_null() {
                 backend.destroy_notification_port(port);
             }
+            // SAFETY: `deregister_power` has completed and the run loop never started.
             unsafe { drop(Box::from_raw(ctx)) };
             let _ = tx.send(Err(msg));
         };
@@ -364,6 +371,8 @@ fn watch_with<B: PowerBackend + 'static>(
         backend.deregister_power(&mut notifier);
         backend.close_service(root);
         backend.destroy_notification_port(port);
+        // SAFETY: run loop exited and `IODeregisterForSystemPower` completed, so
+        // no callback can access `ctx`.
         unsafe { drop(Box::from_raw(ctx)) };
     })?;
 

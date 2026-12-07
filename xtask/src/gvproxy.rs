@@ -52,10 +52,7 @@ pub fn build(root: &Path) -> anyhow::Result<()> {
     }
     super::run(Command::new("cp").arg("-R").arg(&pristine).arg(&src))?;
     super::run(Command::new("chmod").args(["-R", "u+w"]).arg(&src))?;
-    // EXTERNAL: Inside this checkout, `git apply` would find our repository and
-    // silently skip every path outside target/gvproxy-src; stop discovery
-    // above it so the patches apply to the copy. Reverse-checking each patch
-    // right after it applied proves its changes are there.
+    // EXTERNAL: `git-apply(1)` discovers the enclosing `.git` repo and skips paths outside `target/gvproxy-src` unless `GIT_CEILING_DIRECTORIES` stops discovery.
     let git = |args: &[&str], p: &Path| {
         let mut cmd = Command::new("git");
         cmd.args(args)

@@ -489,6 +489,7 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
+    // SAFETY: c_path is a valid NUL-terminated string that outlives the call.
     unsafe {
         libc::faccessat(
             libc::AT_FDCWD,

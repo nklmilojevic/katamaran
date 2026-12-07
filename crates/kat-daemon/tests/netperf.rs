@@ -384,9 +384,7 @@ fn data_path_stays_correct_under_load() {
         );
     }
 
-    // HOLD: Upload: the container hashes a random file and posts it while two
-    // other uploads run alongside. busybox wget's --post-file stops at the
-    // first NUL byte, so requests are written by hand and sent with nc.
+    // HOLD: busybox wget --post-file stops at the first NUL byte, so requests are written by hand and sent with nc.
     let load = 4 * GIB;
     let script = format!(
         "head -c {GIB} /dev/urandom > /tmp/f && sha256sum /tmp/f | cut -d' ' -f1 && \

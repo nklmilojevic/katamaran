@@ -17,6 +17,7 @@ pub fn is_loopback_interface_addr(addr: Ipv4Addr) -> bool {
     let mut found = false;
     let mut cur = head;
     while !cur.is_null() {
+        // SAFETY: `cur` walks the list `getifaddrs` returned, freed below.
         let ifa = unsafe { &*cur };
         cur = ifa.ifa_next;
         if ifa.ifa_addr.is_null()
@@ -25,6 +26,7 @@ pub fn is_loopback_interface_addr(addr: Ipv4Addr) -> bool {
         {
             continue;
         }
+        // SAFETY: an AF_INET `ifa_addr` points at a `sockaddr_in`.
         let sin = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in>() };
         if Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)) == addr {
             found = true;
@@ -35,20 +37,7 @@ pub fn is_loopback_interface_addr(addr: Ipv4Addr) -> bool {
     found
 }
 
-// EXTERNAL: TCP listeners on `<addr>:<port>` for each Mac address forwards use
-// (`127.0.0.1` by default, see `forward_addresses`).
-//
-// On macOS, XNU's default receive model (`net.inet.ip.check_interface`) can
-// accept packets for a non-127/8 `lo0` alias arriving on a physical interface,
-// so specific-address alias sockets are also scoped to `lo0` via `IP_BOUND_IF`
-// before binding and validated per accepted peer in [`Self::accept_on`].
-//
-// Below port 1024, XNU rejects unprivileged binds on specific addresses such
-// as `127.0.0.1`, while permitting wildcard (`0.0.0.0`) binds, and only one
-// wildcard socket can own a port. When binding a low port is denied, fall back
-// to a single `0.0.0.0:<port>` socket scoped to `lo0` via `IP_BOUND_IF`, and
-// drop any accepted connection whose local address is not one of the forward
-// addresses or whose remote address is not loopback.
+// EXTERNAL: On macOS, XNU `net.inet.ip.check_interface` can accept non-127/8 `lo0` alias packets on physical interfaces without `IP_BOUND_IF`, and below port 1024 XNU rejects unprivileged specific-address binds while permitting one wildcard `0.0.0.0` socket.
 pub struct LoopbackTcpListener {
     inner: Vec<TcpListener>,
     addrs: Vec<Ipv4Addr>,
@@ -371,6 +360,7 @@ pub(super) fn bind_darwin_lo0(ip: Ipv4Addr, port: u16) -> io::Result<TcpListener
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `raw` is a fresh open socket descriptor owned by this function.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
 
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
@@ -437,9 +427,7 @@ pub(super) fn bind_darwin_lo0(ip: Ipv4Addr, port: u16) -> io::Result<TcpListener
     Ok(TcpListener::from(fd))
 }
 
-// EXTERNAL: Hand out distinct privileged ports in `512..=1023` across parallel tests
-// without opening a throwaway probe socket (which a parallel test subprocess
-// could inherit during macOS's non-atomic `socket()` + `FIOCLEX` window).
+// EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so handing out distinct ports avoids throwaway probe sockets that parallel test subprocesses could inherit.
 #[cfg(test)]
 pub(crate) fn try_test_low_port<T, E: std::fmt::Debug>(
     mut f: impl FnMut(u16) -> Result<T, E>,

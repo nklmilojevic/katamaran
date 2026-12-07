@@ -361,10 +361,7 @@ const CLOCK_CHECK: Duration = Duration::from_secs(5);
 const CLOCK_DRIFT: Duration = Duration::from_secs(1);
 const CLOCK_PERIOD: Duration = Duration::from_secs(10 * 60);
 
-// EXTERNAL: Detects that the guest's clock fell behind. The guest counts time with
-// the same counter as the host's `CLOCK_UPTIME_RAW`, which stops while the
-// Mac sleeps; wall time does not. A gap between the two means the guest
-// needs `SetTime` (kiri's wall-vs-monotonic check).
+// EXTERNAL: macOS `CLOCK_UPTIME_RAW` and HVF `CNTVCT_EL0` pause while the Mac sleeps whereas wall time advances.
 #[derive(Debug)]
 pub struct DriftDetector {
     last: Option<(u64, u64)>,

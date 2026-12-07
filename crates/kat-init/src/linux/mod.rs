@@ -368,12 +368,7 @@ fn mount_system(cmdline: &str) -> io::Result<Option<String>> {
     Ok(disk_error)
 }
 
-// EXTERNAL: Set PID 1's RLIMIT_NOFILE, soft and hard, to `kat.nofile` (see
-// `crate::nofile`). The kernel starts PID 1 at 1024/4096, too low for
-// Elasticsearch and other databases. Both limits are set because Go
-// programs (containerd, dockerd, runc) raise their own soft limit but hand
-// the original one to the processes they start. `fs.nr_open` is raised
-// first when the limit is above it, since no rlimit can exceed it.
+// EXTERNAL: Linux starts PID 1 at 1024/4096 RLIMIT_NOFILE, Go runtimes pass the original soft limit to child processes, and no rlimit may exceed fs.nr_open.
 fn raise_nofile(cmdline: &str) {
     const NR_OPEN: &str = "/proc/sys/fs/nr_open";
     let want = crate::nofile::from_cmdline(cmdline);

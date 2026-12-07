@@ -189,12 +189,7 @@ enum UpstreamState {
     Uncertain,
 }
 
-// EXTERNAL: Published ports when the forward addresses are not just `127.0.0.1`.
-// gvproxy listens on one address per expose, and below port 1024 macOS
-// lets only one wildcard socket own a port, so gvproxy cannot serve
-// `127.0.0.1:443` and `172.16.1.200:443` at once. Instead gvproxy serves
-// the guest port on a Unix socket, and the daemon listens on every forward
-// address and relays to it.
+// EXTERNAL: gvproxy listens on one address per expose, and below port 1024 macOS lets only one wildcard socket own a port.
 pub struct AddressesApi {
     gvproxy: GvproxyApi,
     sockets: PathBuf,
@@ -436,6 +431,7 @@ pub(super) fn connect_unix_timeout(socket: &Path, timeout: Duration) -> io::Resu
     if fd_raw < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd_raw` is a valid freshly opened socket checked >= 0.
     let owned = unsafe { OwnedFd::from_raw_fd(fd_raw) };
     let fd_flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFD) };
     if fd_flags < 0

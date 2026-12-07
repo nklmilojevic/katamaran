@@ -29,6 +29,7 @@ fn mem_free_kib() -> u64 {
 
 fn reclaim() -> Result<u64, String> {
     let before = mem_free_kib();
+    // SAFETY: sync(2) takes no arguments and cannot fail.
     unsafe { libc::sync() };
     fs::write("/proc/sys/vm/drop_caches", "3").map_err(|e| format!("drop_caches: {e}"))?;
     fs::write("/proc/sys/vm/compact_memory", "1").map_err(|e| format!("compact_memory: {e}"))?;

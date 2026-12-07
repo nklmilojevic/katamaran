@@ -132,10 +132,7 @@ where
         }
     }
 
-    // EXTERNAL: Always run a synchronous GC barrier — even when `refs` is empty (such as
-    // a retry after an earlier purge deleted the last ref and timed out waiting
-    // for GC) — using a short-lived reset-owned lease so existing leases are
-    // never touched.
+    // EXTERNAL: containerd triggers synchronous content GC when a lease is deleted with `--sync`.
     if shutting_down() {
         return Err("aborted: VM is shutting down".into());
     }

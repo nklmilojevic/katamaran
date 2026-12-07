@@ -25,9 +25,7 @@ pub struct DirIndex {
     anchors: HashMap<u64, Option<AnchorKey>>,
     children: HashMap<AnchorKey, Vec<u64>>,
     aliases: HashMap<AnchorKey, Vec<u64>>,
-    // EXTERNAL: Directory nodeids whose cached children include a non-ASCII name;
-    // non-ASCII event components beneath them fall back to `lstat` so Unicode
-    // case-folding and NFC/NFD normalization never false-negative.
+    // EXTERNAL: APFS case-folding and NFC/NFD Unicode normalization can differ from raw UTF-8 bytes, so non-ASCII components fall back to `lstat`.
     non_ascii_parents: HashSet<u64>,
     has_orphan: bool,
     pub(super) moved_dirs: HashMap<u64, Option<AnchorKey>>,

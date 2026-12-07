@@ -288,8 +288,7 @@ fn stdin_worker(
     signal_child(&reaper, &target, libc::SIGHUP);
 }
 
-// EXTERNAL: Copy `from` into `kind` frames until EOF (or EIO: a pty whose last
-// slave closed).
+// EXTERNAL: Linux read(2) on a pty master returns EIO once the last slave closes.
 fn pump(mut from: File, w: Writer, kind: fn(Vec<u8>) -> MachineMsg) {
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -477,10 +476,7 @@ fn dial_loopback(port: u16) -> io::Result<TcpStream> {
     })
 }
 
-// EXTERNAL: Dial `127.0.0.1:port` (or `[::1]:port`) inside the machine's pinned network
-// namespace fd, so services bound to the machine's loopback are reachable
-// without ever racing PID reuse. The socket keeps the namespace it was made
-// in; the short-lived thread that switched namespaces then exits.
+// EXTERNAL: Linux setns(2) is thread-scoped and a socket keeps the network namespace it was created in.
 fn dial_in_netns(netns: &Arc<OwnedFd>, port: u16) -> io::Result<TcpStream> {
     let ns = netns.clone();
     thread::Builder::new()

@@ -134,10 +134,7 @@ impl Reaper {
         Ok(r)
     }
 
-    // EXTERNAL: Process-wide shared [`Reaper`] for unit tests. Only reaps PIDs
-    // registered in `watched` so parallel tests spawning unrelated children
-    // (such as `Command::new("sqlite3").output()`) never lose their child
-    // exit status to `waitid(P_ALL)`.
+    // EXTERNAL: POSIX waitid(P_ALL) steals exit statuses from children spawned by unrelated parallel tests.
     #[cfg(test)]
     pub fn shared_for_tests() -> Reaper {
         static TEST_REAPER: std::sync::LazyLock<Reaper> = std::sync::LazyLock::new(|| {

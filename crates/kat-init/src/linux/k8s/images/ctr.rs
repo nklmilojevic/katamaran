@@ -278,9 +278,7 @@ pub(in super::super) fn merge_image_inventory(
     map
 }
 
-// EXTERNAL: Parse `ctr images ls` output (`REF TYPE DIGEST SIZE PLATFORMS LABELS`),
-// extracting only `(REF -> DIGEST, PLATFORMS)` and ignoring the unescaped
-// `LABELS` column (authoritative labels come from containerd's `Images.List`).
+// EXTERNAL: `ctr images ls` prints unescaped comma-joined `LABELS`, so authoritative labels come from containerd `Images.List`.
 pub(in super::super) fn parse_ctr_platforms(stdout: &str) -> HashMap<String, CtrPlatformRow> {
     let mut map = HashMap::new();
     for line in stdout.lines().skip(1) {

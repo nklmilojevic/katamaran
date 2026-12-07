@@ -123,6 +123,8 @@ extern "C" fn on_events(
     if n == 0 || info.is_null() || paths.is_null() || flags.is_null() {
         return;
     }
+    // SAFETY: FSEvents passes `n` C strings and flags, and `info` is the
+    // Info this stream was made with, freed only by `release_info`.
     let (info, paths, flags) = unsafe {
         (
             &*(info as *const Info),
@@ -135,6 +137,7 @@ extern "C" fn on_events(
         if f & flag::HISTORY_DONE != 0 || p.is_null() {
             continue;
         }
+        // SAFETY: a non-null NUL-terminated path from FSEvents.
         let bytes = unsafe { CStr::from_ptr(p) }.to_bytes().to_vec();
         events.push((PathBuf::from(OsString::from_vec(bytes)), f));
     }
@@ -147,18 +150,21 @@ extern "C" fn on_events(
 
 extern "C" fn release_info(info: *const c_void) {
     if !info.is_null() {
+        // SAFETY: the Box made in Stream::start, released once by FSEvents.
         drop(unsafe { Box::from_raw(info as *mut Info) });
     }
 }
 
 fn queue() -> *mut c_void {
     static QUEUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    // SAFETY: a serial queue made once and kept for the process's life.
     *QUEUE.get_or_init(|| unsafe {
         dispatch_queue_create(c"dev.katamaran.fsevents".as_ptr(), std::ptr::null())
     } as usize) as *mut c_void
 }
 
 fn cf_array(items: &[String]) -> CFRef {
+    // SAFETY: CoreFoundation objects made here; the array retains the strings.
     unsafe {
         let strings: Vec<CFRef> = items
             .iter()
@@ -202,6 +208,8 @@ impl Stream {
         let info = Box::into_raw(Box::new(Info {
             sink: Box::new(sink),
         }));
+        // SAFETY: FSEvents owns `info` from FSEventStreamCreate on and frees it
+        // through `release_info`; before that it is still ours.
         unsafe {
             let ctx = FSEventStreamContext {
                 version: 0,
@@ -245,6 +253,7 @@ impl Stream {
 }
 
 extern "C" fn tear_down(stream: *mut c_void) {
+    // SAFETY: a started stream, torn down once.
     unsafe {
         FSEventStreamStop(stream);
         FSEventStreamInvalidate(stream);
@@ -257,6 +266,7 @@ impl Drop for Stream {
         // EXTERNAL: Deliver what the stream has seen (its callbacks run on the queue
         // meanwhile), then stop it on its own serial queue, so no callback
         // runs while it stops. Never dropped from that queue.
+        // SAFETY: the queue lives for the process; the stream is ours.
         unsafe {
             FSEventStreamFlushSync(self.stream);
             dispatch_sync_f(queue(), self.stream, tear_down);

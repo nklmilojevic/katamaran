@@ -119,8 +119,7 @@ enum KeyMapping {
         return scalar.value
     }
 
-    // EXTERNAL: Modifier keys reported through `flagsChanged`: virtual key code → (key code,
-    // device-dependent mask bit in `modifierFlags.rawValue` telling whether it is down).
+    // EXTERNAL: IOKit `IOLLEvent.h` device-dependent modifier bits (`NX_DEVICEL*`/`NX_DEVICER*`) are not exposed on `NSEvent.ModifierFlags`.
     static let modifierKeys: [UInt16: (key: UInt32, mask: UInt)] = [
         0x38: (leftShift, 0x02),
         0x3C: (rightShift, 0x04),

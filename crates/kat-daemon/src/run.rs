@@ -450,7 +450,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
     let run_dir = state.join("run");
     crate::ensure_private_dir(&run_dir)?;
     let _lock = lock(&run_dir.join("katamaran.lock"))?;
-    // EXTERNAL: Before any thread is spawned (gvproxy's watcher is one).
+    // EXTERNAL: POSIX pthread_sigmask applies only to the calling thread and threads spawned later.
     let signals = block_and_watch_signals()?;
     crate::autofwd::raise_nofile_limit();
     let (tx, rx) = mpsc::channel();
@@ -1243,8 +1243,7 @@ fn unmount(files: Option<&(PathBuf, PathBuf)>, force: bool) {
     }
 }
 
-// EXTERNAL: Clone the data-disk template. On APFS `fs::copy` uses `fclonefileat`, so
-// the copy is instant and stays sparse.
+// EXTERNAL: Rust `std::fs::copy` uses `fclonefileat` on macOS APFS, preserving sparseness.
 fn clone_template(template: &Path, dest: &Path) -> anyhow::Result<()> {
     if !template.is_file() {
         bail!(
@@ -1430,9 +1429,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::sync::RwLock;
 
-    // EXTERNAL: Serializes `run::tests` that spawn long-lived child processes (`sleep`)
-    // against tests that bind and immediately rebind loopback sockets, avoiding
-    // macOS's non-atomic `socket()` + `ioctl(FIOCLEX)` fd-inheritance window.
+    // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so `socket()` + `ioctl(FIOCLEX)` has a brief fd-inheritance window across concurrent spawns.
     static SPAWN_PORT_LOCK: RwLock<()> = RwLock::new(());
 
     #[derive(Parser)]
@@ -1659,9 +1656,7 @@ mod tests {
             }
         });
 
-        // EXTERNAL: Pick distinct high ports without opening throwaway listening sockets
-        // (which a parallel test subprocess could briefly inherit during
-        // macOS's non-atomic `socket()` + `FIOCLEX` window).
+        // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so avoiding throwaway probe sockets prevents parallel test subprocesses from inheriting them.
         let mut next_port = 38_000 + ((std::process::id() % 1000) as u16) * 16;
         let mut free_port = || {
             loop {
@@ -1873,8 +1868,7 @@ mod tests {
         let second_retry = tracker.next_retry_at().expect("second retry scheduled");
         assert_eq!(second_retry, first_retry + UNBOUND_RETRY_INITIAL * 2);
 
-        // EXTERNAL: Loop briefly in case a parallel test subprocess inherited `busy`'s fd
-        // during macOS's non-atomic `socket()` + `FIOCLEX` window.
+        // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so a parallel test subprocess can briefly inherit `busy`'s fd.
         drop(busy);
         let mut retry_now = second_retry;
         let bound_deadline = Instant::now() + Duration::from_secs(3);
@@ -1966,9 +1960,7 @@ mod tests {
             SessionPoll::RetryDue
         );
 
-        // EXTERNAL: Retry until bound (tolerating macOS's brief non-atomic FIOCLEX fd
-        // inheritance window by parallel test subprocesses) while keeping
-        // unrelated messages queued in `rx`.
+        // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so parallel test subprocesses can briefly hold an inherited listener fd across close.
         let mut retry_now = first_retry;
         let mut dispatched_before_bind = vec![0usize];
         let mut next_msg_id = 8usize;

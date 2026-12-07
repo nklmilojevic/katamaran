@@ -114,9 +114,7 @@ pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
         ),
     )?;
 
-    // EXTERNAL: Inside out: Sparkle framework components first (preserving Downloader.xpc's
-    // own entitlements), then nested binaries, katamaran-vm with its entitlement,
-    // then the main executable and bundle (without --deep).
+    // EXTERNAL: macOS `codesign` requires inside-out signing (Sparkle components, nested binaries, `katamaran-vm` with entitlements, then app bundle without `--deep`).
     sign_sparkle(&sparkle_dst)?;
     for b in ["katamaran", "gvproxy", "libgvproxy.dylib", APP_EXE] {
         sign(&macos.join(b), None, false)?;

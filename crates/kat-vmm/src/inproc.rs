@@ -33,6 +33,8 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
     if handle.is_null() {
         bail!("load {}: {}", library.display(), dl_error());
     }
+    // SAFETY: the symbols are gvproxy's exports with these signatures
+    // (cmd/gvproxy/inproc.go).
     let (start, tx) = unsafe {
         (
             symbol::<StartFn>(handle, c"kat_gvproxy_start")?,
@@ -57,6 +59,8 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
             unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
             let argv: Vec<*const c_char> = args.iter().map(|a| a.as_ptr()).collect();
             let argc = c_int::try_from(argv.len()).context("too many gvproxy arguments")?;
+            // SAFETY: argv holds argc valid C strings that outlive the call;
+            // ctx is the InprocNet inproc_net_rx expects, kept alive above.
             let r = unsafe { start(argc, argv.as_ptr(), inproc_net_rx, ctx as *mut c_void) };
             if r != 0 {
                 bail!(
@@ -70,14 +74,17 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
 }
 
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &CStr) -> anyhow::Result<T> {
+    // SAFETY: handle is a live dlopen handle and name a C string.
     let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
     if p.is_null() {
         bail!("{}: {}", name.to_string_lossy(), dl_error());
     }
+    // SAFETY: T is a function pointer type, the same size as *mut c_void.
     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
 }
 
 fn dl_error() -> String {
+    // SAFETY: dlerror returns null or a C string valid until the next call.
     let e = unsafe { libc::dlerror() };
     if e.is_null() {
         "unknown error".into()

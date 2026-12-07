@@ -255,10 +255,7 @@ fn sleep_unless(stop: &AtomicBool, d: Duration) {
     }
 }
 
-// EXTERNAL: Watch Kubernetes Services over `PROXY_SOCKET` for NodePort and LoadBalancer
-// TCP ports so `ports::watch` forwards them on `127.0.0.1:<port>` on macOS
-// (kube-proxy in nftables mode and ServiceLB use DNAT rules rather than
-// listening sockets).
+// EXTERNAL: kube-proxy in nftables mode and k3s ServiceLB use DNAT rules rather than listening sockets.
 pub(super) fn spawn_service_port_watcher(svc: Arc<K8s>, my_gen: u64, stop: Arc<AtomicBool>) {
     let _ = thread::Builder::new()
         .name("k8s-ports".into())

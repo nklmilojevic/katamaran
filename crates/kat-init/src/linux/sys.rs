@@ -158,10 +158,7 @@ pub fn submounts_for_shutdown(
     mounts.into_iter().map(|(_, mp)| mp).collect()
 }
 
-// EXTERNAL: Make `new_root` the root of the filesystem, as `switch_root` does: move it
-// over `/` and chroot into it. The initramfs stays underneath, unreachable.
-// Unlike pivot_root this works from an initramfs, and because the new root
-// is a real mount, containers can still pivot_root inside it.
+// EXTERNAL: Linux pivot_root(2) fails on initramfs; moving new_root over `/` and chrooting lets containers pivot_root inside it.
 pub fn switch_root(new_root: &str) -> io::Result<()> {
     let root = CString::new(new_root)?;
     let dot = CString::new(".")?;
@@ -600,8 +597,7 @@ pub fn winsize(rows: u16, cols: u16) -> libc::winsize {
     }
 }
 
-// EXTERNAL: Allocate a PTY master/slave pair with `O_CLOEXEC` set atomically on both
-// descriptors so concurrent forks in other threads can never inherit them.
+// EXTERNAL: Linux ioctl_tty(2) TIOCGPTPEER opens the PTY slave atomically with O_CLOEXEC, avoiding fd-inheritance races across concurrent forks.
 pub fn openpty(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
     let master_raw = unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) };

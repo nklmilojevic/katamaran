@@ -277,6 +277,7 @@ fn ensure_private_mount_dir(dir: &Path) -> Result<(), String> {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(format!("{} is not a real directory", dir.display()));
             }
+            // SAFETY: libc::geteuid() has no preconditions.
             if meta.uid() != unsafe { libc::geteuid() } {
                 return Err(format!("{} is not owned by uid 0", dir.display()));
             }
@@ -612,6 +613,7 @@ pub(crate) fn finalize_boot_migration_at(
 
     copy_dir(&migrating, data_dir)?;
     let _ = sync_dir(data_dir);
+    // SAFETY: libc::sync() has no safety preconditions.
     unsafe { libc::sync() };
 
     let cleanup = root.join(DATA_MIGRATED_CLEANUP_NAME);

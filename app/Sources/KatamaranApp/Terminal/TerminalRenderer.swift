@@ -305,15 +305,19 @@ final class TerminalRenderer {
     private var allQuads: [QuadInstance] = []
     private var segments: [DrawSegment] = []
 
-    @discardableResult
-    func draw(layer: CAMetalLayer, params p: RenderParams, presented: ((CFTimeInterval) -> Void)? = nil) -> Bool {
-        guard let ctx = MetalContext.shared else { return false }
-        guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
+    private func buildQuadsAgainstCurrentAtlasEpoch(_ p: RenderParams) {
         let epochs = (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color.epoch)
         buildQuads(p)
         if epochs != (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color.epoch) {
             buildQuads(p)
         }
+    }
+
+    @discardableResult
+    func draw(layer: CAMetalLayer, params p: RenderParams, presented: ((CFTimeInterval) -> Void)? = nil) -> Bool {
+        guard let ctx = MetalContext.shared else { return false }
+        guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
+        buildQuadsAgainstCurrentAtlasEpoch(p)
 
         guard let drawable = layer.nextDrawable() else { return false }
         let clear = rgba(snapshot.valid ? snapshot.info.background : p.themeBackground)

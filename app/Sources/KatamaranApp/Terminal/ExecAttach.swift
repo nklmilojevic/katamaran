@@ -18,9 +18,7 @@ enum ExecAPI {
         return (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])) ?? Data()
     }
 
-    // EXTERNAL: Docker keeps an exec's processes running after its client hangs up. This exec sends
-    // SIGHUP to the session's processes (found by their environment), as closing a terminal
-    // would.
+    // EXTERNAL: Docker does not send SIGHUP to orphaned exec processes when the client disconnects.
     static func hangUpBody(session: String) -> Data {
         let script = "for p in /proc/[0-9]*; do tr '\\0' '\\n' < \"$p/environ\" 2>/dev/null"
             + " | grep -Fqx -- \"$1\" && kill -HUP \"${p#/proc/}\"; done"

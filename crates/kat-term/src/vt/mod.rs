@@ -50,8 +50,7 @@ pub struct Vt {
     release: ffi::SelectionGestureEvent,
 }
 
-// EXTERNAL: libghostty-vt terminals have no thread affinity; `Vt` is only used behind a mutex, and
-// `effects` is uniquely owned by `Vt` (`Effects: Send`).
+// HOLD: libghostty-vt terminals have no thread affinity (verify against upstream Ghostty `src/terminal/c/terminal.zig`).
 unsafe impl Send for Vt {}
 
 /// A selection: both ends as (column, row from the top of the scrollback), in the order the
@@ -290,6 +289,7 @@ impl Vt {
     }
 
     pub fn effects(&mut self) -> &mut Effects {
+        // SAFETY: `self.effects` is uniquely owned by `Vt` and no C call is active.
         unsafe { &mut *self.effects }
     }
 
@@ -304,6 +304,7 @@ impl Vt {
         let rows = rows.clamp(1, MAX_ROWS);
         let cell_width = cell_width.max(1);
         let cell_height = cell_height.max(1);
+        // SAFETY: no libghostty-vt C call is active while updating `effects`.
         let prev = unsafe {
             let prev = (*self.effects).size;
             (*self.effects).size = ffi::SizeReportSize {
