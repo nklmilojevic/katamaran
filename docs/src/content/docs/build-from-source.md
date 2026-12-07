@@ -116,11 +116,16 @@ KAT_REAL_K3S_DATA=/path/to/k3s-data-copy KAT_REAL_K3S_VERSION=v1.37.2+k3s1 \
   cargo test -p kat-init -- --ignored detects_version_from_real_k3s_datastore
 ```
 
-To test the `kat-nfs` server directly against macOS's NFSv3 client without booting a VM, create a private temporary directory for the Unix socket, run the `serve` example, and mount it with `ticotsord`:
+To test the `kat-nfs` server directly against macOS's NFSv3 client without booting a VM, create a private temporary directory for the Unix socket and start the `serve` example in one terminal (it runs in the foreground and exports Docker-style `<volumes-dir>/<name>/_data` directories under `<mount>/docker/volumes/<name>`):
 
 ```sh
 SOCK_DIR="$(mktemp -d)"
 cargo run -p kat-nfs --example serve -- /path/to/volumes "$SOCK_DIR/kat-nfs.sock"
+```
+
+Then mount the Unix socket with `ticotsord` from a second terminal (using the same `SOCK_DIR`):
+
+```sh
 mount_nfs -o "vers=3,proto=ticotsord,port=$SOCK_DIR/kat-nfs.sock,mountport=$SOCK_DIR/kat-nfs.sock" '<>:/' /path/to/mount
 ```
 
@@ -128,7 +133,7 @@ mount_nfs -o "vers=3,proto=ticotsord,port=$SOCK_DIR/kat-nfs.sock,mountport=$SOCK
 
 The macOS app (`Katamaran.app/Contents/MacOS/KatamaranApp`) supports headless and automation flags used by `cargo xtask app-smoke` and screenshot scripts:
 
-- `--smoke-test`: waits for the first daemon `status` response, verifies the status-bar symbols and menu state, steps through every main-window section pane, and exits `0` if all checks pass, `2` if a UI check fails, or `1` on the headless timeout (25 s).
+- `--smoke-test`: waits for the first daemon `status` response, verifies the status-bar symbols and menu state, steps through every main-window section pane (requiring every section to render when `docker.state` is `ready`, or only `logs` when Docker is not ready), and exits `0` if all checks pass, `2` if a UI check fails, or `1` on the headless timeout (25 s).
 - `--snapshot menu|settings|main|logs <png>`: open that UI, capture it with `screencapture -l <window>`, and exit (`0` on success, `3` if capture fails, `1` on timeout). Accepts `--appearance light|dark`, `--pane general|resources|kubernetes` (settings), `--delay <seconds>` (main/logs, default `2.5`), and `--section <name>`, `--select <container or project>`, `--tab info|stats|logs|terminal|files` (main).
 - `--steps "<steps>"` with `--snapshot main <png>`: fakes the daemon status locally (pointing Docker requests at an externally served `--fake-docker <socket>`), runs comma-separated steps (waiting `0.1 s` after `shot:` and `1.2 s` after other steps, plus `1.0 s` before the final capture), and captures the window at each `shot:<png>`. Supported steps: `section:<name>`, `docker:up|waiting|starting|stopping|stopped|none`, `select:<name>`, `list:<width>`, `sidebar`, `size:<w>x<h>`, `shot:<png>`.
 - `--background`: launch without opening the main window (used at login).

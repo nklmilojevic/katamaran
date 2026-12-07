@@ -75,8 +75,8 @@ pub fn check(root: &Path) -> anyhow::Result<()> {
             continue;
         };
         let src = &sources[rel_str];
-        let is_pub_lib = public_lib_files.contains(rel_str);
-        violations.extend(check_source_with_visibility(rel_str, lang, src, is_pub_lib));
+        let pub_scope = public_lib_files.get(rel_str);
+        violations.extend(check_source_with_visibility(rel_str, lang, src, pub_scope));
     }
 
     if !violations.is_empty() {
@@ -190,12 +190,36 @@ fn is_public_c_header(rel: &str) -> bool {
     PUBLIC_C_HEADERS.contains(&rel)
 }
 
-fn compute_public_lib_files(sources: &HashMap<String, String>) -> HashSet<String> {
-    let mut public_files = HashSet::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PublicLibScope {
+    Full,
+    ReexportedItems(HashSet<String>),
+}
+
+impl PublicLibScope {
+    fn merge(&mut self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Full, _) => false,
+            (slot, Self::Full) => {
+                *slot = Self::Full;
+                true
+            }
+            (Self::ReexportedItems(cur), Self::ReexportedItems(more)) => {
+                let before = cur.len();
+                cur.extend(more);
+                cur.len() != before
+            }
+        }
+    }
+}
+
+fn compute_public_lib_files(sources: &HashMap<String, String>) -> HashMap<String, PublicLibScope> {
+    let mut public_files: HashMap<String, PublicLibScope> = HashMap::new();
     let mut queue = Vec::new();
     for prefix in PUBLIC_LIB_PREFIXES {
         let lib = format!("{prefix}lib.rs");
-        if sources.contains_key(&lib) && public_files.insert(lib.clone()) {
+        if sources.contains_key(&lib) {
+            public_files.insert(lib.clone(), PublicLibScope::Full);
             queue.push(lib);
         }
     }
@@ -206,15 +230,22 @@ fn compute_public_lib_files(sources: &HashMap<String, String>) -> HashSet<String
         };
         let parent_dir = submodule_dir_for(&rel);
         let child_mods = find_exported_child_modules(src);
-        for name in child_mods {
+        for (name, scope) in child_mods {
             for candidate in [
                 format!("{parent_dir}/{name}.rs"),
                 format!("{parent_dir}/{name}/mod.rs"),
             ] {
-                if is_public_lib_path_eligible(&candidate)
-                    && sources.contains_key(&candidate)
-                    && public_files.insert(candidate.clone())
-                {
+                if !is_public_lib_path_eligible(&candidate) || !sources.contains_key(&candidate) {
+                    continue;
+                }
+                let changed = match public_files.get_mut(&candidate) {
+                    Some(existing) => existing.merge(scope.clone()),
+                    None => {
+                        public_files.insert(candidate.clone(), scope.clone());
+                        true
+                    }
+                };
+                if changed && matches!(public_files.get(&candidate), Some(PublicLibScope::Full)) {
                     queue.push(candidate);
                 }
             }
@@ -236,13 +267,15 @@ fn submodule_dir_for(rel: &str) -> String {
     }
 }
 
-fn find_exported_child_modules(src: &str) -> Vec<String> {
+fn find_exported_child_modules(src: &str) -> Vec<(String, PublicLibScope)> {
     let mut pub_mods = HashSet::new();
     let mut private_mods = HashSet::new();
-    let mut reexported = HashSet::new();
+    let mut reexports: HashMap<String, PublicLibScope> = HashMap::new();
 
-    for line in src.lines() {
-        let t = line.trim();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let t = lines[idx].trim();
         if let Some(rest) = t.strip_prefix("pub mod ")
             && let Some(name) = rest.strip_suffix(';').map(str::trim)
             && is_rust_ident(name)
@@ -254,24 +287,68 @@ fn find_exported_child_modules(src: &str) -> Vec<String> {
         {
             private_mods.insert(name.to_string());
         } else if let Some(rest) = t.strip_prefix("pub use ") {
-            let trimmed = rest.strip_prefix("self::").unwrap_or(rest);
-            if let Some((head, _)) = trimmed.split_once("::")
+            let mut stmt = rest.to_string();
+            while !stmt.contains(';') && idx + 1 < lines.len() {
+                idx += 1;
+                stmt.push(' ');
+                stmt.push_str(lines[idx].trim());
+            }
+            let stmt = stmt.split(';').next().unwrap_or("").trim();
+            let trimmed = stmt.strip_prefix("self::").unwrap_or(stmt);
+            if let Some((head, tail)) = trimmed.split_once("::")
                 && is_rust_ident(head)
             {
-                reexported.insert(head.to_string());
+                let scope = parse_reexport_tail(tail.trim());
+                match reexports.get_mut(head) {
+                    Some(existing) => {
+                        existing.merge(scope);
+                    }
+                    None => {
+                        reexports.insert(head.to_string(), scope);
+                    }
+                }
             }
         }
+        idx += 1;
     }
 
-    let mut out: Vec<String> = pub_mods.into_iter().collect();
+    let mut out = Vec::new();
+    for name in pub_mods {
+        out.push((name, PublicLibScope::Full));
+    }
     for name in private_mods {
-        if reexported.contains(&name) {
-            out.push(name);
+        if let Some(scope) = reexports.remove(&name) {
+            out.push((name, scope));
         }
     }
-    out.sort();
-    out.dedup();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
     out
+}
+
+fn parse_reexport_tail(tail: &str) -> PublicLibScope {
+    if tail == "*" {
+        return PublicLibScope::Full;
+    }
+    let mut names = HashSet::new();
+    let inner = tail
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .unwrap_or(tail);
+    for raw in inner.split(',') {
+        let part = raw.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if part == "*" {
+            return PublicLibScope::Full;
+        }
+        let before_as = part.split(" as ").next().unwrap_or(part).trim();
+        let ident = before_as.split("::").next().unwrap_or(before_as).trim();
+        if is_rust_ident(ident) {
+            names.insert(ident.to_string());
+        }
+    }
+    PublicLibScope::ReexportedItems(names)
 }
 
 fn is_rust_ident(s: &str) -> bool {
@@ -280,14 +357,15 @@ fn is_rust_ident(s: &str) -> bool {
 
 #[cfg(test)]
 fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
-    check_source_with_visibility(rel, lang, src, is_public_lib_path_eligible(rel))
+    let scope = is_public_lib_path_eligible(rel).then_some(PublicLibScope::Full);
+    check_source_with_visibility(rel, lang, src, scope.as_ref())
 }
 
 fn check_source_with_visibility(
     rel: &str,
     lang: Lang,
     src: &str,
-    is_public_lib: bool,
+    pub_lib_scope: Option<&PublicLibScope>,
 ) -> Vec<Violation> {
     let tokens = scan_comments(src, lang);
     let clap_doc_lines = if lang == Lang::Rust && is_clap_crate(rel) {
@@ -295,10 +373,9 @@ fn check_source_with_visibility(
     } else {
         Vec::new()
     };
-    let pub_lib_doc_lines = if lang == Lang::Rust && is_public_lib {
-        find_public_lib_doc_lines(src)
-    } else {
-        Vec::new()
+    let pub_lib_doc_lines = match (lang, pub_lib_scope) {
+        (Lang::Rust, Some(scope)) => find_public_lib_doc_lines(src, scope),
+        _ => Vec::new(),
     };
     let header_end_line = leading_header_end_line(src);
     let mut violations = Vec::new();
@@ -522,9 +599,10 @@ enum ScopeKind {
     PubMod,
     PubEnum,
     PubTrait,
+    PubType,
 }
 
-fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
+fn find_public_lib_doc_lines(src: &str, scope: &PublicLibScope) -> Vec<usize> {
     let lines: Vec<&str> = src.lines().collect();
     let brace_counts = rust_line_brace_counts(src);
     let mut allowed = Vec::new();
@@ -532,6 +610,13 @@ fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
     let mut scopes: Vec<(i32, ScopeKind)> = Vec::new();
     let mut pending_test_mod = false;
     let mut pending_scope: Option<ScopeKind> = None;
+
+    let item_exported = |name: &str| -> bool {
+        match scope {
+            PublicLibScope::Full => true,
+            PublicLibScope::ReexportedItems(set) => set.contains(name),
+        }
+    };
 
     for (idx, line) in lines.iter().enumerate() {
         let lineno = idx + 1;
@@ -550,7 +635,7 @@ fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
                     || scopes
                         .last()
                         .is_some_and(|&(d, k)| k == ScopeKind::PubMod && brace_depth == d);
-                if at_module_root {
+                if at_module_root && matches!(scope, PublicLibScope::Full) {
                     allowed.push(lineno);
                 }
             } else if trimmed.starts_with("///") && !trimmed.starts_with("////") {
@@ -560,7 +645,22 @@ fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
                 let in_pub_trait_direct = scopes
                     .last()
                     .is_some_and(|&(d, k)| k == ScopeKind::PubTrait && brace_depth == d);
-                if in_pub_enum || in_pub_trait_direct || next_item_is_public(&lines, idx) {
+                let in_pub_type_direct = scopes
+                    .last()
+                    .is_some_and(|&(d, k)| k == ScopeKind::PubType && brace_depth == d);
+                let next_pub = next_public_item(&lines, idx);
+                let next_ok = match next_pub {
+                    Some(PublicItem::Named(ref name)) => {
+                        in_pub_type_direct
+                            || (brace_depth == 0 && item_exported(name))
+                            || (brace_depth > 0 && matches!(scope, PublicLibScope::Full))
+                    }
+                    Some(PublicItem::Other) => {
+                        in_pub_type_direct || matches!(scope, PublicLibScope::Full)
+                    }
+                    None => false,
+                };
+                if in_pub_enum || in_pub_trait_direct || next_ok {
                     allowed.push(lineno);
                 }
             }
@@ -569,14 +669,38 @@ fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
         let (opens, closes) = brace_counts.get(idx).copied().unwrap_or((0, 0));
         if !trimmed.starts_with("//") {
             if !in_hidden && pending_scope.is_none() {
-                if trimmed.starts_with("pub enum ") {
-                    pending_scope = Some(ScopeKind::PubEnum);
-                } else if trimmed.starts_with("pub trait ")
-                    || trimmed.starts_with("pub unsafe trait ")
+                if let Some(name) = extract_pub_decl_name(trimmed, "pub enum ") {
+                    pending_scope = Some(if item_exported(name) {
+                        ScopeKind::PubEnum
+                    } else {
+                        ScopeKind::PrivateScope
+                    });
+                } else if let Some(name) = extract_pub_decl_name(trimmed, "pub trait ")
+                    .or_else(|| extract_pub_decl_name(trimmed, "pub unsafe trait "))
                 {
-                    pending_scope = Some(ScopeKind::PubTrait);
-                } else if trimmed.starts_with("pub mod ") {
-                    pending_scope = Some(ScopeKind::PubMod);
+                    pending_scope = Some(if item_exported(name) {
+                        ScopeKind::PubTrait
+                    } else {
+                        ScopeKind::PrivateScope
+                    });
+                } else if let Some(name) = extract_pub_decl_name(trimmed, "pub struct ") {
+                    pending_scope = Some(if item_exported(name) {
+                        ScopeKind::PubType
+                    } else {
+                        ScopeKind::PrivateScope
+                    });
+                } else if let Some(name) = extract_impl_target_name(trimmed) {
+                    pending_scope = Some(if item_exported(name) {
+                        ScopeKind::PubType
+                    } else {
+                        ScopeKind::PrivateScope
+                    });
+                } else if let Some(name) = extract_pub_decl_name(trimmed, "pub mod ") {
+                    pending_scope = Some(if item_exported(name) {
+                        ScopeKind::PubMod
+                    } else {
+                        ScopeKind::PrivateScope
+                    });
                 } else if trimmed.starts_with("mod ")
                     || trimmed.starts_with("pub(crate) mod ")
                     || trimmed.starts_with("pub(super) mod ")
@@ -609,6 +733,116 @@ fn find_public_lib_doc_lines(src: &str) -> Vec<usize> {
     allowed
 }
 
+fn extract_pub_decl_name<'a>(trimmed: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = trimmed.strip_prefix(prefix)?;
+    take_leading_ident(rest)
+}
+
+fn extract_impl_target_name(trimmed: &str) -> Option<&str> {
+    let rest = trimmed
+        .strip_prefix("impl ")
+        .or_else(|| trimmed.strip_prefix("impl<"))
+        .or_else(|| trimmed.strip_prefix("unsafe impl "))?;
+    let mut s = rest;
+    if trimmed.starts_with("impl<") {
+        let mut angle = 1i32;
+        let mut end = None;
+        for (idx, b) in s.bytes().enumerate() {
+            if b == b'<' {
+                angle += 1;
+            } else if b == b'>' {
+                angle -= 1;
+                if angle == 0 {
+                    end = Some(idx + 1);
+                    break;
+                }
+            }
+        }
+        s = s.get(end?..)?.trim_start();
+    }
+    if let Some((_, rhs)) = s.split_once(" for ") {
+        s = rhs.trim_start();
+    }
+    take_leading_ident(s)
+}
+
+fn take_leading_ident(s: &str) -> Option<&str> {
+    let len = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if len > 0 { Some(&s[..len]) } else { None }
+}
+
+enum PublicItem {
+    Named(String),
+    Other,
+}
+
+fn next_public_item(lines: &[&str], doc_idx: usize) -> Option<PublicItem> {
+    let mut attr_brackets: i32 = 0;
+    let mut is_cfg_test = false;
+    for line in &lines[doc_idx + 1..] {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("///") || t.starts_with("//") {
+            continue;
+        }
+        if attr_brackets > 0 {
+            if t.contains("cfg(test)") {
+                is_cfg_test = true;
+            }
+            attr_brackets += rust_bracket_delta(t);
+            continue;
+        }
+        if t.starts_with("#[") {
+            if t.contains("cfg(test)") {
+                is_cfg_test = true;
+            }
+            attr_brackets = rust_bracket_delta(t);
+            continue;
+        }
+        if is_cfg_test || !t.starts_with("pub ") {
+            return None;
+        }
+        let mut rest = t.strip_prefix("pub ").unwrap_or("");
+        loop {
+            if let Some(next) = rest
+                .strip_prefix("default ")
+                .or_else(|| rest.strip_prefix("async "))
+                .or_else(|| rest.strip_prefix("unsafe "))
+            {
+                rest = next;
+                continue;
+            }
+            if let Some(after_const) = rest.strip_prefix("const ")
+                && (after_const.starts_with("fn ")
+                    || after_const.starts_with("unsafe ")
+                    || after_const.starts_with("extern "))
+            {
+                rest = after_const;
+                continue;
+            }
+            break;
+        }
+        if let Some(after_extern) = rest.strip_prefix("extern ")
+            && let Some(idx) = after_extern.find("fn ")
+        {
+            rest = &after_extern[idx..];
+        }
+        for item_kw in [
+            "fn ", "struct ", "enum ", "trait ", "type ", "const ", "static ", "mod ",
+        ] {
+            if let Some(after) = rest.strip_prefix(item_kw)
+                && let Some(ident) = take_leading_ident(after)
+            {
+                return Some(PublicItem::Named(ident.to_string()));
+            }
+        }
+        return Some(PublicItem::Other);
+    }
+    None
+}
+
 fn is_fn_item_head(trimmed: &str) -> bool {
     let mut rest = trimmed;
     for prefix in [
@@ -630,26 +864,6 @@ fn is_fn_item_head(trimmed: &str) -> bool {
         rest = &after_extern[idx..];
     }
     rest.starts_with("fn ")
-}
-
-fn next_item_is_public(lines: &[&str], doc_idx: usize) -> bool {
-    let mut attr_brackets: i32 = 0;
-    for line in &lines[doc_idx + 1..] {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with("///") || t.starts_with("//") {
-            continue;
-        }
-        if attr_brackets > 0 {
-            attr_brackets += rust_bracket_delta(t);
-            continue;
-        }
-        if t.starts_with("#[") {
-            attr_brackets = rust_bracket_delta(t);
-            continue;
-        }
-        return t.starts_with("pub ");
-    }
-    false
 }
 
 fn is_clap_crate(rel: &str) -> bool {
@@ -715,14 +929,28 @@ fn truncate_preview(s: &str) -> String {
 }
 
 fn attr_has_clap_derive(attr: &str) -> bool {
-    let Some(start) = attr.find("derive(") else {
+    let Some(inner) = attr
+        .trim()
+        .strip_prefix("#[")
+        .and_then(|s| s.strip_suffix(']'))
+        .map(str::trim)
+    else {
         return false;
     };
-    let rest = &attr[start + "derive(".len()..];
-    let Some(end) = rest.find(')') else {
+    let derive_body = if let Some(rest) = inner.strip_prefix("derive(") {
+        rest.strip_suffix(')')
+    } else if let Some(rest) = inner.strip_prefix("cfg_attr(")
+        && let Some(body) = rest.strip_suffix(')')
+    {
+        body.split_once("derive(")
+            .and_then(|(_, after)| after.split_once(')').map(|(d, _)| d))
+    } else {
+        None
+    };
+    let Some(derive_body) = derive_body else {
         return false;
     };
-    rest[..end].split(',').any(|entry| {
+    derive_body.split(',').any(|entry| {
         let path = entry.trim();
         matches!(
             path,
@@ -781,18 +1009,27 @@ fn find_clap_doc_lines(src: &str) -> Vec<usize> {
         if let Some(start_idx) = clap_derive_found_at {
             pending_clap = true;
             let mut back = start_idx;
+            let mut back_attr_depth: i32 = 0;
             while back > 0 {
                 back -= 1;
                 let prev = lines[back].trim();
+                if back_attr_depth < 0 {
+                    back_attr_depth += rust_bracket_delta(prev);
+                    continue;
+                }
+                if prev.is_empty() {
+                    continue;
+                }
                 if prev.starts_with("///") {
                     allowed.push(back + 1);
-                } else if prev.starts_with("#[")
-                    || prev.ends_with(',')
-                    || prev == ")]"
-                    || prev == "]"
-                {
+                } else if prev.starts_with("#[") {
                     continue;
                 } else {
+                    let delta = rust_bracket_delta(prev);
+                    if delta < 0 {
+                        back_attr_depth = delta;
+                        continue;
+                    }
                     break;
                 }
             }
@@ -854,6 +1091,7 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
     let mut line = 1usize;
     let mut line_has_code = false;
     let mut prev_non_ws: Option<u8> = None;
+    let mut prev_word = String::new();
     let mut out = Vec::new();
 
     while i < n {
@@ -862,6 +1100,7 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
             line += 1;
             line_has_code = false;
             prev_non_ws = None;
+            prev_word.clear();
             i += 1;
             continue;
         }
@@ -875,6 +1114,7 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
                 line_has_code = true;
                 line += added_lines;
                 prev_non_ws = Some(b'"');
+                prev_word.clear();
                 i = next_i;
                 continue;
             }
@@ -882,11 +1122,13 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
                 if let Some(next_i) = try_skip_rust_char_literal(src, i) {
                     line_has_code = true;
                     prev_non_ws = Some(b'\'');
+                    prev_word.clear();
                     i = next_i;
                     continue;
                 }
                 line_has_code = true;
                 prev_non_ws = Some(b'\'');
+                prev_word.clear();
                 i += 1;
                 continue;
             }
@@ -897,6 +1139,7 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
                 line_has_code = true;
                 line = new_line;
                 prev_non_ws = Some(b'#');
+                prev_word.clear();
                 i = next_i;
                 continue;
             }
@@ -904,14 +1147,16 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
                 line_has_code = true;
                 line = new_line;
                 prev_non_ws = Some(b'"');
+                prev_word.clear();
                 i = next_i;
                 continue;
             }
             if b == b'/'
-                && let Some(next_i) = try_skip_swift_bare_regex(bytes, i, prev_non_ws)
+                && let Some(next_i) = try_skip_swift_bare_regex(bytes, i, prev_non_ws, &prev_word)
             {
                 line_has_code = true;
                 prev_non_ws = Some(b'/');
+                prev_word.clear();
                 i = next_i;
                 continue;
             }
@@ -922,6 +1167,7 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
             let (next_i, added_lines) = skip_quoted_string(bytes, i);
             line += added_lines;
             prev_non_ws = Some(b'"');
+            prev_word.clear();
             i = next_i;
             continue;
         }
@@ -931,6 +1177,7 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
             let (next_i, added_lines) = skip_c_char_literal(bytes, i);
             line += added_lines;
             prev_non_ws = Some(b'\'');
+            prev_word.clear();
             i = next_i;
             continue;
         }
@@ -954,7 +1201,8 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
                     }
                     i += 1;
                 }
-                push_line_comment(&src[start..i], start_line, line_has_code, &mut out);
+                let logical = unsplice_c_lines(&src[start..i]);
+                push_line_comment(&logical, start_line, line_has_code, &mut out);
                 continue;
             }
             if after_slash < n && bytes[after_slash] == b'*' {
@@ -992,9 +1240,38 @@ fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
 
         line_has_code = true;
         prev_non_ws = Some(b);
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            prev_word.clear();
+            prev_word.push_str(&src[start..i]);
+            prev_non_ws = Some(bytes[i - 1]);
+            continue;
+        }
+        prev_word.clear();
         i += 1;
     }
 
+    out
+}
+
+fn unsplice_c_lines(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    while i < n {
+        let (next_i, lines) = c_splice_advance(bytes, i);
+        if lines > 0 {
+            i = next_i;
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
     out
 }
 
@@ -1200,22 +1477,35 @@ fn skip_c_char_literal(bytes: &[u8], mut i: usize) -> (usize, usize) {
     (n, added_lines)
 }
 
-fn try_skip_swift_bare_regex(bytes: &[u8], i: usize, prev_non_ws: Option<u8>) -> Option<usize> {
+fn try_skip_swift_bare_regex(
+    bytes: &[u8],
+    i: usize,
+    prev_non_ws: Option<u8>,
+    prev_word: &str,
+) -> Option<usize> {
     let n = bytes.len();
     if i + 1 >= n || bytes[i] != b'/' {
         return None;
     }
     let next = bytes[i + 1];
-    if matches!(next, b'/' | b'*' | b' ' | b'\t' | b'\r' | b'\n') {
+    if matches!(
+        next,
+        b'/' | b'*' | b' ' | b'\t' | b'\r' | b'\n' | b')' | b',' | b';' | b']' | b'}'
+    ) {
         return None;
     }
-    let can_start_regex = match prev_non_ws {
-        None => true,
-        Some(b) => matches!(
-            b,
-            b'=' | b'(' | b',' | b':' | b'[' | b'{' | b'?' | b'!' | b'~' | b';' | b'&' | b'|'
-        ),
-    };
+    let after_keyword = matches!(
+        prev_word,
+        "return" | "throw" | "case" | "in" | "where" | "try" | "await" | "yield" | "do"
+    );
+    let can_start_regex = after_keyword
+        || match prev_non_ws {
+            None => true,
+            Some(b) => matches!(
+                b,
+                b'=' | b'(' | b',' | b':' | b'[' | b'{' | b'?' | b'!' | b'~' | b';' | b'&' | b'|'
+            ),
+        };
     if !can_start_regex {
         return None;
     }
@@ -1349,11 +1639,13 @@ fn scan_swift_interpolation(
     let mut depth = 1usize;
     let mut line_has_code = true;
     let mut prev_non_ws: Option<u8> = Some(b'(');
+    let mut prev_word = String::new();
     while i < n && depth > 0 {
         if let Some((next_i, next_line)) = try_skip_swift_extended_regex(bytes, i, line) {
             line_has_code = true;
             line = next_line;
             prev_non_ws = Some(b'#');
+            prev_word.clear();
             i = next_i;
             continue;
         }
@@ -1361,14 +1653,16 @@ fn scan_swift_interpolation(
             line_has_code = true;
             line = next_line;
             prev_non_ws = Some(b'"');
+            prev_word.clear();
             i = next_i;
             continue;
         }
         if bytes[i] == b'/'
-            && let Some(next_i) = try_skip_swift_bare_regex(bytes, i, prev_non_ws)
+            && let Some(next_i) = try_skip_swift_bare_regex(bytes, i, prev_non_ws, &prev_word)
         {
             line_has_code = true;
             prev_non_ws = Some(b'/');
+            prev_word.clear();
             i = next_i;
             continue;
         }
@@ -1391,21 +1685,36 @@ fn scan_swift_interpolation(
                 depth += 1;
                 line_has_code = true;
                 prev_non_ws = Some(b'(');
+                prev_word.clear();
             }
             b')' => {
                 depth -= 1;
                 line_has_code = true;
                 prev_non_ws = Some(b')');
+                prev_word.clear();
             }
             b'\n' => {
                 line += 1;
                 line_has_code = false;
                 prev_non_ws = None;
+                prev_word.clear();
             }
             b' ' | b'\t' | b'\r' => {}
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                line_has_code = true;
+                prev_word.clear();
+                prev_word.push_str(&src[start..i]);
+                prev_non_ws = Some(bytes[i - 1]);
+                continue;
+            }
             b => {
                 line_has_code = true;
                 prev_non_ws = Some(b);
+                prev_word.clear();
             }
         }
         i += 1;
@@ -1549,10 +1858,21 @@ unsafe fn ok() {}
         );
 
         let pub_files = compute_public_lib_files(&sources);
-        assert!(pub_files.contains("crates/kat-vmm/src/lib.rs"));
-        assert!(pub_files.contains("crates/kat-vmm/src/public_mod.rs"));
-        assert!(pub_files.contains("crates/kat-vmm/src/reexported_mod.rs"));
-        assert!(!pub_files.contains("crates/kat-vmm/src/private_mod.rs"));
+        assert_eq!(
+            pub_files.get("crates/kat-vmm/src/lib.rs"),
+            Some(&PublicLibScope::Full)
+        );
+        assert_eq!(
+            pub_files.get("crates/kat-vmm/src/public_mod.rs"),
+            Some(&PublicLibScope::Full)
+        );
+        assert_eq!(
+            pub_files.get("crates/kat-vmm/src/reexported_mod.rs"),
+            Some(&PublicLibScope::ReexportedItems(HashSet::from([
+                "Item".to_string()
+            ])))
+        );
+        assert!(!pub_files.contains_key("crates/kat-vmm/src/private_mod.rs"));
     }
 
     #[test]
@@ -1690,5 +2010,80 @@ let multi = """
         );
         assert_eq!(v.len(), 1, "got: {v:#?}");
         assert_eq!(v[0].line, 1);
+
+        let swift_return_rx = "func f() -> Any { return /https:\\/\\/a\\/\\/b/ }\n";
+        assert!(
+            check_source(
+                "app/Sources/KatamaranApp/S.swift",
+                Lang::Swift,
+                swift_return_rx
+            )
+            .is_empty()
+        );
+
+        let swift_slash_op = "let f: (Int, Int) -> Int = (/) // trailing comment\n";
+        let v = check_source(
+            "app/Sources/KatamaranApp/S.swift",
+            Lang::Swift,
+            swift_slash_op,
+        );
+        assert_eq!(v.len(), 1, "got: {v:#?}");
+        assert_eq!(v[0].line, 1);
+    }
+
+    #[test]
+    fn enforces_reexported_item_scope_cfg_test_attrs_clap_attrs_and_spliced_c_tags() {
+        let mut sources = HashMap::new();
+        sources.insert(
+            "crates/kat-vmm/src/lib.rs".into(),
+            "mod inner;\npub use inner::{Exported, LIMIT, make_limit};\n".into(),
+        );
+        let inner_src = r#"//! Private module doc should fail.
+/// Exported struct doc is allowed.
+pub struct Exported;
+/// Exported const doc is allowed.
+pub const LIMIT: usize = 1;
+/// Exported const fn doc is allowed.
+pub const fn make_limit() -> usize { 1 }
+/// Non-exported pub struct doc should fail.
+pub struct InternalOnly;
+/// Test-only pub fn doc should fail.
+#[cfg(test)]
+pub fn test_only() {}
+"#;
+        sources.insert("crates/kat-vmm/src/inner.rs".into(), inner_src.into());
+        let pub_files = compute_public_lib_files(&sources);
+        let v = check_source_with_visibility(
+            "crates/kat-vmm/src/inner.rs",
+            Lang::Rust,
+            inner_src,
+            pub_files.get("crates/kat-vmm/src/inner.rs"),
+        );
+        let lines: Vec<usize> = v.iter().map(|x| x.line).collect();
+        assert_eq!(lines, vec![1, 8, 10], "got: {v:#?}");
+
+        let clap_src = r#"
+/// Top-level doc across preceding multiline attribute.
+#[command(
+    name = "kat",
+    about = "demo"
+)]
+#[derive(clap::Parser)]
+struct Cli {
+    /// Flag doc.
+    flag: bool,
+}
+#[doc = "derive(Parser)"]
+struct FakeDerive {
+    /// Must be rejected.
+    x: u32,
+}
+"#;
+        let v = check_source("crates/kat-daemon/src/cli.rs", Lang::Rust, clap_src);
+        let lines: Vec<usize> = v.iter().map(|x| x.line).collect();
+        assert_eq!(lines, vec![14], "got: {v:#?}");
+
+        let spliced_c = "/\\\n/ SAFETY: spliced safety note\nint a = 1;\n";
+        assert!(check_source("crates/kat-term/src/helper.c", Lang::C, spliced_c).is_empty());
     }
 }

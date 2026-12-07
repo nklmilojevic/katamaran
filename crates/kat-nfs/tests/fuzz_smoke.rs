@@ -18,8 +18,22 @@ fn nfs_fuzz_smoke_edge_cases_never_panic() {
         .to_vec();
     framed.extend_from_slice(&mount_export);
 
+    let mut ok_auth_sys = Vec::new();
+    for word in [1u32, 0, 2, 100_003, 3, 3, 1, 20 + 16 * 4, 0, 0, 0, 0, 16] {
+        ok_auth_sys.extend_from_slice(&word.to_be_bytes());
+    }
+    ok_auth_sys.extend_from_slice(&[0u8; 16 * 4]);
+    for word in [0u32, 0] {
+        ok_auth_sys.extend_from_slice(&word.to_be_bytes());
+    }
+    assert!(kat_nfs::rpc::parse_call(&ok_auth_sys).is_ok());
+
     let mut bad_auth_sys = Vec::new();
-    for word in [1u32, 0, 2, 100_003, 3, 3, 1, 20, 0, 0, 0, 0, 99, 0, 0] {
+    for word in [1u32, 0, 2, 100_003, 3, 3, 1, 20 + 17 * 4, 0, 0, 0, 0, 17] {
+        bad_auth_sys.extend_from_slice(&word.to_be_bytes());
+    }
+    bad_auth_sys.extend_from_slice(&[0u8; 17 * 4]);
+    for word in [0u32, 0] {
         bad_auth_sys.extend_from_slice(&word.to_be_bytes());
     }
     assert_eq!(

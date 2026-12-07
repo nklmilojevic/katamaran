@@ -2976,5 +2976,11 @@ mod tests {
             s.read_bounded_string(4).unwrap(),
             BoundedString::Invalid
         ));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""abc\""#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::Invalid
+        ));
     }
 }

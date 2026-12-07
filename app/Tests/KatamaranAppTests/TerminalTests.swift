@@ -626,7 +626,7 @@ private final class Collector: @unchecked Sendable {
     #expect(p == TerminalTheme.dark.palette)
 }
 
-@Test func boxDrawingMixedWeightAndDoubleLineGeometry() {
+@Test func boxDrawingMixedWeightAndDoubleLineGeometry() throws {
     let w = 16
     let h = 32
     let light = 2
@@ -639,13 +639,21 @@ private final class Collector: @unchecked Sendable {
     let doubleHoriz = BoxDrawing.rects(for: 0x2550, width: w, height: h, light: light)
     #expect(doubleHoriz.count == 4)
     let yPositions = Set(doubleHoriz.map(\.y)).sorted()
-    #expect(yPositions.count == 2)
+    try #require(yPositions.count == 2)
     #expect(yPositions[1] - yPositions[0] == 2 * light)
     #expect(doubleHoriz.allSatisfy { $0.h == light && $0.x >= 0 && $0.x + $0.w <= w })
 
     let doubleTee = BoxDrawing.rects(for: 0x2560, width: w, height: h, light: light)
     #expect(doubleTee.count == 6)
     #expect(doubleTee.allSatisfy { $0.x >= 0 && $0.y >= 0 && $0.x + $0.w <= w && $0.y + $0.h <= h })
+    let rightArms = doubleTee.filter { $0.h == light && $0.x + $0.w == w }
+    #expect(rightArms.count == 2)
+    #expect(rightArms.allSatisfy { $0.x > 0 })
+    #expect(doubleTee.allSatisfy { $0.x > 0 })
+    let vertTop = doubleTee.filter { $0.w == light && $0.y == 0 }
+    let vertBottom = doubleTee.filter { $0.w == light && $0.y + $0.h == h }
+    #expect(vertTop.count == 2)
+    #expect(vertBottom.count == 2)
 
     let mixedTee = BoxDrawing.rects(for: 0x2520, width: w, height: h, light: light)
     #expect(mixedTee.count == 3)
