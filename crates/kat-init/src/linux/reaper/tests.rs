@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -206,7 +206,6 @@ fn spawn_unlocked_fails_when_child_dies_before_gate_release() {
 fn wait_state_distinguishes_alive_zombie_and_reaped_and_err_drain_is_nonblocking() {
     let (r, w) = sys::pipe().unwrap();
     sys::set_nonblocking(&r).unwrap();
-    // Simulate a sibling holding err_w open: drain must return immediately without blocking.
     let (_, off) = drain_err_pipe_nonblocking(&r);
     assert_eq!(off, 0);
     let bytes = libc::ENOENT.to_ne_bytes();
@@ -429,7 +428,7 @@ fn spawn_unlocked_aborts_and_reaps_when_cancel_fd_closes() {
         cwd: c"/".into(),
         cgroup_procs_fd: None,
         pty: false,
-        cancel_fd: Some(peer_b.as_raw_fd()),
+        cancel_fd: Some(peer_b.as_fd()),
     };
     let err = reaper.spawn_unlocked(spec).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
@@ -446,7 +445,6 @@ fn spawn_unlocked_aborts_and_reaps_when_cancel_fd_closes() {
         assert_eq!(libc::fcntl(stall_w.as_raw_fd(), libc::F_SETFL, fl), 0);
     }
     let r2 = reaper.clone();
-    let cancel_raw = peer_b.as_raw_fd();
     let spawner = thread::spawn(move || {
         let spec = UnlockedSpawnSpec {
             program: "/bin/true".into(),
@@ -458,7 +456,7 @@ fn spawn_unlocked_aborts_and_reaps_when_cancel_fd_closes() {
             cwd: c"/".into(),
             cgroup_procs_fd: Some(stall_w),
             pty: false,
-            cancel_fd: Some(cancel_raw),
+            cancel_fd: Some(peer_b.as_fd()),
         };
         r2.spawn_unlocked(spec)
     });
@@ -468,7 +466,6 @@ fn spawn_unlocked_aborts_and_reaps_when_cancel_fd_closes() {
     let err = spawner.join().unwrap().unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
     assert!(t.elapsed() < Duration::from_secs(2));
-    drop(peer_b);
     drop(stall_r);
 }
 
@@ -567,8 +564,6 @@ fn drain_pipe_capped_bounds_output_and_leaked_grandchild_fd() {
     assert!(t.elapsed() < Duration::from_secs(1));
     drop(wf);
 
-    // Continuous writer exceeding `max_bytes` must still respect `post_exit` deadline
-    // instead of spinning in the inner read loop without hitting `WouldBlock`.
     let (r, w) = sys::pipe().unwrap();
     let (wake_r, wake_w) = sys::pipe().unwrap();
     let stop = std::sync::Arc::new(AtomicBool::new(false));

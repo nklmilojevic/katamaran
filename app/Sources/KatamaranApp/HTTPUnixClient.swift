@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - Path encoding & HTTP/1.1 request validation
-
 enum PathEncoding {
     private static let unreserved: Set<UInt8> = {
         var s = Set<UInt8>()
@@ -33,7 +31,6 @@ enum PathEncoding {
         return String(decoding: out, as: UTF8.self)
     }
 
-    /// Strict ASCII RFC 3986 `unreserved` path-segment encoder; rejects empty, `.`, `..`, NUL, and control bytes.
     static func segment(_ s: String) throws -> String {
         guard !s.isEmpty, s != ".", s != "..", !hasControlBytes(s) else {
             throw SocketError.protocolError("invalid path segment")
@@ -41,7 +38,6 @@ enum PathEncoding {
         return encodeUnreserved(s)
     }
 
-    /// Strict ASCII RFC 3986 `unreserved` query-value encoder; rejects NUL and control bytes.
     static func queryValue(_ s: String) throws -> String {
         guard !hasControlBytes(s) else {
             throw SocketError.protocolError("invalid query value")
@@ -132,9 +128,6 @@ enum HTTPRequestBuilder {
     }
 }
 
-// MARK: - HTTP/1.1 response framing
-
-/// Parsed HTTP/1.1 response status line and framing headers.
 struct HTTPResponseHead: Equatable {
     let code: Int
     let chunked: Bool
@@ -212,8 +205,6 @@ struct HTTPResponseHead: Equatable {
     }
 }
 
-/// Decodes `Transfer-Encoding: chunked` as bytes arrive, enforcing chunk-line, chunk-size,
-/// trailer, and optional total-body bounds.
 struct ChunkedDecoder {
     private enum State { case size, data(Int), crlf, trailer }
     private var state = State.size
@@ -303,8 +294,6 @@ struct ChunkedDecoder {
     }
 }
 
-// MARK: - HTTP over Unix socket
-
 enum HTTPUnixClient {
     static let maxHeaderBytes = 64 * 1024
     static let maxBodyBytes = 32 * 1024 * 1024
@@ -323,7 +312,6 @@ enum HTTPUnixClient {
         }
     }
 
-    /// Reads an HTTP response head up to `\r\n\r\n`, bounded by `maxHeaderBytes` and `deadline`.
     static func readResponseHead(
         from sock: UnixSocket,
         deadline: Date,
@@ -439,9 +427,6 @@ enum HTTPUnixClient {
     }
 }
 
-/// A long-lived response (events, logs, stats), read on its own thread. The
-/// body arrives on `callbackQueue` (default `.main`) in pieces, de-chunked;
-/// `onEnd` is called once, with the error unless the stream was cancelled.
 final class DockerStream: @unchecked Sendable {
     private let socketPath: String
     private let path: String
@@ -457,7 +442,6 @@ final class DockerStream: @unchecked Sendable {
     var onData: (Data) -> Void = { _ in }
     var onEnd: (Error?) -> Void = { _ in }
 
-    /// HTTP status code received from the response head, once parsed.
     var httpStatus: Int? {
         lock.lock(); defer { lock.unlock() }
         return _httpStatus
@@ -538,8 +522,6 @@ final class DockerStream: @unchecked Sendable {
                 )
                 throw DockerClient.failure(parsed.code, rest, service: service)
             }
-            // Streaming phase: a quiet container or event stream can pause indefinitely,
-            // unless the caller configured an idle read timeout (e.g. Kubernetes watches).
             sock.setTimeout(readTimeout)
             if parsed.chunked {
                 var decoder = ChunkedDecoder(maxBodyBytes: nil, maxChunkSize: HTTPUnixClient.maxBodyBytes)

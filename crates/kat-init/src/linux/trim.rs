@@ -1,10 +1,3 @@
-//! Discard the data disk's free space (FITRIM), which libkrun turns into
-//! `F_PUNCHHOLE` on the sparse image so APFS gets the space back.
-//!
-//! btrfs already discards freed extents itself (`discard=async`); this is the
-//! safety net for anything that path missed, run some minutes after boot,
-//! then daily, and when the host asks with `Msg::Trim`.
-
 use std::ffi::CString;
 use std::io;
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -26,7 +19,6 @@ struct TrimCoordinator {
     cv: Condvar,
 }
 
-/// Serializes on-demand and periodic `FITRIM` runs and coordinates with VM shutdown.
 static TRIM: TrimCoordinator = TrimCoordinator::new();
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,13 +95,11 @@ pub fn begin_shutdown() {
     TRIM.begin_shutdown();
 }
 
-/// Wait up to `timeout` for any in-flight `FITRIM` ioctl to finish before
-/// unmounting the data disk. Returns `true` if idle.
 pub fn wait_for_idle(timeout: Duration) -> bool {
     TRIM.wait_for_idle(timeout)
 }
 
-/// Any mount of the data disk; FITRIM on btrfs covers the whole file system.
+// EXTERNAL: Linux btrfs FITRIM trims the entire filesystem from any mount point on the device.
 const DATA_MOUNT: &str = "/var/lib/docker";
 const FIRST: Duration = Duration::from_secs(5 * 60);
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -121,10 +111,9 @@ struct FstrimRange {
     minlen: u64,
 }
 
-/// `_IOWR('X', 121, struct fstrim_range)`
+// EXTERNAL: `_IOWR('X', 121, struct fstrim_range)`
 const FITRIM: libc::c_ulong = 0xC018_5879;
 
-/// Trim the data disk. Returns the bytes the file system trimmed.
 pub fn trim() -> io::Result<u64> {
     let path = CString::new(DATA_MOUNT)?;
     let fd = unsafe {
@@ -150,7 +139,6 @@ pub fn trim() -> io::Result<u64> {
     Ok(range.len)
 }
 
-/// Trim and report the result to the host.
 pub fn trim_and_report(notifier: &Notifier) {
     let t = Instant::now();
     let msg = match trim() {
@@ -173,8 +161,6 @@ pub fn trim_and_report(notifier: &Notifier) {
     notifier.send(&msg);
 }
 
-/// Run one trim in a background thread and report to the host, rejecting
-/// overlapping requests or trims requested during shutdown.
 pub fn start_once(notifier: Notifier) {
     start_once_on(&TRIM, notifier);
 }
@@ -213,7 +199,6 @@ fn start_once_on(coord: &'static TrimCoordinator, notifier: Notifier) {
     }
 }
 
-/// Trim on a timer, for the life of the guest.
 pub fn start_periodic() {
     let r = thread::Builder::new().name("trim".into()).spawn(|| {
         if !TRIM.wait_or_shutdown(FIRST) {

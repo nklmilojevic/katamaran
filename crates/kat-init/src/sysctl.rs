@@ -1,10 +1,3 @@
-//! Apply default and host-configured guest kernel sysctls safely under
-//! `/proc/sys` via pinned `openat` directory descriptors.
-//!
-//! Kept platform-independent (standard POSIX `openat`/`fstat`) so the actual
-//! directory-traversal, `O_NOFOLLOW`, default-minimum, and override logic is
-//! unit-tested on macOS as well as Linux.
-
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -13,20 +6,12 @@ use std::path::Path;
 
 use kat_proto::sysctl::{DEFAULT_MINS, parse_cmdline, validate_entry, validate_key};
 
-/// Result of applying built-in default sysctls and user-configured `kat.sysctl=`
-/// entries from `/proc/cmdline`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ApplyOutcome {
-    /// Non-fatal warnings from built-in default adjustments (logged to the
-    /// guest console).
     pub default_warnings: Vec<String>,
-    /// Failures from user-configured `kat.sysctl=` entries or malformed tokens
-    /// (logged to console and surfaced to the host as `ServiceFailed`).
     pub user_errors: Vec<String>,
 }
 
-/// Apply built-in minimum defaults (unless overridden) and all `kat.sysctl=`
-/// entries from `cmdline` under `proc_sys` (normally `/proc/sys`).
 pub fn apply_in(cmdline: &str, proc_sys: &Path) -> ApplyOutcome {
     let parsed = parse_cmdline(cmdline);
     let mut outcome = ApplyOutcome {
@@ -185,7 +170,6 @@ mod tests {
         assert!(outcome.default_warnings.is_empty(), "{outcome:?}");
         assert!(outcome.user_errors.is_empty(), "{outcome:?}");
         assert_eq!(dir.read("fs/inotify/max_user_instances"), "8192\n");
-        // Already above 1048576: must not be lowered.
         assert_eq!(dir.read("fs/inotify/max_user_watches"), "2097152\n");
         assert_eq!(dir.read("vm/max_map_count"), "262144\n");
     }
@@ -207,9 +191,7 @@ mod tests {
         let outcome = apply_in(cmdline, &dir.0);
         assert!(outcome.default_warnings.is_empty(), "{outcome:?}");
         assert!(outcome.user_errors.is_empty(), "{outcome:?}");
-        // Explicit user value wins even when lower than DEFAULT_MINS (8192).
         assert_eq!(dir.read("fs/inotify/max_user_instances"), "4096\n");
-        // Non-overridden default still raised.
         assert_eq!(dir.read("fs/inotify/max_user_watches"), "1048576\n");
         assert_eq!(dir.read("vm/max_map_count"), "524288\n");
         assert_eq!(dir.read("net/ipv4/ip_local_port_range"), "1024 65535\n");
@@ -239,9 +221,7 @@ mod tests {
         assert!(outcome.default_warnings.is_empty(), "{outcome:?}");
         assert_eq!(outcome.user_errors.len(), 5, "{:?}", outcome.user_errors);
         assert_eq!(outside.read("target"), "untouched\n");
-        // Missing sysctl must never be created.
         assert!(!dir.0.join("vm/missing").exists());
-        // Valid sysctl after failing ones still applied.
         assert_eq!(dir.read("vm/max_map_count"), "524288\n");
     }
 }

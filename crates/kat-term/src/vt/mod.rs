@@ -41,18 +41,18 @@ pub struct Effects {
 /// A libghostty-vt terminal.
 pub struct Vt {
     raw: ffi::Terminal,
-    /// Heap-allocated raw pointer so libghostty-vt's userdata pointer does not alias a Rust `Box`
-    /// while C callbacks execute.
     effects: *mut Effects,
-    /// Mouse selection state (click count, anchor, dragging), and an event of each kind.
     gesture: ffi::SelectionGesture,
     press: ffi::SelectionGestureEvent,
     drag: ffi::SelectionGestureEvent,
     release: ffi::SelectionGestureEvent,
 }
 
-// libghostty-vt terminals have no thread affinity; `Vt` is only used behind a mutex, and
-// `effects` is uniquely owned by `Vt` (`Effects: Send`).
+// SAFETY: Vt exclusively owns its raw terminal and heap-allocated `*mut Effects` (raw pointer so
+// libghostty-vt's userdata pointer does not alias a Rust `Box` during C callbacks); callers
+// synchronize access (via KatTerm's mutex), and Drop frees raw before reclaiming Effects.
+// EXTERNAL: Ghostty's API Conventions (dist/doxygen/pages/conventions.md, Threads)
+// require serialized access to each handle and run callbacks on the calling thread.
 unsafe impl Send for Vt {}
 
 /// A selection: both ends as (column, row from the top of the scrollback), in the order the
@@ -91,7 +91,6 @@ unsafe extern "C" fn on_write_pty(_: ffi::Terminal, ud: *mut c_void, data: *cons
         let fx = unsafe { &mut *(ud as *mut Effects) };
         let slice = unsafe { std::slice::from_raw_parts(data, len) };
         let remaining = MAX_PTY_REPLY_BYTES.saturating_sub(fx.pty.len());
-        // Drop excess whole replies rather than truncating mid-escape-sequence.
         if slice.len() <= remaining {
             fx.pty.extend_from_slice(slice);
         }
@@ -169,7 +168,7 @@ unsafe extern "C" fn on_device_attributes(
         if out.is_null() {
             return false;
         }
-        // A VT102 (`CSI ? 6 c`), and `CSI > 0 ; version ; 1 c`.
+        // EXTERNAL: A VT102 (`CSI ? 6 c`), and `CSI > 0 ; version ; 1 c`.
         let out = unsafe { &mut *out };
         out.primary.conformance_level = 6;
         out.primary.num_features = 0;
@@ -197,7 +196,8 @@ unsafe extern "C" fn on_xtversion(_: ffi::Terminal, _: *mut c_void) -> ffi::Stri
     )
 }
 
-/// The bytes of a libghostty-vt string (borrowed for the call).
+// SAFETY: The producing Ghostty API must guarantee that the bytes remain valid
+// and immutable for the returned borrow; TITLE expires on the next terminal mutation.
 unsafe fn ghostty_str(s: &ffi::String) -> &[u8] {
     if s.ptr.is_null() || s.len == 0 || s.len > isize::MAX as usize {
         &[]
@@ -272,7 +272,6 @@ impl Vt {
             ffi::ghostty_terminal_set(raw, O::DEVICE_ATTRIBUTES, fn_ptr(da));
             ffi::ghostty_terminal_set(raw, O::XTVERSION, fn_ptr(xtversion));
             ffi::ghostty_terminal_set(raw, O::COLOR_SCHEME, fn_ptr(scheme));
-            // No images: nothing for kitty graphics to keep, and no files for it to read.
             let zero: u64 = 0;
             ffi::ghostty_terminal_set(
                 raw,
@@ -549,7 +548,7 @@ impl Vt {
         };
         unsafe {
             use ffi::SelectionGestureEventOption as O;
-            // Untimed: the app counts clicks, and `by` says what this one selects.
+            // EXTERNAL: Untimed: the app counts clicks, and `by` says what this one selects.
             ffi::ghostty_selection_gesture_reset(self.gesture, self.raw);
             ffi::ghostty_selection_gesture_event_set(
                 ev,
@@ -631,7 +630,6 @@ impl Vt {
             .flatten()
     }
 
-    /// The active screen (or `sel`) as plain text.
     fn format_plain(&self, sel: Option<&ffi::Selection>) -> Vec<u8> {
         let mut f: ffi::Formatter = ptr::null_mut();
         if unsafe { ffi::ghostty_formatter_terminal_new(ptr::null(), &mut f, self.raw) }
@@ -710,7 +708,7 @@ impl Drop for Vt {
 }
 
 fn fn_ptr<F>(f: Option<F>) -> *const c_void {
-    // Callback options take the function pointer itself as the value.
+    // EXTERNAL: Callback options take the function pointer itself as the value.
     match f {
         Some(f) => {
             let p: *const c_void = unsafe { std::mem::transmute_copy(&f) };
@@ -732,14 +730,15 @@ pub fn from_rgb(c: ColorRgb) -> u32 {
     (c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32
 }
 
+const SCROLLBACK_PRUNE_HEADROOM: usize = 512;
+
 fn set_scrollback(raw: ffi::Terminal, lines: usize) {
-    // libghostty-vt prunes whole pages (a few hundred rows), so the limit gets a page of
-    // margin to keep at least `lines` lines.
     let lines = lines.min(MAX_SCROLLBACK_LINES);
+    // EXTERNAL: libghostty-vt evicts whole historical pages when exceeding SCROLLBACK_MAX_LINES and can undershoot the limit without page headroom.
     let max_lines = if lines == 0 {
         0
     } else {
-        lines.saturating_add(512)
+        lines.saturating_add(SCROLLBACK_PRUNE_HEADROOM)
     };
     unsafe {
         ffi::ghostty_terminal_set(

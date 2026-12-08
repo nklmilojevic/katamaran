@@ -1,12 +1,3 @@
-//! VM lifecycle: memory and disk space going back to macOS, services and
-//! the VM restarting after a crash, and the guest clock and devices across a
-//! (simulated) sleep. Boots the system VM; ignored by default, `cargo xtask
-//! test-vm` builds everything and runs it.
-//!
-//! The test image comes from the host's Docker (`docker save`;
-//! KAT_TEST_IMAGE_CONTEXT names the context, default the current one),
-//! read-only.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
@@ -23,7 +14,7 @@ const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
 fn root() -> PathBuf {
-    // Canonical, so socket paths stay under SUN_LEN.
+    // EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
@@ -77,8 +68,6 @@ impl Vm {
         vm
     }
 
-    /// Wait for a line containing `needle`; panic on timeout with all output.
-    /// Returns when it arrived.
     fn wait_for(&mut self, needle: &str, timeout: Duration) -> Instant {
         let deadline = Instant::now() + timeout;
         loop {
@@ -189,7 +178,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -203,7 +191,6 @@ impl Drop for Vm {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        // A VM process left over after the daemon was killed.
         if let Some(pid) = std::fs::read_to_string(self.home.join("run/vm.pid"))
             .ok()
             .and_then(|s| s.trim().parse::<i32>().ok())
@@ -218,8 +205,6 @@ impl Drop for Vm {
     }
 }
 
-/// `docker` on the engine that supplies the test images: the context named by
-/// KAT_TEST_IMAGE_CONTEXT, or else the current Docker context.
 fn image_docker() -> Command {
     let mut docker = Command::new("docker");
     if let Ok(ctx) = std::env::var("KAT_TEST_IMAGE_CONTEXT") {
@@ -228,7 +213,6 @@ fn image_docker() -> Command {
     docker
 }
 
-/// phys_footprint of `pid` (what Activity Monitor shows as Memory).
 fn footprint(pid: i32) -> u64 {
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let rc = unsafe {
@@ -258,8 +242,6 @@ fn within(timeout: Duration, what: &str, mut check: impl FnMut() -> bool) -> Dur
     t.elapsed()
 }
 
-/// An HTTP responder on the Mac's 127.0.0.1, for containers to reach as
-/// host.docker.internal.
 fn mac_listener() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -274,8 +256,6 @@ fn mac_listener() -> u16 {
     port
 }
 
-/// The guest reaches the Mac through gvproxy, and the Mac reaches a
-/// published container port through gvproxy's forwarder.
 fn check_network(vm: &Vm, mac_port: u16, name: &str) {
     let url = format!("http://host.docker.internal:{mac_port}/");
     let got = vm.docker(&["run", "--rm", IMAGE, "wget", "-qO-", &url]);
@@ -309,7 +289,6 @@ fn check_network(vm: &Vm, mac_port: u16, name: &str) {
 fn memory_goes_back_to_macos_after_a_4gib_container() {
     let vm = Vm::start(&["--memory-mib", "8192"]);
     let pid = vm.vm_pid();
-    // Let boot-time free memory be reported.
     thread::sleep(Duration::from_secs(20));
     let idle = footprint(pid);
 
@@ -359,7 +338,6 @@ fn idle_page_cache_is_trimmed_and_given_back() {
     let pid = vm.vm_pid();
     thread::sleep(Duration::from_secs(20));
     let idle = footprint(pid);
-    // A file that stays: its pages stay cached until the guest trims them.
     vm.docker(&["run", "-d", "--name", "cache", IMAGE, "sleep", "600"]);
     vm.docker(&[
         "exec",
@@ -370,8 +348,6 @@ fn idle_page_cache_is_trimmed_and_given_back() {
     ]);
     let full = footprint(pid);
     assert!(full >= idle + 2 * GIB, "idle {idle}, with the file {full}");
-    // 8 GiB of guest memory keeps a 512 MiB cache. macOS charges the VM
-    // about 1.6x for guest pages that went through the disk, so allow 1 GiB.
     let took = within(Duration::from_secs(60), "cache trimmed", || {
         footprint(pid) <= idle + GIB
     });
@@ -411,9 +387,6 @@ fn zram_swap_absorbs_memory_spike_and_reclaims() {
     thread::sleep(Duration::from_secs(15));
     let idle = footprint(pid);
 
-    // Allocate 2.5 GiB of non-zero compressible data inside a 2 GiB VM:
-    // without zram swap this hits global OOM immediately; with LZ4 zram it
-    // completes cleanly and discards the swapped pages back to free RAM on exit.
     let out = vm.docker(&[
         "run",
         "--rm",
@@ -552,10 +525,8 @@ fn a_killed_vm_process_is_restarted() {
     let up = vm.wait_for("docker ready", Duration::from_secs(120));
     eprintln!("Docker back {:?} after SIGKILL of the VM process", up - t);
     assert_ne!(vm.vm_pid(), old);
-    // A trim recovers what online discard had queued when the VM died.
     vm.wait_for("trimmed", Duration::from_secs(60));
 
-    // The data disk survived, and networking came back with a new gvproxy.
     let f = vm.docker(&["run", "--rm", "-v", "kept:/v", IMAGE, "cat", "/v/f"]);
     assert_eq!(f.trim(), "before");
     vm.docker(&["image", "inspect", IMAGE]);
@@ -602,7 +573,6 @@ fn paused_sleep_keeps_network_files_and_clock() {
         std::fs::read_to_string(vm.home.join("run/vm.log"))
             .is_ok_and(|l| l.contains("pause requested"))
     });
-    // Paused vCPUs serve nothing.
     assert!(
         !vm.docker_ping(Duration::from_secs(2)),
         "docker answered while paused"
@@ -616,7 +586,6 @@ fn paused_sleep_keeps_network_files_and_clock() {
         vm.docker_ping(Duration::from_secs(1))
     });
     eprintln!("Docker answers {:?} after the wake", t.elapsed());
-    // The guest's clock stood still while paused; the wake resynced it.
     vm.wait_for("guest clock synced (wake)", Duration::from_secs(10));
     let skew = vm.guest_time().abs_diff(unix_now());
     assert!(skew <= 2, "guest clock {skew} s off after the wake");
@@ -642,7 +611,6 @@ fn paused_sleep_keeps_network_files_and_clock() {
     assert!(!Path::new(&file).exists(), "mount left behind");
 }
 
-/// `katamaran <args>` against `home`.
 fn cli(home: &Path, args: &[&str]) -> String {
     let out = Command::new(root().join("target/release/katamaran"))
         .args(args)
@@ -659,8 +627,6 @@ fn cli(home: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// A `katamaran daemon` this test spawned: SIGTERM (which stops the VM),
-/// then SIGKILL.
 struct Daemon {
     child: Child,
     home: PathBuf,
@@ -692,8 +658,6 @@ impl Daemon {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// Stop the daemon child and wait for its control socket to go away,
-    /// keeping `self.home` intact for offline CLI checks.
     fn shutdown(&mut self) {
         if let Ok(None) = self.child.try_wait() {
             unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
@@ -769,7 +733,6 @@ fn the_daemon_restarts_its_vm_and_resyncs_the_clock_on_wake() {
         .unwrap();
     assert!(save.wait().unwrap().success() && load.status.success());
 
-    // A simulated wake resyncs a guest clock that is far off.
     d.docker(&[
         "run",
         "--rm",
@@ -794,7 +757,6 @@ fn the_daemon_restarts_its_vm_and_resyncs_the_clock_on_wake() {
     );
     assert!(d.log().contains("power: Woke"), "daemon log:\n{}", d.log());
 
-    // A VM process that dies is restarted, and the status follows it.
     let old = d.status()["vm"]["pid"].as_i64().unwrap() as i32;
     let t = Instant::now();
     assert_eq!(unsafe { libc::kill(old, libc::SIGKILL) }, 0);
@@ -888,7 +850,6 @@ fn data_disk_grows_and_resizes_btrfs_across_restart() {
         "expected ~64 GiB filesystem before resize, got {before_kib} KiB"
     );
 
-    // Write persistent data that must survive the resize.
     d.docker(&["volume", "create", "persist"]);
     d.docker(&[
         "run",
@@ -901,8 +862,6 @@ fn data_disk_grows_and_resizes_btrfs_across_restart() {
         "echo keep-me > /v/sentinel && sync",
     ]);
 
-    // An already-padded data.img with no configured disk_gib target must NOT
-    // have its Btrfs filesystem expanded on boot.
     cli(&d.home, &["stop"]);
     std::fs::OpenOptions::new()
         .write(true)
@@ -925,8 +884,6 @@ fn data_disk_grows_and_resizes_btrfs_across_restart() {
         "expected ~64 GiB filesystem to remain untouched on padded image, got {padded_kib} KiB"
     );
 
-    // Setting a target equal to the 100 GiB backing image must still prompt for
-    // a restart and expand the guest Btrfs filesystem from 64 GiB to 100 GiB.
     let set_100 = cli(&d.home, &["config", "set", "disk=100G"]);
     assert!(set_100.contains("restart"), "{set_100}");
     let pending_100 = cli(&d.home, &["status"]);
@@ -996,7 +953,6 @@ fn data_disk_grows_and_resizes_btrfs_across_restart() {
     ]);
     assert_eq!(sentinel.trim(), "keep-me");
 
-    // Shrinking below the current 500 GiB data.img is refused.
     let shrink = Command::new(root().join("target/release/katamaran"))
         .args(["config", "set", "disk=200G"])
         .env("KATAMARAN_HOME", &d.home)
@@ -1009,7 +965,6 @@ fn data_disk_grows_and_resizes_btrfs_across_restart() {
         "{shrink:?}"
     );
 
-    // A subsequent restart does not re-run the resize.
     cli(&d.home, &["restart"]);
     let console2 = std::fs::read_to_string(d.home.join("logs/console.log"))
         .expect("read guest console after the second restart");
@@ -1022,8 +977,6 @@ fn data_disk_grows_and_resizes_btrfs_across_restart() {
     cli(&d.home, &["stop"]);
     assert_eq!(d.status()["state"], "stopped");
 
-    // Shut down the daemon without deleting home to exercise offline CLI
-    // shrink rejection against the 500 GiB data.img.
     d.shutdown();
     let offline_shrink = Command::new(root().join("target/release/katamaran"))
         .args(["config", "set", "disk=200G"])

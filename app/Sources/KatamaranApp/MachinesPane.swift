@@ -1,8 +1,6 @@
 import AppKit
 import CryptoKit
 
-/// A machine as the daemon's `machine.list` reports it
-/// (`crates/kat-daemon/src/machines.rs`).
 struct MachineInfo: Decodable, Equatable {
     let name: String
     let distro: String
@@ -13,8 +11,6 @@ struct MachineInfo: Decodable, Equatable {
     let `default`: Bool
 }
 
-/// Linux machines: name, distro, state, with Start/Stop and a shell in
-/// Terminal. Polls the daemon while shown.
 @MainActor
 final class MachinesPane: SectionPane {
     private let vc: MachinesViewController
@@ -40,7 +36,6 @@ final class MachinesViewController: NSViewController {
     private var machines: [MachineInfo] = []
     private var timer: Timer?
     private var busy: Set<String> = []
-    /// Machines being created: name → distro, shown as rows with a spinner.
     private var creating: [String: String] = [:]
     private var refreshing = false
     private var refreshPending = false
@@ -287,7 +282,6 @@ final class MachinesViewController: NSViewController {
         }
     }
 
-    /// `katamaran shell <name>` in Terminal, through a .command file.
     @objc private func openShell(_ sender: NSButton) {
         guard let name = sender.identifier?.rawValue else { return }
         let script = MachineShellCommand.script(
@@ -307,7 +301,6 @@ final class MachinesViewController: NSViewController {
     }
 }
 
-/// Builds the `.command` script and safe filename for opening a machine shell in Terminal.
 enum MachineShellCommand {
     static func script(name: String, cliPath: String, katamaranHome: String?) -> String {
         let env = katamaranHome.map { "export KATAMARAN_HOME=\(shellQuote($0))\n" } ?? ""
@@ -338,7 +331,6 @@ private extension Result {
     }
 }
 
-/// The "New Machine" sheet: name, distro and an optional release.
 @MainActor
 final class NewMachineSheet: NSObject, NSTextFieldDelegate {
     static let distros: [(id: String, title: String, releases: String)] = [

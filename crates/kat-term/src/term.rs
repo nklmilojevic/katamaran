@@ -147,11 +147,8 @@ pub enum Scroll {
 
 #[derive(Clone, Copy, Debug)]
 enum Drag {
-    /// Shift-click extended an existing selection.
     Extend,
-    Gesture {
-        rect: bool,
-    },
+    Gesture { rect: bool },
 }
 
 const M_APP_CURSOR: u16 = vt::mode(1, false);
@@ -163,7 +160,6 @@ const M_MOUSE_MOTION: u16 = vt::mode(1003, false);
 const M_FOCUS: u16 = vt::mode(1004, false);
 const M_BRACKETED_PASTE: u16 = vt::mode(2004, false);
 
-/// Characters a double click stops at.
 const WORD_SEPARATORS: &str = " \t,│`|:\"'()[]{}<>";
 
 pub struct Term {
@@ -176,10 +172,8 @@ pub struct Term {
     cell_height: u32,
     theme: Theme,
     selecting: Option<Drag>,
-    /// Re-read every row on the next snapshot (colors or size changed).
     stale: bool,
     cells: Vec<Cell>,
-    /// Grapheme clusters by row: (column, text).
     clusters: Vec<Vec<(u16, String)>>,
     info: GridInfo,
 }
@@ -289,10 +283,6 @@ impl Term {
         sb.total.saturating_sub(sb.len).saturating_sub(sb.offset) as u32
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Frames
-    // -----------------------------------------------------------------------------------------
-
     /// Brings the grid up to date. Returns whether anything shown changed.
     pub fn snapshot(&mut self) -> bool {
         let dirty = self.render.update(&self.vt);
@@ -347,7 +337,6 @@ impl Term {
             }
         };
         let (cx, cy) = cur.at.unwrap_or((0, 0));
-        // On the right half of a wide character: draw it over the whole character.
         let cx = if cur.wide_tail {
             cx.saturating_sub(1)
         } else {
@@ -409,10 +398,6 @@ impl Term {
     pub fn screen_text(&self) -> String {
         self.vt.screen_text()
     }
-
-    // -----------------------------------------------------------------------------------------
-    // Input
-    // -----------------------------------------------------------------------------------------
 
     /// Encode a key for the program. Typing scrolls back to the bottom.
     pub fn key(&mut self, ev: &KeyEvent) -> Vec<u8> {
@@ -526,8 +511,6 @@ impl Term {
         }
     }
 
-    /// The pointer for a selection gesture at a viewport cell: its pixel position is `px`
-    /// when that is inside the cell, else a point on the half `right_half` says.
     fn pointer(
         &self,
         col: u16,
@@ -634,7 +617,6 @@ fn dim(c: u32) -> u32 {
     f((c >> 16) & 0xff) << 16 | f((c >> 8) & 0xff) << 8 | f(c & 0xff)
 }
 
-/// A render-state cell as drawn: colors resolved, inverse and faint applied.
 fn convert(c: &vt::RenderCell, colors: &vt::RenderColors) -> Cell {
     let style = c.style.unwrap_or_else(vt::default_style);
     let f = style.flags;

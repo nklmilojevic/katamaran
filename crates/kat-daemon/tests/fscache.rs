@@ -1,11 +1,3 @@
-//! The guest caches the /Users share for long, and every change made on the
-//! Mac still reaches containers at once, with no inotify watch anywhere:
-//! the VM process drops exactly what the guest caches. Boots the system VM;
-//! ignored by default, `cargo xtask test-vm` builds everything and runs it.
-//! The test image (Alpine with git) is built once on the
-//! host's Docker (KAT_TEST_IMAGE_CONTEXT, default the current context) and
-//! loaded into the VM.
-
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,11 +8,8 @@ use std::time::{Duration, Instant};
 const IMAGE: &str = "katamaran-fscache-test:1";
 const BASE: &str =
     "alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf";
-/// A change to a file or a listing must show in the container within this.
 const DEADLINE: Duration = Duration::from_millis(100);
-/// `git checkout` on the Mac to a clean `git status` in the container.
 const GIT_DEADLINE: Duration = Duration::from_secs(1);
-/// A wait that missed its deadline still ends here, with the elapsed time.
 const GIVE_UP: Duration = Duration::from_secs(15);
 
 fn root() -> PathBuf {
@@ -87,7 +76,6 @@ impl Vm {
         c
     }
 
-    /// Boot, wait for Docker and load the test image.
     fn ready(tag: &str) -> Vm {
         let tar = image_tar();
         let mut vm = Vm::start(tag);
@@ -96,7 +84,6 @@ impl Vm {
         vm
     }
 
-    /// A long-running container with `dir` bind-mounted at the same path.
     fn container(&self, name: &str, dir: &Path, extra: &[&str]) -> Container<'_> {
         run(self
             .docker()
@@ -118,7 +105,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -163,8 +149,6 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// `docker` on the engine that supplies the test images: the context named by
-/// KAT_TEST_IMAGE_CONTEXT, or else the current Docker context.
 fn image_docker() -> Command {
     let mut docker = Command::new("docker");
     if let Ok(ctx) = std::env::var("KAT_TEST_IMAGE_CONTEXT") {
@@ -173,7 +157,6 @@ fn image_docker() -> Command {
     docker
 }
 
-/// The saved test image, built on the host's Docker the first time.
 fn image_tar() -> PathBuf {
     let tar = root().join("target/fscache-test-image.tar");
     if !tar.is_file() {
@@ -209,13 +192,7 @@ impl Container<'_> {
             .args(["exec", &self.name, "sh", "-c", script]))
     }
 
-    /// Run `cond` (a shell condition) in the container until it holds after
-    /// `change` is made on the Mac; returns how long that took. `cond` is
-    /// evaluated, and so cached by the guest, before the change, and must not
-    /// hold yet. `pause` is a shell command run between tries.
     fn until(&self, cond: &str, pause: &str, change: impl FnOnce()) -> Duration {
-        // Errors while the change lands (a file replaced under an open) are
-        // not the answer: only "ready" and "done" are read.
         let script = format!(
             "exec 2>/dev/null; if {cond}; then echo early; exit 0; fi; echo ready; \
              until {cond}; do {pause}; done; echo done"
@@ -301,8 +278,6 @@ fn mac_changes_reach_containers_without_watches() {
     std::fs::write(d.p("sub/host-file"), "").unwrap();
 
     let vm = Vm::ready("fscache");
-    // A volume mounted over a share directory, as `-v vol:/app/node_modules`
-    // does: host changes next to it and on it must not detach it.
     run(vm.docker().args(["volume", "create", "fscache-vol"]));
     let c = vm.container(
         "fscache-files",
@@ -312,7 +287,6 @@ fn mac_changes_reach_containers_without_watches() {
     c.sh(&format!("touch {}", d.s("sub/in-volume")));
     let mut took = Vec::new();
 
-    // Longer: a stale cached size would cut it short.
     let t = c.until(
         &format!("[ \"$(cat {})\" = 'new and longer' ]", d.s("f")),
         ":",
@@ -336,7 +310,6 @@ fn mac_changes_reach_containers_without_watches() {
     );
     check(&mut took, "delete (ls)", t, DEADLINE);
 
-    // The listing, and the entry of the old name (cached by the listings).
     let t = c.until(
         &format!(
             "ls {} | grep -qx renamed && [ ! -e {} ]",
@@ -348,13 +321,11 @@ fn mac_changes_reach_containers_without_watches() {
     );
     check(&mut took, "rename (ls, old name)", t, DEADLINE);
 
-    // A name the guest looked up and found missing (cached as missing).
     let t = c.until(&format!("[ -e {} ]", d.s("later")), ":", || {
         std::fs::write(d.p("later"), "").unwrap()
     });
     check(&mut took, "create (cached as missing)", t, DEADLINE);
 
-    // An editor's atomic save: a temporary file renamed over the target.
     let t = c.until(
         &format!("[ \"$(cat {})\" = 'after save' ]", d.s("target")),
         ":",
@@ -365,13 +336,11 @@ fn mac_changes_reach_containers_without_watches() {
     );
     check(&mut took, "atomic save", t, DEADLINE);
 
-    // Looked up under another case (APFS is case-insensitive), removed on the Mac.
     let t = c.until(&format!("[ ! -e {} ]", d.s("readme")), ":", || {
         std::fs::remove_file(d.p("README")).unwrap()
     });
     check(&mut took, "delete (other case)", t, DEADLINE);
 
-    // Changes to the directory a volume covers, and next to it.
     let t = c.until(&format!("ls {} | grep -qx sub2", d.s("")), ":", || {
         std::fs::set_permissions(
             d.p("sub"),
@@ -389,9 +358,6 @@ fn mac_changes_reach_containers_without_watches() {
         "the volume over a share directory was detached"
     );
 
-    // Regression test for #96: creating 5,000 files, listing them (populating
-    // FOPEN_CACHE_DIR), and immediately running rm -rf must delete the whole tree
-    // even as host FSEvents invalidations arrive mid-readdir.
     let tree = d.p("rm-repro");
     for round in 0..3 {
         let out = c.sh(&format!(
@@ -455,8 +421,6 @@ fn git_checkout_on_the_mac_is_clean_in_a_container() {
 
     let vm = Vm::ready("fscache-git");
     let c = vm.container("fscache-git", &d.0, &["-w", &repo.display().to_string()]);
-    // The container's git status caches the tree and rewrites the index
-    // with the guest's view of it; then it is clean.
     c.sh("git config --global --add safe.directory '*' && git status --porcelain");
     assert_eq!(c.sh("git status --porcelain"), "");
 

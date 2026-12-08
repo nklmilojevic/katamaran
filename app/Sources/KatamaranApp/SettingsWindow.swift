@@ -1,10 +1,5 @@
 import AppKit
 
-/// Settings in the System Settings style: toolbar panes of grouped rows in
-/// system colors, following the system appearance. A change is saved to
-/// `<home>/config.toml` through the daemon as soon as it is made; when the
-/// running VM needs a restart for it, a note with a Restart button appears at
-/// the top of the pane.
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let model: AppModel
@@ -31,7 +26,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let diskStepper = NSStepper()
     private var mountRow: FormRow!
 
-    /// What the controls show, and the daemon's config when last looked at.
     private var shown: Config?
     private var seen: Config?
 
@@ -60,8 +54,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError() }
-
-    // MARK: Building
 
     private func build() {
         tabs.tabStyle = .toolbar
@@ -245,14 +237,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         )
     }
 
-    // MARK: Showing
-
     private func updateActiveState(closing: Bool = false) {
         let active = !closing && (window?.isVisible ?? false) && !(window?.isMiniaturized ?? false) && !NSApp.isHidden
         model.setSettingsActive(active)
     }
 
-    /// Open on `pane`, or on the pane last used.
     func present(pane: SettingsPane? = nil) {
         if let pane, let idx = SettingsPane.allCases.firstIndex(of: pane) { tabs.selectedTabViewItemIndex = idx }
         seen = nil
@@ -265,7 +254,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
-        // No focus ring on the first control, as in System Settings.
         window?.makeFirstResponder(nil)
         updateActiveState()
     }
@@ -294,8 +282,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         updateActiveState()
     }
 
-    /// Follow the daemon: the note, which controls work, and the saved values
-    /// when they changed elsewhere (the CLI, or a failed save).
     private func sync() {
         let status = model.status
         let config = status?.effectiveConfig
@@ -363,8 +349,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         diskStepper.integerValue = disk
     }
 
-    /// Size the window to the selected pane, keeping its top edge in place.
-    /// The pane runs under the toolbar, so its glass has content behind it.
     private func fitWindow(animated: Bool) {
         guard let window, let pane = tabs.selectedPane as? PaneViewController else { return }
         let bars = window.frame.height - window.contentLayoutRect.height
@@ -375,9 +359,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.setFrame(frame, display: true, animate: animated)
     }
 
-    // MARK: Changes
-
-    /// Save `change` right away, sending only the keys it touched.
     private func apply(_ change: (inout Config) -> Void) {
         guard let before = shown else { return }
         var next = before
@@ -389,7 +370,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             guard let self, !ok else { return }
             self.seen = nil
             if !self.model.busy {
-                // Show what is actually saved.
                 self.shown = self.model.status?.effectiveConfig
                 self.showValues()
             }
@@ -447,7 +427,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @objc private func memoryMoved() {
         let gib = Int(memSlider.doubleValue.rounded())
         memValue.stringValue = memoryLabel(gib: gib)
-        // Save once the knob is let go, not at every step of a drag.
         if let type = NSApp.currentEvent?.type, type == .leftMouseDown || type == .leftMouseDragged { return }
         apply { $0.memory_mib = gib * 1024 }
     }
@@ -473,7 +452,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 }
 
-/// The tab view controller, telling which pane got selected.
 @MainActor
 private final class SettingsTabViewController: NSTabViewController {
     var onSelect: (SettingsPane) -> Void = { _ in }
@@ -489,7 +467,6 @@ private final class SettingsTabViewController: NSTabViewController {
     }
 }
 
-/// One pane: its groups stacked at the form's width.
 @MainActor
 private final class PaneViewController: NSViewController {
     private let views: [NSView]
@@ -504,7 +481,6 @@ private final class PaneViewController: NSViewController {
 
     private let stack = NSStackView()
 
-    /// The height the pane needs below the toolbar.
     var fittingHeight: CGFloat {
         _ = view
         stack.layoutSubtreeIfNeeded()
@@ -529,8 +505,6 @@ private final class PaneViewController: NSViewController {
     }
 }
 
-/// The note above a pane's groups: a colored symbol, what happened, and the
-/// button that deals with it. Hidden when there is nothing to say.
 @MainActor
 private final class NoticeGroup: NSView {
     var onAction: () -> Void = {}
@@ -564,7 +538,6 @@ private final class NoticeGroup: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Returns whether the note appeared, went away or changed size.
     func show(_ notice: SettingsNotice?, busy: Bool) -> Bool {
         button.isEnabled = !busy
         guard notice != current else { return false }

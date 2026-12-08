@@ -1,12 +1,3 @@
-//! macOS sleep and wake notifications (IOKit `IORegisterForSystemPower`),
-//! which work from a process without a GUI or an NSApplication.
-//!
-//! The notifications arrive on a CFRunLoop on a thread of their own. Sleep
-//! waits for the handler: the system goes to sleep only after
-//! `IOAllowPowerChange`, which is called once the handler returns, so the
-//! handler can pause the VM first. Constants and signatures are from the SDK
-//! headers `IOKit/IOMessage.h` and `IOKit/pwr_mgt/IOPMLib.h`.
-
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,23 +8,19 @@ use anyhow::bail;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerEvent {
-    /// The Mac is about to sleep.
     WillSleep,
-    /// The Mac woke and is running again.
     Woke,
 }
 
-// iokit_common_msg(x) = sys_iokit (0x38 << 26) | sub_iokit_common (0) | x
+// EXTERNAL: iokit_common_msg(x) = sys_iokit (0x38 << 26) | sub_iokit_common (0) | x
 const IOKIT_COMMON: u32 = 0x38 << 26;
 const CAN_SYSTEM_SLEEP: u32 = IOKIT_COMMON | 0x270;
 const SYSTEM_WILL_SLEEP: u32 = IOKIT_COMMON | 0x280;
 const SYSTEM_HAS_POWERED_ON: u32 = IOKIT_COMMON | 0x300;
 
-/// What a power message means for the VM, and whether IOKit waits for an
-/// acknowledgement.
 fn classify(message: u32) -> (Option<PowerEvent>, bool) {
     match message {
-        // Idle sleep may still be vetoed; nothing to do yet.
+        // EXTERNAL: IOKit kIOMessageCanSystemSleep still requires IOAllowPowerChange; idle sleep may still be vetoed.
         CAN_SYSTEM_SLEEP => (None, true),
         SYSTEM_WILL_SLEEP => (Some(PowerEvent::WillSleep), true),
         SYSTEM_HAS_POWERED_ON => (Some(PowerEvent::Woke), false),
@@ -143,9 +130,6 @@ struct WatchHooks {
     release: Box<dyn FnOnce() + Send>,
 }
 
-/// RAII handle for an active IOKit power notification listener. Dropping it
-/// stops the run loop, joins the `"power"` thread, and releases all IOKit and
-/// CoreFoundation registrations.
 pub struct Watcher {
     stop: Arc<AtomicBool>,
     hooks: Option<WatchHooks>,
@@ -300,8 +284,6 @@ impl PowerBackend for RealPowerBackend {
     }
 }
 
-/// Call `handler` on every sleep and wake, from a dedicated thread, until the
-/// returned [`Watcher`] is dropped. Sleep proceeds when the handler returns.
 pub fn watch(handler: impl Fn(PowerEvent) + Send + 'static) -> anyhow::Result<Watcher> {
     watch_with(RealPowerBackend, handler)
 }
@@ -435,7 +417,7 @@ mod tests {
             classify(SYSTEM_HAS_POWERED_ON),
             (Some(PowerEvent::Woke), false)
         );
-        // kIOMessageSystemWillPowerOn: too early, devices are still off.
+        // EXTERNAL: kIOMessageSystemWillPowerOn: too early, devices are still off.
         assert_eq!(classify(IOKIT_COMMON | 0x320), (None, false));
     }
 
@@ -650,7 +632,6 @@ mod tests {
 
     #[test]
     fn on_message_catches_panic_and_still_allows_power_change() {
-        // Null refcon is a safe no-op.
         on_message(
             std::ptr::null_mut(),
             0,

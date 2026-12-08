@@ -1,6 +1,5 @@
 import AppKit
 
-/// The sidebar's sections, in order.
 enum MainSection: String, CaseIterable {
     case containers, volumes, images, builds, networks, pods, services, machines, activity, logs
 
@@ -44,30 +43,22 @@ enum MainSection: String, CaseIterable {
     }
 }
 
-/// What a section puts in the window: a list column, maybe a detail column,
-/// the subtitle and the toolbar's search and tabs.
 @MainActor
 protocol SectionPane: AnyObject {
     var list: NSViewController { get }
     var detail: NSViewController? { get }
-    /// Shows Docker's state instead of the list while Docker isn't ready.
     var needsDocker: Bool { get }
     var subtitle: String { get }
-    /// The detail's tabs for the toolbar, and which are usable now.
     var tabs: [String] { get }
     var enabledTabs: Set<Int> { get }
     var selectedTab: Int { get set }
-    /// What "Remove Unused…" removes, if the section has such a thing.
     var pruneTitle: String? { get }
     func prune()
     func search(_ text: String)
     func setActive(_ active: Bool)
-    /// The section tells the window its subtitle or tabs changed.
     var onChange: () -> Void { get set }
-    /// Shown instead of the list while the section can't work (Kubernetes off).
     var blockedState: BlockedState? { get }
     func blockedAction()
-    /// Extra items for the toolbar's More menu.
     var menuItems: [NSMenuItem] { get }
 }
 
@@ -83,7 +74,6 @@ extension SectionPane {
     func search(_ text: String) {}
 }
 
-/// The main window: sidebar, list and detail, with the toolbar on glass.
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSSearchFieldDelegate, NSMenuDelegate {
     private let model: AppModel
@@ -197,11 +187,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         detailItem = NSSplitViewItem(viewController: detailHost)
         detailItem.minimumThickness = 400
         detailItem.canCollapse = true
-        // Activity and Logs collapse it: the list widens, the window stays put.
         detailItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
         split.splitViewItems = [sidebarItem, listItem, detailItem]
         let width = listHost.view.widthAnchor.constraint(equalToConstant: listWidth)
-        width.priority = NSLayoutConstraint.Priority(499)
+        width.priority = NSLayoutConstraint.Priority(NSLayoutConstraint.Priority.windowSizeStayPut.rawValue - 1)
         listWidthConstraint = width
         mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] e in
             MainActor.assumeIsolated {
@@ -229,8 +218,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let saved = UserDefaults.standard.string(forKey: Self.sectionKey).flatMap(MainSection.init(rawValue:))
         show(saved ?? .containers, remember: false)
     }
-
-    // MARK: Showing
 
     private var isWindowVisibleAndActive: Bool {
         (window?.isVisible ?? false) && !(window?.isMiniaturized ?? false) && !NSApp.isHidden
@@ -272,7 +259,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         if isWindowVisibleAndActive { panes[s]?.setActive(true) }
     }
 
-    /// For snapshots: select a container, project, volume, image or network by name.
     func select(name: String) {
         if let p = panes[section] as? ContainersPane { p.select(name: name) }
         if let p = panes[section] as? BuildsPane { p.select(name: name) }
@@ -281,7 +267,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         }
     }
 
-    /// For snapshots: give the list a width, as dragging its divider would.
     func setListWidth(_ w: CGFloat) {
         listWidth = w
         UserDefaults.standard.set(Double(w), forKey: Self.listWidthKey)
@@ -290,16 +275,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     func toggleSidebar() { split.toggleSidebar(nil) }
 
-    /// The list keeps the width the user dragged it to in every section, and
-    /// across launches: what a pane shows never moves its divider. Below the
-    /// window's own size (500), so it never makes the window grow.
     private func applyListWidth() {
         guard let c = listWidthConstraint else { return }
         c.constant = min(max(listWidth, listItem.minimumThickness), 560)
         c.isActive = !detailItem.isCollapsed && !draggingDivider
     }
 
-    /// A drag of the list's divider lets go of the width until the mouse is up.
     private func dividerMouseDown(_ e: NSEvent) {
         guard e.window === window, !detailItem.isCollapsed else { return }
         let sv = split.splitView
@@ -328,7 +309,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         refreshChrome()
     }
 
-    /// Lay out the columns for the section and Docker's state, and refresh the toolbar.
     private func refreshChrome() {
         guard let pane = panes[section], let window else { return }
         let dockerUp = store.socket != nil
@@ -350,11 +330,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             shownSectionBlock = nil
             listHost.embed(pane.list, overlay: nil)
         }
-        // Docker's state stays in the list column, as a list's own empty state
-        // would: the columns, and the title above the list, don't move.
         detailHost.embed(blocked ? nil : pane.detail, overlay: blocked && pane.detail != nil ? noSelection : nil)
         let collapse = pane.detail == nil
-        // Alone, the list takes the whole width.
         if detailItem.isCollapsed != collapse {
             listItem.maximumThickness = collapse ? NSSplitViewItem.unspecifiedDimension : 560
             detailItem.isCollapsed = collapse
@@ -413,8 +390,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         }
         dockerState.onAction = { [weak self] in self?.model.start() }
     }
-
-    // MARK: Toolbar
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [.toggleSidebar, .sidebarTrackingSeparator, .flexibleSpace, ID.prune, ID.search, ID.listSeparator,
@@ -486,7 +461,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         panes[section]?.search(field.stringValue)
     }
 
-    /// ⌘F focuses the toolbar's search field.
     @objc func performFindPanelAction(_ sender: Any?) {
         searchItem?.beginSearchInteraction()
     }
@@ -494,8 +468,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     @objc func selectSection(_ sender: NSMenuItem) {
         if let s = MainSection.allCases[safe: sender.tag] { present(section: s) }
     }
-
-    // MARK: Window
 
     func windowWillClose(_ notification: Notification) {
         updateActiveState(closing: true)
@@ -527,7 +499,6 @@ extension Array {
     subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
 }
 
-/// A column that shows one child controller, or an overlay view instead.
 @MainActor
 final class HostViewController: NSViewController {
     private var overlayView: NSView?
@@ -557,7 +528,6 @@ final class HostViewController: NSViewController {
         }
         v.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(v)
-        // Lists scroll under the toolbar; overlays sit below it.
         let top = child == nil ? view.safeAreaLayoutGuide.topAnchor : view.topAnchor
         NSLayoutConstraint.activate([
             v.topAnchor.constraint(equalTo: top),
@@ -568,7 +538,6 @@ final class HostViewController: NSViewController {
     }
 }
 
-/// The sidebar: sections in groups, and the VM's state at the bottom.
 @MainActor
 final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate {
     private let model: AppModel
@@ -639,7 +608,6 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     func update() { footer.update(model) }
 
-    /// A count with a spinner after a section's name (running builds), or nothing.
     private var badges: [MainSection: String] = [:]
 
     func setBadge(_ s: MainSection, _ text: String?) {
@@ -727,7 +695,6 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 }
 
-/// The VM's state at the foot of the sidebar, with a start/stop button.
 @MainActor
 final class VMStatusView: NSView {
     private let icon = NSImageView()
@@ -748,7 +715,6 @@ final class VMStatusView: NSView {
         power.target = self
         power.action = #selector(toggle)
         power.translatesAutoresizingMaskIntoConstraints = false
-        // Truncate rather than widen the sidebar when the summary gets longer.
         for l in [title, detail] {
             l.lineBreakMode = .byTruncatingTail
             l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -803,7 +769,6 @@ extension Phase {
     }
 }
 
-/// "up 2h 5m · 4 CPUs · 4 GiB", or nil without a daemon.
 func statusSummary(_ s: DaemonStatus?) -> String? {
     guard let s else { return nil }
     var parts: [String] = []

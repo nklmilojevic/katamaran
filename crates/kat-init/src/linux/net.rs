@@ -1,8 +1,3 @@
-//! eth0 on the host's userspace network stack (gvproxy). The host passes the
-//! addressing as `kat.net=<addr>/<prefix>,<gateway>,<host>,<mtu>`, matching
-//! what gvproxy serves, so the guest configures itself statically with a few
-//! ioctls instead of running DHCP.
-
 use std::fs;
 use std::io;
 use std::mem;
@@ -16,9 +11,7 @@ const IFACE: &str = "eth0";
 pub struct NetConfig {
     pub addr: Ipv4Addr,
     pub prefix_len: u8,
-    /// Default route and DNS server.
     pub gateway: Ipv4Addr,
-    /// Reaches the Mac's 127.0.0.1; containers see it as host.docker.internal.
     pub host: Ipv4Addr,
     pub mtu: u16,
 }
@@ -41,8 +34,6 @@ pub fn parse(cmdline: &str) -> Option<NetConfig> {
     parts.next().is_none().then_some(cfg)
 }
 
-/// Configure eth0, the default route, resolv.conf and hosts. Returns the
-/// config, or `None` when the host gave no network.
 pub fn setup(cmdline: &str) -> io::Result<Option<NetConfig>> {
     let Some(cfg) = parse(cmdline) else {
         return Ok(None);
@@ -68,9 +59,6 @@ fn enable_ip_forward() {
     }
 }
 
-/// Keep L2 bridged traffic between containers on the same bridge out of the
-/// IPv4/IPv6 netfilter/conntrack hooks (L3 routed traffic, NAT, published
-/// ports and inter-bridge isolation still go through netfilter normally).
 fn disable_bridge_netfilter() {
     for path in [
         "/proc/sys/net/bridge/bridge-nf-call-iptables",
@@ -81,15 +69,10 @@ fn disable_bridge_netfilter() {
     }
 }
 
-/// Extra dockerd flags for the configured network, if any.
 pub fn dockerd_args() -> Vec<String> {
     CONFIG.get().map(docker_flags).unwrap_or_default()
 }
 
-/// `host-gateway` (as in `--add-host name:host-gateway`) becomes the address
-/// that reaches the Mac. Bridges get eth0's MTU: gvproxy terminates every
-/// TCP connection, so no path beyond it sees these frames, and per-packet
-/// cost in its stack is what limits container throughput.
 fn docker_flags(cfg: &NetConfig) -> Vec<String> {
     vec![
         format!("--host-gateway-ip={}", cfg.host),

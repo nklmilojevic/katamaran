@@ -96,8 +96,8 @@ unsafe fn term<'a>(t: *const KatTerm) -> Option<&'a KatTerm> {
     unsafe { t.as_ref() }
 }
 
-/// # Safety
-/// `ptr` must be valid for `len` bytes (or `len` zero).
+// SAFETY: For a non-null `ptr` and `0 < len <= isize::MAX as usize`, the `len`
+// bytes must be initialized, readable within one allocation, and immutable for `'a`.
 unsafe fn slice<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         &[]

@@ -12,15 +12,10 @@ use kat_proto::PortProto;
 use super::SUN_PATH_MAX;
 use super::forwarder::addrs_label;
 
-/// Why a forwarder API call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardError {
-    /// gvproxy could not be reached yet (socket not up / transient I/O).
     Transient(String),
-    /// The daemon's listener descriptor budget is currently full; retain the
-    /// port and retry when another listener closes.
     CapacityExhausted(String),
-    /// gvproxy or the host refused the port (e.g. already in use).
     Refused(String),
 }
 
@@ -34,12 +29,9 @@ impl std::fmt::Display for ForwardError {
     }
 }
 
-/// What the reconciler needs from gvproxy; a trait so tests can fake it.
 pub trait ForwardApi {
     fn expose(&mut self, proto: PortProto, port: u16) -> Result<(), ForwardError>;
     fn unexpose(&mut self, proto: PortProto, port: u16) -> Result<(), ForwardError>;
-    /// Re-verify or recreate an active forward whose previous `unexpose` failed
-    /// ambiguously. Returns `Ok(())` once the forward is confirmed live again.
     fn ensure_exposed(&mut self, proto: PortProto, port: u16) -> Result<(), ForwardError> {
         match self.expose(proto, port) {
             Ok(()) => Ok(()),
@@ -47,23 +39,15 @@ pub trait ForwardApi {
             Err(e) => Err(e),
         }
     }
-    /// Whether a failed `expose` may still own upstream state (for example a
-    /// gvproxy Unix listener whose rollback failed) that must be cleaned up via
-    /// [`Self::unexpose`] when the guest removes the port.
     fn has_pending_cleanup(&self, _proto: PortProto, _port: u16) -> bool {
         false
     }
-    /// Shared listener descriptor budget backing this API, if any, so the
-    /// worker can wake and retry capacity-blocked ports when listeners close.
     fn listener_budget(&self) -> Option<crate::autofwd::RelayBudget> {
         None
     }
-    /// The Mac addresses `port` is actually listening on (or configured to
-    /// listen on when not yet active).
     fn port_addrs(&self, _proto: PortProto, _port: u16) -> Vec<Ipv4Addr> {
         vec![Ipv4Addr::LOCALHOST]
     }
-    /// The Mac addresses `port` is actually listening on, for log lines.
     fn port_label(&self, proto: PortProto, port: u16) -> String {
         addrs_label(&self.port_addrs(proto, port))
     }
@@ -83,7 +67,6 @@ pub(super) fn is_proxy_not_found(err: &ForwardError) -> bool {
     )
 }
 
-/// gvproxy's forwarder API over its `-services` Unix socket.
 pub struct GvproxyApi {
     pub socket: PathBuf,
     pub guest: Ipv4Addr,
@@ -135,7 +118,7 @@ impl ForwardApi for GvproxyApi {
             r#"{{"local":"127.0.0.1:{port}","protocol":"{}"}}"#,
             proto.as_str()
         );
-        // gvproxy reports "proxy not found" when the listener is already gone,
+        // EXTERNAL: gvproxy reports "proxy not found" when the listener is already gone,
         // e.g. a retry after the reply to a successful unexpose was lost.
         match post(&self.socket, "/services/forwarder/unexpose", &body) {
             Ok(()) => {
@@ -159,9 +142,6 @@ impl ForwardApi for GvproxyApi {
 }
 
 impl GvproxyApi {
-    /// Have gvproxy serve the guest's TCP `port` on the Unix socket `local`.
-    /// Callers must handle stale-socket cleanup separately so retries never
-    /// unlink a live socket whose first expose response was lost.
     fn expose_unix(&self, local: &Path, port: u16) -> Result<(), ForwardError> {
         if local.as_os_str().len() >= SUN_PATH_MAX {
             return Err(ForwardError::Refused(format!(
@@ -205,19 +185,11 @@ impl GvproxyApi {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpstreamState {
-    /// gvproxy is confirmed to be serving this port's Unix socket.
     Exposed,
-    /// A previous expose, unexpose, or rollback returned an ambiguous error,
-    /// so gvproxy may or may not still hold this pathname in its proxy map.
     Uncertain,
 }
 
-/// Published ports when the forward addresses are not just `127.0.0.1`.
-/// gvproxy listens on one address per expose, and below port 1024 macOS
-/// lets only one wildcard socket own a port, so gvproxy cannot serve
-/// `127.0.0.1:443` and `172.16.1.200:443` at once. Instead gvproxy serves
-/// the guest port on a Unix socket, and the daemon listens on every forward
-/// address and relays to it.
+// EXTERNAL: gvproxy listens on one address per expose, and below port 1024 macOS lets only one wildcard socket own a port.
 pub struct AddressesApi {
     gvproxy: GvproxyApi,
     sockets: PathBuf,
@@ -226,7 +198,6 @@ pub struct AddressesApi {
 }
 
 impl AddressesApi {
-    /// `sockets` is the (private) directory for gvproxy's per-port sockets.
     #[cfg(test)]
     pub fn new(gvproxy: GvproxyApi, sockets: &Path, addrs: &[Ipv4Addr]) -> Self {
         Self::with_budget(
@@ -237,8 +208,6 @@ impl AddressesApi {
         )
     }
 
-    /// Like [`Self::new`], sharing `budget` with the daemon's automatic
-    /// forwarder so combined relays respect one process-wide descriptor cap.
     pub fn with_budget(
         gvproxy: GvproxyApi,
         sockets: &Path,
@@ -261,9 +230,8 @@ impl AddressesApi {
         if self.upstream.get(&port) == Some(&UpstreamState::Exposed) && sock.exists() {
             return Ok(());
         }
-        // Only clean up a stale file left by an earlier crashed VM before the
-        // first expose attempt for this port in this session; never unlink a
-        // pathname whose live gvproxy registration may still exist.
+        // EXTERNAL: gvproxy can bind the Unix socket before its HTTP reply is lost;
+        // unlinking it on retry would prevent new relay connections.
         if !self.upstream.contains_key(&port) {
             let _ = fs::remove_file(sock);
         }
@@ -278,13 +246,9 @@ impl AddressesApi {
             }
             Err(ref e) if is_proxy_already_running(e) => {
                 if sock.exists() {
-                    // The previous expose succeeded in gvproxy before its reply
-                    // was lost, and the socket pathname is still intact.
                     self.upstream.insert(port, UpstreamState::Exposed);
                     return Ok(());
                 }
-                // gvproxy still tracks the proxy but its pathname is missing;
-                // explicitly remove the registration before recreating it.
                 self.unexpose_upstream(port, sock)?;
                 let _ = fs::remove_file(sock);
                 match self.gvproxy.expose_unix(sock, port) {
@@ -300,9 +264,6 @@ impl AddressesApi {
                 }
             }
             Err(e) => {
-                // If an earlier attempt left state uncertain and a dead socket
-                // file is blocking bind, confirm gvproxy does not own it before
-                // removing the file and retrying once.
                 if self.upstream.get(&port) == Some(&UpstreamState::Uncertain) && sock.exists() {
                     match self.gvproxy.unexpose_unix(sock) {
                         Ok(()) => {
@@ -340,8 +301,6 @@ impl AddressesApi {
                 Ok(())
             }
             Err(ref e) if is_proxy_not_found(e) => {
-                // Confirmed absent in gvproxy (e.g. a previous unexpose closed
-                // the socket before its HTTP reply was lost).
                 self.upstream.remove(&port);
                 Ok(())
             }
@@ -360,8 +319,6 @@ impl ForwardApi for AddressesApi {
         }
         let sock = crate::autofwd::Upstream::socket(&self.sockets, port);
         if self.listeners.contains(port) {
-            // If an earlier unexpose was ambiguous, verify or recreate gvproxy's
-            // Unix socket before reporting the already-bound listener healthy.
             return match self.ensure_upstream_exposed(port, &sock) {
                 Ok(()) => Ok(()),
                 Err(e @ ForwardError::Transient(_)) => Err(e),
@@ -372,18 +329,11 @@ impl ForwardApi for AddressesApi {
                 }
             };
         }
-        // Fail fast before creating a gvproxy Unix socket when fewer than the
-        // minimum descriptors needed by any valid bind remain; `listeners.add`
-        // below acquires exact per-socket permits and rolls back on failure.
         if let Err(crate::autofwd::AddError::CapacityExhausted(why)) =
             self.listeners.check_listener_capacity()
         {
             return Err(ForwardError::CapacityExhausted(why));
         }
-        // Have gvproxy listen on the per-port Unix socket before opening the
-        // Mac's TCP listeners, so the very first accepted connection never
-        // races socket creation and transient gvproxy errors do not churn
-        // TCP binds.
         self.ensure_upstream_exposed(port, &sock)?;
         match self.listeners.add(port) {
             Ok(_) => Ok(()),
@@ -408,20 +358,11 @@ impl ForwardApi for AddressesApi {
         }
         let sock = crate::autofwd::Upstream::socket(&self.sockets, port);
         if self.listeners.remove(port) {
-            // Closing the Mac listeners is the removal: the guest no longer
-            // serves the port, so it is released on the Mac whatever gvproxy
-            // says. If gvproxy cannot drop its private Unix socket,
-            // `unexpose_upstream` marks it Uncertain so `Forwards::remove`
-            // keeps it in `cleanup_pending` for quiet background retries; a
-            // re-add cancels the retry and reconciles via
-            // `ensure_upstream_exposed`, and `Drop` cleans up at session end.
             if self.unexpose_upstream(port, &sock).is_ok() {
                 let _ = fs::remove_file(&sock);
             }
             return Ok(());
         }
-        // No Mac listener (a refused port): this call only cleans up gvproxy's
-        // socket, so report failures and let the worker retry.
         self.unexpose_upstream(port, &sock)?;
         let _ = fs::remove_file(&sock);
         Ok(())
@@ -607,8 +548,6 @@ pub(super) fn http_post(path: &str, body: &str) -> String {
     )
 }
 
-/// `Ok` on a 200; `Refused` on a parsed non-200 HTTP response (whose body
-/// carries gvproxy's error); `Transient` on a truncated or malformed response.
 pub(super) fn parse_response(resp: &str) -> Result<(), ForwardError> {
     let Some((head, body)) = resp.split_once("\r\n\r\n") else {
         return Err(ForwardError::Transient(format!(

@@ -118,7 +118,6 @@ fn serve_streams_progress_for_plain_k8s_reset_only_when_requested() {
         }
     });
 
-    // 1. Plain reset with `progress: true` streams lock-wait and guest progress.
     let held_op = d.k8s_op.lock().unwrap();
     let (client_sock, server_sock) = UnixStream::pair().unwrap();
     let daemon_srv = d.clone();
@@ -174,7 +173,6 @@ fn serve_streams_progress_for_plain_k8s_reset_only_when_requested() {
     assert_eq!(resp["id"], 1);
     assert!(resp.get("error").is_none());
 
-    // 2. Legacy plain reset without `progress` emits zero notifications.
     let (client_sock, server_sock) = UnixStream::pair().unwrap();
     let daemon_srv = d.clone();
     let srv = thread::spawn(move || daemon_srv.serve(server_sock));
@@ -249,8 +247,6 @@ fn serve_k8s_reset_images_completes_cleanup_when_client_stops_reading() {
         k.kubeconfig = Some(kc.clone());
     }
 
-    // Guest sends enough progress frames to overflow the Unix socket buffer
-    // while the client keeps the socket open without reading.
     let guest = thread::spawn(move || {
         let (mut conn, _) = guest_listener.accept().unwrap();
         accept_k8s_hello(&mut conn);
@@ -280,7 +276,6 @@ fn serve_k8s_reset_images_completes_cleanup_when_client_stops_reading() {
     .unwrap();
     line.push(b'\n');
     client_sock.write_all(&line).unwrap();
-    // Keep `client_sock` open without reading until the server finishes.
 
     let started = Instant::now();
     srv.join().unwrap();
@@ -322,7 +317,6 @@ fn serve_k8s_reset_images_heartbeats_and_persists_while_kubeconfig_lock_held() {
     .save(&home)
     .unwrap();
 
-    // Hold the shared kubeconfig lock before starting the reset.
     let lock_path = kube_dir.join(".katamaran-kubeconfig.lock");
     let lock_file = OpenOptions::new()
         .read(true)
@@ -385,8 +379,6 @@ fn serve_k8s_reset_images_heartbeats_and_persists_while_kubeconfig_lock_held() {
             if v["params"]["message"] == "waiting for kubeconfig lock" {
                 lock_heartbeats += 1;
                 if lock_heartbeats == 2 {
-                    // Confirmed cluster deletion must ALREADY be persisted
-                    // before waiting on the shared kubeconfig lock.
                     assert!(
                         !Config::load(&home).unwrap().kubernetes,
                         "kubernetes=false must be persisted before kubeconfig cleanup"
@@ -405,7 +397,6 @@ fn serve_k8s_reset_images_heartbeats_and_persists_while_kubeconfig_lock_held() {
         "expected periodic kubeconfig lock heartbeats, got {lock_heartbeats}"
     );
 
-    // Verify the healthy connection can still be reused after restoring write timeout.
     let mut status_req = serde_json::to_vec(&Request::new(2, &Call::Status)).unwrap();
     status_req.push(b'\n');
     writer.write_all(&status_req).unwrap();
@@ -424,9 +415,6 @@ fn serve_k8s_reset_images_heartbeats_and_persists_while_kubeconfig_lock_held() {
 
 #[test]
 fn k8s_reset_images_bounds_stuck_kubeconfig_lock_with_partial_outcome() {
-    // 1. Stuck shared kubeconfig lock: emits heartbeats within the finite deadline,
-    //    then returns a partial outcome stating the guest reset succeeded while
-    //    ~/.kube/config cleanup timed out.
     let root1 = temp("k8s-kcto1");
     let home1 = root1.join("h");
     let user1 = root1.join("u");
@@ -508,8 +496,6 @@ fn k8s_reset_images_bounds_stuck_kubeconfig_lock_with_partial_outcome() {
     drop(lock1);
     fs::remove_dir_all(&root1).unwrap();
 
-    // 2. Plain reset with stuck shared kubeconfig lock: also reports partial outcome
-    //    (without claiming cached images were cleared) and persists kubernetes = false.
     let root3 = temp("k8s-kcto3");
     let home3 = root3.join("h");
     let user3 = root3.join("u");
@@ -639,16 +625,12 @@ fn k8s_plain_reset_disables_autostart_when_deferred_reclamation_fails_after_deta
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let home_check = home.clone();
     let guest = thread::spawn(move || {
-        // 1. Reclamation error after plain-reset ResetDataCleared.
         let (mut conn, _) = listener.accept().unwrap();
         accept_k8s_hello(&mut conn);
         let req = kat_proto::k8s::read(&mut conn).unwrap().unwrap();
         assert_eq!(req, kat_proto::k8s::K8sMsg::Reset { images: false });
         kat_proto::k8s::write(&mut conn, &kat_proto::k8s::K8sMsg::ResetAccepted).unwrap();
         kat_proto::k8s::write(&mut conn, &kat_proto::k8s::K8sMsg::ResetDataCleared).unwrap();
-        // Wait until the daemon has reacted to the checkpoint before sending the
-        // follow-up error — verifying `kubernetes = false` is persisted IMMEDIATELY
-        // while the reset is still in flight.
         release_rx.recv().unwrap();
         assert!(
             !Config::load(&home_check).unwrap().kubernetes,
@@ -660,7 +642,6 @@ fn k8s_plain_reset_disables_autostart_when_deferred_reclamation_fails_after_deta
         )
         .unwrap();
 
-        // 2. Lost connection after plain-reset ResetDataCleared.
         let (mut conn, _) = listener.accept().unwrap();
         accept_k8s_hello(&mut conn);
         let req = kat_proto::k8s::read(&mut conn).unwrap().unwrap();
@@ -688,8 +669,6 @@ fn k8s_plain_reset_disables_autostart_when_deferred_reclamation_fails_after_deta
         "kubernetes auto-start must be disabled after detached datastore failure"
     );
 
-    // Re-enable kubernetes and verify a lost guest reply after immediate
-    // ResetDataCleared still disables auto-start.
     Config {
         kubernetes: true,
         ..Config::default()
@@ -743,9 +722,6 @@ fn k8s_reset_retries_persisting_autostart_disable_after_transient_checkpoint_wri
         d.k8s.lock().unwrap().state = "running".into();
     }
 
-    // Make `home` read-only so the immediate `config.toml.tmp.*` write at the
-    // ResetDataCleared checkpoint fails transiently, then restore writability
-    // before the guest sends `Done`.
     let _restore = RestoreMode(home.clone());
     fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).unwrap();
 
@@ -759,12 +735,10 @@ fn k8s_reset_retries_persisting_autostart_disable_after_transient_checkpoint_wri
         kat_proto::k8s::write(&mut conn, &kat_proto::k8s::K8sMsg::ResetAccepted).unwrap();
         kat_proto::k8s::write(&mut conn, &kat_proto::k8s::K8sMsg::ResetDataCleared).unwrap();
         checkpoint_rx.recv().unwrap();
-        // Confirm the checkpoint save failed while `home` was read-only.
         assert!(
             Config::load(&home_guest).unwrap().kubernetes,
             "checkpoint save should have failed while home was read-only"
         );
-        // Restore writability before sending Done so the completion retry succeeds.
         fs::set_permissions(&home_guest, fs::Permissions::from_mode(0o755)).unwrap();
         kat_proto::k8s::write(&mut conn, &kat_proto::k8s::K8sMsg::Done).unwrap();
     });

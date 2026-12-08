@@ -2,8 +2,6 @@ import AppKit
 import Testing
 @testable import KatamaranApp
 
-// MARK: Fixtures
-
 private func container(_ name: String, image: String = "nginx:alpine", state: String = "running",
                        status: String = "Up 5 minutes", project: String? = nil, service: String? = nil,
                        id: String? = nil, ports: [(UInt16, UInt16?)] = [], volumes: [String] = []) -> ContainerSummary {
@@ -18,7 +16,6 @@ private func container(_ name: String, image: String = "nginx:alpine", state: St
         Mounts: volumes.map { ContainerMount(type: "volume", Name: $0, Source: nil, Destination: "/data", RW: true) })
 }
 
-/// What `GET /containers/json` returned for a Compose service, trimmed.
 private let containersJSON = """
 [{"Id":"0569da2af910ce4c2f251015da1719cf03f227bdccfa099c55a5ef3828fa4fe3","Names":["/shop-web-1"],
   "Image":"nginx:alpine","ImageID":"sha256:0563c36f","Command":"/docker-entrypoint.sh nginx -g 'daemon off;'",
@@ -35,8 +32,6 @@ private let containersJSON = """
   "SomethingNew":{"x":1}}]
 """
 
-// MARK: HTTP and streams
-
 @Test func chunkedBodiesDecodeAcrossArbitrarySplits() throws {
     let body = "4\r\nWiki\r\n6;ext=1\r\npedia \r\nE\r\nin \r\n\r\nchunks.\r\n0\r\n\r\n"
     let bytes = Array(body.utf8)
@@ -47,7 +42,6 @@ private let containersJSON = """
         #expect(String(decoding: out, as: UTF8.self) == "Wikipedia in \r\n\r\nchunks.", "split at \(split)")
         #expect(d.finished)
     }
-    // One byte at a time.
     var d = ChunkedDecoder()
     var out = Data()
     for b in bytes { out += try d.feed(Data([b])) }
@@ -88,7 +82,6 @@ private let containersJSON = """
     #expect(s.flush() == Data("tail".utf8))
     #expect(s.flush() == nil)
 
-    // Many lines in one chunk should stay linear and preserve order & CRLF stripping.
     var big = LineSplitter()
     let count = 5_000
     let payload = (0..<count).map { "line-\($0)\r\n" }.joined() + "partial"
@@ -107,7 +100,6 @@ private let containersJSON = """
     }
     let bytes = frame(1, "out line\n") + frame(2, "err line\n") + frame(1, String(repeating: "x", count: 300))
     var d = LogDemuxer(multiplexed: true)
-    // A frame header split across reads.
     var got = d.feed(Data(bytes[..<5]))
     #expect(got.isEmpty)
     got = d.feed(Data(bytes[5..<36]))
@@ -121,7 +113,6 @@ private let containersJSON = """
     #expect(tty.feed(Data("raw\n".utf8)).map(\.1) == [Data("raw\n".utf8)])
 }
 
-/// A one-shot HTTP server on a Unix socket: answers the first request with `response`.
 private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (String, Thread) {
     let (path, fd) = try TestSocket.bindUnix(prefix: "kat", backlog: 1)
     let t = Thread {
@@ -182,8 +173,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(message == "No such container")
 }
 
-// MARK: Models
-
 @Test func containersDecodeAndIgnoreUnknownFields() throws {
     let list = try JSONDecoder().decode([ContainerSummary].self, from: Data(containersJSON.utf8))
     let c = try #require(list.first)
@@ -191,7 +180,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(c.shortID == "0569da2af910")
     #expect(c.project == "shop")
     #expect(c.service == "web")
-    // IPv4 and IPv6 bindings are one port; unpublished ports aren't listed.
     #expect(c.publishedPorts == [18080])
     #expect(c.networkNames == ["shop_default"])
     #expect(c.volumeNames == ["pgdata"])
@@ -201,7 +189,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
 @Test func healthFollowsStateAndExitCode() {
     #expect(container("a", state: "exited", status: "Exited (0) 2 minutes ago").health == .stopped)
     #expect(container("a", state: "exited", status: "Exited (1) 2 minutes ago").health == .failed)
-    // Stopped by `docker stop`: SIGKILL or SIGTERM, not a failure.
     #expect(container("a", state: "exited", status: "Exited (137) 1 hour ago").health == .stopped)
     #expect(container("a", state: "running", status: "Up 3 minutes (unhealthy)").health == .failed)
     #expect(container("a", state: "restarting", status: "Restarting (1) 4 seconds ago").health == .transitional)
@@ -251,7 +238,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     """
     let (cur, pre) = try StatsSample.parse(Data(json.utf8))
     let prev = try #require(pre)
-    // 1 s of CPU over 4 s of system time on 4 CPUs: one CPU busy.
     #expect(abs(cur.cpuPercent(since: prev) - 100) < 0.001)
     #expect(cur.memoryUsed == 100_000_000)
     #expect(cur.memoryLimit == 4_294_967_296)
@@ -265,7 +251,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     later.blockWrite += 1000
     let r = later.rates(since: cur)
     #expect(r.rx == 1024 && r.tx == 0 && r.write == 500)
-    // Counters that went backwards (a restart) are not negative rates.
     later.netTx = 0
     #expect(later.rates(since: cur).tx == 0)
     #expect(prev.cpuPercent(since: cur) == 0)
@@ -303,8 +288,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(!n[1].builtIn && n[1].subnets.isEmpty)
 }
 
-// MARK: Grouping
-
 @Test func composeProjectsGroupAndSortByService() {
     let all = [
         container("shop-web-1", project: "shop", service: "web"),
@@ -316,12 +299,10 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     ]
     let sections = ContainerList.sections(all)
     #expect(sections.map(\.kind) == [.running, .stopped])
-    // A project with one running container is running, and keeps its stopped ones.
     #expect(sections[0].items.map(\.key) == ["container:" + all[1].Id, "project:shop"])
     guard case .project(let shop) = sections[0].items[1] else { Issue.record("no project"); return }
     #expect(shop.containers.map(\.service) == ["db", "web"])
     #expect(shop.runningCount == 1 && shop.anyRunning)
-    // Case-insensitive names.
     #expect(sections[1].items.map(\.sortName) == ["Alpha", "migrate", "old"])
 }
 
@@ -340,10 +321,8 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
             }
         }
     }
-    // A matching container keeps its project, without the others in it.
     #expect(names("POSTGRES") == ["shop-db-1"])
     #expect(keys("postgres") == ["project:shop"])
-    // A matching project keeps all its containers.
     #expect(names("shop") == ["shop-db-1", "shop-web-1"])
     #expect(names("deadbeef") == ["cache"])
     #expect(names("  redis ") == ["cache"])
@@ -364,7 +343,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
 }
 
 @Test func manyContainersGroupQuickly() {
-    // The list regroups on every Docker event; keep it cheap at a few hundred.
     let all = (0..<500).map { i in
         container("svc-\(i)", state: i % 3 == 0 ? "exited" : "running", status: "x",
                   project: i % 2 == 0 ? "p\(i % 10)" : nil, service: "s\(i)", id: String(format: "%064d", i))
@@ -386,8 +364,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     let f = UsageSections(["alpha", "beta"], query: "ALP", name: { $0 }, search: { [$0] }, inUse: { _ in false })
     #expect(f.inUse.isEmpty && f.unused == ["alpha"])
 }
-
-// MARK: Small helpers
 
 @Test func imageIconsGoByRepository() {
     #expect(ImageIcon.baseName("docker.io/library/postgres:17-alpine") == "postgres")
@@ -476,7 +452,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
             }
             let sorted = rows.sorted(by: cmp)
             #expect(sorted.count == rows.count)
-            // Equal CPU (0.0) tie-breaks deterministically by id ("a" before "c"), and NaNs sort after finite values.
             if key == "cpu" {
                 let ids = sorted.map(\.id)
                 if asc {
@@ -493,7 +468,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     let clock = ContinuousClock()
     let callbackQueue = DispatchQueue(label: "katamaran.test.docker-keepalive")
 
-    // Content-Length error on keep-alive connection.
     let body = #"{"message":"keep-alive error"}"#
     let (p1, close1) = try TestSocket.serveKeepAlive(
         prefix: "kat-ka",
@@ -518,7 +492,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(peer1.elapsed < .seconds(3.5))
     #expect(elapsed1 < .seconds(3.5))
 
-    // Chunked error on keep-alive connection.
     let chunkedBody = #"{"message":"chunked keep-alive"}"#
     let hexLen = String(chunkedBody.utf8.count, radix: 16)
     let (p2, close2) = try TestSocket.serveKeepAlive(
@@ -561,7 +534,7 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     var len = socklen_t(MemoryLayout<Int32>.size)
     #expect(getsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, &len) == 0)
     #expect(noSigPipe != 0)
-    // Peer already closed before accept(): write must fail with EPIPE, not kill the runner with SIGPIPE.
+    // EXTERNAL: Peer already closed before accept(): write must fail with EPIPE, not kill the runner with SIGPIPE.
     // Retry briefly in case a concurrent Process spawn's fdcopy() held the peer fd open for a moment.
     var sawBrokenPipe = false
     for _ in 0..<20 {
@@ -659,7 +632,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
                         TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
                     }
                 } else {
-                    // Keep /events open until teardown so the 2s retry timer never fires mid-test.
                     TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
                     _ = stopEvents.wait(timeout: .now() + 5)
                 }
@@ -691,20 +663,17 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     }
     #expect(state.didArrive)
 
-    // Disconnect and immediately reconnect to the exact same socket path while fetch #1 is in flight.
     store.follow(nil)
     #expect(store.loading.isEmpty)
     store.follow(try readyStatus())
     #expect(store.connectionEpoch > epoch1)
     #expect(store.loading.contains(.containers))
 
-    // Let fetch #1 finish first and wait deterministically for its main-queue completion to run.
     releaseFirstList.signal()
     _ = await settledIter.next()
     #expect(store.containers.isEmpty)
     #expect(store.loading.contains(.containers))
 
-    // Now let fetch #2 finish: new connection data applies cleanly.
     releaseSecondList.signal()
     for _ in 0..<250 where !store.loaded.contains(.containers) {
         try await Task.sleep(for: .milliseconds(10))
@@ -714,8 +683,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     settledContinuation.finish()
     store.follow(nil)
 }
-
-// MARK: KAT-13 Hardening Tests
 
 @Test func httpRequestBuilderRejectsCRLFWhitespaceAndControlBytes() throws {
     for badMethod in ["", "GET ", "GET\r\n", "G\0T", "GET/POST"] {
@@ -756,7 +723,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
 }
 
 @Test func httpUnixClientEnforcesFramingEOFAndHeaderCaps() async throws {
-    // 1. Truncated Content-Length and missing final chunked CRLF throw SocketError.
     #expect(throws: SocketError.self) {
         _ = try DockerClient.parse(Data("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi".utf8))
     }
@@ -773,14 +739,12 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
         _ = try DockerClient.parse(Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\n12".utf8))
     }
 
-    // 2. Oversized response headers (> 64 KiB) rejected cleanly.
     let bigHeader = "HTTP/1.1 200 OK\r\nX-Big: " + String(repeating: "a", count: HTTPUnixClient.maxHeaderBytes + 64) + "\r\n\r\n"
     let (pBig, _) = try serve([bigHeader], delay: 0)
     #expect(throws: SocketError.self) {
         _ = try DockerClient(socketPath: pBig).request("GET", "/_ping", timeout: 2)
     }
 
-    // 3. DockerStream throws protocolError on truncated Content-Length or truncated chunked EOF.
     let (pTruncCL, _) = try serve(["HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial"], delay: 0)
     let s1 = DockerStream(socketPath: pTruncCL, path: "/events")
     let err1: Error? = await withCheckedContinuation { cont in
@@ -826,17 +790,14 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
                         return s.containerCalls
                     }
                     if n == 1 {
-                        // Initial follow refresh
                         let body = #"[{"Id":"c0","Names":["/init"],"Image":"alpine","State":"running","Status":"Up"}]"#
                         TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
                     } else if n == 2 {
-                        // Slow [.containers, .volumes] refresh
                         state.withLock { $0.slowContainersArrived = true }
                         _ = releaseSlowContainers.wait(timeout: .now() + 5)
                         let body = #"[{"Id":"c-stale","Names":["/stale"],"Image":"alpine","State":"running","Status":"Up"}]"#
                         TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
                     } else {
-                        // Fast [.containers] refresh
                         let body = #"[{"Id":"c-fresh","Names":["/fresh"],"Image":"alpine","State":"running","Status":"Up"}]"#
                         TestSocket.writeAll(c, "HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
                     }
@@ -867,7 +828,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     for _ in 0..<250 where !store.loaded.contains(.containers) { try await Task.sleep(for: .milliseconds(10)) }
     #expect(store.containers.map(\.name) == ["init"])
 
-    // Start slow [.containers, .volumes] refresh, wait for its containers request to arrive, then start fast [.containers].
     store.refresh([.containers, .volumes])
     for _ in 0..<250 where !state.current.slowContainersArrived {
         try await Task.sleep(for: .milliseconds(10))
@@ -877,10 +837,8 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
         try await Task.sleep(for: .milliseconds(10))
     }
     #expect(store.containers.map(\.name) == ["fresh"])
-    // Slow refresh is still waiting on volumes.
     #expect(store.loading == [.volumes])
 
-    // Release slow containers + volumes: stale containers must NOT overwrite "fresh", while volumes updates.
     releaseSlowContainers.signal()
     releaseSlowVolumes.signal()
     for _ in 0..<250 where !store.loaded.contains(.volumes) {
@@ -1003,7 +961,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     for _ in 0..<250 where !(inspectCalls.current >= 1 && detail.inspecting == nil) {
         try await Task.sleep(for: .milliseconds(10))
     }
-    // Transient failure must clear `inspecting` so subsequent refresh can recover.
     #expect(detail.inspect == nil)
     #expect(detail.inspecting == nil)
 
@@ -1086,19 +1043,16 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(state.current.firstArrived)
     #expect(detail.inspecting == "cid1")
 
-    // Window miniaturizes / hides while inspect #1 is in flight.
     store.setActive(false)
     detail.setActive(false)
     #expect(detail.inspecting == nil)
 
-    // Release #1 and wait deterministically for its MainActor completion.
     releaseFirstInspect.signal()
     _ = await settledIter.next()
     #expect(detail.inspect == nil)
     #expect(detail.inspecting == nil)
     #expect(state.current.inspectCalls == 1)
 
-    // Window un-miniaturizes / unhides: inspect #2 must run and succeed.
     store.setActive(true)
     detail.setActive(true)
     _ = await settledIter.next()
@@ -1180,7 +1134,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     }
     #expect(detail.inspecting == "cid1")
 
-    // Store disconnects without detail.setActive(false): completion #1 must still clear `inspecting`.
     store.setActive(false)
     releaseFirstInspect.signal()
     _ = await settledIter.next()
@@ -1277,14 +1230,12 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     }.start()
 
     let model = AppModel(daemon: DaemonClient(socketPath: path), startPolling: false)
-    // 1. Force refresh (e.g. menu open) fetches config.get -> sets restartRequired = true, skips stats.
     model.refresh(force: true)
     for _ in 0..<250 where model.status == nil { try await Task.sleep(for: .milliseconds(10)) }
     #expect(model.restartRequired)
     let m1 = state.withLock { let m = $0.methods; $0.methods.removeAll(); return m }
     #expect(m1 == ["status", "config.get"])
 
-    // 2. Inactive background poll fetches ONLY status and preserves restartRequired = true.
     model.refresh(force: false)
     for _ in 0..<250 where state.current.methods.isEmpty {
         try await Task.sleep(for: .milliseconds(10))
@@ -1294,7 +1245,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     let m2 = state.withLock { let m = $0.methods; $0.methods.removeAll(); return m }
     #expect(m2 == ["status"])
 
-    // 3. Main window active fetches status + stats + config.get.
     model.setMainWindowActive(true)
     for _ in 0..<250 where state.current.methods.count < 3 {
         try await Task.sleep(for: .milliseconds(10))
@@ -1302,7 +1252,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     let m3 = state.withLock { let m = $0.methods; $0.methods.removeAll(); return m }
     #expect(m3 == ["status", "stats", "config.get"])
 
-    // 4. Daemon down clears restartRequired.
     state.withLock { $0.daemonUp = false }
     model.refresh(force: false)
     for _ in 0..<250 where model.status != nil { try await Task.sleep(for: .milliseconds(10)) }
@@ -1320,7 +1269,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(!view.hasPendingFlush)
     #expect(view.renderedText == "line 1\nline 2\n")
 
-    // clear() cancels pending buffered appends.
     view.append(["pending line"], error: false)
     #expect(view.hasPendingFlush)
     view.clear()
@@ -1429,7 +1377,6 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     let zeroNet = "↓ \(rate(0))   ↑ \(rate(0))"
     #expect(tab.netSummaryText != zeroNet && tab.netSummaryText != "-")
 
-    // Tab switch preserves history, but resets prev so reconnect does not compute a bogus rate delta.
     tab.setActive(false)
     #expect(!tab.hasPrevSample)
     #expect(tab.historyCounts == (2, 2, 2, 2))
@@ -1439,14 +1386,12 @@ private func serve(_ response: [String], delay: TimeInterval = 0.05) throws -> (
     #expect(tab.historyCounts == (3, 3, 3, 3))
     #expect(tab.netSummaryText == zeroNet)
 
-    // Stop and start of the same container resets history and prev.
     tab.show(stopped, nil)
     tab.show(running, inspect1)
     #expect(!tab.hasPrevSample)
     #expect(tab.historyCounts == (0, 0, 0, 0))
     #expect(tab.netSummaryText == "-")
 
-    // Off-tab restart detected via inspect.State.StartedAt change resets history and prev.
     tab.received(sampleJSON(read: "2026-11-29T01:01:00.000Z", rx: 500))
     #expect(tab.historyCounts == (1, 1, 1, 1))
     tab.setActive(false)

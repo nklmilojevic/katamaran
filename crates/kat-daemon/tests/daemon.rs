@@ -1,9 +1,3 @@
-//! The background daemon driven through the CLI, and the LaunchAgent that
-//! `katamaran setup` installs. Ignored by default; `cargo xtask test-vm`
-//! builds everything and runs them. Every test uses its own KATAMARAN_HOME
-//! (and, for setup, its own HOME and a suffixed label), and a Drop guard
-//! stops whatever it started even when an assertion fails.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -13,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn root() -> PathBuf {
-    // Canonical, so socket paths stay under SUN_LEN.
+    // EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
@@ -21,7 +15,6 @@ fn katamaran() -> PathBuf {
     root().join("target/release/katamaran")
 }
 
-/// Run the CLI against `home` (and optionally a fake user HOME).
 fn cli(home: &Path, user_home: Option<&Path>, args: &[&str]) -> Output {
     let mut cmd = Command::new(katamaran());
     cmd.args(args)
@@ -57,7 +50,6 @@ fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// A daemon this test spawned: SIGTERM (which stops the VM), then SIGKILL.
 struct Daemon {
     child: Child,
     home: PathBuf,
@@ -119,7 +111,6 @@ fn daemon_runs_the_vm_for_the_cli() {
     let home = root().join(format!("target/tdh-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    // Small VM; saved before the daemon starts, applied at start.
     ok(
         &cli(
             &home,
@@ -151,7 +142,6 @@ fn daemon_runs_the_vm_for_the_cli() {
     assert!(human.starts_with("katamaran: running"), "{human}");
     assert!(human.contains("2 CPUs · 2048 MiB"), "{human}");
 
-    // Guest usage arrives within a couple of sample intervals.
     wait_until("a usage sample", Duration::from_secs(10), || {
         status_json(&home)["usage"]["guest_mem_total_mib"]
             .as_u64()
@@ -162,7 +152,6 @@ fn daemon_runs_the_vm_for_the_cli() {
     assert!(logs.contains("docker ready"), "logs: {logs}");
     assert!(logs.contains("state starting -> running"), "logs: {logs}");
 
-    // Follow: a line written after the follower attached reaches it.
     let mut follower = Command::new(katamaran())
         .args(["logs", "-f", "-n", "1"])
         .env("KATAMARAN_HOME", &home)
@@ -201,7 +190,6 @@ fn daemon_runs_the_vm_for_the_cli() {
         "config set",
     );
 
-    // One daemon per home: a second daemon and `run` both refuse.
     let second = cli(&home, None, &["daemon", "--no-log-file"]);
     assert!(!second.status.success());
     assert!(
@@ -211,7 +199,6 @@ fn daemon_runs_the_vm_for_the_cli() {
     let run = cli(&home, None, &["run"]);
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("already running"));
-    // A start while running is a no-op.
     let again = ok(&cli(&home, None, &["start"]), "start again");
     assert!(again.contains("already running"), "{again}");
 
@@ -222,10 +209,8 @@ fn daemon_runs_the_vm_for_the_cli() {
     assert_eq!(s["state"], "stopped", "{s}");
     assert_eq!(s["docker"]["state"], "stopped", "{s}");
     assert!(s.get("vm").is_none(), "{s}");
-    // The daemon outlives the VM.
     assert!(matches!(daemon.child.try_wait(), Ok(None)));
 
-    // Restart from stopped boots again; SIGTERM stops the VM and the daemon.
     ok(&cli(&home, None, &["restart"]), "restart");
     assert_eq!(status_json(&home)["state"], "running");
     unsafe { libc::kill(daemon.child.id() as i32, libc::SIGTERM) };
@@ -243,8 +228,6 @@ fn daemon_runs_the_vm_for_the_cli() {
     assert!(log.contains("VM stopped"), "{log}");
 }
 
-/// `ulimit -Sn` and `ulimit -Hn` in a fresh container on the VM's own
-/// Docker socket (never the host's Docker context).
 fn container_nofile(socket: &Path) -> (String, String) {
     let out = Command::new("docker")
         .env("DOCKER_HOST", format!("unix://{}", socket.display()))
@@ -273,7 +256,7 @@ fn containers_inherit_the_configured_nofile_limit() {
     let home = root().join(format!("target/tdn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    // Above the kernel's stock fs.nr_open (1048576), so init must raise it.
+    // EXTERNAL: Above the kernel's stock fs.nr_open (1048576), so init must raise it.
     ok(
         &cli(
             &home,
@@ -337,7 +320,6 @@ fn guest_raises_default_inotify_limits_and_persists_configured_sysctls() {
     let _daemon = Daemon::spawn(&home);
     ok(&cli(&home, None, &["start"]), "start");
 
-    // Built-in defaults raise inotify limits and vm.max_map_count at boot.
     let instances: u64 = vm_sysctl(&home, "fs.inotify.max_user_instances")
         .parse()
         .expect("max_user_instances int");
@@ -351,8 +333,6 @@ fn guest_raises_default_inotify_limits_and_persists_configured_sysctls() {
     assert!(watches >= 1_048_576, "expected >= 1048576, got {watches}");
     assert!(map_count >= 262_144, "expected >= 262144, got {map_count}");
 
-    // Configured sysctls override defaults (including downward) and support
-    // space-separated values across restarts.
     ok(
         &cli(
             &home,
@@ -387,8 +367,6 @@ fn guest_raises_default_inotify_limits_and_persists_configured_sysctls() {
     );
     assert!(status_json(&home).get("error").is_none());
 
-    // A nonexistent kernel sysctl surfaces a warning/status error while valid
-    // siblings still apply and Docker still comes up.
     ok(
         &cli(
             &home,
@@ -411,7 +389,6 @@ fn guest_raises_default_inotify_limits_and_persists_configured_sysctls() {
         "expected sysctl error in status, got: {st}"
     );
 
-    // Clearing sysctls removes [sysctls] from config.toml and restores defaults.
     ok(
         &cli(&home, None, &["config", "set", "sysctls="]),
         "clear sysctls",
@@ -426,7 +403,6 @@ fn guest_raises_default_inotify_limits_and_persists_configured_sysctls() {
     assert!(status_json(&home).get("error").is_none());
 }
 
-/// Undo `katamaran setup` whatever happens.
 struct Installed {
     home: PathBuf,
     user_home: PathBuf,
@@ -503,12 +479,10 @@ fn setup_installs_a_launch_agent_and_uninstall_removes_it() {
         assert!(inspect.status.success(), "{out}");
         let text = String::from_utf8_lossy(&inspect.stdout);
         assert!(text.contains(&home.join("run/docker.sock").display().to_string()));
-        // Not made the default without --default.
         let current = docker(&["context", "show"]).unwrap();
         assert_ne!(String::from_utf8_lossy(&current.stdout).trim(), context);
     }
 
-    // launchd runs the daemon (RunAtLoad with --start); the CLI waits for Docker.
     let start = ok(&cli(&home, Some(&user_home), &["start"]), "start");
     assert!(
         start.contains("Docker ready") || start.contains("already running"),
@@ -518,7 +492,7 @@ fn setup_installs_a_launch_agent_and_uninstall_removes_it() {
     assert_eq!(s["daemon"]["launchd_label"], label.as_str(), "{s}");
     let first_pid = s["daemon"]["pid"].as_u64().unwrap();
 
-    // KeepAlive: a crashed daemon comes back (launchd throttles respawns to 10 s).
+    // EXTERNAL: KeepAlive: a crashed daemon comes back (launchd throttles respawns to 10 s).
     unsafe { libc::kill(first_pid as i32, libc::SIGABRT) };
     wait_until(
         "launchd to restart the daemon",

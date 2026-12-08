@@ -311,17 +311,16 @@ pub mod run {
 
     use super::{Amd64, Permissions, VmConfig};
 
-    /// Guest CID. The host is always CID 2.
     const GUEST_CID: u64 = 3;
-    /// gvproxy sends frames up to its MTU (64 KiB) and never segments.
-    /// Offering the guest-receive offloads makes Linux post 64 KiB receive
-    /// buffers ("big packets") instead of 1.5 KiB ones, and lets gvproxy
-    /// in-process leave TCP and UDP checksums to the guest (NEEDS_CSUM).
-    /// For transmit only checksum offload (CSUM) is offered: the guest sends
-    /// whole frames (the MTU makes TSO pointless) with scatter-gather and
-    /// without computing checksums, which gVisor does not verify (its link
-    /// declares receive checksum offload) since nothing on the way can
-    /// corrupt a frame.
+    // EXTERNAL: gvproxy sends frames up to its MTU (64 KiB) and never segments.
+    // Offering the guest-receive offloads makes Linux post 64 KiB receive
+    // buffers ("big packets") instead of 1.5 KiB ones, and lets gvproxy
+    // in-process leave TCP and UDP checksums to the guest (NEEDS_CSUM).
+    // For transmit only checksum offload (CSUM) is offered: the guest sends
+    // whole frames (the MTU makes TSO pointless) with scatter-gather and
+    // without computing checksums, which gVisor does not verify (its link
+    // declares receive checksum offload) since nothing on the way can
+    // corrupt a frame.
     const NET_FEATURES: u32 = (1 << VIRTIO_NET_F_CSUM)
         | (1 << VIRTIO_NET_F_GUEST_CSUM)
         | (1 << VIRTIO_NET_F_GUEST_TSO4)
@@ -344,9 +343,7 @@ pub mod run {
     pub fn run(cfg: &VmConfig) -> anyhow::Result<()> {
         cfg.validate()?;
         let err = |e: krun::VmmError| anyhow!("{e}");
-        crate::vmctl::block_signals().context("block control signals")?;
-        // Keep vCPU threads, in-process gvproxy and device workers on P-cores
-        // with low wakeup latency when the host has background load.
+        crate::vmctl::install_signal_handlers().context("install control signal handlers")?;
         set_interactive_qos();
 
         let console_out = OpenOptions::new()
@@ -354,7 +351,7 @@ pub mod run {
             .append(true)
             .open(&cfg.console_log)
             .with_context(|| format!("open console log {}", cfg.console_log.display()))?;
-        // Port 0 with an empty name and terminal properties is the guest's hvc0.
+        // EXTERNAL: Port 0 with an empty name and terminal properties is the guest's hvc0.
         // libkrun duplicates the descriptor, so ours can close.
         let output = krun::port_io::output_to_raw_fd_dup(console_out.as_raw_fd())
             .map_err(|e| anyhow!("console fd: {e}"))?;
@@ -362,24 +359,13 @@ pub mod run {
         console.add_console_port("", output);
         let console = console.build().map_err(err)?;
 
-        // `TsiFlags::empty()` disables all TSI hijacking so guest processes
-        // cannot proxy into host Unix/TCP sockets. Every `HostListener` below
-        // (including `VM_EXEC_PORT`, which grants VM root) is registered with
-        // `listen = true`: libkrun's vsock muxer (`muxer.rs:process_op_request`
-        // and `send_stream_pkt`) rejects guest-initiated `VSOCK_OP_REQUEST` /
-        // `is_host_listener_id` packets with `MuxerRx::Reset`, and `muxer_rxq.rs`
-        // stamps `src_cid = VSOCK_HOST_CID` only on connections accepted from
-        // the host-side `UnixAcceptorProxy` socket inside the mode-0700 run dir.
+        // EXTERNAL: libkrun `TsiFlags::empty()` disables TSI socket hijacking; `listen = true` ports accept only host-initiated connections and reset guest connects.
         let mut vsock = VsockDevice::new(GUEST_CID, TsiFlags::empty()).map_err(err)?;
         let control = cfg
             .control_socket
             .to_str()
             .context("control socket path is not utf-8")?;
         vsock.add_unix_port(kat_proto::CONTROL_PORT, control, false);
-        // Host changes to the shares, dropped from the guest's caches.
-        // Registered with `listen = true` so guest containers cannot dial
-        // `FSCACHE_PORT` or hijack host FSEvents; the host connects once the
-        // guest agent listens and sends its `KATF` ready handshake.
         let fscache = match crate::fscache::Timeouts::from_env() {
             Some(t) if !cfg.shares.is_empty() => {
                 let sock = crate::fscache::socket_path(&cfg.control_socket);
@@ -391,7 +377,6 @@ pub mod run {
             _ => None,
         };
         for l in &cfg.host_listeners {
-            // libkrun refuses to bind over a stale socket from a previous run.
             let _ = std::fs::remove_file(&l.path);
             let path = l.path.to_str().context("listener path is not utf-8")?;
             if l.kernel_only && l.loopback_tcp {
@@ -407,7 +392,6 @@ pub mod run {
         devices.add(console);
         devices.add(vsock);
         devices.add(RngDevice::new().map_err(err)?);
-        // Free page reporting gives memory the guest frees back to macOS.
         if let Some(mode) = crate::vmctl::balloon_mode() {
             let mut balloon = BalloonDevice::new().map_err(err)?;
             balloon.set_free_page_reporting_mode(mode);
@@ -454,8 +438,6 @@ pub mod run {
         if let Amd64::Rosetta { dir } = &cfg.amd64 {
             let path = dir.to_str().context("Rosetta path is not utf-8")?;
             let mut fs = FsDevice::new_read_only("rosetta", path).map_err(err)?;
-            // Nothing changes the runtime while the VM runs, and every x86
-            // exec opens it (/proc/self/exe): keep its pages and entries.
             let day = Duration::from_secs(86400);
             fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner)
                 .and_then(|()| fs.set_fixed_owner(0, 0))
@@ -519,7 +501,7 @@ pub mod run {
             .build()
             .map_err(err)?;
         crate::vmctl::serve_signals(vmm.handle().map_err(err)?).context("serve control signals")?;
-        // libkrun connects to the network socket when the guest driver
+        // EXTERNAL: libkrun connects to the network socket when the guest driver
         // activates the device, so gvproxy only has to be up by then; the
         // daemon starts both processes at once and this wait overlaps them.
         if let Some(n) = cfg.network.as_ref().filter(|n| n.in_process.is_none()) {
@@ -718,7 +700,6 @@ mod tests {
         });
         c.validate().unwrap();
 
-        // VM_EXEC_PORT must never be exposed via loopback TCP or kernel-only mode.
         c.host_listeners[0].loopback_tcp = true;
         assert!(c.validate().is_err());
         c.host_listeners[0].loopback_tcp = false;
@@ -726,7 +707,6 @@ mod tests {
         assert!(c.validate().is_err());
         c.host_listeners[0].kernel_only = false;
 
-        // Relative paths and port 0 are rejected for all host listeners.
         c.host_listeners[0].path = PathBuf::from("vm-exec.sock");
         assert!(c.validate().is_err());
         c.host_listeners[0].path = dir.join("vm-exec.sock");

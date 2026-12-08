@@ -1,9 +1,3 @@
-//! Linux machines, host side: images from images.linuxcontainers.org
-//! (downloaded on the Mac with the system curl, checked against the image's
-//! SHA256SUMS and cached under `<home>/cache/images`), and requests to the
-//! guest's machine service over `<home>/run/machine.sock` (see
-//! [`kat_proto::machine`]).
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
@@ -25,17 +19,13 @@ const ARCH: &str = "arm64";
 const VARIANT: &str = "default";
 static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A machine as the API reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
     pub name: String,
     pub distro: String,
     pub release: String,
-    /// The image build it was created from.
     pub image: String,
-    /// `running`, `stopped`, `starting` or `stopping`.
     pub state: String,
-    /// Address on the machine network, while running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
     pub user: String,
@@ -43,7 +33,6 @@ pub struct Machine {
     pub default: bool,
     pub autostart: bool,
     pub created_ms: u64,
-    /// The machine's files on the Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
 }
@@ -71,8 +60,6 @@ pub fn socket_path(home: &Path) -> PathBuf {
     home.join("run").join(SOCKET_NAME)
 }
 
-/// A connection to the guest's machine service, authenticated with a
-/// `Hello` / `HelloAck` version and capability handshake.
 pub fn connect(home: &Path) -> anyhow::Result<UnixStream> {
     let mut s = connect_raw(home)?;
     handshake(&mut s)?;
@@ -140,7 +127,6 @@ fn handshake(s: &mut UnixStream) -> anyhow::Result<u32> {
     finish_machine_handshake(machine::read(&mut *s))
 }
 
-/// Send `req` and wait for its answer, passing `Progress` lines on.
 pub fn request(
     home: &Path,
     req: &MachineMsg,
@@ -176,7 +162,6 @@ pub fn info(home: &Path, name: &str) -> anyhow::Result<MachineInfo> {
     }
 }
 
-/// Start, stop, delete or make default.
 pub fn simple(home: &Path, req: &MachineMsg) -> anyhow::Result<()> {
     match request(home, req, &mut |_| {})? {
         MachineMsg::Done => Ok(()),
@@ -184,7 +169,6 @@ pub fn simple(home: &Path, req: &MachineMsg) -> anyhow::Result<()> {
     }
 }
 
-/// The Mac user machines are created for: login name and uid.
 pub fn mac_user() -> anyhow::Result<(String, u32)> {
     let uid = unsafe { libc::getuid() };
     let init_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
@@ -236,8 +220,6 @@ pub fn mac_user() -> anyhow::Result<(String, u32)> {
     Ok((name, uid))
 }
 
-/// Create a machine: resolve and fetch the image, stream it to the guest,
-/// and wait while the guest sets the machine up and boots it.
 pub fn create(
     home: &Path,
     name: &str,
@@ -278,7 +260,6 @@ pub fn create(
             break;
         }
         if let Err(e) = machine::write(&mut s, &MachineMsg::Data(buf[..n].to_vec())) {
-            // The guest gave up early; its error says why.
             return match answer(&mut s, progress) {
                 Err(guest) => Err(guest),
                 Ok(_) => Err(e.into()),
@@ -297,7 +278,6 @@ pub fn create(
     info(home, name)
 }
 
-/// `arch` is `archlinux` on the image server.
 pub fn canonical_distro(d: &str) -> &str {
     match d {
         "arch" => "archlinux",
@@ -310,19 +290,15 @@ pub struct Image {
     pub distro: String,
     pub release: String,
     pub serial: String,
-    /// Directory of the build on the image server, `/images/…/`.
     pub path: String,
 }
 
-/// Releases picked when none is asked for. Others get the newest numbered
-/// release in the index (alpine, fedora), or the last one listed.
 const DEFAULT_RELEASES: [(&str, &str); 3] = [
     ("ubuntu", "noble"),
     ("debian", "trixie"),
     ("archlinux", "current"),
 ];
 
-/// Allowlist for remote `index-system` fields and path segments.
 fn valid_index_field(s: &str) -> bool {
     !s.is_empty()
         && s != "."
@@ -331,15 +307,12 @@ fn valid_index_field(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
-/// Validate an image directory path from the remote index.
 pub fn valid_image_path(path: &str) -> bool {
     path.starts_with("/images/")
         && path.ends_with('/')
         && path.trim_matches('/').split('/').all(valid_index_field)
 }
 
-/// Pick an image from the server's `index-system`
-/// (`distro;release;arch;variant;serial;path` per line).
 pub fn pick(index: &str, distro: &str, release: Option<&str>) -> Result<Image, String> {
     let all: Vec<Image> = index
         .lines()
@@ -404,7 +377,6 @@ fn newest_numbered(all: &[Image]) -> Option<String> {
         .map(|(_, r)| r)
 }
 
-/// The sha256 of `name` in a SHA256SUMS file.
 pub fn sha256_of(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|l| {
         let (hash, file) = l.split_once(char::is_whitespace)?;
@@ -415,7 +387,6 @@ pub fn sha256_of(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The cache file name of an image (no `:` in file names).
 pub fn cache_name(i: &Image) -> String {
     format!("{}-{}-{}.tar.xz", i.distro, i.release, i.serial).replace([':', '/'], "-")
 }
@@ -530,8 +501,6 @@ fn lock_cache(cache: &Path) -> anyhow::Result<File> {
     }
 }
 
-/// The image's root filesystem tarball, from the cache or the server.
-/// Older builds of the same release are dropped from the cache.
 pub fn fetch(
     cache: &Path,
     image: &Image,
@@ -744,7 +713,6 @@ archlinux;current;arm64;default;20261118_04:18;/images/archlinux/current/arm64/d
             sha256_file(&f).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        // Uppercase normalized; non-hex rejected.
         let upper =
             "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  rootfs.tar.xz\n";
         assert_eq!(
@@ -803,7 +771,6 @@ alpine/bad;3.24;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/2
         assert_eq!(downloads, 1);
         assert_eq!(fs::read(&path).unwrap(), payload);
 
-        // Cache hit verifies checksum and skips download.
         let path2 = fetch_with(
             &cache,
             &img,
@@ -815,7 +782,6 @@ alpine/bad;3.24;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/2
         assert_eq!(path2, path);
         assert!(msgs.iter().any(|m| m == "using the cached image"));
 
-        // Corrupt cached tarball -> detected and re-downloaded.
         fs::write(&path, b"tampered cache bytes").unwrap();
         let mut redownloads = 0usize;
         fetch_with(
@@ -838,7 +804,6 @@ alpine/bad;3.24;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/2
 
     #[test]
     fn connect_performs_hello_handshake_and_rejects_version_mismatch() {
-        // 0. Synchronous write-side disconnect before Hello write reports outdated-guest hint.
         let (mut host, guest) = UnixStream::pair().unwrap();
         drop(guest);
         let pair_err = handshake(&mut host).unwrap_err();
@@ -852,7 +817,6 @@ alpine/bad;3.24;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/2
         fs::create_dir_all(dir.join("run")).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(socket_path(&dir)).unwrap();
         let srv = std::thread::spawn(move || {
-            // 1. Valid Hello -> HelloAck -> List -> Machines([])
             let (mut c1, _) = listener.accept().unwrap();
             assert_eq!(
                 machine::read(&mut c1).unwrap(),
@@ -872,7 +836,6 @@ alpine/bad;3.24;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/2
             assert_eq!(machine::read(&mut c1).unwrap(), Some(MachineMsg::List));
             machine::write(&mut c1, &MachineMsg::Machines(vec![])).unwrap();
 
-            // 2. Unsupported version in HelloAck is rejected cleanly.
             let (mut c2, _) = listener.accept().unwrap();
             assert!(matches!(
                 machine::read(&mut c2).unwrap(),
@@ -887,11 +850,9 @@ alpine/bad;3.24;arm64;default;20261117_13:01;/images/alpine/3.24/arm64/default/2
             )
             .unwrap();
 
-            // 3. Immediate drop upon accept reports outdated-guest hint.
             let (c3, _) = listener.accept().unwrap();
             drop(c3);
 
-            // 4. EOF after reading Hello also reports outdated-guest hint.
             let (mut c4, _) = listener.accept().unwrap();
             assert!(matches!(
                 machine::read(&mut c4).unwrap(),

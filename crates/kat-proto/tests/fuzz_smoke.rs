@@ -32,20 +32,18 @@ fn proto_fuzz_smoke_edge_cases_never_panic() {
     for msg in &valid_frames {
         let encoded = msg.encode().expect("encode valid frame");
         fuzz_proto_framing(&encoded);
-        // Truncate at every offset to test partial-frame resilience.
         for cut in 0..encoded.len() {
             fuzz_proto_framing(&encoded[..cut]);
         }
     }
 
-    // Oversized frame header (> MAX_FRAME), zero-len frame, max string length, bad UTF-8.
     let mut oversized = Vec::new();
     oversized.extend_from_slice(&((kat_proto::MAX_FRAME as u32) + 1).to_le_bytes());
     oversized.extend_from_slice(&[0u8; 32]);
 
     let mut bad_utf8 = Vec::new();
     bad_utf8.extend_from_slice(&10u32.to_le_bytes());
-    bad_utf8.extend_from_slice(&6u16.to_le_bytes()); // ServiceReady/Failed kind
+    bad_utf8.extend_from_slice(&6u16.to_le_bytes());
     bad_utf8.extend_from_slice(&4u32.to_le_bytes());
     bad_utf8.extend_from_slice(&[0xff, 0xfe, 0x80, 0x81]);
     let utf8_err = kat_proto::read_msg(&mut std::io::Cursor::new(&bad_utf8)).unwrap_err();

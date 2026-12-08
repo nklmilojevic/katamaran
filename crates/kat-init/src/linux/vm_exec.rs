@@ -1,18 +1,10 @@
-//! VM root shell and exec service, served to the host on
-//! [`kat_proto::VM_EXEC_PORT`] (see [`kat_proto::vm_exec`]).
-//!
-//! Spawns root shells and arbitrary commands directly in PID 1's own
-//! namespaces so developers can inspect containerd, dockerd, k3s, sysctls,
-//! rlimits, and guest logs without needing Kubernetes or an LXC machine.
-//! Idle overhead is a single vsock listener thread.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 #[cfg(test)]
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -34,32 +26,15 @@ const VM_PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/var/lib/katamaran/k3s/bin";
 const DEFAULT_PS1: &str = r"\h:\w\$ ";
 const MAX_CONNS: usize = 64;
-/// Separate cap for short-lived handshake / out-of-band control connections
-/// (`Ping`, `SignalSession`) so signals can still be delivered when all
-/// [`MAX_CONNS`] exec session slots are occupied.
 const MAX_PENDING_HANDSHAKES: usize = 64;
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_ERROR_BYTES: usize = 64 << 10;
-/// Total wall-clock budget for reading the initial handshake (`Ping` / `Exec`).
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
-/// Grace period after `SIGHUP` on host disconnect before escalating to `SIGKILL`.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(2);
-/// Probe interval while guest stdin is backpressured so host disconnect is
-/// still detected even when the host vsock proxy is in `WaitingCreditUpdate`
-/// with a full guest receive window.
 const BACKPRESSURE_PROBE_INTERVAL: Duration = Duration::from_millis(500);
-/// Idle window after the main child exits before cancelling pumps held open by
-/// a surviving background descendant.
 const POST_EXIT_IDLE: Duration = Duration::from_millis(200);
-/// Maximum buffered stdin bytes held in user space while guest stdin is
-/// backpressured, keeping memory bounded while still monitoring disconnect.
 const STDIN_BUF_CAP: usize = 128 << 10;
-/// Maximum queued output frames held between output pumps and the nonblocking
-/// guest socket writer so backpressure stays bounded without holding a socket
-/// mutex across blocking writes.
 const GUEST_OUT_QUEUE_CAP: usize = 2;
-/// Maximum queued control-reply frames (`SignalAck`) held when a peer stops
-/// reading, preventing unbounded heap growth under in-band `Signal` floods.
 const GUEST_CTRL_QUEUE_CAP: usize = 16;
 const CGROUP_PARENT: &str = "/sys/fs/cgroup/kat-vm-exec";
 
@@ -151,7 +126,6 @@ fn drain_wake(r: &OwnedFd) {
     }
 }
 
-/// Nonblocking zero-timeout check for whether all write ends of `fd` have closed.
 fn fd_has_hup(fd: RawFd) -> bool {
     let mut pfd = libc::pollfd {
         fd,
@@ -162,7 +136,6 @@ fn fd_has_hup(fd: RawFd) -> bool {
     rc > 0 && (pfd.revents & libc::POLLHUP) != 0
 }
 
-/// Query exact unread bytes buffered in a Linux pipe without consuming any.
 fn pipe_unread_bytes(fd: RawFd) -> Option<usize> {
     let mut avail: libc::c_int = 0;
     if unsafe { libc::ioctl(fd, libc::FIONREAD as _, &mut avail) } == 0 && avail >= 0 {
@@ -191,36 +164,18 @@ impl OutputStream {
 struct GuestWriterState {
     ctrl: VecDeque<Vec<u8>>,
     queues: [VecDeque<Vec<u8>>; 2],
-    /// Remaining per-stream output byte windows (`None` = unmetered, e.g. PTY
-    /// or merged stdout/stderr).
     windows: [Option<u64>; 2],
-    /// Round-robin selector between stdout (`0`) and stderr (`1`) so neither
-    /// stream starves the other inside the guest writer.
     next_stream: usize,
     final_frame: Option<Vec<u8>>,
-    /// Coalesced stdin credit (`InputWindow`) not yet sent to the host.
     input_credit: u64,
     probe_pending: bool,
     child_exited: bool,
     post_exit: bool,
     finish: bool,
     closed: bool,
-    /// Write end of the pump abort pipe; dropped whenever `closed` becomes
-    /// `true` so every output pump wakes immediately via `POLLHUP` and closes
-    /// its pipe/PTY master descriptor on host disconnect.
     abort_w: Option<OwnedFd>,
 }
 
-/// Nonblocking single-owner writer for all guest-to-host frames (`Stdout`,
-/// `Stderr`, `SignalAck`, `Pong` backpressure probes, and terminal `Exit`/`Error`).
-///
-/// Decoupling socket writes from `pump` threads eliminates blocking I/O under a
-/// shared mutex, gives stdout and stderr independent queues and optional
-/// per-stream byte windows so a stalled host stdout pipe never blocks stderr,
-/// lets `SignalAck` and `Pong` probes preempt queued output without blocking
-/// `stdin_worker`, and periodically retries stalled nonblocking sends so Linux
-/// `AF_VSOCK` `SEND_SHUTDOWN` (`EPIPE`) is detected even when `vsock_poll()`
-/// reports neither `POLLOUT` nor `POLLHUP`.
 struct GuestWriter {
     state: Mutex<GuestWriterState>,
     cv: Condvar,
@@ -293,10 +248,6 @@ impl GuestWriter {
         Ok((writer, ctrl_space_r, handle))
     }
 
-    /// Wait until `stream` has queue space and (when flow-controlled) at least
-    /// 1 byte of window credit. Returns `Ok(Some(allowed_bytes))` with
-    /// `1..=max_len`, `Ok(None)` if `child_exited` transitioned or `deadline`
-    /// expired, or `Err(BrokenPipe)` if the session closed.
     fn wait_for_send_budget(
         &self,
         stream: OutputStream,
@@ -390,8 +341,6 @@ impl GuestWriter {
         notify_wake(&self.wake_w);
     }
 
-    /// True when the host negotiated flow control (`ExecSpec::output_window`),
-    /// which also bounds unacknowledged stdin to [`vm_exec::INPUT_WINDOW`].
     fn windowed(&self) -> bool {
         self.state
             .lock()
@@ -400,9 +349,6 @@ impl GuestWriter {
             .is_some()
     }
 
-    /// Queue (coalesced) stdin credit for the host in windowed sessions. Sent
-    /// ahead of queued output so it is never delayed by output backpressure
-    /// beyond the frame currently in flight.
     fn add_input_credit(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -426,8 +372,6 @@ impl GuestWriter {
         notify_wake(&self.wake_w);
     }
 
-    /// Enable post-exit peer disconnect probes and wake any pump waiting on
-    /// window/queue capacity so it transitions to its post-exit drain window.
     fn mark_post_exit(&self) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if st.closed {
@@ -578,7 +522,7 @@ fn guest_writer_worker(
             }
             (st.post_exit, st.finish)
         };
-        // On Linux AF_VSOCK, peer `VSOCK_FLAGS_SHUTDOWN_RCV` sets
+        // HOLD: On Linux AF_VSOCK, peer `VSOCK_FLAGS_SHUTDOWN_RCV` sets
         // `SEND_SHUTDOWN` without raising `POLLOUT` or `POLLHUP` in
         // `vsock_poll()`. Bound `poll` by `backpressure_probe` whenever a send
         // is stalled (or while draining output after leader exit) so `send()`
@@ -655,19 +599,11 @@ fn guest_writer_worker(
 }
 
 enum ChildHandle {
-    /// PTY session leader spawned with `setsid`, guarded by both `pidfd` and
-    /// a token-pinned [`PgrpTarget`] so PID reuse can never be signaled.
     Pty {
         target: ChildTarget,
         pgrp: PgrpTarget,
-        /// Dup of the PTY master, used to deliver terminal signals (`TIOCSIG`)
-        /// to the foreground process group via the kernel's `struct pid *`
-        /// reference. Dropped immediately on host disconnect so `pty_close`
-        /// hangs up the slave without waiting for `DISCONNECT_GRACE`.
         tty: Option<OwnedFd>,
     },
-    /// Non-PTY process group leader spawned with `setpgid(0, 0)`, guarded by
-    /// a token-pinned [`PgrpTarget`] inside [`Reaper`].
     Pipe(PgrpTarget),
 }
 
@@ -680,7 +616,7 @@ impl ChildHandle {
                     let _ = reaper.signal_pgrp_target(*pgrp, sig);
                     return;
                 }
-                // For terminal job-control signals, use Linux `TIOCSIG` on the
+                // EXTERNAL: For terminal job-control signals, use Linux `TIOCSIG` on the
                 // PTY master: the kernel delivers directly to the foreground
                 // process group's `struct pid *`, working even when a pipeline
                 // leader has exited (where `getsid(fg)` returns `ESRCH`) and
@@ -717,9 +653,6 @@ fn signal_handle(reaper: &Reaper, handle: &Mutex<Option<ChildHandle>>, sig: i32)
     }
 }
 
-/// Drop the PTY master dup held by [`ChildHandle::Pty`] on host disconnect so
-/// all master descriptors close immediately and Linux `pty_close` hangs up the
-/// slave (delivering EOF/EIO and `SIGHUP` to the foreground process group).
 fn close_pty_master(handle: &Mutex<Option<ChildHandle>>) {
     let mut guard = handle.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(ChildHandle::Pty { tty, .. }) = guard.as_mut() {
@@ -727,27 +660,16 @@ fn close_pty_master(handle: &Mutex<Option<ChildHandle>>) {
     }
 }
 
-/// Conservatively treat anything other than an explicit `populated 0` line as
-/// populated so truncated or unexpected `cgroup.events` reads never cause
-/// disconnect cleanup to skip `cgroup.kill`.
 fn cgroup_events_populated(text: &str) -> bool {
     !text.lines().any(|line| line.trim() == "populated 0")
 }
 
 enum CgroupMode<'a> {
-    /// Production mode: require per-session cgroup v2 isolation and fail loudly
-    /// rather than silently falling back to leader-only disconnect cleanup.
     Required(&'a Path),
-    /// Unprivileged unit-test mode when `/sys/fs/cgroup` is not writable.
     #[cfg(test)]
     BestEffort(&'a Path),
 }
 
-/// Per-session cgroup v2 leaf under `/sys/fs/cgroup/kat-vm-exec/s-<n>`.
-///
-/// On host disconnect, allows finishing `SIGKILL` escalation for surviving
-/// descendants even after the process-group leader has exited and been reaped,
-/// with zero PID/PGID reuse risk.
 struct SessionCgroup {
     id: usize,
     path: PathBuf,
@@ -762,9 +684,6 @@ impl SessionCgroup {
         {
             let mut live = LIVE_CGROUPS.lock().unwrap_or_else(|e| e.into_inner());
             live.insert(id);
-            // Best-effort sweep of empty leftover directories from prior
-            // sessions whose detached background processes have since exited,
-            // never touching any cgroup currently owned by an active session.
             if let Ok(entries) = fs::read_dir(parent) {
                 for entry in entries.flatten() {
                     let name = entry.file_name();
@@ -853,8 +772,6 @@ impl SessionCgroup {
             break rc;
         };
         if n <= 0 {
-            // Conservatively assume still populated on read error/EOF so
-            // cleanup does not skip `cgroup.kill` and leak descendants.
             return true;
         }
         let Ok(text) = std::str::from_utf8(&buf[..n as usize]) else {
@@ -925,10 +842,6 @@ impl SessionCgroup {
         }
     }
 
-    /// Wait up to `grace` after `SIGHUP` for both leader exit (`cancel_r`) and
-    /// all session processes in this cgroup to exit; escalate to `SIGKILL` and
-    /// `cgroup.kill` if either the leader or any descendant survives past
-    /// `grace` (even if the process-group leader itself already exited).
     fn cleanup_after_disconnect(
         &self,
         cancel_r: &OwnedFd,
@@ -948,7 +861,7 @@ impl SessionCgroup {
             }
             let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
             if !leader_exited {
-                // Poll only `cancel_r` while waiting for the leader: kernfs
+                // EXTERNAL: Poll only `cancel_r` while waiting for the leader: kernfs
                 // `cgroup.events` reports `POLLPRI|POLLERR` immediately until
                 // its first read, which would busy-spin before `leader_exited`.
                 let mut pfd = libc::pollfd {
@@ -961,7 +874,7 @@ impl SessionCgroup {
                     leader_exited = true;
                 }
             } else {
-                // `is_populated()` at the top of this loop just read
+                // EXTERNAL: `is_populated()` at the top of this loop just read
                 // `cgroup.events`, advancing kernfs's event counter so `POLLPRI`
                 // sleeps cleanly until the next populated transition.
                 let mut pfd = libc::pollfd {
@@ -1017,34 +930,11 @@ fn truncate_error(s: &str) -> String {
     out
 }
 
-/// Verify that an accepted vsock peer address is a complete `AF_VSOCK`
-/// `sockaddr_vm` originating from the host (`VMADDR_CID_HOST`). Rejects guest
-/// loopback (`VMADDR_CID_LOCAL`) and any truncated or non-vsock address.
-///
-/// This check is the listener's only authentication, and it is sound because
-/// no guest workload can appear as a `VMADDR_CID_HOST` peer:
-/// - The guest kernel assigns the source address of every vsock connection.
-///   Connections made inside the guest (to `VMADDR_CID_LOCAL` or the guest's
-///   own CID) use the loopback transport and carry a guest-side source CID, so
-///   containers and other guest processes, which share the guest's vsock
-///   namespace, are rejected here.
-/// - Only the virtio-vsock transport delivers `VMADDR_CID_HOST` peers:
-///   `kat-vmm` creates the virtio-vsock device with `TsiFlags::empty()` (all
-///   TSI hijacking disabled) and registers `VM_EXEC_PORT` exclusively as a
-///   `listen = true` host Unix listener (`<home>/run/vm-exec.sock`, inside the
-///   daemon's mode-0700 run directory).
-///
-/// `sys::vsock_accept_host` enforces that the accepted `sockaddr_vm` has
-/// `svm_family == AF_VSOCK` and `svm_cid == VMADDR_CID_HOST`.
 #[cfg(test)]
 fn peer_is_host(addr: &libc::sockaddr_vm, len: libc::socklen_t) -> bool {
     sys::vsock_peer_is_host(addr, len)
 }
 
-/// Tracks whether the Linux `n_tty` canonical input buffer holds an uncommitted
-/// partial line after applying `termios` input translation (`ISTRIP`, `IGNCR`,
-/// `ICRNL`, `INLCR`, `IEXTEN`/`VLNEXT`, `VERASE`, `VKILL`, `VEOF`, `VEOL`,
-/// `VEOL2`).
 #[derive(Default)]
 struct PtyCanonTracker {
     partial_len: usize,
@@ -1114,11 +1004,6 @@ impl PtyCanonTracker {
         }
     }
 
-    /// Compute the `VEOF` sequence to write to a PTY master on `DataEnd`.
-    ///
-    /// In noncanonical/raw mode (or when `VEOF` is disabled), returns 0 bytes
-    /// so literal control bytes are never injected into raw-mode sessions; raw
-    /// PTY readers have no in-band EOF mechanism.
     fn eof_bytes(&self, termios: &libc::termios) -> ([u8; 3], usize) {
         if (termios.c_lflag & libc::ICANON) == 0 {
             return ([0; 3], 0);
@@ -1143,8 +1028,6 @@ enum PollFrame {
     Eof,
 }
 
-/// Incremental nonblocking frame decoder using per-call `MSG_DONTWAIT` so the
-/// shared socket file description stays blocking for `ExecWriter` writes.
 #[derive(Default)]
 struct FrameReader {
     len_buf: [u8; 4],
@@ -1285,8 +1168,6 @@ fn flush_stdin(
     }
 }
 
-/// Wait up to `timeout` for `cancel_r` to become readable/closed (child exit).
-/// Returns `true` if `cancel_r` fired before `timeout`.
 fn wait_for_cancel(cancel_r: &OwnedFd, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -1339,18 +1220,12 @@ fn stdin_worker(
     let mut disconnected = false;
     let mut post_exit = false;
     let mut last_probe: Option<Instant> = None;
-    // Windowed sessions: the host never has more than `INPUT_WINDOW`
-    // unacknowledged stdin bytes in flight, so `pending` is bounded by the
-    // protocol and the connection is read regardless of `pending` (keeping
-    // `OutputWindow` credits flowing even while the command ignores stdin).
     let windowed = writer.windowed();
     let mut stdin_received: u64 = 0;
     let mut stdin_credited: u64 = 0;
 
     'outer: loop {
         if windowed && !post_exit {
-            // Credit back every received byte that has left `pending`
-            // (written to the command, or discarded after stdin closed).
             let release = stdin_received
                 .saturating_sub(stdin_credited)
                 .saturating_sub(pending.len() as u64);
@@ -1433,18 +1308,10 @@ fn stdin_worker(
             break;
         }
         if rc == 0 {
-            // Backpressure probe interval fired: ask the nonblocking writer
-            // thread to send a 6-byte Pong probe so host close is detected even
-            // when the host vsock proxy is in WaitingCreditUpdate.
             writer.request_probe();
             last_probe = Some(Instant::now());
             continue;
         }
-        // Two-stage cancel pipe:
-        // - A byte (`b'e'`) signals the leader exited: close `stdin`/`master`
-        //   immediately and stay in `post_exit` mode reading only
-        //   `OutputWindow` credits and peer disconnect until output pumps join.
-        // - EOF (`rc == 0`) signals all output pumps have finished: exit cleanly.
         if pfds[0].revents != 0 {
             let mut b = [0u8; 16];
             let rc = unsafe { libc::read(cancel_r.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
@@ -1463,8 +1330,6 @@ fn stdin_worker(
                 break;
             }
         }
-        // Writer thread hit EPIPE/POLLERR/POLLHUP (even when both vsock
-        // directions were backpressured): immediately trigger disconnect cleanup.
         if pfds[1].revents != 0 {
             disconnected = true;
             break;
@@ -1555,7 +1420,6 @@ fn stdin_worker(
                     }
                 }
             } else if (pfds[2].revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR)) != 0 {
-                // Input is backpressured, yet the peer closed the connection.
                 disconnected = true;
                 break 'outer;
             }
@@ -1567,18 +1431,9 @@ fn stdin_worker(
 
     if disconnected {
         host_disconnected.store(true, Ordering::Release);
-        // Unblock writer_thread and every output pump immediately (dropping
-        // each pump's pipe/PTY master dup), and release the handle's own PTY
-        // master dup so the kernel hangs up the slave right away before
-        // running the disconnect grace period.
         writer.abort();
         close_pty_master(&handle);
-        // If the leader already exited (`post_exit`), `exec_with_timeouts`
-        // performs post-exit cgroup descendant cleanup once pumps join.
         if !post_exit {
-            // The host went away: hang up the session or process group, then
-            // escalate to SIGKILL after a bounded grace period if the leader or
-            // any surviving session descendant remains live.
             signal_handle(&reaper, &handle, libc::SIGHUP);
             if let Some(cg) = &cgroup {
                 cg.cleanup_after_disconnect(&cancel_r, disconnect_grace, &reaper, &handle);
@@ -1590,11 +1445,6 @@ fn stdin_worker(
     drop(cgroup);
 }
 
-/// First stage of session shutdown once the leader is gone: tell
-/// `stdin_worker` (via one byte on its cancel pipe) to drop the command's stdin
-/// while it keeps reading `OutputWindow` credits and peer disconnects, and
-/// switch `writer` to post-exit mode. Closing the cancel pipe afterwards (once
-/// every output pump has joined) is the second stage that stops `stdin_worker`.
 fn enter_post_exit(stdin_cancel_w: &OwnedFd, writer: &GuestWriter) {
     let exited_byte = *b"e";
     loop {
@@ -1606,20 +1456,6 @@ fn enter_post_exit(stdin_cancel_w: &OwnedFd, writer: &GuestWriter) {
     writer.mark_post_exit();
 }
 
-/// Relay output from `from` (nonblocking pipe or PTY master) until EOF/EIO.
-///
-/// Honors optional per-stream byte windows on `writer` so a blocked stdout sink
-/// pauses only its own pipe reader without filling the shared connection.
-/// Once `wake_r` closes (main child exited):
-/// - If all write ends have closed (`POLLHUP`), drains every buffered byte
-///   across arbitrary host backpressure without discarding output.
-/// - If a surviving background descendant still holds the write end open,
-///   first drains the backlog already buffered in `from` at the moment the
-///   leader exited (the command's own output, however long the host withholds
-///   credit), then bounds further descendant output to `post_exit_idle`,
-///   observing `wake_r` between reads even under continuous descendant output.
-///   At the deadline, rechecks `POLLHUP` so a writer that closed while a send
-///   was backpressured still drains completely.
 fn pump(
     from: OwnedFd,
     wake_r: OwnedFd,
@@ -1633,8 +1469,6 @@ fn pump(
     let mut child_exited = false;
     let mut idle_deadline: Option<Instant> = None;
     let mut all_writers_closed = false;
-    // Bytes that were already buffered in `from` when the leader exited; never
-    // subject to the descendant idle deadline.
     let mut exit_backlog = 0usize;
     let on_leader_exit = |exit_backlog: &mut usize| -> Option<Instant> {
         *exit_backlog = pipe_unread_bytes(from.as_raw_fd()).unwrap_or(0);
@@ -1745,10 +1579,6 @@ fn pump(
             all_writers_closed = true;
         }
         if pfds[0].revents != 0 || child_exited {
-            // Exactly one budgeted read per outer iteration: the next pass
-            // re-checks per-stream queue space and window credit before reading
-            // again, and always re-polls `wake_r`/`idle_deadline`, so continuous
-            // descendant output can never starve child-exit detection.
             let want = allowed.min(buf.len());
             let n = loop {
                 let n = unsafe { libc::read(from.as_raw_fd(), buf.as_mut_ptr().cast(), want) };
@@ -1759,7 +1589,7 @@ fn pump(
                 match e.kind() {
                     io::ErrorKind::Interrupted => continue,
                     io::ErrorKind::WouldBlock => break usize::MAX,
-                    // On Linux PTY master, EIO signals all slave descriptors closed.
+                    // EXTERNAL: On Linux PTY master, EIO signals all slave descriptors closed.
                     _ if e.raw_os_error() == Some(libc::EIO) => return Ok(()),
                     _ => return Err(e),
                 }
@@ -1771,7 +1601,6 @@ fn pump(
                 if exit_backlog > 0 {
                     exit_backlog = exit_backlog.saturating_sub(n);
                     if exit_backlog == 0 {
-                        // Descendant-only output from here on.
                         idle_deadline = Some(Instant::now() + post_exit_idle);
                     }
                 }
@@ -1795,12 +1624,6 @@ fn log(msg: &str) {
     eprintln!("kat-init: vm-exec: {msg}");
 }
 
-/// `kat-init vm-exec-probe` (never as PID 1): from inside the guest, try to
-/// open an exec session the way a guest workload could — via vsock loopback,
-/// the guest's own CID, and the host CID — and exit 0 only if every attempt is
-/// refused or never answers a `Ping`. The real-VM integration test runs this
-/// as guest root (strictly more capable than any container) to prove that only
-/// the host can reach the listener (see [`peer_is_host`]).
 pub fn probe_main() -> ! {
     const IOCTL_VM_SOCKETS_GET_LOCAL_CID: libc::c_ulong = 0x7b9;
     let own_cid = fs::File::open("/dev/vsock").ok().and_then(|f| {
@@ -1855,7 +1678,6 @@ pub fn probe_main() -> ! {
     std::process::exit(i32::from(accepted));
 }
 
-/// Start listening on [`VM_EXEC_PORT`] for host VM shell/exec sessions.
 pub fn start(reaper: Reaper) -> io::Result<()> {
     let listener = sys::vsock_listen(VM_EXEC_PORT)?;
     let pending = Arc::new(AtomicUsize::new(0));
@@ -2044,10 +1866,8 @@ fn serve_with_timeouts(
         );
         return;
     };
-    // Release the handshake slot now that this connection holds a session slot.
     drop(pending_guard);
 
-    // Ensure no socket timeouts remain on the connection for interactive sessions.
     let _ = conn.set_read_timeout(None);
     let _ = conn.set_write_timeout(None);
 
@@ -2070,11 +1890,6 @@ fn serve_with_timeouts(
     }
 }
 
-/// Validate and resolve the session working directory WITHOUT touching the
-/// target filesystem: the child enters it with `chdir` after `fork`, while
-/// `spawn_unlocked` watches the host connection, so a stalled mount (e.g. the
-/// `/Users` share) can never hold a session slot after the host disconnects.
-/// Only the default (`/root` on the local rootfs, else `/`) is checked here.
 fn resolve_workdir(cwd: &str) -> Result<CString, String> {
     let path = if cwd.is_empty() {
         if Path::new(DEFAULT_HOME).is_dir() {
@@ -2158,11 +1973,6 @@ fn build_command(spec: &ExecSpec) -> Result<BuiltCommand, String> {
 const TERMINFO_DIRS: &[&str] = &["/etc/terminfo", "/usr/share/terminfo", "/lib/terminfo"];
 const FALLBACK_TERM: &str = "xterm-256color";
 
-/// The host's `TERM` when the guest has a terminfo entry for it (or has no
-/// terminfo database at all, so nothing can be checked); otherwise
-/// [`FALLBACK_TERM`], so a modern host terminal name (e.g. `xterm-ghostty`)
-/// unknown to the minimal rootfs does not break line editing or full-screen
-/// tools. Only local rootfs directories are consulted.
 fn guest_term<'a>(term: &'a str, dirs: &[&str]) -> &'a str {
     let Some(first) = term.chars().next() else {
         return term;
@@ -2185,8 +1995,6 @@ fn guest_term<'a>(term: &'a str, dirs: &[&str]) -> &'a str {
     if have_db { FALLBACK_TERM } else { term }
 }
 
-/// User-facing spawn failure: workdir errors (reported by the child's `chdir`
-/// as `workdir "<path>": ...`) stand alone; everything else names the command.
 fn spawn_error(program: &str, e: &io::Error) -> String {
     let msg = e.to_string();
     if msg.starts_with("workdir ") {
@@ -2206,10 +2014,6 @@ fn exit_code(status: i32) -> i32 {
     }
 }
 
-/// Spawn and relay `spec`. Returns `Err` only before `Started` has been sent
-/// (so the caller can reply with a single `Error` frame); once `Started` has
-/// been sent, all terminal frames (`Exit` or `Error`) are sent through the
-/// nonblocking [`GuestWriter`].
 #[allow(clippy::too_many_arguments)]
 fn exec_with_timeouts(
     reaper: &Reaper,
@@ -2227,9 +2031,6 @@ fn exec_with_timeouts(
 
     let reader = conn.try_clone().map_err(|e| format!("clone stream: {e}"))?;
 
-    // Allocate all control pipes, cgroup descriptors, and PTY/pipe descriptors
-    // BEFORE spawning the child so no fallible descriptor allocation can occur
-    // after spawn.
     let (stdin_cancel_r, stdin_cancel_w) = sys::pipe().map_err(|e| format!("pipe: {e}"))?;
     let (disconnect_r, disconnect_w) = pipe_nonblock().map_err(|e| format!("pipe: {e}"))?;
     let (pump_abort_r, pump_abort_w) = pipe_nonblock().map_err(|e| format!("pipe: {e}"))?;
@@ -2270,7 +2071,7 @@ fn exec_with_timeouts(
                 cwd: built.cwd,
                 cgroup_procs_fd: procs_fd,
                 pty: true,
-                cancel_fd: Some(conn.as_raw_fd()),
+                cancel_fd: Some(conn.as_fd()),
             };
             let (target, pgrp, exited) = match reaper.spawn_unlocked(spawn_spec) {
                 Ok(t) => t,
@@ -2321,7 +2122,7 @@ fn exec_with_timeouts(
                 cwd: built.cwd,
                 cgroup_procs_fd: procs_fd,
                 pty: false,
-                cancel_fd: Some(conn.as_raw_fd()),
+                cancel_fd: Some(conn.as_fd()),
             };
             let (_, pgrp, exited) = match reaper.spawn_unlocked(spawn_spec) {
                 Ok(t) => t,
@@ -2472,9 +2273,6 @@ fn exec_with_timeouts(
                     cg.kill_or_log();
                 }
                 *handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                // Same two-stage shutdown as a normal exit: keep `stdin_worker`
-                // reading `OutputWindow` credits (and host disconnects) until
-                // the already-started pumps have drained, THEN stop it.
                 enter_post_exit(&stdin_cancel_w, &writer);
                 drop(out_wakes);
                 drop(wake_w);
@@ -2499,15 +2297,9 @@ fn exec_with_timeouts(
     }
 
     let status = exited.recv().unwrap_or(-1);
-    // Clear the handle and transition `stdin_thread` into post-exit mode
-    // (dropping `stdin`/`master` immediately while continuing to read
-    // `OutputWindow` credits and peer disconnects until all output pumps drain).
     *handle.lock().unwrap_or_else(PoisonError::into_inner) = None;
     enter_post_exit(&stdin_cancel_w, &writer);
 
-    // Signal output pumps that the main child has exited, then join every
-    // pump so buffered output is preserved across host backpressure while
-    // surviving background descendants cannot leak worker threads or descriptors.
     drop(out_wakes);
     let mut output_err: Option<io::Error> = None;
     for o in outputs {
@@ -2623,7 +2415,6 @@ mod tests {
         assert_eq!(guest_term("xterm-256color", &dirs), "xterm-256color");
         assert_eq!(guest_term("xterm-ghostty", &dirs), FALLBACK_TERM);
         assert_eq!(guest_term("../../etc/passwd", &dirs), FALLBACK_TERM);
-        // No terminfo database at all: nothing to check, keep the host value.
         assert_eq!(
             guest_term("xterm-ghostty", &["/nonexistent-terminfo"]),
             "xterm-ghostty"
@@ -2634,9 +2425,6 @@ mod tests {
 
     #[test]
     fn rejects_invalid_spec_inputs() {
-        // The workdir is never touched before spawn (the child enters it while
-        // the host connection is monitored); a missing directory is reported
-        // by `spawn_unlocked` instead.
         let built = build_command(&ExecSpec {
             cwd: "/no/such/dir/katamaran-test".into(),
             ..Default::default()
@@ -2729,9 +2517,6 @@ mod tests {
 
     #[test]
     fn cgroup_io_errors_fail_conservatively() {
-        // Non-seekable pipe fds make `pread` and `pwrite` fail with ESPIPE,
-        // verifying that `is_populated` treats read errors as populated and
-        // `kill` surfaces write errors instead of silently ignoring them.
         let (r, w) = sys::pipe().unwrap();
         let cg = SessionCgroup {
             id: usize::MAX,
@@ -2809,48 +2594,40 @@ mod tests {
             tio
         };
 
-        // Empty or newline-terminated input needs a single VEOF.
         let tio = base_tio();
         let mut tr = PtyCanonTracker::default();
         assert_eq!(tr.eof_bytes(&tio), ([0x04, 0, 0], 1));
         tr.feed(&tio, b"hello\n");
         assert_eq!(tr.eof_bytes(&tio), ([0x04, 0, 0], 1));
 
-        // Partial line needs two VEOF bytes.
         tr.feed(&tio, b"part");
         assert_eq!(tr.eof_bytes(&tio), ([0x04, 0x04, 0], 2));
 
-        // ICRNL maps CR -> NL (ends line).
         tr.feed(&tio, b"\r");
         assert_eq!(tr.eof_bytes(&tio), ([0x04, 0, 0], 1));
 
-        // IGNCR discards CR even when ICRNL is also set, preserving partial line.
         let mut igncr_tio = base_tio();
         igncr_tio.c_iflag = libc::IGNCR | libc::ICRNL;
         let mut tr = PtyCanonTracker::default();
         tr.feed(&igncr_tio, b"hello\r");
         assert_eq!(tr.eof_bytes(&igncr_tio), ([0x04, 0x04, 0], 2));
 
-        // INLCR maps NL -> CR (does NOT terminate the line).
         let mut inlcr_tio = base_tio();
         inlcr_tio.c_iflag = libc::INLCR;
         let mut tr = PtyCanonTracker::default();
         tr.feed(&inlcr_tio, b"hello\n");
         assert_eq!(tr.eof_bytes(&inlcr_tio), ([0x04, 0x04, 0], 2));
 
-        // ISTRIP strips bit 7 before checking newline.
         let mut strip_tio = base_tio();
         strip_tio.c_iflag = libc::ISTRIP;
         let mut tr = PtyCanonTracker::default();
         tr.feed(&strip_tio, &[b'a', b'\n' | 0x80]);
         assert_eq!(tr.eof_bytes(&strip_tio), ([0x04, 0, 0], 1));
 
-        // VLNEXT escapes newline so line remains partial.
         let mut tr = PtyCanonTracker::default();
         tr.feed(&tio, &[b'a', 0x16, b'\n']);
         assert_eq!(tr.eof_bytes(&tio), ([0x04, 0x04, 0], 2));
 
-        // VEOL2 terminates only when IEXTEN is enabled.
         let mut tr = PtyCanonTracker::default();
         tr.feed(&tio, &[b'a', 0x05]);
         assert_eq!(tr.eof_bytes(&tio), ([0x04, 0, 0], 1));
@@ -2860,12 +2637,10 @@ mod tests {
         tr.feed(&no_exten, &[b'a', 0x05]);
         assert_eq!(tr.eof_bytes(&no_exten), ([0x04, 0x04, 0], 2));
 
-        // VERASE backspacing the only char returns to line boundary.
         let mut tr = PtyCanonTracker::default();
         tr.feed(&tio, &[b'a', 0x7f]);
         assert_eq!(tr.eof_bytes(&tio), ([0x04, 0, 0], 1));
 
-        // Noncanonical / disabled VEOF injects nothing.
         let mut raw = base_tio();
         raw.c_lflag = 0;
         assert_eq!(tr.eof_bytes(&raw), ([0, 0, 0], 0));
@@ -3007,9 +2782,6 @@ mod tests {
         let reaper = Reaper::shared_for_tests();
         let active_sessions = Arc::new(AtomicUsize::new(0));
         let (mut host, guest) = UnixStream::pair().unwrap();
-        // `/dev/null/kat-vm-exec` cannot be created as a directory; Required
-        // mode must return a guest Error instead of silently falling back to
-        // leader-only disconnect cleanup.
         let server = thread::spawn(move || {
             serve_with_timeouts(
                 &reaper,
@@ -3130,8 +2902,6 @@ mod tests {
 
         let payload = vec![b'A'; 48 << 10];
         let payload_w = payload.clone();
-        // Start pump first and write on a worker thread so this test can never
-        // deadlock regardless of kernel pipe capacity.
         let writer_clone = writer.clone();
         let pump_handle = thread::spawn(move || {
             pump(
@@ -3151,8 +2921,6 @@ mod tests {
             drop(wake_w);
         });
 
-        // Pause longer than post_exit_idle before draining so any fixed-window
-        // cutoff would truncate buffered bytes.
         thread::sleep(Duration::from_millis(200));
 
         let drain = thread::spawn(move || {
@@ -3182,9 +2950,6 @@ mod tests {
     fn pump_drains_buffered_output_when_descendant_closes_during_backpressured_send() {
         let (r, w_pipe) = sys::pipe().unwrap();
         sys::set_nonblocking(&r).unwrap();
-        // Room for all 256 KiB, so the producer deterministically finishes and
-        // closes the pipe WHILE the host is stalled (instead of racing the
-        // descendant idle deadline on a full 64 KiB pipe).
         assert!(
             unsafe { libc::fcntl(w_pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) } >= 256 << 10
         );
@@ -3209,32 +2974,22 @@ mod tests {
             )
         });
 
-        // Write enough data across multiple chunks to fill the shrunk socket
-        // AND GuestWriter's bounded queue while keeping the pipe writer open at
-        // leader exit (`wake_w` dropped), then close the pipe writer while the
-        // relay is backpressured past `post_exit_idle`, leaving tail bytes
-        // buffered in the pipe.
         let chunk_size = 32 << 10;
         let chunks = 8usize;
         let expected = vec![b'B'; chunk_size * chunks];
         let producer = thread::spawn(move || {
             let mut wf = std::fs::File::from(w_pipe);
             let chunk = vec![b'B'; chunk_size];
-            // Write first 4 chunks while pipe remains open, then signal leader exit.
             for _ in 0..4 {
                 wf.write_all(&chunk).unwrap();
             }
             drop(wake_w);
-            // Write remaining chunks while host is stalled past post_exit_idle,
-            // then close the last writer end.
             for _ in 4..chunks {
                 wf.write_all(&chunk).unwrap();
             }
             drop(wf);
         });
 
-        // Hold host reading past post_exit_idle so `pump`'s deadline expires
-        // while sends are backpressured and the descendant has closed the pipe.
         thread::sleep(Duration::from_millis(220));
 
         let drain = thread::spawn(move || {
@@ -3313,7 +3068,6 @@ mod tests {
         let stop_spam = Arc::new(AtomicBool::new(false));
         let stop_spam_w = stop_spam.clone();
 
-        // Continuously write so the pipe stays readable without hitting EAGAIN.
         let spammer = thread::spawn(move || {
             let mut wf = std::fs::File::from(w_pipe);
             let chunk = vec![b'Z'; 4096];
@@ -3346,7 +3100,6 @@ mod tests {
             panic!("EOF before Exit");
         });
 
-        // Let continuous output start, then signal main child exit.
         thread::sleep(Duration::from_millis(30));
         let t = Instant::now();
         drop(wake_w);
@@ -3408,7 +3161,6 @@ mod tests {
             Some(VmExecMsg::Started { .. })
         ));
 
-        // Fill guest stdin pipe + user-space buffer.
         host.set_write_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         let chunk = vec![b'x'; CHUNK];
@@ -3418,10 +3170,6 @@ mod tests {
             }
         }
         host.set_write_timeout(None).unwrap();
-        // Shut down ONLY the host read half so the guest does NOT get POLLRDHUP
-        // on `reader` (simulating libkrun's WaitingCreditUpdate when the vsock
-        // receive window is full); the guest must still detect disconnect via
-        // its backpressure keepalive probe and terminate the child.
         let t = Instant::now();
         host.shutdown(Shutdown::Read).unwrap();
         server.join().unwrap();
@@ -3475,8 +3223,6 @@ mod tests {
             Some(VmExecMsg::Started { .. })
         ));
 
-        // Stop reading stdout (backpressuring guest->host) AND flood stdin
-        // (backpressuring host->guest) so both directions stall simultaneously.
         host.set_write_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         let chunk = vec![b'x'; CHUNK];
@@ -3488,9 +3234,6 @@ mod tests {
         host.set_write_timeout(None).unwrap();
         thread::sleep(Duration::from_millis(80));
 
-        // Shut down ONLY host read (no POLLRDHUP on guest reader); the
-        // nonblocking guest writer must detect EPIPE immediately, wake
-        // stdin_worker, unblock output pumps, and terminate the child.
         let t = Instant::now();
         host.shutdown(Shutdown::Read).unwrap();
         server.join().unwrap();
@@ -3546,7 +3289,6 @@ mod tests {
             other => panic!("expected Started, got {other:?}"),
         };
 
-        // Stall BOTH directions (do not read stdout, flood stdin).
         host.set_write_timeout(Some(Duration::from_millis(200)))
             .unwrap();
         let chunk = vec![b'x'; CHUNK];
@@ -3558,7 +3300,6 @@ mod tests {
         host.set_write_timeout(None).unwrap();
         thread::sleep(Duration::from_millis(60));
 
-        // Deliver SIGINT out-of-band even when active_sessions is at MAX_CONNS.
         let full_sessions = Arc::new(AtomicUsize::new(MAX_CONNS));
         let (mut ctrl_host, ctrl_guest) = UnixStream::pair().unwrap();
         let r2 = reaper.clone();
@@ -3590,7 +3331,6 @@ mod tests {
         );
         ctrl_srv.join().unwrap();
 
-        // Drain stdout until the trapped exit code 77 arrives.
         let mut exit_code_seen = None;
         while let Ok(Some(msg)) = vm_exec::read(&mut host) {
             if let VmExecMsg::Exit { code } = msg {
@@ -3610,8 +3350,6 @@ mod tests {
         let (writer, _ctrl_space_r, _abort_r, writer_thread) =
             GuestWriter::start(guest, disc.clone(), disc_w, Duration::from_millis(40)).unwrap();
 
-        // Simulate leader exit handing disconnect monitoring to the writer
-        // while output pumps are still open (before finish_with).
         writer.mark_post_exit();
         let t = Instant::now();
         host.shutdown(Shutdown::Read).unwrap();
@@ -3629,8 +3367,6 @@ mod tests {
         let (writer, _ctrl_space_r, _abort_r, writer_thread) =
             GuestWriter::start(guest, disc, disc_w, Duration::from_millis(50)).unwrap();
 
-        // Enqueue far more SignalAck frames than GUEST_CTRL_QUEUE_CAP while
-        // the peer never reads; the control queue must stay bounded.
         for _ in 0..(GUEST_CTRL_QUEUE_CAP * 8) {
             writer.send_ctrl(VmExecMsg::SignalAck.encode());
         }
@@ -3675,11 +3411,6 @@ mod tests {
             );
         });
 
-        // The command writes 16x its stdout window BEFORE reading any stdin,
-        // while the host has already sent its full stdin window. The guest
-        // must keep reading the connection (stdin is bounded by
-        // `INPUT_WINDOW`), so `OutputWindow` credits are never stuck behind
-        // unread `Data`, then credit stdin back once it is consumed.
         let window = 32u32 << 10;
         let input = vm_exec::INPUT_WINDOW as usize;
         let script =
@@ -3763,10 +3494,6 @@ mod tests {
             );
         });
 
-        // The leader writes 80 KiB and exits while a quiet background
-        // descendant keeps stdout open (no POLLHUP). With a 32 KiB window, the
-        // remaining ~48 KiB is still in the pipe at leader exit; withholding
-        // credit far past `post_exit_idle` must not discard it.
         let window = 32u32 << 10;
         let total = 20 * 4096;
         handshake_client(&mut host);
@@ -3840,8 +3567,6 @@ mod tests {
                 CgroupMode::BestEffort(Path::new(CGROUP_PARENT)),
             );
         });
-        // The session leader traps INT; only signalling the foreground job
-        // (`sleep`) like a real terminal ends the 30 s sleep promptly.
         handshake_client(&mut host);
         vm_exec::write(
             &mut host,
@@ -3920,10 +3645,6 @@ mod tests {
                 CgroupMode::BestEffort(Path::new(CGROUP_PARENT)),
             );
         });
-        // With job control (`-m`), the pipeline runs in its own foreground
-        // pgrp led by `true`. Once `true` exits, `getsid(fg)` returns ESRCH
-        // even though `sleep 30` is still alive in `fg`; `TIOCSIG` must still
-        // interrupt `sleep 30` promptly.
         handshake_client(&mut host);
         vm_exec::write(
             &mut host,
@@ -4002,10 +3723,6 @@ mod tests {
                 CgroupMode::BestEffort(Path::new(CGROUP_PARENT)),
             );
         });
-        // The child ignores SIGHUP and blocks reading from the PTY slave.
-        // Disconnecting the host must close EVERY PTY master dup immediately
-        // (including `ChildHandle::Pty.tty` and `pump`'s `from`) so `read`
-        // gets EOF/EIO right away instead of waiting 5 s for `SIGKILL`.
         handshake_client(&mut host);
         vm_exec::write(
             &mut host,
@@ -4070,11 +3787,6 @@ mod tests {
         });
 
         let window = 32u32 << 10;
-        // Write 256 KiB to stdout in the background (8x the 32 KiB window!)
-        // and emit a stderr readiness marker independently. Even while the
-        // host never replenishes stdout credits, stdout stops at 32 KiB and
-        // the stderr marker MUST arrive promptly, followed by the rest of
-        // stdout once stdout credits are replenished.
         let script =
             "dd if=/dev/zero bs=4096 count=64 2>/dev/null & printf 'STDERR_READY\\n' >&2; wait";
         handshake_client(&mut host);
@@ -4113,7 +3825,6 @@ mod tests {
         }
         assert!(stdout_bytes <= window as usize);
 
-        // Now replenish stdout window; all 256 KiB of stdout + Exit(0) arrive.
         vm_exec::write(
             &mut host,
             &VmExecMsg::OutputWindow {

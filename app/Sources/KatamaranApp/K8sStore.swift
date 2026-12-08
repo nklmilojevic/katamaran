@@ -1,13 +1,11 @@
 import AppKit
 
-/// Result of applying a single decoded Kubernetes watch event to an indexed snapshot.
 enum K8sWatchApplyResult: Equatable {
     case changed(resourceVersion: String?)
     case unchanged(resourceVersion: String?)
     case error(K8sStatusError)
 }
 
-/// Pure helper to fold one watch event into a `key -> object` map.
 func applyK8sWatchEvent<T: K8sResource>(
     _ event: K8sWatchEvent<T>,
     to items: inout [String: T]
@@ -36,8 +34,6 @@ func applyK8sWatchEvent<T: K8sResource>(
     }
 }
 
-/// What the Kubernetes cluster has: pods and services, kept current via
-/// list-then-watch streams while a visible pane shows them.
 @MainActor
 final class K8sStore {
     static let shared = K8sStore()
@@ -54,34 +50,24 @@ final class K8sStore {
     }
 
     struct WatchConfig: Sendable {
-        /// Server-side `timeoutSeconds` passed on watch requests so kube-apiserver
-        /// emits a bookmark and rotates quiet watches cleanly.
-        var timeoutSeconds: Int = 300
-        /// Client-side idle read timeout slightly above `timeoutSeconds` so a
-        /// half-open proxy socket recovers after macOS sleep/wake or VM pause.
-        var readTimeout: TimeInterval = 330
-        /// Coalescing window for UI notifications during watch bursts.
+        static let defaultServerTimeoutSeconds = 300
+        static let readDeadlineMarginSeconds: TimeInterval = 30
+        var timeoutSeconds: Int = defaultServerTimeoutSeconds
+        var readTimeout: TimeInterval = TimeInterval(defaultServerTimeoutSeconds) + readDeadlineMarginSeconds
         var notifyDelay: TimeInterval = 0.05
-        /// Minimum lifetime for a 0-event clean watch EOF to be treated as normal.
         var minCleanWatchDuration: TimeInterval = 1.0
-        /// Initial reconnect backoff after a LIST or watch failure.
         var baseBackoff: TimeInterval = 1.0
-        /// Cap on exponential reconnect backoff.
         var maxBackoff: TimeInterval = 15.0
-        /// Per-line cap for watch NDJSON frames.
         var maxLineBytes: Int = 8 * 1024 * 1024
-        /// Fallback re-LIST delay if a server omits `metadata.resourceVersion`.
         var fallbackRelistInterval: TimeInterval = 2.0
     }
 
-    /// RAII wrapper so dropping or replacing a watch stream always cancels its socket.
     private final class CancellableStream {
         let stream: DockerStream
         init(_ stream: DockerStream) { self.stream = stream }
         deinit { stream.cancel() }
     }
 
-    /// RAII wrapper so dropping or replacing scheduled work always cancels it.
     private final class CancellableWork {
         let item: DispatchWorkItem
         init(_ item: DispatchWorkItem) { self.item = item }
@@ -118,20 +104,16 @@ final class K8sStore {
     private var publishedServicesByKey: [String: K8sService] = [:]
     private(set) var loaded: Set<Kind> = []
     private(set) var loadErrors: [Kind: String] = [:]
-    /// The cluster as the daemon reports it, for the panes' empty states.
     private(set) var status: K8sStatus?
 
     func loadError(for kind: Kind) -> String? { loadErrors[kind] }
 
-    /// Kinds a visible view shows. Reconciled asynchronously on the next main
-    /// turn so switching between Pods and Services doesn't tear down `.pods`.
     var interest: Set<Kind> = [] {
         didSet {
             if interest != oldValue { scheduleReconcile() }
         }
     }
 
-    /// Whether system namespaces (`kube-system`…) are listed.
     var showSystem: Bool = UserDefaults.standard.bool(forKey: K8sStore.showSystemKey) {
         didSet {
             UserDefaults.standard.set(showSystem, forKey: K8sStore.showSystemKey)
@@ -153,8 +135,6 @@ final class K8sStore {
     var client: K8sClient? { socket.map(K8sClient.init) }
 
     func observe(_ f: @escaping (K8sStore) -> Void) { observers.append(f) }
-    /// Fired periodically while the Pods pane is active so time-derived displays
-    /// (pod ages) can repaint locally without hitting the Kubernetes API.
     func observeTick(_ f: @escaping () -> Void) { tickObservers.append(f) }
     private func changed() { observers.forEach { $0(self) } }
     private func tick() {
@@ -162,7 +142,6 @@ final class K8sStore {
         tickObservers.forEach { $0() }
     }
 
-    /// Follow the daemon: connect while the cluster runs, forget it otherwise.
     func follow(_ daemon: DaemonStatus?) {
         let k8s = daemon?.state == "running" ? daemon?.k8s : nil
         let sock = k8s?.state == "running" ? k8s?.proxySocket : nil
@@ -186,7 +165,6 @@ final class K8sStore {
         changed()
     }
 
-    /// Clear a failed initial load for `kind` and retry immediately.
     func retry(_ kind: Kind) {
         loadErrors[kind] = nil
         changed()
@@ -194,7 +172,6 @@ final class K8sStore {
         restartKind(kind, resetBackoff: true)
     }
 
-    /// Ensure interested kinds are syncing, or force a fresh LIST when `force` is true.
     func refresh(force: Bool = false) {
         guard socket != nil, !interest.isEmpty else { return }
         for kind in interest {
@@ -205,8 +182,6 @@ final class K8sStore {
         }
         scheduleTickTimer()
     }
-
-    // MARK: - Interest & timer lifecycle
 
     private func scheduleReconcile() {
         guard !reconcileScheduled else { return }
@@ -293,8 +268,6 @@ final class K8sStore {
         tickTimer?.invalidate()
         tickTimer = nil
     }
-
-    // MARK: - List-then-watch state machine
 
     private func listThenWatch(_ kind: Kind) {
         guard let client, socket != nil else { return }
@@ -622,8 +595,6 @@ final class K8sStore {
         return min(config.maxBackoff, config.baseBackoff * Double(1 << exp))
     }
 
-    // MARK: - Coalesced UI notification
-
     private func scheduleNotify() {
         guard notifyWork == nil, !dirtyKinds.isEmpty else { return }
         let currentEpoch = epoch
@@ -659,14 +630,11 @@ final class K8sStore {
         changed()
     }
 
-    // MARK: - Queries & actions
-
     func visible(_ namespace: String) -> Bool { showSystem || !K8sNamespaces.isSystem(namespace) }
 
     func pod(_ key: String) -> K8sPod? { publishedPodsByKey[key] }
     func service(_ key: String) -> K8sService? { publishedServicesByKey[key] }
 
-    /// Pods a service selects.
     func pods(for svc: K8sService) -> [K8sPod] {
         guard let sel = svc.spec?.selector, !sel.isEmpty else { return [] }
         return pods.filter { p in
@@ -674,7 +642,6 @@ final class K8sStore {
         }
     }
 
-    /// Run `body` against the cluster off the main thread; a failure is reported as `what`.
     func perform(_ what: String, _ body: @escaping @Sendable (K8sClient) throws -> Void) {
         guard let client else { return }
         let current = epoch

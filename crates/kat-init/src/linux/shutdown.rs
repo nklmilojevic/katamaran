@@ -1,15 +1,3 @@
-//! The order the guest stops in when the host asks it to power off, each
-//! step bounded so the whole sequence fits the host's wait:
-//!
-//! 1. stop running containers through the Docker API (`t` seconds each, in
-//!    parallel);
-//! 2. stop the NFS server;
-//! 3. stop dockerd, then containerd (SIGTERM, then SIGKILL on timeout);
-//! 4. SIGTERM every remaining process, then SIGKILL;
-//! 5. detach leftover Kubernetes mounts, then sync and unmount the data
-//!    disk, so btrfs is clean;
-//! 6. power off (the caller).
-
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -24,27 +12,36 @@ use super::nfs::Nfsd;
 use super::service::{DOCKER_SOCKET, DockerStack};
 use super::{DATA_MOUNTS, sys};
 
-/// Seconds Docker gives each container between SIGTERM and SIGKILL.
 const CONTAINER_STOP_SECS: u64 = 8;
 const CONTAINERS_TIMEOUT: Duration = Duration::from_secs(CONTAINER_STOP_SECS + 2);
-/// Worst case of the whole sequence: up to `k8s::SHUTDOWN_K8S_BUDGET` (18 s,
-/// overlapping the container stop) for Kubernetes, then dockerd's 10 s and
-/// containerd's 5 s, the process sweep, and the sync — under the host's 45 s
-/// shutdown deadline. Keep new steps within that margin.
 const MACHINES_BUDGET: Duration = Duration::from_secs(14);
 const TRIM_IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROCESSES_TIMEOUT: Duration = Duration::from_secs(2);
+const PROCESSES_KILL_WAIT: Duration = Duration::from_secs(1);
 const MAX_STOP_WORKERS: usize = 16;
 const MAX_DOCKER_LIST_BYTES: usize = 8 << 20;
 
+const _: () = {
+    let mut parallel = super::k8s::SHUTDOWN_K8S_BUDGET;
+    if MACHINES_BUDGET.as_nanos() > parallel.as_nanos() {
+        parallel = MACHINES_BUDGET;
+    }
+    if CONTAINERS_TIMEOUT.as_nanos() > parallel.as_nanos() {
+        parallel = CONTAINERS_TIMEOUT;
+    }
+    let timed_waits = parallel
+        .saturating_add(DockerStack::STOP_BUDGET)
+        .saturating_add(TRIM_IDLE_TIMEOUT)
+        .saturating_add(PROCESSES_TIMEOUT)
+        .saturating_add(PROCESSES_KILL_WAIT);
+    assert!(
+        timed_waits.as_nanos()
+            < Duration::from_secs(kat_proto::HOST_SHUTDOWN_DEADLINE_SECS).as_nanos()
+    );
+};
+
 pub fn run(stack: Option<&DockerStack>, nfs: Option<&Nfsd>, system: bool) {
     let t = Instant::now();
-    // Machines halt in parallel with the containers; each has
-    // `lxc::STOP_SECS` before it is killed.
-    // The k8s stop runs on its own thread and is waited for at most
-    // `SHUTDOWN_K8S_BUDGET`, so nothing in the guest Kubernetes service (a
-    // reset still holding its lock, a slow k3s exit, serial `ctr` cleanup)
-    // can delay the Docker stop, process sweep, or data-disk sync.
     super::k8s::begin_shutdown();
     super::machines::begin_shutdown();
     super::trim::begin_shutdown();
@@ -100,8 +97,6 @@ pub fn run(stack: Option<&DockerStack>, nfs: Option<&Nfsd>, system: bool) {
             }
         }
         Err(e) => {
-            // Without a thread the stop could not be bounded: leave k3s to the
-            // process sweep rather than risk delaying the data-disk sync.
             super::log(&format!(
                 "shutdown: spawn k8s stop thread: {e}; leaving k3s to the process sweep"
             ));
@@ -195,8 +190,6 @@ fn step(name: &str, f: impl FnOnce() -> String) {
     ));
 }
 
-/// Stop every running container in parallel with bounded worker concurrency.
-/// Returns how many were asked.
 fn stop_containers(timeout: Duration) -> usize {
     stop_containers_on(Path::new(DOCKER_SOCKET), timeout)
 }
@@ -245,8 +238,6 @@ fn stop_containers_on(socket_path: &Path, timeout: Duration) -> usize {
             }
         }
     }
-    // If no worker could be spawned (or some items remain if a spawn failed),
-    // send remaining stop requests directly without blocking on responses.
     loop {
         if workers.len() == worker_count {
             break;
@@ -281,14 +272,10 @@ fn stop_containers_on(socket_path: &Path, timeout: Duration) -> usize {
     ids_arc.len()
 }
 
-/// Connect to a Unix domain stream socket without blocking past `deadline`.
 pub(super) fn connect_unix_until(path: &str, deadline: Instant) -> Option<UnixStream> {
     crate::unix_connect::connect_unix_until(Path::new(path), deadline).ok()
 }
 
-/// Send an HTTP/1.0 request without a body over `socket_path`, bounded by
-/// `deadline`, and return the open socket so the caller can read or poll its
-/// response without exceeding the shared time budget.
 fn send_docker_request_on(
     socket_path: &Path,
     request_line: &str,
@@ -304,9 +291,7 @@ fn send_docker_request_on(
     Some(s)
 }
 
-/// A request without a body over `socket_path`, strictly bounded by
-/// `deadline` across both write and read I/O. HTTP/1.0 keeps the response
-/// unchunked, so the body can be scanned as is.
+// EXTERNAL: RFC 9112 section 6.1 forbids servers from sending Transfer-Encoding: chunked to an HTTP/1.0 client.
 fn docker_request_on_until(
     socket_path: &Path,
     request_line: &str,
@@ -336,8 +321,6 @@ fn docker_request_on_until(
     String::from_utf8(resp).ok()
 }
 
-/// Poll and drain fallback stop sockets concurrently until all finish or the
-/// shared `deadline` expires.
 fn drain_streams_until(mut streams: Vec<UnixStream>, deadline: Instant) {
     let mut buf = [0u8; 4096];
     while !streams.is_empty() {
@@ -391,7 +374,6 @@ fn drain_streams_until(mut streams: Vec<UnixStream>, deadline: Instant) {
     }
 }
 
-/// The `"Id"` of each container in a `/containers/json` response.
 fn container_ids(resp: &str) -> Vec<String> {
     let body = if resp.starts_with("HTTP/") {
         let split = [
@@ -434,8 +416,6 @@ fn container_ids(resp: &str) -> Vec<String> {
         .collect()
 }
 
-/// SIGTERM everything but PID 1, wait for user processes to go, then
-/// SIGKILL what is left. Returns how many had to be killed.
 fn stop_processes(timeout: Duration) -> usize {
     unsafe { libc::kill(-1, libc::SIGTERM) };
     let deadline = Instant::now() + timeout;
@@ -447,15 +427,14 @@ fn stop_processes(timeout: Duration) -> usize {
     }
     let left = user_processes();
     unsafe { libc::kill(-1, libc::SIGKILL) };
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + PROCESSES_KILL_WAIT;
     while user_processes() > 0 && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));
     }
     left
 }
 
-/// Live user-space processes other than PID 1. Kernel threads and zombies
-/// have an empty command line.
+// EXTERNAL: Linux proc_pid_cmdline(5) leaves `/proc/<pid>/cmdline` empty for kernel threads and zombies.
 fn user_processes() -> usize {
     let Ok(dir) = fs::read_dir("/proc") else {
         return 0;
@@ -467,8 +446,6 @@ fn user_processes() -> usize {
         .count()
 }
 
-/// Unmount the data disk's subvolumes. If one stays busy, remount the file
-/// system read-only, which still writes everything out.
 fn unmount_data() -> String {
     let mut busy = Vec::new();
     for (_, target) in DATA_MOUNTS.iter().rev() {

@@ -17,7 +17,6 @@ pub const DEFAULT_POST_EXIT_DRAIN: Duration = Duration::from_millis(500);
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const KILL_WAIT: Duration = Duration::from_secs(2);
 
-/// Options for [`Reaper::run_bounded`].
 pub struct RunBoundedOpts<'a> {
     pub timeout: Duration,
     pub stdout_limit: usize,
@@ -93,10 +92,6 @@ impl BoundedOutput {
 }
 
 impl Reaper {
-    /// Run `cmd` in its own process group under this reaper, capturing bounded
-    /// `stdout` and `stderr` in a single nonblocking `poll()` loop without
-    /// spawning helper reader threads. On timeout or `abort`, kills both the
-    /// process group and target child and waits briefly for reaping.
     pub fn run_bounded(
         &self,
         cmd: &mut Command,
@@ -337,10 +332,6 @@ fn drain_nonblocking_checked<R: Read>(
     true
 }
 
-/// Drain `r` to EOF, retaining at most `max_bytes` and discarding the rest so a
-/// verbose child never blocks on a full pipe. When `wake_r` is provided and
-/// closes (signaling child exit), waits at most `post_exit` more for remaining
-/// output so a leaked fd in a grandchild can never hang the caller forever.
 pub fn drain_pipe_capped(
     r: OwnedFd,
     wake_r: Option<OwnedFd>,

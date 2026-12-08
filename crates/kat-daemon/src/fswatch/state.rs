@@ -11,7 +11,6 @@ use crate::fsevents::{self, flag};
 use super::reconcile::canonicalize_or_ancestor;
 use super::{EXCLUDE, MAX_CHILDREN_PER_DIR, MAX_WATCHES, WATCH_SLACK};
 
-/// What a path was when last looked at: enough to tell what changed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Meta {
     pub(super) ino: u64,
@@ -50,10 +49,6 @@ impl Meta {
         std::fs::symlink_metadata(path).ok().map(|m| Meta::of(&m))
     }
 
-    /// The change from `self` to `new`, the same object. A directory's times
-    /// move with its entries, which Linux does not report on it.
-    /// What `self`, first seen after the guest began watching at `since`,
-    /// was before the changes made since then (None: it was not there).
     pub(super) fn before(&self, since: (i64, i64)) -> Option<Option<Meta>> {
         if self.born >= since {
             Some(None)
@@ -86,22 +81,14 @@ impl Meta {
     }
 }
 
-/// A watched host path.
 #[derive(Default)]
 pub(super) struct Node {
-    /// Guest watch ids on it (normally one: the kernel keeps one per inode).
     pub(super) ids: Vec<u64>,
     pub(super) dir: bool,
     pub(super) meta: Option<Meta>,
-    /// A watched directory's entries.
     pub(super) children: HashMap<OsString, Meta>,
-    /// True when the directory had more entries than `max_children`.
     pub(super) children_truncated: bool,
-    /// When the guest began watching (less the slack).
     pub(super) since: (i64, i64),
-    /// Entries (and the path itself) not looked at since the snapshot was
-    /// taken: one may have changed after the guest's watch and before the
-    /// snapshot, so the snapshot already shows the change.
     pub(super) fresh: HashSet<OsString>,
     pub(super) fresh_self: bool,
 }
@@ -125,22 +112,16 @@ pub(super) fn list(dir: &Path, max_children: usize) -> (HashMap<OsString, Meta>,
     (out, truncated)
 }
 
-/// A changed path: what it was and is.
 pub(super) struct Change {
-    /// The watched directory it is in, if the change is reported by name.
     pub(super) parent: Option<PathBuf>,
     pub(super) path: PathBuf,
     pub(super) old: Option<Meta>,
     pub(super) new: Option<Meta>,
     pub(super) flags: u32,
-    /// Until when a path gone without a removed or renamed flag may be held.
     pub(super) hold: Option<Instant>,
-    /// True when `parent` had `children_truncated` and this entry was not in `children`.
     pub(super) unindexed: bool,
 }
 
-/// A watched path that went without a removed or renamed flag: the event
-/// that named it predates the change, and a rename's events may still come.
 pub(super) struct Held {
     pub(super) parent: Option<PathBuf>,
     pub(super) path: PathBuf,
@@ -149,12 +130,10 @@ pub(super) struct Held {
 }
 
 impl Change {
-    /// The object that left the path, if one did.
     pub(super) fn left(&self) -> Option<Meta> {
         self.old.filter(|o| self.new.is_none_or(|n| n.ino != o.ino))
     }
 
-    /// The object that arrived at the path, if one did.
     pub(super) fn arrived(&self) -> Option<Meta> {
         if self.unindexed && (self.flags & (flag::ITEM_CREATED | flag::ITEM_RENAMED) == 0) {
             return None;
@@ -169,8 +148,6 @@ pub(super) struct State {
     pub(super) nodes: HashMap<PathBuf, Node>,
     pub(super) cookie: u32,
     pub(super) held: Vec<Held>,
-    /// Objects just reported moved out with no destination seen: inode,
-    /// cookie and until when a destination in a later batch gets the cookie.
     pub(super) moved_out: Vec<(u64, u32, Instant)>,
     pub(super) max_children: usize,
 }
@@ -195,12 +172,10 @@ impl State {
         }
     }
 
-    /// When the first held path is due to be reported deleted.
     pub(super) fn held_until(&self) -> Option<Instant> {
         self.held.iter().map(|h| h.until).min()
     }
 
-    /// The host path of a guest path, as the host spells it.
     pub(super) fn host_path(&self, guest: &str) -> Option<PathBuf> {
         self.shares.iter().find_map(|(g, h)| {
             let rest = guest.strip_prefix(g.trim_end_matches('/'))?;
@@ -229,7 +204,6 @@ impl State {
         })
     }
 
-    /// Returns the host path if it was not watched before (or upgraded to a dir).
     pub(super) fn watch(&mut self, id: u64, dir: bool, guest: &str) -> Option<PathBuf> {
         let path = self.host_path(guest)?;
         self.unwatch(id);
@@ -304,7 +278,6 @@ impl State {
         had
     }
 
-    /// The fewest directories whose trees hold every watched path.
     pub(super) fn roots(&self) -> Vec<String> {
         let mut dirs: Vec<&Path> = self
             .nodes
@@ -322,7 +295,6 @@ impl State {
         roots.iter().map(|r| r.display().to_string()).collect()
     }
 
-    /// Noisy trees under the roots that nothing watched is in.
     pub(super) fn exclusions(&self, roots: &[String]) -> Vec<String> {
         roots
             .iter()

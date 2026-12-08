@@ -1,16 +1,3 @@
-//! Watches the root network namespace for TCP sockets listening on every
-//! address (0.0.0.0 or ::), such as docker-proxy for `docker run -p`, and
-//! tells the host, which forwards the Mac's 127.0.0.1:<port> to them.
-//! Loopback listeners (127.0.0.0/8, ::1) go to the auto-forwarder, which
-//! forwards the ones docker-proxy holds for `docker run -p 127.0.0.1:...`
-//! over vsock (linux/autofwd.rs); gvproxy cannot reach the VM's loopback.
-//!
-//! Each poll is one sock_diag dump of LISTEN sockets per address family,
-//! which walks only the listening hash. Reading /proc/net/tcp{,6} instead
-//! walks the whole established hash, sized from guest memory (131072
-//! buckets at 16 GiB): about 1 ms of CPU per poll, the largest part of an
-//! idle guest's CPU use. /proc is the fallback when netlink is unavailable.
-
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
@@ -28,9 +15,6 @@ use crate::autofwd::{Listener, normalize_ip};
 const INTERVAL: Duration = Duration::from_millis(200);
 const TCP_LISTEN: &str = "0A";
 
-/// `auto` is the vsock relay (linux/autofwd.rs): it forwards ports Docker
-/// published on the VM's loopback, and container ports unless auto-forwarding
-/// is off. `None` only if the relay could not start.
 pub fn watch(notifier: Notifier, mut auto: Option<AutoForward>) {
     let spawned = thread::Builder::new().name("ports".into()).spawn(move || {
         let mut known = BTreeSet::new();
@@ -47,7 +31,6 @@ pub fn watch(notifier: Notifier, mut auto: Option<AutoForward>) {
             now.retain(|p| !super::k8s::is_internal_port(*p));
             now.extend(k8s_fwd);
             let (added, removed) = diff(&known, &now);
-            // An auto-forward gives way before the published port is added.
             let auto_changes = auto
                 .as_mut()
                 .map(|a| a.tick(&root_all, &scan.loopback))
@@ -79,20 +62,15 @@ pub fn watch(notifier: Notifier, mut auto: Option<AutoForward>) {
     }
 }
 
-/// A sock_diag socket in the root network namespace, shared by the callers
-/// of [`listening`] (one dump at a time).
 struct RootDiag {
     fd: OwnedFd,
     seq: u32,
     buf: Vec<u8>,
 }
 
-/// The root namespace's TCP listeners the forwards care about.
 #[derive(Clone, Default)]
 pub struct RootListeners {
-    /// Ports listening on every address.
     pub wildcard: BTreeSet<u16>,
-    /// Listeners on a loopback address, sorted.
     pub loopback: Vec<Listener>,
 }
 
@@ -102,7 +80,7 @@ impl RootListeners {
         for mut l in list {
             l.addr = normalize_ip(l.addr);
             if l.addr.is_unspecified() {
-                // An IPv6 wildcard (`::`) with `IPV6_V6ONLY=1` cannot accept
+                // EXTERNAL: An IPv6 wildcard (`::`) with `IPV6_V6ONLY=1` cannot accept
                 // gvproxy's IPv4 `192.168.127.2:<port>` forwards; suppress the
                 // dead IPv4 `PortUp` unless an IPv4/dual-stack wildcard binds it.
                 if !(l.addr.is_ipv6() && l.v6only) {
@@ -128,14 +106,10 @@ static ROOT_DIAG: Mutex<RootDiagState> = Mutex::new(RootDiagState {
     last: None,
 });
 
-/// Wildcard TCP listeners in the root network namespace. Call only from
-/// threads in that namespace (the socket is made by the first caller).
 pub fn listening() -> BTreeSet<u16> {
     root_listeners().wildcard
 }
 
-/// Wildcard and loopback TCP listeners in the root network namespace, as
-/// [`listening`].
 pub fn root_listeners() -> RootListeners {
     let mut state = ROOT_DIAG.lock().unwrap_or_else(|e| e.into_inner());
     if state.diag.is_none() {
@@ -153,8 +127,6 @@ pub fn root_listeners() -> RootListeners {
                 now
             }
             Err(_) => {
-                // Drop the broken netlink socket so the next poll recreates it,
-                // and preserve prior state instead of flapping all forwards.
                 state.diag = None;
                 state.last.clone().unwrap_or_else(listening_proc)
             }
@@ -177,9 +149,6 @@ fn listening_proc() -> RootListeners {
     RootListeners::from_listeners(all)
 }
 
-/// Ports of LISTEN sockets bound to the wildcard address in a
-/// /proc/net/tcp or /proc/net/tcp6 table. Loopback-only and specific-address
-/// listeners are not reachable through the gateway, so they are skipped.
 pub fn wildcard_listeners(table: &str) -> BTreeSet<u16> {
     proc_listeners(table)
         .filter(|l| normalize_ip(l.addr).is_unspecified())
@@ -187,7 +156,6 @@ pub fn wildcard_listeners(table: &str) -> BTreeSet<u16> {
         .collect()
 }
 
-/// LISTEN sockets in a /proc/net/tcp or /proc/net/tcp6 table.
 fn proc_listeners(table: &str) -> impl Iterator<Item = Listener> + '_ {
     table.lines().skip(1).filter_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
@@ -206,9 +174,9 @@ fn proc_listeners(table: &str) -> impl Iterator<Item = Listener> + '_ {
     })
 }
 
-/// A /proc/net/tcp{,6} address: the in-memory (network order) address
-/// printed as 32-bit words in host order, so each word's native bytes are
-/// the address bytes.
+// EXTERNAL: A /proc/net/tcp{,6} address: the in-memory (network order) address
+// printed as 32-bit words in host order, so each word's native bytes are
+// the address bytes.
 fn proc_addr(hex: &str) -> Option<IpAddr> {
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -233,7 +201,6 @@ fn proc_addr(hex: &str) -> Option<IpAddr> {
     }
 }
 
-/// Ports that appeared and ports that went away.
 pub fn diff(before: &BTreeSet<u16>, now: &BTreeSet<u16>) -> (Vec<u16>, Vec<u16>) {
     (
         now.difference(before).copied().collect(),
@@ -261,14 +228,11 @@ mod tests {
 
     #[test]
     fn finds_wildcard_tcp_listeners() {
-        // 8080 and 22 on 0.0.0.0; not 3306 on loopback, 80 on one address,
-        // or the established connection on 443.
         assert_eq!(wildcard_listeners(TCP), BTreeSet::from([22, 8080]));
     }
 
     #[test]
     fn finds_wildcard_tcp6_listeners() {
-        // 8080 and 9000 on ::; not 8081 on ::1.
         assert_eq!(wildcard_listeners(TCP6), BTreeSet::from([8080, 9000]));
     }
 
@@ -329,8 +293,6 @@ mod tests {
 
     #[test]
     fn splits_root_listeners_into_wildcard_and_loopback() {
-        // 3306 on 127.0.0.1 and 8081 on ::1 are loopback; 80 on one address
-        // is neither, and established connections are not listeners.
         let all = proc_listeners(TCP).chain(proc_listeners(TCP6));
         let root = RootListeners::from_listeners(all);
         assert_eq!(root.wildcard, BTreeSet::from([22, 8080, 9000]));
@@ -375,8 +337,6 @@ mod tests {
         let inode_v4 = u32::try_from(st.st_ino).expect("socket inode fits u32");
         assert_ne!(inode_v4, 0);
 
-        // Verify /proc/self/fd/<fd> reports the same socket:[inode] link format
-        // that docker-proxy fd inspection parses.
         let link = fs::read_link(format!("/proc/self/fd/{fd_v4}")).unwrap();
         assert_eq!(
             crate::autofwd::socket_inode(link.as_os_str().as_encoded_bytes()),
@@ -390,7 +350,6 @@ mod tests {
             v6only: false,
         };
 
-        // Real /proc/net/tcp parsing matches the live kernel socket inode.
         let proc_root = listening_proc();
         assert!(
             proc_root.loopback.contains(&expected_v4),
@@ -398,8 +357,6 @@ mod tests {
             proc_root.loopback
         );
 
-        // Real NETLINK_SOCK_DIAG dump matches the live kernel inet_diag_msg
-        // layout (idiag_inode at offset 68) and produces the exact same inode.
         let diag_fd = autofwd::diag_socket().expect("open NETLINK_SOCK_DIAG");
         let mut seq = 0u32;
         let mut buf = vec![0u8; 32 << 10];
@@ -412,7 +369,6 @@ mod tests {
             diag_root.loopback
         );
 
-        // Also check IPv6 ::1 when available in the test namespace.
         if let Ok(listener_v6) = TcpListener::bind("[::1]:0") {
             let port_v6 = listener_v6.local_addr().unwrap().port();
             let fd_v6 = listener_v6.as_raw_fd();
@@ -437,7 +393,6 @@ mod tests {
             );
         }
 
-        // Verify live kernel INET_DIAG_SKV6ONLY reporting on `[::]:0`.
         unsafe {
             use std::os::fd::FromRawFd;
             let bind_v6_wildcard = |v6only: libc::c_int| -> Option<(OwnedFd, u16)> {

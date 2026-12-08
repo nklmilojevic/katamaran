@@ -2,10 +2,6 @@ import AppKit
 import Testing
 @testable import KatamaranApp
 
-// MARK: Fixtures
-
-/// What `GET /api/v1/pods` returned from k3s, trimmed: a ready nginx pod, a
-/// crash-looping one, and coredns in kube-system.
 private let podsJSON = """
 {"kind":"PodList","apiVersion":"v1","metadata":{"resourceVersion":"912"},"items":[
  {"metadata":{"name":"web-7d4b9c8f5-abcde","namespace":"default","uid":"u1",
@@ -54,8 +50,6 @@ private func row(_ key: String, _ title: String) -> ResourceRow {
 }
 
 private func ns(_ key: String) -> String { String(key.split(separator: "/").first ?? "") }
-
-// MARK: Pods
 
 @Test func podsDecodeAndSummarizeLikeKubectl() throws {
     let pods = try decodePods()
@@ -117,8 +111,6 @@ private func ns(_ key: String) -> String { String(key.split(separator: "/").firs
     #expect(compactAge(nil) == "-")
 }
 
-// MARK: Services
-
 @Test func servicesDecodeIntOrStringPortsAndLocalPorts() throws {
     let svcs = try decodeServices()
     #expect(svcs.count == 3)
@@ -130,7 +122,6 @@ private func ns(_ key: String) -> String { String(key.split(separator: "/").firs
     #expect(web.ports[0].targetPort == .int(80))
     #expect(web.ports[1].targetPort == .string("metrics"))
     #expect(web.portsLabel == "8080:31234/TCP, 9000:31000/UDP")
-    // The LoadBalancer's port and its node port, TCP only: UDP isn't forwarded.
     #expect(web.localPorts == [8080, 31234])
     #expect(K8sGrouping.serviceSubtitle(web) == "LoadBalancer · 8080:31234/TCP, 9000:31000/UDP")
 
@@ -138,8 +129,6 @@ private func ns(_ key: String) -> String { String(key.split(separator: "/").firs
     #expect(api.localPorts == [30080])
     #expect(api.spec?.clusterIP == nil)
 }
-
-// MARK: Grouping and filtering
 
 @Test func rowsGroupByNamespaceWithDefaultFirst() {
     let rows = [row("shop/api", "api"), row("default/web", "web"), row("apps/b", "B"), row("apps/a", "a")]
@@ -161,8 +150,6 @@ private func ns(_ key: String) -> String { String(key.split(separator: "/").firs
     #expect(!K8sNamespaces.isSystem("kube-flannel-custom"))
 }
 
-// MARK: Empty states
-
 private func status(_ state: String, enabled: Bool = true, error: String? = nil) -> K8sStatus {
     K8sStatus(enabled: enabled, state: state, installed: true, error: error)
 }
@@ -177,18 +164,14 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     let failed = K8sGrouping.blocked(phase: .running, busy: false, k8s: status("failed", error: "k3s exited"),
                                      connected: false, loaded: false, loadError: nil)
     #expect(failed?.action == "Try Again" && failed?.message == "k3s exited")
-    // Running and fetched: the list shows.
     #expect(K8sGrouping.blocked(phase: .running, busy: false, k8s: status("running"),
                                 connected: true, loaded: true, loadError: nil) == nil)
-    // Running but the first fetch failed: recoverable error with Try Again.
     let failedConnect = K8sGrouping.blocked(phase: .running, busy: false, k8s: status("running"),
                                             connected: true, loaded: false, loadError: "connection refused")
     #expect(failedConnect?.busy == false && failedConnect?.action == "Try Again" && failedConnect?.message == "connection refused")
-    // Running and first fetch still in flight: connecting spinner.
     let connecting = K8sGrouping.blocked(phase: .running, busy: false, k8s: status("running"),
                                          connected: true, loaded: false, loadError: nil)
     #expect(connecting?.busy == true && connecting?.action == nil)
-    // A later failed poll keeps the last list rather than blanking it.
     #expect(K8sGrouping.blocked(phase: .running, busy: false, k8s: status("running"),
                                 connected: true, loaded: true, loadError: "timeout") == nil)
 }
@@ -199,8 +182,6 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     #expect(s.proxySocket == "/Users/x/.katamaran/run/k8s-proxy.sock")
     #expect(s.apiPort == 6443)
 }
-
-// MARK: HTTP
 
 @Test func kubernetesRequestsUseLocalhostHostHeader() throws {
     let head = try DockerClient.head("DELETE", "/api/v1/namespaces/default/pods/web", host: K8sClient.host)
@@ -229,7 +210,6 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     ]
     #expect(pod.owner?.kind == "StatefulSet")
 
-    // Terminated with omitted exitCode (0) is not an error.
     pod.status = K8sPod.Status(phase: "Succeeded", containerStatuses: [
         K8sPod.ContainerStatus(name: "nginx", ready: false, restartCount: 0,
                                state: K8sPod.State(terminated: .init(reason: "Completed", exitCode: nil))),
@@ -237,7 +217,6 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     #expect(pod.displayStatus == "Succeeded")
     #expect(pod.health == .stopped)
 
-    // CreateContainerConfigError and InvalidImageName mark health failed.
     pod.status = K8sPod.Status(phase: "Pending", containerStatuses: [
         K8sPod.ContainerStatus(name: "nginx", ready: false, restartCount: 0,
                                state: K8sPod.State(waiting: .init(reason: "CreateContainerConfigError"))),
@@ -286,7 +265,6 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     let clock = ContinuousClock()
     let callbackQueue = DispatchQueue(label: "katamaran.test.k8s-keepalive")
 
-    // Completed pod logs returned with Content-Length on a keep-alive socket finish promptly.
     let body = "line1\nline2"
     let (p1, close1) = try TestSocket.serveKeepAlive(
         prefix: "kat-k8s",
@@ -314,7 +292,6 @@ private func status(_ state: String, enabled: Bool = true, error: String? = nil)
     #expect(peer1.elapsed < .seconds(3.5))
     #expect(elapsed1 < .seconds(3.5))
 
-    // Non-JSON error from Kubernetes stream attributes the error to Kubernetes, not Docker.
     let (p2, close2) = try TestSocket.serveKeepAlive(
         prefix: "kat-k8s",
         response: "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
@@ -416,7 +393,6 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
             let c = TestSocket.acceptClient(fd)
             if c < 0 { break }
             _ = TestSocket.readHTTPRequest(c)
-            // Keep the chunked stream open so we verify cancellation & reconnect while active.
             let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhi\n\r\n"
             TestSocket.writeAll(c, resp)
             conns.append(c)
@@ -454,12 +430,10 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
     logs.show(pod)
     #expect(await awaitAccepted())
 
-    // Same namespace/name, 0 restarts, new UID (replaced pod) -> reconnects while old stream is open.
     pod.metadata.uid = "u1-replacement"
     logs.show(pod)
     #expect(await awaitAccepted())
 
-    // Same UID, container restarted -> reconnects while old stream is open.
     pod.status?.containerStatuses?[0].restartCount = 1
     logs.show(pod)
     #expect(await awaitAccepted())
@@ -468,8 +442,6 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
 }
 
 @Test func daemonClientCallNotifiedRefreshesIdleTimeoutAndEnforcesSilenceTimeout() throws {
-    // 1. Progress notifications arriving every 0.25s over 0.75s exceed idleTimeout (0.6s)
-    //    in total wall time, yet succeed because each notification refreshes the idle timeout.
     let (p1, fd1) = try TestSocket.bindUnix(prefix: "kat-rpc", backlog: 4)
     Thread {
         let c = TestSocket.acceptClient(fd1)
@@ -484,7 +456,6 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
                 Thread.sleep(forTimeInterval: 0.25)
                 TestSocket.writeAll(c, n)
             }
-            // Send a final notification + terminal response in the same write chunk.
             let tail = "{\"jsonrpc\":\"2.0\",\"method\":\"k8s.progress\",\"params\":{\"message\":\"step 4\"}}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n"
             TestSocket.writeAll(c, tail)
             close(c)
@@ -502,7 +473,6 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
     #expect(received == ["step 1", "step 2", "step 3", "step 4"])
     #expect(String(decoding: result, as: UTF8.self).contains("\"ok\":true"))
 
-    // 2. Going completely silent past idleTimeout throws a timeout error.
     let (p2, fd2) = try TestSocket.bindUnix(prefix: "kat-rpc", backlog: 4)
     let release = DispatchSemaphore(value: 0)
     Thread {
@@ -526,7 +496,6 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
 }
 
 @Test func daemonClientCallEnforcesMaxLineMismatchedIDAndNotifications() throws {
-    // 1. Skips blank lines and unsolicited notifications, verifies respId == 1.
     let (p1, fd1) = try TestSocket.bindUnix(prefix: "kat-rpc-call", backlog: 4)
     Thread {
         let c = TestSocket.acceptClient(fd1)
@@ -545,7 +514,6 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
         #expect(msg == "mismatched response id")
     }
 
-    // 2. Enforces 1 MiB max line cap.
     let (p2, fd2) = try TestSocket.bindUnix(prefix: "kat-rpc-cap", backlog: 4)
     Thread {
         let c = TestSocket.acceptClient(fd2)
@@ -565,7 +533,6 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
         #expect(msg == "response line too long")
     }
 
-    // 3. Trickling server (sub-timeout chunks without newline) hits overall deadline with ETIMEDOUT.
     let (p3, fd3) = try TestSocket.bindUnix(prefix: "kat-rpc-trickle", backlog: 4)
     let stopTrickle = DispatchSemaphore(value: 0)
     Thread {
@@ -609,11 +576,6 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
     }
     let recorder = Recorder()
 
-    // Serve 4 reset calls:
-    //   1. k8s.reset (plain, new daemon) -> progress notifications exceeding idleTimeout + ok
-    //   2. k8s.reset (plain, pre-feature daemon ignoring params) -> ok without notifications
-    //   3. k8s.reset_images (compatible daemon) -> progress + ok
-    //   4. k8s.reset_images (pre-feature daemon) -> METHOD_NOT_FOUND (-32601)
     let stop = DispatchSemaphore(value: 0)
     Thread {
         var plainResetCalls = 0
@@ -659,17 +621,14 @@ private func runningDaemonStatus(proxySocket: String) -> DaemonStatus {
     defer { stop.signal() }
 
     let model = AppModel(daemon: DaemonClient(socketPath: path), startPolling: false)
-    // Prevent post-action refresh() from opening extra connections on our mock socket.
     model.fake(nil)
 
-    // Plain reset with progress notifications arriving over 0.9s succeeds with 0.8s idleTimeout.
     let okPlainNotified: Bool = await withCheckedContinuation { cont in
         model.k8sReset(images: false, idleTimeout: 0.8) { ok in cont.resume(returning: ok) }
     }
     #expect(okPlainNotified)
     #expect(model.lastError == nil)
 
-    // Plain reset against a pre-feature daemon that ignores params and sends no notifications.
     let okPlainLegacy: Bool = await withCheckedContinuation { cont in
         model.k8sReset(images: false, idleTimeout: 0.8) { ok in cont.resume(returning: ok) }
     }

@@ -112,7 +112,6 @@ fn non_pinned_cache_verifies_and_reuses_without_network() {
     assert_eq!(bin_fetches, 1);
     assert_eq!(fs::read(&got).unwrap(), payload);
 
-    // Second start with matching cached binary + checksum makes zero network calls.
     let cached = ensure_cached_binary_with(
         &home,
         version,
@@ -123,8 +122,6 @@ fn non_pinned_cache_verifies_and_reuses_without_network() {
     .unwrap();
     assert_eq!(cached, got);
 
-    // A lost checksum sidecar refetches only the checksums: the cached binary
-    // matches them, so it is reused (and the sidecar rewritten) without a download.
     let sidecar = got.with_file_name(format!("{K3S_ARM64}.sha256"));
     fs::remove_file(&sidecar).unwrap();
     let mut text_fetches = 0usize;
@@ -178,7 +175,6 @@ fn mismatched_download_is_rejected_without_publishing_or_replacing_cache() {
     let leftovers: Vec<_> = fs::read_dir(cache_dir).unwrap().collect();
     assert!(leftovers.is_empty(), "leftover files: {leftovers:?}");
 
-    // Existing corrupted cache entry is not overwritten by another bad download.
     fs::write(&bin_path, b"corrupted-prior-cache").unwrap();
     fs::write(
         cache_dir.join(format!("{K3S_ARM64}.sha256")),
@@ -268,7 +264,7 @@ fn make_query(domain: &str, qtype: u16) -> Vec<u8> {
     }
     q.push(0);
     q.extend_from_slice(&qtype.to_be_bytes());
-    q.extend_from_slice(&1u16.to_be_bytes()); // IN
+    q.extend_from_slice(&1u16.to_be_bytes());
     q
 }
 
@@ -277,32 +273,43 @@ fn dns_answers_wildcard_k8s_kat_local() {
     let q = make_query("app.k8s.kat.local", 1);
     let resp = build_dns_response(&q, Ipv4Addr::LOCALHOST).unwrap();
     assert_eq!(&resp[0..2], &[0x12, 0x34]);
-    assert_eq!(resp[3] & 0x0F, 0); // NOERROR
-    assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1); // 1 answer
-    assert_eq!(&resp[resp.len() - 4..], &[127, 0, 0, 1]);
+    assert_eq!(&resp[2..4], &[0x85, 0x00]);
+    assert_eq!(u16::from_be_bytes([resp[4], resp[5]]), 1);
+    assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
+    assert_eq!(&resp[12..q.len()], &q[12..]);
+    assert_eq!(
+        &resp[q.len()..],
+        &[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 127, 0, 0, 1]
+    );
+
+    let mut q_no_rd = make_query("app.k8s.kat.local", 1);
+    q_no_rd[2] = 0x00;
+    let resp_no_rd = build_dns_response(&q_no_rd, Ipv4Addr::LOCALHOST).unwrap();
+    assert_eq!(&resp_no_rd[2..4], &[0x84, 0x00]);
+    assert_eq!(u16::from_be_bytes([resp_no_rd[6], resp_no_rd[7]]), 1);
 
     let q_aaaa = make_query("app.k8s.kat.local", 28);
     let resp_aaaa = build_dns_response(&q_aaaa, Ipv4Addr::LOCALHOST).unwrap();
-    assert_eq!(resp_aaaa[3] & 0x0F, 0); // NOERROR NODATA
+    assert_eq!(&resp_aaaa[2..4], &[0x85, 0x00]);
     assert_eq!(u16::from_be_bytes([resp_aaaa[6], resp_aaaa[7]]), 0);
 
     let q_other = make_query("example.com", 1);
     let resp_other = build_dns_response(&q_other, Ipv4Addr::LOCALHOST).unwrap();
-    assert_eq!(resp_other[3] & 0x0F, 3); // NXDOMAIN
+    assert_eq!(&resp_other[2..4], &[0x85, 0x03]);
 }
 
 #[test]
 fn dns_rejects_responses_and_non_standard_opcodes() {
     let mut q_resp = make_query("app.k8s.kat.local", 1);
-    q_resp[2] |= 0x80; // QR=1 (response)
+    q_resp[2] |= 0x80;
     assert!(build_dns_response(&q_resp, Ipv4Addr::LOCALHOST).is_none());
 
     let mut q_iquery = make_query("app.k8s.kat.local", 1);
-    q_iquery[2] |= 0x08; // OPCODE=1 (IQUERY)
+    q_iquery[2] |= 0x08;
     assert!(build_dns_response(&q_iquery, Ipv4Addr::LOCALHOST).is_none());
 
     let mut q_status = make_query("app.k8s.kat.local", 1);
-    q_status[2] |= 0x10; // OPCODE=2 (STATUS)
+    q_status[2] |= 0x10;
     assert!(build_dns_response(&q_status, Ipv4Addr::LOCALHOST).is_none());
 }
 
@@ -328,7 +335,6 @@ fn dns_server_ephemeral_ignores_installed_port() {
     let holder = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
     let held = holder.local_addr().unwrap().port();
 
-    // Exact "1" skips the installed-port lookup and binds an ephemeral port in isolated mode.
     let mut looked_up = false;
     let mut srv = DnsServer::start_with_mode(Some(OsStr::new("1")), || {
         looked_up = true;
@@ -341,7 +347,6 @@ fn dns_server_ephemeral_ignores_installed_port() {
     assert_ne!(srv.port, held);
     srv.stop();
 
-    // Unset env still consults the installed port and fails when it is held.
     let mut looked_up = false;
     assert!(
         DnsServer::start_with_mode(None, || {
@@ -352,7 +357,6 @@ fn dns_server_ephemeral_ignores_installed_port() {
     );
     assert!(looked_up);
 
-    // Non-"1" values (e.g. "0") still consult the installed port and fail when it is held.
     let mut looked_up = false;
     assert!(
         DnsServer::start_with_mode(Some(OsStr::new("0")), || {
@@ -366,7 +370,6 @@ fn dns_server_ephemeral_ignores_installed_port() {
 
 #[test]
 fn dns_server_falls_back_when_default_port_busy() {
-    // Hold DEFAULT_DNS_PORT if available, or verify fallback when another server binds first.
     let holder = UdpSocket::bind(("127.0.0.1", DEFAULT_DNS_PORT)).ok();
     let mut srv = DnsServer::start_with_mode(None, || None).unwrap();
     assert!(!srv.isolated);
@@ -390,7 +393,6 @@ fn rest_proxy_relays_to_guest_kubectl_proxy() {
     fs::create_dir_all(dir.join("run")).unwrap();
     let ulistener = UnixListener::bind(socket_path(&dir)).unwrap();
 
-    // Guest mock: accept Hello/HelloAck, then Proxy request, echo one chunk back, end.
     let guest = thread::spawn(move || {
         let (mut conn, _) = ulistener.accept().unwrap();
         accept_hello(&mut conn);
@@ -439,7 +441,6 @@ fn relay_k8s_connect_unblocks_on_abrupt_eof() {
     let sock_path = socket_path(&dir);
     let ulistener = UnixListener::bind(&sock_path).unwrap();
 
-    // Guest mock: accept Hello/HelloAck, Connect, send Done, then abruptly close without DataEnd.
     let guest = thread::spawn(move || {
         let (mut conn, _) = ulistener.accept().unwrap();
         accept_hello(&mut conn);
@@ -450,7 +451,6 @@ fn relay_k8s_connect_unblocks_on_abrupt_eof() {
         drop(conn);
     });
 
-    // TCP peer that stays open and never writes (simulating an idle client).
     let tlistener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let taddr = tlistener.local_addr().unwrap();
     let _idle_peer = TcpStream::connect(taddr).unwrap();
@@ -494,7 +494,6 @@ fn kubeconfig_preserves_symlink_and_merges_removes_in_process() {
 
     let raw = "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n  name: default\ncontexts:\n- context:\n    cluster: default\n    user: default\n  name: default\ncurrent-context: default\nkind: Config\nusers:\n- name: default\n  user: {}\n";
 
-    // 1. Dangling symlink target does not exist yet: writes through symlink.
     let local =
         write_and_merge_kubeconfig_in(&home, Some(&user_home), raw, 16443, "katamaran").unwrap();
     assert!(local.is_file());
@@ -508,8 +507,6 @@ fn kubeconfig_preserves_symlink_and_merges_removes_in_process() {
     assert!(written.contains("https://127.0.0.1:16443"));
     assert!(written.contains("current-context: katamaran"));
 
-    // 2. Existing config with another context merges in-process cleanly and preserves
-    //    existing clusters, users, contexts, and unrelated current-context.
     let existing_other = "\
 apiVersion: v1
 kind: Config
@@ -551,8 +548,6 @@ users:
     assert!(merged.contains("current-context: prod"), "{merged}");
     assert!(merged.contains("colors: true"), "{merged}");
 
-    // 3. remove_kubeconfig_in removes only the katamaran context/cluster/user,
-    //    preserving prod and the symlink.
     remove_kubeconfig_in(&home, Some(&user_home), "katamaran").unwrap();
     assert!(!local.exists());
     assert!(
@@ -566,7 +561,6 @@ users:
     assert!(after_rm.contains("https://prod.example:6443"), "{after_rm}");
     assert!(after_rm.contains("current-context: prod"), "{after_rm}");
 
-    // 4. Removing a context when it IS current-context unsets current-context.
     write_and_merge_kubeconfig_in(&home, Some(&user_home), raw, 36443, "katamaran").unwrap();
     fs::write(
         &real_cfg,
@@ -593,7 +587,6 @@ fn yaml_kubeconfig_handles_empty_null_duplicates_and_rejects_malformed_or_oversi
         17443,
     );
 
-    // Empty, comment-only, and explicit null existing files normalize cleanly.
     for empty in ["", "   \n# just a comment\n", "---\nnull\n"] {
         let merged = merge_kubeconfig_yaml(empty, &incoming, "katamaran").unwrap();
         assert!(merged.contains("https://127.0.0.1:17443"), "{merged}");
@@ -604,7 +597,6 @@ fn yaml_kubeconfig_handles_empty_null_duplicates_and_rejects_malformed_or_oversi
         );
     }
 
-    // Duplicate mapping keys follow LastWins rather than failing user configs.
     let dup_yaml = "\
 apiVersion: v1
 kind: Config
@@ -624,12 +616,10 @@ users: []
         "{merged_dup}"
     );
 
-    // Malformed YAML and non-mapping root fail cleanly.
     assert!(merge_kubeconfig_yaml(":::\n\t[unclosed", &incoming, "katamaran").is_err());
     assert!(merge_kubeconfig_yaml("- just-a-list\n", &incoming, "katamaran").is_err());
     assert!(remove_context_from_kubeconfig_yaml("- just-a-list\n", "katamaran").is_err());
 
-    // Oversized input (> 8 MiB) is rejected before parsing.
     let huge = format!(
         "apiVersion: v1\nkind: Config\npad: \"{}\"\n",
         "a".repeat(9 << 20)
@@ -656,7 +646,6 @@ fn resolve_symlink_target_follows_dangling_chains_and_detects_cycles() {
     fs::create_dir_all(user_home.join(".kube")).unwrap();
     fs::create_dir_all(&dotfiles).unwrap();
 
-    // Chained dangling symlinks: ~/.kube/config -> intermediate -> final_target (absent)
     let final_target = dotfiles.join("final-kubeconfig");
     let intermediate = dotfiles.join("intermediate-link");
     let link_cfg = user_home.join(".kube/config");
@@ -682,7 +671,6 @@ fn resolve_symlink_target_follows_dangling_chains_and_detects_cycles() {
     );
     assert!(fs::read_to_string(&final_target).unwrap().contains("16443"));
 
-    // Cycle detection: loop_a -> loop_b -> loop_a
     let loop_a = base.join("loop_a");
     let loop_b = base.join("loop_b");
     symlink(&loop_b, &loop_a).unwrap();
@@ -701,7 +689,6 @@ fn prepare_start_includes_config_flags_and_validates_k3s_config_yaml() {
     ));
     fs::create_dir_all(&home).unwrap();
 
-    // Empty defaults when neither config.toml nor k3s-config.yaml exist.
     assert_eq!(
         prepare_start(&home).unwrap().msg,
         K8sMsg::Start {
@@ -710,7 +697,6 @@ fn prepare_start_includes_config_flags_and_validates_k3s_config_yaml() {
         }
     );
 
-    // Combines k8s_disable, k8s_args, and k3s-config.yaml.
     let mut cfg = crate::config::Config::default();
     let host = crate::config::Host {
         cpus: 255,
@@ -742,7 +728,6 @@ fn prepare_start_includes_config_flags_and_validates_k3s_config_yaml() {
         Some("{\n  \"disable\": [\"metrics-server\"]\n}\n")
     );
 
-    // Comment-only YAML edits keep the same normalized settings.
     fs::write(
         k3s_config_path(&home),
         "# harmless comment\ndisable: [metrics-server]\n",
@@ -750,8 +735,6 @@ fn prepare_start_includes_config_flags_and_validates_k3s_config_yaml() {
     .unwrap();
     assert_eq!(prepare_start(&home).unwrap().settings, prepared.settings);
 
-    // Host pre-flight validation rejects reserved settings, unsupported YAML,
-    // excluded datastore endpoints and leaky credentials before contacting the guest.
     for bad in [
         "write-kubeconfig-mode: '0600'\n",
         "disable: &a [traefik]\n",
@@ -767,7 +750,6 @@ fn prepare_start_includes_config_flags_and_validates_k3s_config_yaml() {
         );
     }
 
-    // Rejects invalid UTF-8 and oversized k3s-config.yaml.
     fs::write(k3s_config_path(&home), [0xff, 0xfe]).unwrap();
     assert!(prepare_start(&home).is_err());
 
@@ -791,7 +773,6 @@ fn read_k3s_config_rejects_fifo_and_dir_and_follows_regular_symlinks() {
     fs::create_dir_all(&home).unwrap();
     let cfg_path = k3s_config_path(&home);
 
-    // Symlink to a regular file is allowed.
     let target = home.join("real-k3s.yaml");
     fs::write(&target, "disable:\n  - traefik\n").unwrap();
     symlink(&target, &cfg_path).unwrap();
@@ -801,13 +782,11 @@ fn read_k3s_config_rejects_fifo_and_dir_and_follows_regular_symlinks() {
     );
     fs::remove_file(&cfg_path).unwrap();
 
-    // Directory is rejected.
     fs::create_dir(&cfg_path).unwrap();
     let err = read_k3s_config(&home).unwrap_err();
     assert!(err.to_string().contains("regular file"), "{err:#}");
     fs::remove_dir(&cfg_path).unwrap();
 
-    // FIFO with no writer is rejected immediately without blocking.
     let c_path = CString::new(cfg_path.as_os_str().as_bytes()).unwrap();
     let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
     assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
@@ -836,10 +815,8 @@ fn ensure_start_supported_uses_hello_handshake_capabilities() {
         config_yaml: None,
     };
 
-    // Empty Start does not probe or connect at all.
     ensure_start_supported(&home, &empty).unwrap();
 
-    // 1. Guest advertising CAP_START_CONFIG in HelloAck succeeds.
     let listener = UnixListener::bind(&sock).unwrap();
     let new_guest = thread::spawn(move || {
         let (mut c, _) = listener.accept().unwrap();
@@ -849,7 +826,6 @@ fn ensure_start_supported_uses_hello_handshake_capabilities() {
     new_guest.join().unwrap();
     let _ = fs::remove_file(&sock);
 
-    // 2. Guest returning HelloAck with capabilities == 0 is rejected clearly.
     let listener = UnixListener::bind(&sock).unwrap();
     let zero_caps_guest = thread::spawn(move || {
         let (mut c, _) = listener.accept().unwrap();
@@ -877,7 +853,6 @@ fn ensure_start_supported_uses_hello_handshake_capabilities() {
     zero_caps_guest.join().unwrap();
     let _ = fs::remove_file(&sock);
 
-    // 3. Protocol version mismatch in HelloAck fails cleanly.
     let listener = UnixListener::bind(&sock).unwrap();
     let bad_ver_guest = thread::spawn(move || {
         let (mut c, _) = listener.accept().unwrap();
@@ -896,7 +871,6 @@ fn ensure_start_supported_uses_hello_handshake_capabilities() {
     bad_ver_guest.join().unwrap();
     let _ = fs::remove_file(&sock);
 
-    // 4. Unreachable guest reports connection failure.
     let err = ensure_start_supported(&home, &extended).unwrap_err();
     assert!(
         err.to_string().contains("not running"),
@@ -947,7 +921,6 @@ fn remove_kubeconfig_bounded_enforces_lock_deadline_and_cleans_context() {
         )
         .unwrap();
 
-    // Held flock blocks remove_kubeconfig_bounded up to deadline while emitting lock heartbeats.
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -978,7 +951,6 @@ fn remove_kubeconfig_bounded_enforces_lock_deadline_and_cleans_context() {
     );
     drop(lock_file);
 
-    // Once unlocked, removal completes cleanly in-process.
     remove_kubeconfig_bounded(
         &home,
         Some(&user),
@@ -1033,8 +1005,6 @@ fn remove_kubeconfig_bounded_emits_heartbeat_even_when_deadline_expires_at_heart
     )
     .unwrap();
 
-    // 1. Dir flock path: zero-deadline + zero-heartbeat proves heartbeat runs before timeout bail,
-    //    and a tight deadline just above heartbeat emits at least one heartbeat on expiry.
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1080,7 +1050,6 @@ fn remove_kubeconfig_bounded_emits_heartbeat_even_when_deadline_expires_at_heart
     );
     drop(lock_file);
 
-    // 2. Client-go .lock file path: same check in acquire_client_go_lock.
     let cg_lock = kube.join("config.lock");
     fs::write(&cg_lock, b"").unwrap();
 
@@ -1153,7 +1122,6 @@ fn kubeconfig_respects_client_go_lock_file_and_symlink_target_lock() {
     fs::create_dir(&user).unwrap();
     fs::create_dir(&kube).unwrap();
 
-    // Symlink ~/.kube/config -> real/real.yaml: lock path must be real.yaml.lock.
     let real_dir = base.join("real");
     fs::create_dir(&real_dir).unwrap();
     let real_cfg = real_dir.join("real.yaml");
@@ -1184,7 +1152,6 @@ users:
     token: tok
 ";
 
-    // (1) Pre-existing real.yaml.lock blocks write_and_merge_kubeconfig_in_with_timeout.
     fs::write(&real_lock, b"").unwrap();
     let err = write_and_merge_kubeconfig_in_with_timeout(
         &home,
@@ -1198,7 +1165,6 @@ users:
     assert!(format!("{err:#}").contains("timed out"), "{err:#}");
     assert!(real_lock.exists(), "existing client-go lock left intact");
 
-    // Once cleared, write succeeds and cleans up real.yaml.lock on drop.
     fs::remove_file(&real_lock).unwrap();
     write_and_merge_kubeconfig_in_with_timeout(
         &home,
@@ -1214,7 +1180,6 @@ users:
     assert!(merged.contains("katamaran"), "{merged}");
     assert!(merged.contains("other"), "{merged}");
 
-    // (2) Pre-existing real.yaml.lock blocks remove_kubeconfig_bounded with heartbeat.
     fs::write(&real_lock, b"").unwrap();
     let mut beats = Vec::new();
     let err = remove_kubeconfig_bounded(
@@ -1233,7 +1198,6 @@ users:
     );
     assert!(real_lock.exists());
 
-    // Once cleared, remove succeeds and cleans up real.yaml.lock.
     fs::remove_file(&real_lock).unwrap();
     remove_kubeconfig_bounded(
         &home,
@@ -1343,7 +1307,6 @@ users:
 
 #[test]
 fn handshake_stream_eof_gives_outdated_guest_hint() {
-    // 1. Write-side disconnect (synchronous immediate drop before Hello write).
     let (mut host, guest) = UnixStream::pair().unwrap();
     drop(guest);
     let err = handshake_stream(&mut host).unwrap_err();
@@ -1352,7 +1315,6 @@ fn handshake_stream_eof_gives_outdated_guest_hint() {
         "expected outdated-guest hint on write disconnect, got: {err:#}"
     );
 
-    // 2. Read-side EOF after Hello is read by the peer.
     let (mut host, mut guest) = UnixStream::pair().unwrap();
     let t = thread::spawn(move || {
         assert!(matches!(
@@ -1368,7 +1330,6 @@ fn handshake_stream_eof_gives_outdated_guest_hint() {
         "expected outdated-guest hint on read EOF, got: {err:#}"
     );
 
-    // 3. Non-disconnect protocol/IO error is preserved rather than masked as outdated.
     let (mut host, mut guest) = UnixStream::pair().unwrap();
     guest.write_all(&[1u8, 0, 0, 0, 0]).unwrap();
     let err = handshake_stream(&mut host).unwrap_err();
@@ -1406,7 +1367,6 @@ fn read_reset_answer_queued_closed_or_not_started_is_not_attempted() {
     assert!(!accepted, "queued reset must not count as attempted");
     assert!(!deleted);
 
-    // Once ResetAccepted arrives, a later close leaves accepted=true.
     let (mut host, mut guest) = UnixStream::pair().unwrap();
     let t = thread::spawn(move || {
         k8s::write(&mut guest, &K8sMsg::ResetQueued).unwrap();
@@ -1431,7 +1391,6 @@ fn read_reset_answer_queued_closed_or_not_started_is_not_attempted() {
 
 #[test]
 fn read_reset_answer_enforces_typed_ack_sequence_and_not_started() {
-    // 1. Typed ResetAccepted -> ResetDataCleared -> Done sequence fires on_data_deleted once.
     let (mut host, mut guest) = UnixStream::pair().unwrap();
     let t = thread::spawn(move || {
         k8s::write(&mut guest, &K8sMsg::ResetAccepted).unwrap();
@@ -1461,7 +1420,6 @@ fn read_reset_answer_enforces_typed_ack_sequence_and_not_started() {
         "{progress:?}"
     );
 
-    // 2. Done without ResetDataCleared fails cleanly.
     let (mut host, mut guest) = UnixStream::pair().unwrap();
     let t = thread::spawn(move || {
         k8s::write(&mut guest, &K8sMsg::ResetAccepted).unwrap();
@@ -1488,7 +1446,6 @@ fn read_reset_answer_enforces_typed_ack_sequence_and_not_started() {
         "{err:#}"
     );
 
-    // 3. Queued Progress followed by ResetNotStarted keeps accepted=false.
     let (mut host, mut guest) = UnixStream::pair().unwrap();
     let t = thread::spawn(move || {
         k8s::write(&mut guest, &K8sMsg::ResetQueued).unwrap();
@@ -1587,8 +1544,6 @@ fn forward_guest_tcp_filters_disallowed_endpoints_and_relays_allowed() {
         }
     });
 
-    // Part 1: socket 0 has filter_endpoints=true with allowed=[172.16.1.200] (rejects 127.0.0.1);
-    // socket 1 has filter_endpoints=false (accepts unfiltered).
     let l0 = TcpListener::bind("127.0.0.1:0").unwrap();
     let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
     let p0 = l0.local_addr().unwrap().port();
@@ -1608,7 +1563,6 @@ fn forward_guest_tcp_filters_disallowed_endpoints_and_relays_allowed() {
         shutdown_rx,
     ));
 
-    // Disallowed endpoint is dropped immediately without contacting the guest socket.
     let mut rejected = TcpStream::connect(("127.0.0.1", p0)).unwrap();
     rejected
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1628,7 +1582,6 @@ fn forward_guest_tcp_filters_disallowed_endpoints_and_relays_allowed() {
     }
     assert_eq!(guest_accepts.load(Ordering::SeqCst), 0);
 
-    // Unfiltered socket relays normally.
     let mut allowed_unfiltered = TcpStream::connect(("127.0.0.1", p1)).unwrap();
     allowed_unfiltered
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -1649,7 +1602,6 @@ fn forward_guest_tcp_filters_disallowed_endpoints_and_relays_allowed() {
             .unwrap();
     });
 
-    // Part 2: filter_endpoints=true with allowed=[127.0.0.1] accepts and relays 127.0.0.1.
     let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let p2 = l2.local_addr().unwrap().port();
     let allowed_filtered = crate::net::LoopbackTcpListener::from_listeners_filtered_for_test(
@@ -1726,11 +1678,9 @@ fn connect_handshake_eof_gives_outdated_guest_hint() {
     fs::create_dir_all(dir.join("run")).unwrap();
     let ulistener = UnixListener::bind(socket_path(&dir)).unwrap();
     let guest = thread::spawn(move || {
-        // 1. Immediate drop upon accept (write-side disconnect or early EOF).
         let (conn1, _) = ulistener.accept().unwrap();
         drop(conn1);
 
-        // 2. Read Hello first, then close (read-side EOF).
         let (mut conn2, _) = ulistener.accept().unwrap();
         assert!(matches!(
             k8s::read(&mut conn2).unwrap(),

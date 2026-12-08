@@ -83,7 +83,7 @@ kat ssh dev -- ls -la
 - `ssh <user>@<machine>@katamaran` connects as `<user>`.
 - `ssh katamaran` connects to the default machine.
 
-katamaran generates and pins a host key under `~/.katamaran/ssh/` on first use.
+katamaran generates and pins a host key under `~/.katamaran/ssh/` on first use so OpenSSH can verify the proxy's identity. Client SSH keys are not checked because OpenSSH invokes `katamaran ssh-proxy` locally as your Mac user via `ProxyCommand` and speaks one SSH connection over stdin/stdout — there is no network SSH listener, so access is bounded by the local Mac user rather than client keys.
 
 ## Ports and files in machines
 

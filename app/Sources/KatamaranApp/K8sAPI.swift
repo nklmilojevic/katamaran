@@ -1,10 +1,5 @@
 import AppKit
 
-// MARK: - Kubernetes API models
-//
-// Only the fields the app shows, from `GET /api/v1/pods` and `/services`.
-// The API leaves out empty fields, so nearly everything is optional.
-
 struct K8sListMeta: Decodable, Hashable, Sendable {
     var resourceVersion: String?
 }
@@ -16,19 +11,16 @@ struct K8sList<T: Decodable>: Decodable {
 
 extension K8sList: Sendable where T: Sendable {}
 
-/// A namespaced Kubernetes object tracked by `K8sStore` via list-then-watch.
 protocol K8sResource: Decodable, Equatable, Sendable {
     var metadata: K8sMeta { get }
     var key: String { get }
 }
 
-/// The `Status` object embedded in an in-stream watch `ERROR` event.
 struct K8sStatusError: Decodable, Hashable, Sendable {
     var code: Int?
     var reason: String?
     var message: String?
 
-    /// True when the API server reports that the watched `resourceVersion` is too old.
     var isExpired: Bool {
         code == 410 || reason == "Expired"
     }
@@ -41,7 +33,6 @@ struct K8sStatusError: Decodable, Hashable, Sendable {
     }
 }
 
-/// One newline-delimited JSON event from a Kubernetes `?watch=1` stream.
 enum K8sWatchEvent<T: Decodable & Sendable>: Decodable, Sendable {
     case added(T, resourceVersion: String?)
     case modified(T, resourceVersion: String?)
@@ -156,7 +147,6 @@ struct K8sPod: K8sResource, Hashable {
 
     var name: String { metadata.name }
     var namespace: String { metadata.namespace ?? "default" }
-    /// Unique across namespaces.
     var key: String { "\(namespace)/\(name)" }
     var containerNames: [String] { (spec?.containers ?? []).map(\.name) }
     var statuses: [ContainerStatus] { status?.containerStatuses ?? [] }
@@ -167,8 +157,6 @@ struct K8sPod: K8sResource, Hashable {
         metadata.ownerReferences?.first(where: { $0.controller == true }) ?? metadata.ownerReferences?.first
     }
 
-    /// What `kubectl get pods` puts in STATUS: a container's waiting or
-    /// failure reason when there is one, otherwise the phase.
     var displayStatus: String {
         if metadata.deletionTimestamp != nil { return "Terminating" }
         if let r = statuses.lazy.compactMap({ $0.state?.waiting?.reason }).first(where: { !$0.isEmpty }) { return r }
@@ -236,7 +224,6 @@ struct K8sService: K8sResource, Hashable {
     var type: String { spec?.type ?? "ClusterIP" }
     var ports: [ServicePort] { spec?.ports ?? [] }
 
-    /// `80:30080/TCP, 443/TCP`, as `kubectl get svc` shows them.
     var portsLabel: String {
         ports.map { p in
             var s = "\(p.port)"
@@ -246,8 +233,6 @@ struct K8sService: K8sResource, Hashable {
         }.joined(separator: ", ")
     }
 
-    /// Ports reachable on the Mac's `localhost`: a LoadBalancer's own ports and
-    /// NodePorts, which the VM forwards (TCP only).
     var localPorts: [Int] {
         var out: [Int] = []
         for p in ports {
@@ -261,7 +246,6 @@ struct K8sService: K8sResource, Hashable {
     }
 }
 
-/// A port as a number or a named container port.
 enum IntOrString: Decodable, Hashable, Sendable, CustomStringConvertible {
     case int(Int), string(String)
 
@@ -278,13 +262,11 @@ enum IntOrString: Decodable, Hashable, Sendable, CustomStringConvertible {
     }
 }
 
-/// Namespaces k3s keeps for itself, hidden unless asked for.
 enum K8sNamespaces {
     static let system: Set<String> = ["kube-system", "kube-public", "kube-node-lease"]
     static func isSystem(_ ns: String) -> Bool { system.contains(ns) }
 }
 
-/// "45s", "12m", "3h", "2d": the age `kubectl` shows.
 func compactAge(_ date: Date?, now: Date = Date()) -> String {
     guard let date else { return "-" }
     let s = max(0, Int(now.timeIntervalSince(date)))
@@ -294,10 +276,6 @@ func compactAge(_ date: Date?, now: Date = Date()) -> String {
     return "\(s / 86400)d"
 }
 
-// MARK: - Client
-
-/// The cluster's REST API, authenticated by `kubectl proxy` in the VM and
-/// reached over the daemon's `k8s-proxy.sock`.
 struct K8sClient: Sendable {
     let socketPath: String
     static let host = "localhost"
@@ -306,7 +284,6 @@ struct K8sClient: Sendable {
         try DockerClient.exchange(socketPath, host: K8sClient.host, method, path, timeout: timeout)
     }
 
-    /// The API's `Status.message`, or the status code.
     static func failure(_ code: Int, _ body: Data) -> SocketError {
         DockerClient.failure(code, body, service: "Kubernetes")
     }
@@ -322,7 +299,6 @@ struct K8sClient: Sendable {
     func pods() throws -> [K8sPod] { try podList().items }
     func services() throws -> [K8sService] { try serviceList().items }
 
-    /// Watch URL for a resource collection starting at `resourceVersion`.
     static func watchPath(
         resourcePath: String,
         resourceVersion: String?,
@@ -351,7 +327,6 @@ struct K8sClient: Sendable {
         guard (200..<300).contains(code) else { throw K8sClient.failure(code, body) }
     }
 
-    /// Following a container's log: the last `tail` lines, then new ones.
     static func logPath(namespace: String, pod: String, container: String?, tail: Int = 2000) throws -> String {
         var p = "/api/v1/namespaces/\(try segment(namespace))/pods/\(try segment(pod))/log?follow=true&tailLines=\(tail)"
         if let container { p += "&container=\(try segment(container))" }

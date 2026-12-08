@@ -1,8 +1,6 @@
 import AppKit
 import Foundation
 
-/// Polls the daemon and runs its actions; Docker itself is `DockerStore`.
-/// Views register with `observe` and are told after every change.
 @MainActor
 final class AppModel {
     private(set) var status: DaemonStatus?
@@ -26,7 +24,6 @@ final class AppModel {
     var phase: Phase { Phase(status) }
     private let startPolling: Bool
     private var timer: Timer?
-    /// Called once, after the first successful status (for the smoke test).
     var onFirstStatus: ((DaemonStatus) -> Void)? {
         didSet {
             if let status, let f = onFirstStatus { onFirstStatus = nil; f(status) }
@@ -62,7 +59,7 @@ final class AppModel {
         timer?.invalidate()
         let anyActive = mainWindowActive || settingsWindowActive
         let interval: TimeInterval = anyActive ? 2 : 10
-        // .common, so it keeps firing while the menu is tracking.
+        // EXTERNAL: .common, so it keeps firing while the menu is tracking.
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -71,7 +68,6 @@ final class AppModel {
         timer = t
     }
 
-    /// For `--steps` snapshots: a made-up daemon status instead of the daemon's.
     private var faking = false
 
     func fake(_ status: DaemonStatus?) {
@@ -135,8 +131,6 @@ final class AppModel {
         }
     }
 
-    /// Run a daemon call off the main thread, then refresh.
-    /// `done` is told whether the call succeeded, before the refresh.
     private func perform(_ what: String, queue: DispatchQueue = BlockingIO.daemon,
                          done: ((Bool) -> Void)? = nil, _ body: @escaping @Sendable () throws -> Void) {
         busyCount += 1
@@ -158,7 +152,6 @@ final class AppModel {
 
     func start() {
         if status == nil {
-            // No daemon: the CLI starts one (through launchd when installed).
             perform("start") { try AppModel.runCLI(["start"]) }
         } else {
             let d = daemon
@@ -183,7 +176,7 @@ final class AppModel {
     func saveConfig(_ values: [String: Any], done: ((Bool) -> Void)? = nil) {
         let d = daemon
         let box = SendableDict(value: values)
-        perform("settings", queue: BlockingIO.config, done: done) {
+        perform("settings", queue: BlockingIO.serialConfigWrites, done: done) {
             _ = try d.call("config.set", ["values": box.value])
         }
     }
@@ -195,12 +188,9 @@ final class AppModel {
 
     func k8sReset(images: Bool = false, idleTimeout: TimeInterval? = nil, done: ((Bool) -> Void)? = nil) {
         let d = daemon
-        // Image resets always stream progress from the daemon (90s idle timeout).
-        // Plain resets opt into progress notifications (`progress: true`) so lock
-        // waits and deletion heartbeats refresh the timeout, while keeping a 300s
-        // fallback window for pre-feature daemons that ignore `params` and send
-        // no notifications.
-        let timeout = idleTimeout ?? (images ? 90 : 300)
+        let imagesResetIdleTimeout: TimeInterval = 90
+        let legacyDaemonResetTimeout: TimeInterval = 300
+        let timeout = idleTimeout ?? (images ? imagesResetIdleTimeout : legacyDaemonResetTimeout)
         perform("kubernetes", done: done) {
             if images {
                 _ = try d.callNotified("k8s.reset_images", idleTimeout: timeout)
@@ -215,7 +205,6 @@ final class AppModel {
         perform("kubernetes") { _ = try d.call("k8s.sync_images", timeout: 120) }
     }
 
-    /// The `katamaran` CLI next to this app's executable (in the bundle), or $KATAMARAN_BIN.
     nonisolated static func cliPath() -> String {
         if let p = ProcessInfo.processInfo.environment["KATAMARAN_BIN"], !p.isEmpty { return p }
         let dir = Bundle.main.executableURL?.deletingLastPathComponent()

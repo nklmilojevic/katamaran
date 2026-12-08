@@ -466,7 +466,6 @@ mod tests {
 
         let encoded = encode_cmdline(&map);
         assert_eq!(encoded.len(), encoded_cmdline_len(&map));
-        // Exactly 4 whitespace-separated tokens: no embedded spaces or quotes can leak.
         assert_eq!(encoded.split_whitespace().count(), 4);
         assert!(encoded.contains("kat.sysctl=fs.inotify.max_user_instances=8192"));
         assert!(encoded.contains("kat.sysctl=net.ipv4.ip_local_port_range=1024%2065535"));
@@ -519,7 +518,6 @@ mod tests {
         let formatted = format_cli(&map);
         assert_eq!(parse_cli(&formatted).unwrap(), map);
 
-        // Simple values format cleanly without escapes.
         let simple =
             parse_cli("vm.max_map_count=262144,fs.inotify.max_user_instances=8192").unwrap();
         assert_eq!(

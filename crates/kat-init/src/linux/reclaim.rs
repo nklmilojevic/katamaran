@@ -1,14 +1,3 @@
-//! Give the Mac as much memory as possible before the host pauses the VM
-//! (`kat pause`), on `Msg::Reclaim`.
-//!
-//! The memory controller in [`super::memory`] trims the page cache to a
-//! budget and compacts only when it is worthwhile, because a running guest
-//! reads its cache again. A guest about to be frozen will not, so this goes
-//! further: write back dirty pages, drop the whole page cache and reclaimable
-//! slab, compact, then wait for free page reporting (a couple of seconds after
-//! blocks free up) to hand the freed 64 KiB blocks back to macOS before the
-//! host freezes the vCPUs.
-
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -18,11 +7,9 @@ use kat_proto::Msg;
 
 use super::service::Notifier;
 
-/// Serializes reclaims; a second request while one runs is answered at once.
 static RECLAIMING: AtomicBool = AtomicBool::new(false);
 
-/// How long free page reporting needs to return freed blocks: the kernel
-/// reports free blocks a couple of seconds after they appear.
+// EXTERNAL: Linux mm/page_reporting.c delays reporting freed blocks by PAGE_REPORTING_DELAY (2s).
 const REPORT_WAIT: Duration = Duration::from_secs(3);
 
 struct Guard;
@@ -40,7 +27,6 @@ fn mem_free_kib() -> u64 {
         .unwrap_or(0)
 }
 
-/// Write back, drop caches and compact. Returns how much `MemFree` grew.
 fn reclaim() -> Result<u64, String> {
     let before = mem_free_kib();
     // SAFETY: sync(2) takes no arguments and cannot fail.
@@ -51,7 +37,6 @@ fn reclaim() -> Result<u64, String> {
     Ok(mem_free_kib().saturating_sub(before) << 10)
 }
 
-/// Run one reclaim on a thread of its own and report it with `Msg::ReclaimDone`.
 pub fn start_once(notifier: Notifier) {
     if RECLAIMING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

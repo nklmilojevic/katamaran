@@ -62,13 +62,11 @@ struct Proc {
 #[derive(Default)]
 struct Stats {
     procs: [Proc; NAMES.len()],
-    /// Sum over arrivals of the requests already in flight, and the most.
     inflight_sum: AtomicU64,
     inflight_max: AtomicU64,
 }
 
 static STATS: LazyLock<Stats> = LazyLock::new(Stats::default);
-/// Write end of the pipe that wakes the report thread; -1 until it runs.
 static WAKE: AtomicI32 = AtomicI32::new(-1);
 
 /// The procedure slot of an NFS call record (xid, type, rpcvers, prog,

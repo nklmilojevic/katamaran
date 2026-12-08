@@ -16,12 +16,10 @@ pub fn cache_binary_path(home: &Path, version: &str) -> PathBuf {
     home.join("cache").join("k3s").join(version).join(K3S_ARM64)
 }
 
-/// The release asset `name` of k3s `version` (`+` is `%2B` in the tag).
 pub(super) fn release_url(version: &str, name: &str) -> String {
     format!("{K3S_RELEASES}/{}/{name}", version.replace('+', "%2B"))
 }
 
-/// The SHA-256 of `k3s-arm64` from a release's `sha256sum-arm64.txt`.
 pub(super) fn parse_arm64_sha256(sums: &str) -> anyhow::Result<String> {
     sums.lines()
         .find_map(|line| {
@@ -35,9 +33,6 @@ pub(super) fn parse_arm64_sha256(sums: &str) -> anyhow::Result<String> {
         .with_context(|| format!("{K3S_ARM64_SUMS} has no {K3S_ARM64} checksum"))
 }
 
-/// Download `k3s-arm64` into `<home>/cache/k3s/<version>/k3s-arm64` if not
-/// already cached and verified, then stream it into the guest if the guest
-/// doesn't already have `version` installed.
 pub fn ensure_installed(
     home: &Path,
     version: &str,
@@ -84,9 +79,6 @@ pub fn ensure_installed(
     }
 }
 
-/// The pinned build is checked against [`K3S_ARM64_SHA256`]; any other
-/// release against its own `sha256sum-arm64.txt`, whose `k3s-arm64` line is
-/// kept next to the cached binary so a cache hit needs no network.
 fn ensure_cached_binary(
     home: &Path,
     version: &str,
@@ -141,8 +133,6 @@ where
             fetch_text(&url).with_context(|| format!("fetch k3s {version} arm64 checksums"))?;
         parse_arm64_sha256(&sums).with_context(|| format!("read {url}"))?
     };
-    // The checksum sidecar is best effort; a cached binary that matches the
-    // freshly fetched checksum is reused instead of downloading it again.
     if !pinned && path.is_file() && verify_sha256(&path, &expected).is_ok() {
         write_sum_sidecar(parent, &sum_path, &expected);
         return Ok(path);
@@ -175,8 +165,6 @@ where
     Ok(path)
 }
 
-/// Best effort: without the sidecar the next start fetches the checksums again
-/// (but still reuses a cached binary that matches them).
 fn write_sum_sidecar(parent: &Path, sum_path: &Path, expected: &str) {
     let pid = std::process::id();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);

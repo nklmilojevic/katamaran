@@ -1,6 +1,5 @@
 import Foundation
 
-/// A Compose project: the containers sharing a `com.docker.compose.project` label.
 struct ComposeProject: Equatable {
     var name: String
     var containers: [ContainerSummary]
@@ -11,12 +10,10 @@ struct ComposeProject: Equatable {
     var configFiles: String? { containers.lazy.compactMap { $0.Labels?[ComposeLabel.configFiles] }.first }
 }
 
-/// A top-level row of the containers list.
 enum ContainerListItem: Equatable {
     case project(ComposeProject)
     case container(ContainerSummary)
 
-    /// Stable across refreshes, for selection and expansion.
     var key: String {
         switch self {
         case .project(let p): "project:\(p.name)"
@@ -46,12 +43,6 @@ struct ContainerSection: Equatable {
 }
 
 enum ContainerList {
-    /// Running first, then stopped. Compose projects are one item each, in the
-    /// running section when any of their containers runs; their containers are
-    /// sorted by service. Items sort by name, ignoring case.
-    ///
-    /// A non-empty `query` keeps containers whose name, image, ID, project or
-    /// service contains it; a project whose name matches keeps all its containers.
     static func sections(_ all: [ContainerSummary], query: String = "") -> [ContainerSection] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         var projects: [String: [ContainerSummary]] = [:]
@@ -84,7 +75,6 @@ enum ContainerList {
         [c.name, c.Image, c.Id, c.project ?? "", c.service ?? ""].contains { $0.lowercased().contains(q) }
     }
 
-    /// "3 running", "None running" or "2 of 5 running", for the window subtitle.
     static func summary(_ all: [ContainerSummary]) -> String {
         let running = all.filter(\.running).count
         if all.isEmpty { return "No containers" }
@@ -93,7 +83,6 @@ enum ContainerList {
     }
 }
 
-/// Splits volumes, images or networks into the ones in use and the rest.
 struct UsageSections<T> {
     var inUse: [T]
     var unused: [T]

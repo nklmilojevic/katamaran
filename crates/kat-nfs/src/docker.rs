@@ -11,8 +11,6 @@ use crate::fsops;
 use crate::layout::Containers;
 use crate::nodes::AnchorTarget;
 
-/// How long a listing is reused: Finder and `ls` ask several times per
-/// directory view.
 const CACHE: Duration = Duration::from_millis(250);
 const MAX_HTTP_RESPONSE: usize = 16 << 20;
 
@@ -100,7 +98,6 @@ impl DockerContainers {
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
         };
 
-        // Re-check cache in case another thread finished refreshing while we waited.
         {
             let cache = self.lock_cache();
             if let Some((at, list)) = &*cache
@@ -275,7 +272,6 @@ mod tests {
         let want = vec!["web".to_string()];
         assert_eq!(dc.list_names(), want);
         t.join().unwrap();
-        // Cached: the fake daemon is gone, the answer is the same.
         assert_eq!(dc.list_names(), want);
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -296,7 +292,6 @@ mod tests {
             refreshing: Mutex::new(()),
         });
 
-        // 1. Populate valid cache.
         let t1 = std::thread::spawn({
             let dc = dc.clone();
             move || dc.list_names()
@@ -310,7 +305,6 @@ mod tests {
         }
         assert_eq!(t1.join().unwrap(), vec!["web".to_string()]);
 
-        // 2. Expire cache artificially and have next refresh block on the socket.
         {
             let mut c = dc.lock_cache();
             if let Some((at, _)) = &mut *c {
@@ -320,7 +314,6 @@ mod tests {
         let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let server_thread = std::thread::spawn(move || {
-            // Connection 2: hang until released, then send truncated JSON (error).
             let (mut c, _) = listener.accept().unwrap();
             let mut req = [0u8; 256];
             let _ = c.read(&mut req).unwrap();
@@ -333,15 +326,12 @@ mod tests {
             let dc = dc.clone();
             move || dc.list_names()
         });
-        // Wait deterministically until refresher is holding `refreshing` and blocked on socket.
         accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Concurrent caller must return stale ["web"] immediately without waiting for refresher!
         let start = Instant::now();
         assert_eq!(dc.list_names(), vec!["web".to_string()]);
         assert!(start.elapsed() < Duration::from_secs(1));
 
-        // Unblock refresher -> it receives truncated JSON error, must still preserve ["web"]!
         let _ = release_tx.send(());
         assert_eq!(refresher.join().unwrap(), vec!["web".to_string()]);
         assert_eq!(dc.list_names(), vec!["web".to_string()]);

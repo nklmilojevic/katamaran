@@ -5,8 +5,6 @@ import Metal
 import Testing
 @testable import KatamaranApp
 
-// MARK: Exec API framing
-
 @Test func execRequestsCarryTheirBody() throws {
     let body = ExecAPI.createBody(cols: 120, rows: 40, session: "s1")
     let raw = String(decoding: try ExecAPI.request("POST", "/containers/web/exec", body: body), as: UTF8.self)
@@ -22,7 +20,6 @@ import Testing
     #expect(obj["Tty"] as? Bool == true)
     #expect(obj["AttachStdin"] as? Bool == true)
     #expect(obj["Cmd"] as? [String] == ["sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"])
-    // Docker wants [height, width].
     #expect(obj["ConsoleSize"] as? [Int] == [40, 120])
     let env = obj["Env"] as? [String] ?? []
     #expect(env.contains("TERM=xterm-256color"))
@@ -67,9 +64,6 @@ import Testing
     #expect(!script.contains(special))
 }
 
-// MARK: A session against a fake Docker
-
-/// Answers exec create, start (echoing the stream once upgraded) and inspect on a Unix socket.
 private final class FakeDocker: @unchecked Sendable {
     let path: String
     private let fd: Int32
@@ -130,7 +124,6 @@ private final class FakeDocker: @unchecked Sendable {
             reply(c, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"Id\":\"e123\"}")
         } else if line.hasPrefix("POST /exec/e123/start") {
             reply(c, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n$ ")
-            // Echo until the client sends "exit\r".
             var buf = [UInt8](repeating: 0, count: 1024)
             var typed = ""
             while true {
@@ -223,7 +216,6 @@ private final class Collector: @unchecked Sendable {
                 } else {
                     let body = #"{"message":"container is not running"}"#
                     TestSocket.writeAll(c, "HTTP/1.1 409 Conflict\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)")
-                    // Hold connection open (keep-alive) to verify ExecAttach stops at Content-Length.
                     closeCont.yield(TestSocket.waitForPeerClose(c, timeout: 6))
                     closeCont.finish()
                 }
@@ -278,7 +270,6 @@ private final class Collector: @unchecked Sendable {
                 defer { close(c) }
                 let req = TestSocket.readHTTPRequest(c)
                 if req.hasPrefix("POST /containers/") && req.contains("kill -HUP") {
-                    // Simulate slow Docker response (> 1.5s) during quit-time hang-up.
                     Thread.sleep(forTimeInterval: 1.7)
                     TestSocket.writeAll(c, "HTTP/1.1 201 Created\r\nContent-Length: 13\r\n\r\n{\"Id\":\"hup1\"}")
                 } else if req.hasPrefix("POST /exec/hup1/start") {
@@ -336,7 +327,6 @@ private final class Collector: @unchecked Sendable {
         defer { close(c) }
         _ = TestSocket.readHTTPRequest(c)
         TestSocket.writeAll(c, "HTTP/1.1 201 Created\r\n\r\n")
-        // Trickle one byte every 50 ms forever; per-read timeout alone would never stop this.
         for _ in 0..<200 {
             if !TestSocket.writeAll(c, Data([0x20])) { break }
             Thread.sleep(forTimeInterval: 0.05)
@@ -377,7 +367,6 @@ private final class Collector: @unchecked Sendable {
                     let hex = String(body.utf8.count, radix: 16)
                     let resp = "HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n\(hex)\r\n\(body)\r\n0\r\n\r\n"
                     TestSocket.writeAll(c, resp)
-                    // Hold create connection open (keep-alive) until test finishes.
                     _ = releaseCreate.wait(timeout: .now() + 5)
                 } else if req.hasPrefix("POST /exec/hup-chunked/start") {
                     startSent.set()
@@ -392,8 +381,6 @@ private final class Collector: @unchecked Sendable {
     #expect(startSent.isSet)
     #expect(Date().timeIntervalSince(t0) < 3.5)
 }
-
-// MARK: KAT-13 ExecAttach, TerminalTab, GlyphCache, FontShaper hardening
 
 @MainActor
 @Test func containerTerminalDisablesInputWhileConnectingAndExecAttachDropsPre101Writes() async throws {
@@ -424,7 +411,6 @@ private final class Collector: @unchecked Sendable {
                     while !allow101.current {
                         Thread.sleep(forTimeInterval: 0.01)
                     }
-                    // Check if any bytes arrived on the socket before 101 was sent.
                     var tv = timeval(tv_sec: 0, tv_usec: 50_000)
                     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                     var buf = [UInt8](repeating: 0, count: 256)
@@ -441,7 +427,6 @@ private final class Collector: @unchecked Sendable {
         }
     }.start()
 
-    // 1. ContainerTerminal sets inputEnabled == false while .connecting, true on .running.
     let ct = try #require(ContainerTerminal(containerID: "web", socket: { path }))
     let runningStream = AsyncStream<Void> { cont in
         ct.onRunning = { cont.yield(); cont.finish() }
@@ -450,7 +435,6 @@ private final class Collector: @unchecked Sendable {
     #expect(ct.state == .connecting)
     #expect(!ct.view.inputEnabled)
 
-    // 2. Sending on an active ExecAttach before HTTP 101 arrives must be dropped.
     let attach = ExecAttach(socketPath: path, container: "web", cols: 80, rows: 24)
     let attachStarted = AsyncStream<Void> { cont in
         attach.onStart = { cont.yield(); cont.finish() }
@@ -523,7 +507,6 @@ private final class Collector: @unchecked Sendable {
     }
     #expect(startEnd == nil)
 
-    // Schedule a debounced resize and immediately close before the 80ms debounce fires.
     attach.resize(cols: 120, rows: 40)
     let closeGroup = DispatchGroup()
     attach.close(group: closeGroup)
@@ -534,13 +517,12 @@ private final class Collector: @unchecked Sendable {
 
     let recorded = paths.current
     #expect(!recorded.contains { $0.contains("w=120") })
-    // Any resize sent used percent-encoded exec ID (`id%3A12`), never raw `:`.
     #expect(recorded.filter { $0.contains("/resize") }.allSatisfy { $0.contains("/exec/id%3A12/resize") })
 }
 
 @Test func glyphCacheSeparatesGrayAndColorAndChecksEpochAfterRasterize() throws {
     guard let device = MTLCreateSystemDefaultDevice() else { return }
-    let cache = try #require(GlyphCache(device: device, thicken: nil, atlasSize: 64, maxHeight: 64))
+    let cache = try #require(GlyphCache(device: device, atlasSize: 64, maxHeight: 64))
     let textFont = CTFontCreateWithName("Helvetica" as CFString, 24, nil)
     let emojiFont = CTFontCreateWithName("AppleColorEmoji" as CFString, 24, nil)
 
@@ -563,9 +545,7 @@ private final class Collector: @unchecked Sendable {
         _ = cache.entry(for: key, font: textFont, isColor: false)
         if cache.gray.epoch > prevEpoch {
             wiped = true
-            // Color cache must remain intact across gray atlas wipe.
             #expect(cache.colorEntryCount == 1)
-            // The newly rasterized glyph that triggered the wipe must remain cached (not self-evicted on next call).
             let countAfterWipe = cache.grayEntryCount
             #expect(countAfterWipe == 1)
             _ = cache.entry(for: key, font: textFont, isColor: false)
@@ -590,8 +570,6 @@ private final class Collector: @unchecked Sendable {
     #expect(FontShaper.cachedInstanceCount == FontShaper.maxInstances)
 }
 
-// MARK: The engine through Swift
-
 @Test func gridSnapshotReadsTheEngine() throws {
     let term = try #require(KatTerminal(cols: 12, rows: 3))
     term.resize(cols: 12, rows: 3, cellWidth: 8, cellHeight: 16)
@@ -608,7 +586,6 @@ private final class Collector: @unchecked Sendable {
     #expect(snap.cell(col: 1, row: 1).map { $0.flags & CellFlag.wide != 0 } == true)
     #expect((snap.info.cursor_col, snap.info.cursor_row) == (3, 1))
 
-    // A resize to a bigger grid reallocates and refills.
     term.resize(cols: 20, rows: 5, cellWidth: 8, cellHeight: 16)
     #expect(snap.update(term.handle))
     #expect(snap.cells.count == 100)
@@ -647,4 +624,41 @@ private final class Collector: @unchecked Sendable {
     var raw = TerminalTheme.dark.raw
     let p = withUnsafeBytes(of: &raw.palette) { Array($0.bindMemory(to: UInt32.self)) }
     #expect(p == TerminalTheme.dark.palette)
+}
+
+@Test func boxDrawingMixedWeightAndDoubleLineGeometry() throws {
+    let w = 16
+    let h = 32
+    let light = 2
+
+    #expect(BoxDrawing.isProcedural(0x2550))
+    #expect(BoxDrawing.isProcedural(0x2560))
+    #expect(BoxDrawing.isProcedural(0x2520))
+    #expect(!BoxDrawing.isProcedural(0x2571))
+
+    let doubleHoriz = BoxDrawing.rects(for: 0x2550, width: w, height: h, light: light)
+    #expect(doubleHoriz.count == 4)
+    let yPositions = Set(doubleHoriz.map(\.y)).sorted()
+    try #require(yPositions.count == 2)
+    #expect(yPositions[1] - yPositions[0] == 2 * light)
+    #expect(doubleHoriz.allSatisfy { $0.h == light && $0.x >= 0 && $0.x + $0.w <= w })
+
+    let doubleTee = BoxDrawing.rects(for: 0x2560, width: w, height: h, light: light)
+    #expect(doubleTee.count == 6)
+    #expect(doubleTee.allSatisfy { $0.x >= 0 && $0.y >= 0 && $0.x + $0.w <= w && $0.y + $0.h <= h })
+    let rightArms = doubleTee.filter { $0.h == light && $0.x + $0.w == w }
+    #expect(rightArms.count == 2)
+    #expect(rightArms.allSatisfy { $0.x > 0 })
+    #expect(doubleTee.allSatisfy { $0.x > 0 })
+    let vertTop = doubleTee.filter { $0.w == light && $0.y == 0 }
+    let vertBottom = doubleTee.filter { $0.w == light && $0.y + $0.h == h }
+    #expect(vertTop.count == 2)
+    #expect(vertBottom.count == 2)
+
+    let mixedTee = BoxDrawing.rects(for: 0x2520, width: w, height: h, light: light)
+    #expect(mixedTee.count == 3)
+    let heavyVerts = mixedTee.filter { $0.w == 2 * light }
+    let lightHoriz = mixedTee.filter { $0.h == light && $0.x + $0.w == w }
+    #expect(heavyVerts.count == 2)
+    #expect(lightHoriz.count == 1)
 }

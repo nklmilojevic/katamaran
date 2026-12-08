@@ -1,8 +1,3 @@
-//! Guest PID 1. Mounts the basic filesystems, dials the host over vsock,
-//! announces itself with `Hello` and serves the control channel. If the host
-//! connection goes away the VM powers off, so a crashed host never leaves an
-//! orphan VM.
-
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod autofwd;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

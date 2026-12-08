@@ -1,8 +1,3 @@
-//! `cargo xtask app`: build Katamaran.app (the AppKit menu-bar app plus the
-//! CLI/daemon, the VM process, gvproxy and the guest images), ad-hoc signed.
-//! `cargo xtask app-smoke`: launch the built app headless against a daemon
-//! in a throwaway home and check that it connects.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,12 +6,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail};
 
 pub const BUNDLE: &str = "target/Katamaran.app";
-/// The app's deployment target, as in app/Package.swift.
 const MIN_MACOS: &str = "15.0";
 const BUNDLE_ID: &str = "dev.katamaran.app";
 const APP_EXE: &str = "KatamaranApp";
 
-/// The terminal engine the app links (`app/Package.swift` looks for it here).
 pub fn build_term(root: &Path) -> anyhow::Result<()> {
     crate::run(
         Command::new(crate::cargo())
@@ -37,8 +30,6 @@ pub fn build(root: &Path) -> anyhow::Result<PathBuf> {
     build_at(root, &root.join(BUNDLE))
 }
 
-/// Build the bundle at `bundle` (`cargo xtask dmg` uses target/dist, so a
-/// running target/Katamaran.app is left alone).
 pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
     let package = root.join("app");
     build_term(root)?;
@@ -100,7 +91,7 @@ pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
     for f in ["Image", "initramfs.cpio", "rootfs.erofs"] {
         copy(&out.join(f), &guest.join(f))?;
     }
-    // codesign hashes every byte of a bundled file, holes too: 64 GiB of
+    // EXTERNAL: codesign hashes every byte of a bundled file, holes too: 64 GiB of
     // zeros for the data-disk template. Ship its few MiB of data instead.
     crate::run(
         Command::new(release.join("katamaran"))
@@ -123,9 +114,7 @@ pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
         ),
     )?;
 
-    // Inside out: Sparkle framework components first (preserving Downloader.xpc's
-    // own entitlements), then nested binaries, katamaran-vm with its entitlement,
-    // then the main executable and bundle (without --deep).
+    // EXTERNAL: macOS `codesign` requires inside-out signing (Sparkle components, nested binaries, `katamaran-vm` with entitlements, then app bundle without `--deep`).
     sign_sparkle(&sparkle_dst)?;
     for b in ["katamaran", "gvproxy", "libgvproxy.dylib", APP_EXE] {
         sign(&macos.join(b), None, false)?;
@@ -145,10 +134,10 @@ pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
     Ok(bundle)
 }
 
-/// SwiftPM links with an explicit `-target macos15.0` and no SDKROOT, so
-/// clang records the deployment target as the SDK version too. AppKit then
-/// treats the app as built against macOS 15 and draws the old design (a
-/// legacy vibrant sidebar with a black divider). Record the real SDK.
+// EXTERNAL: SwiftPM links with an explicit `-target macos15.0` and no SDKROOT, so
+// clang records the deployment target as the SDK version too. AppKit then
+// treats the app as built against macOS 15 and draws the old design (a
+// legacy vibrant sidebar with a black divider). Record the real SDK.
 fn stamp_sdk(bin: &Path) -> anyhow::Result<()> {
     let sdk = Command::new("xcrun")
         .args(["--sdk", "macosx", "--show-sdk-version"])
@@ -205,8 +194,6 @@ fn find_sparkle_framework(package: &Path) -> anyhow::Result<PathBuf> {
     Ok(found)
 }
 
-/// Signing identity from `KATAMARAN_SIGN_IDENTITY` when set and non-empty
-/// (and not `-`); otherwise local ad-hoc signing.
 fn sign_identity() -> Option<String> {
     non_empty_env("KATAMARAN_SIGN_IDENTITY").filter(|s| s != "-")
 }
@@ -371,7 +358,6 @@ pub fn info_plist_full(
     )
 }
 
-/// Kills the test daemon even when the check fails.
 struct DaemonGuard {
     child: std::process::Child,
     home: PathBuf,
@@ -398,8 +384,6 @@ unsafe extern "C" {
     fn libc_kill(pid: i32, sig: i32) -> i32;
 }
 
-/// Start a daemon (no VM) in a throwaway home, run the app with
-/// `--smoke-test` against it, and require it to report the connection.
 pub fn smoke(root: &Path) -> anyhow::Result<()> {
     let bundle = root.join(BUNDLE);
     let macos = bundle.join("Contents/MacOS");
@@ -451,8 +435,6 @@ pub fn smoke(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `cargo xtask dmg`: target/dist/Katamaran-<version>.dmg with the app and an
-/// Applications link, built from a fresh bundle in target/dist.
 pub fn dmg(root: &Path) -> anyhow::Result<PathBuf> {
     let dist = root.join("target/dist");
     let stage = dist.join("stage");

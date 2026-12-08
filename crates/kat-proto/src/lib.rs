@@ -17,6 +17,19 @@ pub mod sysctl;
 pub mod vm_exec;
 
 pub const PROTOCOL_VERSION: u32 = 5;
+/// Deadline in seconds the host daemon waits for guest shutdown before killing the VM.
+pub const HOST_SHUTDOWN_DEADLINE_SECS: u64 = 45;
+/// Minimum explicit data-disk size in GiB accepted by the host daemon and guest `kat.disk_gib`.
+pub const MIN_DISK_GIB: u32 = 64;
+/// Maximum explicit data-disk size in GiB accepted by the host daemon and guest `kat.disk_gib`.
+pub const MAX_DISK_GIB: u32 = 16 * 1024;
+/// Default `RLIMIT_NOFILE` applied to guest processes and containers.
+pub const DEFAULT_NOFILE: u32 = 1 << 20;
+/// Minimum `RLIMIT_NOFILE` accepted by the host daemon and guest `kat.nofile`.
+pub const MIN_NOFILE: u32 = 1024;
+/// Maximum `RLIMIT_NOFILE` accepted by the host daemon and guest `kat.nofile`
+/// (within the Linux kernel's ceiling for `fs.nr_open`).
+pub const MAX_NOFILE: u32 = 1 << 30;
 /// vsock port the guest dials on the host (CID 2) for the control channel.
 pub const CONTROL_PORT: u32 = 1024;
 /// Guest vsock port where the agent serves the Docker API (relayed to
@@ -503,8 +516,6 @@ impl Msg {
             kind::FS_WATCH_RESET => Msg::FsWatchReset,
             kind::FS_EVENTS => {
                 let n = r.u32()? as usize;
-                // Each event takes at least 26 bytes, so a bogus count fails
-                // here instead of reserving memory for it.
                 if n > r.buf.len() / 26 {
                     return Err(ProtoError::Truncated);
                 }
@@ -569,9 +580,6 @@ pub fn is_handshake_disconnect(e: &io::Error) -> bool {
     )
 }
 
-/// Read a 4-byte little-endian frame length. Returns `Ok(None)` on a clean
-/// 0-byte EOF at a frame boundary, and `Err(UnexpectedEof)` if 1–3 bytes were
-/// read before EOF.
 pub(crate) fn read_len<R: Read>(r: &mut R) -> io::Result<Option<usize>> {
     let mut buf = [0u8; 4];
     let mut n = 0;
@@ -684,11 +692,9 @@ pub mod fuzz {
     use std::io::Cursor;
 
     pub fn fuzz_proto_framing(data: &[u8]) {
-        // 1. Streaming frame reader across arbitrary length prefixes & UTF-8 payloads.
         let mut cur = Cursor::new(data);
         while let Ok(Some(_)) = read_msg(&mut cur) {}
 
-        // 2. Direct single-message decoder and lossless re-encode invariant.
         if data.len() >= 2 {
             let kind = u16::from_le_bytes([data[0], data[1]]);
             if let Ok(msg) = Msg::decode(kind, &data[2..]) {

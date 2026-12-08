@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::PoisonError;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -10,29 +10,17 @@ use super::{
 };
 use crate::linux::sys;
 
-/// Specification for [`Reaper::spawn_unlocked`], which spawns a child directly
-/// via `fork` + `execve` without holding PID 1's shared reaper lock across
-/// `fork`, `chdir`, `cgroup.procs`, or `execve`, and leaves `reap_loop` as the
-/// sole child-reaping owner on both success and failure.
-pub struct UnlockedSpawnSpec {
+pub struct UnlockedSpawnSpec<'a> {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub stdin: OwnedFd,
     pub stdout: OwnedFd,
     pub stderr: OwnedFd,
-    /// Working directory entered by the child (after `fork`, while the parent
-    /// monitors `cancel_fd`), so a stalled filesystem never blocks the caller.
     pub cwd: CString,
     pub cgroup_procs_fd: Option<OwnedFd>,
-    /// True for PTY sessions (`setsid` + `TIOCSCTTY` + `pidfd_open`); false
-    /// for piped sessions (`setpgid(0, 0)`).
     pub pty: bool,
-    /// Optional peer socket/pipe monitored for hangup (`POLLRDHUP | POLLHUP |
-    /// POLLERR`) while waiting for the child to complete `execve`, so a stalled
-    /// spawn aborts, kills the child, and releases its session slot promptly if
-    /// the caller disconnects.
-    pub cancel_fd: Option<RawFd>,
+    pub cancel_fd: Option<BorrowedFd<'a>>,
 }
 
 fn cancel_fd_closed(fd: Option<RawFd>) -> bool {
@@ -242,17 +230,17 @@ pub(super) fn drain_err_pipe_nonblocking(err_r: &OwnedFd) -> ([u8; 4], usize) {
 impl Reaper {
     pub fn spawn_unlocked(
         &self,
-        spec: UnlockedSpawnSpec,
+        spec: UnlockedSpawnSpec<'_>,
     ) -> io::Result<(ChildTarget, PgrpTarget, Receiver<i32>)> {
         self.spawn_unlocked_inner(spec, None)
     }
 
     pub(super) fn spawn_unlocked_inner(
         &self,
-        spec: UnlockedSpawnSpec,
+        spec: UnlockedSpawnSpec<'_>,
         before_reg: Option<Box<dyn FnOnce(libc::pid_t)>>,
     ) -> io::Result<(ChildTarget, PgrpTarget, Receiver<i32>)> {
-        let cancel_fd = spec.cancel_fd;
+        let cancel_fd = spec.cancel_fd.map(|fd| fd.as_raw_fd());
         if cancel_fd_closed(cancel_fd) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -492,7 +480,7 @@ impl Reaper {
             }
         };
 
-        // Do not rely on `write(go_w)` returning EPIPE if the child died before
+        // EXTERNAL: Do not rely on `write(go_w)` returning EPIPE if the child died before
         // gate release: a concurrent `fork()`/`clone3()` in another thread can
         // transiently hold `go_r`/`err_w` open in the sibling child.
         if child_dead_before_gate(&target) {

@@ -1,13 +1,3 @@
-//! The guest's files on the Mac: boots the system VM with its NFS export
-//! mounted, and checks files move both ways between a Docker volume and the
-//! mount, that only the kernel reaches the socket, and that no mount is left
-//! behind on shutdown or after a crash. Ignored by default; `cargo xtask
-//! test-vm` builds everything and runs it.
-//!
-//! The VM has no network yet, so the alpine image comes from the host's
-//! Docker (`docker save`; KAT_TEST_IMAGE_CONTEXT names the context, default the
-//! current one), read-only.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -18,8 +8,6 @@ use std::time::{Duration, Instant};
 
 const IMAGE: &str = "alpine:3.24.4";
 
-/// `docker` on the engine that supplies the test images: the context named by
-/// KAT_TEST_IMAGE_CONTEXT, or else the current Docker context.
 fn image_docker() -> Command {
     let mut docker = Command::new("docker");
     if let Ok(ctx) = std::env::var("KAT_TEST_IMAGE_CONTEXT") {
@@ -28,7 +16,7 @@ fn image_docker() -> Command {
     docker
 }
 
-/// Resolved, so state paths stay short enough for Unix sockets.
+// EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -36,14 +24,12 @@ fn root() -> PathBuf {
         .unwrap()
 }
 
-/// `$KATAMARAN_TEST_MOUNT`, or `~/Katamaran-nfs-dev`; never `~/Katamaran`.
 fn mount_point() -> PathBuf {
     std::env::var_os("KATAMARAN_TEST_MOUNT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()).join("Katamaran-nfs-dev"))
 }
 
-/// The `mount` line for `dir`, if anything is mounted there.
 fn mount_line(dir: &Path) -> Option<String> {
     let out = Command::new("/sbin/mount").output().unwrap();
     let on = format!(" on {} (", dir.display());
@@ -59,7 +45,6 @@ struct Vm {
     output: Vec<String>,
     home: PathBuf,
     mount: PathBuf,
-    /// Keep the state directory (for a restart in the same test).
     keep_home: bool,
 }
 
@@ -149,7 +134,6 @@ impl Vm {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// Copy the test image from the host's Docker into the guest.
     fn load_image(&self) {
         let mut save = image_docker()
             .args(["save", IMAGE])
@@ -176,7 +160,6 @@ impl Vm {
         );
     }
 
-    /// SIGINT and wait for a clean exit.
     fn stop(mut self) -> Vec<String> {
         unsafe { libc::kill(self.child.id() as i32, libc::SIGINT) };
         self.wait_for("VM stopped", Duration::from_secs(60));
@@ -185,7 +168,6 @@ impl Vm {
         std::mem::take(&mut self.output)
     }
 
-    /// SIGKILL the daemon and its VM process, as a crash would.
     fn crash(mut self) {
         let pid = self.child.id();
         let out = Command::new("/usr/bin/pgrep")
@@ -202,7 +184,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running or a mount behind.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -229,7 +210,6 @@ impl Drop for Vm {
     }
 }
 
-/// Poll `f` until it holds; return how long that took.
 fn within(limit: Duration, what: &str, f: impl Fn() -> bool) -> Duration {
     let t = Instant::now();
     while !f() {
@@ -239,8 +219,6 @@ fn within(limit: Duration, what: &str, f: impl Fn() -> bool) -> Duration {
     t.elapsed()
 }
 
-/// The root holds empty, read-only marker files that tell Spotlight not to
-/// index the mount, and Spotlight takes the hint.
 fn spotlight_stays_out(mount: &Path) {
     const MARKERS: [&str; 3] = [
         ".metadata-never-index",
@@ -310,7 +288,6 @@ fn guest_files_appear_on_the_mac_and_changes_go_both_ways() {
     let vols = vm.mount.join("docker/volumes");
     vm.load_image();
 
-    // A volume filled by a container appears on the Mac within a second.
     vm.docker(&["volume", "create", "shared"]);
     vm.docker(&[
         "run",
@@ -332,13 +309,11 @@ fn guest_files_appear_on_the_mac_and_changes_go_both_ways() {
         "deep\n"
     );
 
-    // Written on the Mac, read in a container.
     std::fs::write(vols.join("shared/mac.txt"), "from the mac\n").unwrap();
     std::fs::create_dir(vols.join("shared/macdir")).unwrap();
     let out = vm.docker(&["run", "--rm", "-v", "shared:/d", IMAGE, "cat", "/d/mac.txt"]);
     assert_eq!(out, "from the mac\n");
 
-    // Deleted in a container, gone on the Mac.
     vm.docker(&[
         "run",
         "--rm",
@@ -355,13 +330,11 @@ fn guest_files_appear_on_the_mac_and_changes_go_both_ways() {
     });
     assert!(!vols.join("shared/sub").exists());
 
-    // Deleted on the Mac, gone in the container.
     std::fs::remove_file(vols.join("shared/mac.txt")).unwrap();
     std::fs::remove_dir(vols.join("shared/macdir")).unwrap();
     let out = vm.docker(&["run", "--rm", "-v", "shared:/d", IMAGE, "ls", "-A", "/d"]);
     assert_eq!(out, "");
 
-    // A running container's root filesystem.
     vm.docker(&["run", "-d", "--name", "web", IMAGE, "sleep", "1000"]);
     let release = vm.mount.join("docker/containers/web/etc/alpine-release");
     within(
@@ -373,7 +346,6 @@ fn guest_files_appear_on_the_mac_and_changes_go_both_ways() {
     assert_eq!(vm.docker(&["exec", "web", "cat", "/tmp/x"]), "x");
     assert!(vm.mount.join("machines").is_dir());
 
-    // Only the kernel's NFS client gets through: this process is refused.
     let mut s = TcpStream::connect(("127.0.0.1", vm.nfs_port())).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let null_call = [
@@ -411,7 +383,6 @@ fn a_crash_leaves_a_mount_the_next_start_removes() {
         "the crashed daemon's mount is still there"
     );
 
-    // The dead mount fails calls instead of hanging them.
     let t = Instant::now();
     let _ = std::fs::read_dir(mount.join("docker/containers"));
     assert!(
@@ -428,7 +399,6 @@ fn a_crash_leaves_a_mount_the_next_start_removes() {
     assert_eq!(mount_line(&mount), None, "a mount was left behind");
 }
 
-/// `shasum -a 256` of what `fill` writes to its stdin.
 fn sha256_of(fill: impl FnOnce(&mut dyn Write)) -> String {
     let mut sum = Command::new("/usr/bin/shasum")
         .args(["-a", "256"])
@@ -447,7 +417,6 @@ fn sha256_of(fill: impl FnOnce(&mut dyn Write)) -> String {
         .to_string()
 }
 
-/// Deterministic, incompressible test data: xorshift64* in 1 MiB chunks.
 fn chunks(n: usize) -> impl Iterator<Item = Vec<u8>> {
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
     (0..n).map(move |_| {
@@ -479,7 +448,6 @@ fn a_gigabyte_round_trips_intact() {
         out.split_whitespace().next().unwrap().to_string()
     };
 
-    // Mac to guest: written through the mount, checked in a container.
     let up = vol.join("up.bin");
     let t = Instant::now();
     let mut file = std::fs::File::create(&up).unwrap();
@@ -499,7 +467,6 @@ fn a_gigabyte_round_trips_intact() {
         "the guest got other bytes"
     );
 
-    // Guest to Mac: written in a container, read through the mount.
     let made = vm.docker(&[
         "run",
         "--rm",

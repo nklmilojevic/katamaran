@@ -1,7 +1,5 @@
 import AppKit
 
-/// The daemon's, guest console's, VM's and network stack's logs, polled by
-/// byte offset. Works while the VM is stopped, which is when they matter most.
 @MainActor
 final class LogsPane: SectionPane {
     private let vc: LogsViewController

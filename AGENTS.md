@@ -121,6 +121,11 @@ If a mechanism requires **more than 3 consecutive bugfix commits** to plug edge 
 - **Use the runtime and crates we already ship:** Do not build thread-per-port + wakeup-pipe reactors in `kat-daemon` when `tokio` is already linked; do not hand-roll JSON/YAML/TOML/HTTP/protobuf parsers or shell out to `kubectl`/`shasum` unless strictly justified. When a custom parser is unavoidable, bound every allocation/table/fragment and add fuzz/regression tests.
 - **Typed protocols only:** Every host↔guest vsock service gets an explicit version/capability handshake and typed enum variants—never drive host state machines off magic English substrings in `Progress(String)` or `Error(String)`, and never put `#[serde(deny_unknown_fields)]` on RPC response structs.
 
+### Comments (Enforced by Linter)
+- **Do not use comments.** Express intent through clear names, small functions, and strong types instead of narration, section banners, workaround justifications, or commented-out code.
+- Enforced by `cargo --locked xtask check-comments` (`xtask/src/comments/`) in CI across all `.rs`, `.swift`, `.c`, and `.h` files under `crates/`, `app/`, and `xtask/`. It rejects all `/* ... */` block comments (except standalone and inline block comments in the public C FFI header `crates/kat-term/include/kat_term.h`), all inline trailing `//` comments, all untagged `//` comments, and all `///`/`//!` doc comments outside public library crate APIs (`kat-proto`, `kat-term`, `kat-vmm`, `kat-nfs`, excluding binary/test/example targets) and Clap CLI `--help` structs/enums (`kat-daemon`, `xtask`).
+- Only these narrow exceptions are allowed: `// SAFETY: <invariant>` for `unsafe` soundness, `// EXTERNAL: <rule>` for non-obvious behavior forced by an external OS/kernel/dependency/vendor/protocol that cannot be reshaped, `// HOLD: <rule>` for an unverified external rule pending upstream confirmation (any of these tagged notes may continue onto consecutive `//` lines until a blank/code line or a fresh tag), legal/license/attribution headers starting before any code and within the first ten lines, the first-line `// swift-tools-version:` directive in `app/Package.swift` (single line only), and public C FFI header comments in `crates/kat-term/include/kat_term.h`.
+
 ### Vendor patches, fuzzing & CI/release hygiene
 - **Zero patch drift:** Any change under `vendor/libkrun/` must update the corresponding patch in `vendor/patches/` in the same commit/PR (`cargo --locked xtask check-patches`). Keep the out-of-tree patch surface minimal and prefer public macOS/POSIX APIs over private XNU internals.
 - **Decoder fuzz coverage:** Keep host-boundary decoder targets in `fuzz/` (`cargo-fuzz`) paired with deterministic stable-Rust `fuzz_smoke` tests (`kat-proto`, `kat-nfs`, and `krun-devices --features fuzz`) exercised in CI.
@@ -134,7 +139,7 @@ If a mechanism requires **more than 3 consecutive bugfix commits** to plug edge 
 - Format Rust workspace (never touches `vendor/libkrun`): `cargo --locked xtask fmt`
 - Run Rust unit tests: `cargo test --workspace --locked`
 - Run Rust lint checks: `cargo clippy --locked --all-targets -- -D warnings`
-- Verify vendor patches & build `gvproxy`: `cargo --locked xtask check-patches`, `cargo --locked xtask gvproxy`
+- Verify vendor patches, comments & build `gvproxy`: `cargo --locked xtask check-patches`, `cargo --locked xtask check-comments`, `cargo --locked xtask gvproxy`
 - Run `vendor/libkrun` & fuzz smoke tests: `cargo test --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked`, `cargo test --manifest-path vendor/libkrun/Cargo.toml -p krun-devices --features fuzz --locked fuzz_smoke`, `cargo test --locked -p kat-proto -p kat-nfs --test fuzz_smoke`
 - Check guest `kat-init` Linux cross-build: `cargo check --locked -p kat-init --target aarch64-unknown-linux-musl`
 - Run Swift app tests: `cargo build --locked -p kat-term && KAT_TERM_LIB_DIR="$PWD/target/debug" swift test --package-path app`

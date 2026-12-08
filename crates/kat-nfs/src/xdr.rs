@@ -137,7 +137,6 @@ mod tests {
         w.opaque(b"too long");
         assert_eq!(Reader::new(&w.buf).opaque(4), Err(Garbage));
         assert_eq!(Reader::new(&[0, 0, 0, 2]).bool(), Err(Garbage));
-        // Length says 5 but the padding is missing.
         assert_eq!(
             Reader::new(&[0, 0, 0, 5, 1, 2, 3, 4, 5]).opaque(8),
             Err(Garbage)

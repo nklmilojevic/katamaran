@@ -1,5 +1,3 @@
-//! `katamaran machine …`, `katamaran shell` and `katamaran ssh`.
-
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -71,7 +69,6 @@ pub struct SshArgs {
     pub cmd: Vec<String>,
 }
 
-/// A daemon with the VM up (started if needed).
 fn running_client() -> anyhow::Result<crate::client::Client> {
     let mut c = crate::cli::ensure_daemon()?;
     let s = c.status()?;
@@ -220,7 +217,6 @@ pub fn describe(m: &Machine) -> String {
     out
 }
 
-/// Restores the terminal mode when dropped.
 struct RawMode(libc::termios);
 
 impl RawMode {
@@ -252,7 +248,6 @@ fn window_size() -> (u16, u16) {
     (ws.ws_row, ws.ws_col)
 }
 
-/// The guest's machine service, starting the VM first if needed.
 fn machine_conn() -> anyhow::Result<UnixStream> {
     let home = crate::state_dir()?;
     if let Ok(s) = crate::machines::connect(&home) {
@@ -286,7 +281,6 @@ pub fn shell(args: ShellArgs) -> anyhow::Result<()> {
     std::process::exit(code);
 }
 
-/// Run `spec` with this process's stdio; returns the exit code.
 fn exec(conn: UnixStream, spec: ExecSpec, tty: bool) -> anyhow::Result<i32> {
     let w = Arc::new(Mutex::new(conn.try_clone()?));
     machine::write(&mut *w.lock().unwrap(), &MachineMsg::Exec(spec))?;
@@ -364,8 +358,6 @@ fn ssh_command_args(config: &Path, dest: &str, cmd: &[String]) -> Vec<std::ffi::
     out
 }
 
-/// `katamaran ssh [user@]machine [-- cmd]`: the system ssh through the
-/// katamaran SSH config.
 pub fn ssh(args: SshArgs) -> anyhow::Result<()> {
     let files = crate::ssh::ensure_files()?;
     let dest = match args.dest.as_deref() {

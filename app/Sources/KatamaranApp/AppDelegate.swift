@@ -1,21 +1,5 @@
 import AppKit
 
-/// Owns the status menu and the windows. The app is a menu-bar agent; while
-/// the main window is open it also has a Dock icon and a menu bar.
-///
-/// Headless modes for automation:
-/// - `--smoke-test`: exit 0 once the daemon answers `status` (1 after 20 s);
-/// - `--snapshot menu|settings|main <png>`: open that UI, capture it with
-///   `screencapture -l <window>` and exit. `--appearance light|dark` overrides
-///   the system's; for settings `--pane general|resources` picks the pane; for
-///   main `--section <name>`, `--select <container or project>` and
-///   `--tab info|stats|logs|terminal|files` pick what it shows.
-/// - `--steps "section:images,docker:up,list:420,shot:a.png,docker:down,shot:b.png"`
-///   with `--snapshot main <png>`: fake the daemon (Docker served from the
-///   `--fake-docker <socket>`), run the steps a second apart and capture the
-///   window at each `shot:`. Docker states: up, waiting, starting, stopping,
-///   stopped, none. Other steps: select:<name>, list:<width>, sidebar, size:<w>x<h>.
-/// - `--background`: don't open the main window at launch (as at login).
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let model = AppModel.shared
@@ -74,11 +58,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let setupKey = "firstRunSetupDone"
     private static let setupVersionKey = "setupBundleVersion"
 
-    /// The first launch of an installed app — and the first launch after an
-    /// upgrade — runs `katamaran setup --default` so the LaunchAgent reloads the
-    /// current daemon binary, keeps the `katamaran` Docker context active, and
-    /// refreshes the `kat` link. Other launches only ensure the Docker context is
-    /// active. Development builds under target/ are left alone.
     private func runFirstSetupIfNeeded() {
         guard FirstRun.shouldRun(bundlePath: Bundle.main.bundlePath,
                                  env: ProcessInfo.processInfo.environment) else { return }
@@ -98,9 +77,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// If the running daemon still reports a different version than this app
-    /// bundle (for example after an in-place replacement or manual daemon start),
-    /// reload it once via `katamaran setup --default`.
     private func upgradeDaemonIfNeeded() {
         guard !headless,
               FirstRun.shouldRun(bundlePath: Bundle.main.bundlePath,
@@ -120,7 +96,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupInFlight = true
         daemonUpgradeTried = true
         BlockingIO.run(on: BlockingIO.daemon) {
-            // Allow enough time for a running VM to stop cleanly during bootout.
             do {
                 try AppModel.runCLI(["setup", "--default"], timeout: 120)
                 return nil as String?
@@ -142,7 +117,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Opening the app again from the Dock or Finder brings the window back.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMain()
         return false
@@ -162,7 +136,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         main.present(section: section)
     }
 
-    /// Back to a menu-bar agent: no Dock icon without the window.
     private func mainClosed() {
         DispatchQueue.main.async {
             if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
@@ -176,8 +149,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .warning
         if mainCreated, let w = main.window, w.isVisible { alert.beginSheetModal(for: w) } else { alert.runModal() }
     }
-
-    // MARK: Menus
 
     private func mainMenu() -> NSMenu {
         let main = NSMenu()
@@ -247,8 +218,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showMainWindow() { showMain() }
     @objc private func showSection(_ sender: NSMenuItem) { showMain(section: MainSection.allCases[safe: sender.tag]) }
 
-    // MARK: Automation
-
     private func smokeTest() {
         let symbols = [Phase.running, .starting, .error, .stopped].map(\.symbol)
         let missing = symbols.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }
@@ -256,7 +225,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             let shown = self.statusMenu.item.button?.image != nil
             let containerItems = self.statusMenu.menu.items.filter { $0.title.localizedCaseInsensitiveContains("container") }
-            // Build the window without showing it: every section must load.
             let window = self.main
             var sections: [String] = []
             for s in MainSection.allCases {
@@ -268,7 +236,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !shown { print("katamaran-app: status item has no image") }
             if !containerItems.isEmpty { print("katamaran-app: the menu lists containers") }
             let docker = status.docker.state == "ready"
-            // Without Docker the Docker sections show its state instead of their list.
             let broken = sections.filter { s in docker || s == MainSection.logs.rawValue }
             if !broken.isEmpty { print("katamaran-app: sections not shown \(broken)") }
             fflush(stdout)
@@ -300,7 +267,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 run(steps: steps.split(separator: ",").map(String.init), then: path)
                 return
             }
-            // Wait for Docker's lists, then pick what to show.
             var tries = 0
             let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] timer in
                 MainActor.assumeIsolated {
@@ -323,7 +289,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             t.tolerance = 0.05
             RunLoop.main.add(t, forMode: .common)
         default:
-            // Menu tracking blocks the main thread; a .common-mode timer
+            // EXTERNAL: Menu tracking blocks the main thread; a .common-mode timer
             // still fires inside it. Poll until the menu window is on screen.
             var tries = 0
             let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] timer in
@@ -349,7 +315,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The `--steps` driver; see the top of the file.
     private func run(steps: [String], then path: String) {
         guard let step = steps.first else {
             capture(after: 1.0, window: main.window, to: path)
@@ -404,7 +369,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The largest on-screen window of this process above the normal level: the open menu.
     private static func menuWindowID() -> CGWindowID? {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
         let pid = Int(getpid())
@@ -439,14 +403,11 @@ enum FirstRun {
         case useContext
     }
 
-    /// Only installed copies set up launchd and Docker; a build in a source
-    /// tree (or one pointed at another home) would replace the real ones.
     static func shouldRun(bundlePath: String, env: [String: String]) -> Bool {
         if env["KATAMARAN_HOME"].map({ !$0.isEmpty }) == true { return false }
         return !bundlePath.contains("/target/") && !bundlePath.contains("/.build/")
     }
 
-    /// Bundle version + build stamp from Info.plist, used to detect upgrades.
     static func bundleStamp(info: [String: Any]?) -> String? {
         let short = nonEmpty(info?["CFBundleShortVersionString"] as? String)
         let build = nonEmpty(info?["CFBundleVersion"] as? String)

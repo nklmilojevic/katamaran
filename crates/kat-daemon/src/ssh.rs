@@ -1,13 +1,3 @@
-//! SSH into machines: `ssh <machine>@katamaran`, `ssh <user>@<machine>@katamaran`,
-//! or `ssh katamaran` for the default machine.
-//!
-//! `<home>/ssh/config` names a ProxyCommand, `katamaran ssh-proxy`, which
-//! is the SSH server itself: it speaks SSH on its stdin and stdout and maps
-//! each session channel to an `Exec` (shell, command or sftp-server) on the
-//! guest's machine service, and `direct-tcpip` (`ssh -L`) to a `Connect`.
-//! The transport is a process the user runs, so no key is checked; the
-//! host key in `<home>/ssh` is pinned by the config's known_hosts file.
-
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -35,12 +25,9 @@ use tokio::task::{AbortHandle, JoinHandle};
 
 pub struct SshFiles {
     pub config: PathBuf,
-    /// The Host name in the config: `katamaran`, or `katamaran-<suffix>`.
     pub host: String,
 }
 
-/// The ssh directory under the home: host key, known_hosts and the config
-/// to Include from `~/.ssh/config`. Created on first use.
 pub fn ensure_files() -> anyhow::Result<SshFiles> {
     let id = crate::setup::Identity::resolve(None)?;
     ensure_files_for(&id)
@@ -130,7 +117,6 @@ fn atomic_write_0600(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Like [`ensure_files`], using an already-resolved [`crate::setup::Identity`].
 pub fn ensure_files_for(id: &crate::setup::Identity) -> anyhow::Result<SshFiles> {
     let home = crate::state_dir()?;
     ensure_files_in(&home, id)
@@ -258,8 +244,6 @@ Host {host}
     ))
 }
 
-/// `default` (or nothing) → the default machine as the default user,
-/// `m` → machine `m`, `u@m` → machine `m` as `u`. Returns (machine, user).
 pub fn parse_login(login: &str) -> (String, String) {
     match login.rsplit_once('@') {
         Some((user, "default" | "")) => (String::new(), user.to_string()),
@@ -282,13 +266,12 @@ fn signal_number(s: &Sig) -> Option<i32> {
         Sig::QUIT => libc::SIGQUIT,
         Sig::SEGV => libc::SIGSEGV,
         Sig::TERM => libc::SIGTERM,
-        // Linux numbering for the guest.
+        // EXTERNAL: Linux numbering for the guest.
         Sig::USR1 => 10,
         Sig::Custom(_) => return None,
     })
 }
 
-/// Finds an sftp-server wherever the distro put it.
 const SFTP: &str = "for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server \
     /usr/lib/ssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server; do \
     [ -x \"$p\" ] && exec \"$p\"; done; \
@@ -340,9 +323,6 @@ async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> io::Result<Option<Mac
     Ok(Some(MachineMsg::decode(k, &body[2..])?))
 }
 
-/// Validate a `direct-tcpip` (`ssh -L`) target: only localhost (`localhost`,
-/// `127.0.0.1`, or `::1`, matching `kat-init`'s `dial_in_netns` loopback dialer)
-/// or the machine's own non-empty name, and a non-zero TCP port.
 fn valid_direct_tcpip_target(host: &str, port: u32, machine: &str) -> Option<u16> {
     let port = u16::try_from(port).ok().filter(|&p| p != 0)?;
     let allowed = matches!(host, "localhost" | "127.0.0.1" | "::1")
@@ -350,9 +330,6 @@ fn valid_direct_tcpip_target(host: &str, port: u32, machine: &str) -> Option<u16
     allowed.then_some(port)
 }
 
-/// Two-tier byte/frame-bounded per-channel host-to-guest queue so stalled
-/// guest reads cannot exhaust host memory, while short-slice pacing tolerates
-/// healthy slow/bursty guests without blocking multiplexed channels for 2s.
 const GUEST_QUEUE_SOFT_BYTES: usize = 1 << 20;
 const GUEST_QUEUE_SOFT_FRAMES: usize = 256;
 const GUEST_QUEUE_HARD_BYTES: usize = 5 << 20;
@@ -360,11 +337,7 @@ const GUEST_QUEUE_HARD_FRAMES: usize = 1024;
 const GUEST_WRITE_STEP_WAIT: std::time::Duration = std::time::Duration::from_millis(20);
 const GUEST_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const GUEST_SIGNAL_QUEUE: usize = 16;
-/// Grace period on `channel_close` to flush queued stdin/`DataEnd` to a
-/// reading guest before aborting a stalled writer.
 const CLOSE_FLUSH_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
-/// Maximum time to wait for the guest machine service to accept a new `Exec`
-/// or `Connect` handshake.
 const GUEST_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 struct AbortOnDrop(AbortHandle);
@@ -375,8 +348,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Coalescing latest-wins slot for terminal resize requests so a storm of
-/// `window_change_request` events can never fill or starve `Signal` delivery.
 #[derive(Default)]
 struct PendingResize {
     latest: Mutex<Option<(u16, u16)>>,
@@ -612,8 +583,6 @@ struct GuestChan {
 }
 
 impl GuestChan {
-    /// Spawn a channel task off the SSH handler loop so connecting and pumping
-    /// never stall other multiplexed channels.
     fn spawn_task<F, Fut>(has_signals: bool, build: F) -> Self
     where
         F: FnOnce(
@@ -643,13 +612,10 @@ impl GuestChan {
         }
     }
 
-    /// Infallible, non-blocking client-EOF signal. Queued data frames are
-    /// drained before `MachineMsg::DataEnd` is emitted.
     fn mark_eof(&self) {
         self.queue.mark_eof();
     }
 
-    /// Record the latest terminal dimensions, coalescing any unconsumed resize.
     fn set_resize(&self, rows: u16, cols: u16) {
         self.resize.set(rows, cols);
     }
@@ -667,7 +633,6 @@ impl GuestChan {
         }
     }
 
-    /// Non-blocking signal enqueue for `russh` `Handler` callbacks.
     fn try_enqueue_signal(&self, signal: i32) -> bool {
         let Some(tx) = self.signal_tx.as_ref() else {
             return true;
@@ -675,10 +640,6 @@ impl GuestChan {
         !matches!(tx.try_send(signal), Err(mpsc::error::TrySendError::Full(_)))
     }
 
-    /// Close on client `channel_close`: stop reading immediately, close the
-    /// queue and signal sender so `pump_write` flushes already-queued stdin
-    /// (and `DataEnd` if `mark_eof` was called) to a reading guest, and abort
-    /// the task after `grace` if the guest is stalled.
     fn close_graceful(mut self, grace: std::time::Duration) {
         self.stop_read.take();
         self.queue.close();
@@ -711,8 +672,6 @@ impl Drop for GuestChan {
     }
 }
 
-/// Drive the guest read and write pumps concurrently until the guest closes or
-/// the write side finishes draining after `close_graceful` / `HalfClose`.
 #[allow(clippy::too_many_arguments)]
 async fn run_pumps(
     stream: UnixStream,
@@ -766,8 +725,6 @@ async fn run_pumps(
     }
 }
 
-/// Connect to the guest's machine service and complete a `Connect` handshake
-/// within `timeout`.
 async fn connect_direct_tcpip(
     home: &Path,
     machine: &str,
@@ -800,7 +757,6 @@ struct Chan {
     tty: Option<Tty>,
     is_session: bool,
     client_eof: bool,
-    /// The guest connection once the channel runs something.
     guest: Option<GuestChan>,
 }
 
@@ -862,8 +818,6 @@ impl Handler {
         }
     }
 
-    /// Start `argv` (empty: login shell) for a session channel without blocking
-    /// the SSH handler loop on guest connection setup.
     fn run(&mut self, ch: ChannelId, argv: Vec<String>, session: &mut Session) {
         let mut chans_guard = self.chans.lock().unwrap_or_else(|e| e.into_inner());
         if chans_guard.get(&ch).is_some_and(|c| c.guest.is_some()) {
@@ -924,9 +878,6 @@ impl Handler {
     }
 }
 
-/// Write queued host-to-guest frames asynchronously so SSH callbacks never
-/// block the runtime or deadlock against guest output. Signals take highest
-/// priority, followed by the latest coalesced resize, then queued stream data.
 async fn pump_write(
     mut signal_rx: mpsc::Receiver<i32>,
     resize: Arc<PendingResize>,
@@ -1003,8 +954,6 @@ enum ReadEnd {
     Closed,
 }
 
-/// Guest frames to the SSH channel, until the process exits or the
-/// connection ends.
 async fn pump_read(h: russh::server::Handle, ch: ChannelId, mut r: OwnedReadHalf) -> ReadEnd {
     loop {
         match read_frame(&mut r).await {
@@ -1089,8 +1038,6 @@ impl russh::server::Handler for Handler {
         let machine = self.machine.clone();
         let h = session.handle();
         let chans = Arc::downgrade(&self.chans);
-        // Run the guest Connect handshake off the SSH handler loop so a stalled
-        // guest cannot hold up other multiplexed channels on this connection.
         let mut chans_guard = self.chans.lock().unwrap_or_else(|e| e.into_inner());
         let guest = GuestChan::spawn_task(
             false,
@@ -1099,7 +1046,7 @@ impl russh::server::Handler for Handler {
                     connect_direct_tcpip(&home, &machine, port, GUEST_CONNECT_TIMEOUT).await
                 else {
                     remove_finished_chan(&chans, ch);
-                    // Dropping `reply` sends SSH_MSG_CHANNEL_OPEN_FAILURE.
+                    // EXTERNAL: Dropping `reply` sends SSH_MSG_CHANNEL_OPEN_FAILURE.
                     drop(reply);
                     return;
                 };
@@ -1307,7 +1254,6 @@ fn proxy_config(key: PrivateKey) -> Arc<russh::server::Config> {
     })
 }
 
-/// `katamaran ssh-proxy`: serve one SSH connection on stdin/stdout.
 pub fn proxy() -> anyhow::Result<()> {
     let home = crate::state_dir()?;
     let key_path = home.join("ssh/host_ed25519");
@@ -1335,7 +1281,6 @@ pub fn proxy() -> anyhow::Result<()> {
 }
 
 impl SshFiles {
-    /// The line `katamaran setup` asks the user to add to ~/.ssh/config.
     pub fn include_line(&self) -> String {
         format!("Include \"{}\"", self.config.display())
     }
@@ -1389,7 +1334,6 @@ mod tests {
             "{c}"
         );
 
-        // Escapes `%` -> `%%` in ProxyCommand and UserKnownHostsFile.
         let escaped = config_text(
             "katamaran",
             Path::new("/opt/100%bin/katamaran"),
@@ -1408,7 +1352,6 @@ mod tests {
             "{escaped}"
         );
 
-        // Rejects newlines, carriage returns, double quotes, and NUL bytes.
         for bad in ["a\nb", "a\rb", "a\"b", "a\0b"] {
             assert!(config_text(bad, Path::new("/k"), None, Path::new("/kh")).is_err());
             assert!(config_text("katamaran", Path::new(bad), None, Path::new("/kh")).is_err());
@@ -1474,14 +1417,11 @@ mod tests {
         assert_eq!(valid_direct_tcpip_target("::1", 443, "dev"), Some(443));
         assert_eq!(valid_direct_tcpip_target("dev", 5432, "dev"), Some(5432));
 
-        // Empty host must never be accepted even when machine name is empty.
         assert_eq!(valid_direct_tcpip_target("", 8080, ""), None);
         assert_eq!(valid_direct_tcpip_target("", 8080, "dev"), None);
-        // Port 0 and out-of-range ports must be rejected.
         assert_eq!(valid_direct_tcpip_target("localhost", 0, "dev"), None);
         assert_eq!(valid_direct_tcpip_target("dev", 0, "dev"), None);
         assert_eq!(valid_direct_tcpip_target("localhost", 65536, "dev"), None);
-        // Unrelated hosts must be rejected.
         assert_eq!(valid_direct_tcpip_target("example.com", 80, "dev"), None);
         assert_eq!(valid_direct_tcpip_target("other", 80, "dev"), None);
     }
@@ -1548,8 +1488,6 @@ mod tests {
             let total = GUEST_QUEUE_SOFT_FRAMES + 48;
             let chunk = vec![0x61u8; 16 << 10];
 
-            // Guest starts reading only after a short delay, then reads slowly
-            // so the bounded queue fills before draining.
             let reader = tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 let mut count = 0usize;
@@ -1595,8 +1533,6 @@ mod tests {
             let (host, mut guest) = UnixStream::pair().unwrap();
             let ch = test_guest_chan(host);
 
-            // Fill the socket buffer + data queue up to HARD so `pump_write`
-            // is stalled mid-write on a large frame.
             let chunk = vec![0x33u8; 32 << 10];
             let step = std::time::Duration::from_millis(2);
             let stall = std::time::Duration::from_millis(20);
@@ -1611,8 +1547,6 @@ mod tests {
                 }
             }
 
-            // A storm of 64 resizes must coalesce into the latest dimensions
-            // and never block or fill the dedicated signal queue.
             let short = std::time::Duration::from_millis(20);
             for i in 1u16..=64 {
                 ch.set_resize(24 + i, 80 + i);
@@ -1622,8 +1556,6 @@ mod tests {
                 "resizes must not fill or block signal delivery"
             );
 
-            // Filling all remaining signal slots then sending one more while
-            // still stalled must return `false` instead of silently dropping.
             for _ in 1..GUEST_SIGNAL_QUEUE {
                 assert!(ch.enqueue_signal(libc::SIGTERM, short).await);
             }
@@ -1632,9 +1564,6 @@ mod tests {
                 "full signal queue must report failure rather than silently discard"
             );
 
-            // Once the guest resumes reading, drain the in-flight data frames
-            // and verify all queued signals arrive before the single coalesced
-            // latest resize (88x144).
             let mut got_sigint = false;
             let mut got_resizes = Vec::new();
             let mut sig_count = 0usize;
@@ -1671,15 +1600,12 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // Channel 1: guest never reads.
             let (host1, mut guest1) = UnixStream::pair().unwrap();
             let stalled = test_guest_chan(host1);
 
-            // Channel 2: healthy multiplexed guest reading concurrently.
             let (host2, mut guest2) = UnixStream::pair().unwrap();
             let healthy = test_guest_chan(host2);
 
-            // Pump frames into channel 1 until its bounded queue times out.
             let chunk = vec![0x42u8; 32 << 10];
             let step = std::time::Duration::from_millis(5);
             let stall = std::time::Duration::from_millis(40);
@@ -1697,8 +1623,6 @@ mod tests {
             }
             assert!(overflowed, "bounded queue must detect stalled guest");
 
-            // Channel 2 must still accept and deliver data immediately while
-            // channel 1 is completely stalled.
             let payload = b"healthy multiplexed channel".to_vec();
             assert_eq!(
                 healthy
@@ -1712,8 +1636,6 @@ mod tests {
                 Some(MachineMsg::Data(payload))
             );
 
-            // Aborting the stalled channel releases both reader & writer so
-            // draining `guest1` sees EOF instead of hanging forever.
             stalled.abort_now();
             tokio::task::yield_now().await;
             let mut buf = vec![0u8; 64 << 10];
@@ -1735,8 +1657,6 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // Case 1: client sends Data + mark_eof then immediately closes.
-            // Guest must still receive all queued frames and DataEnd before EOF.
             let (host, mut guest) = UnixStream::pair().unwrap();
             let ch = test_guest_chan(host);
             assert_eq!(
@@ -1768,8 +1688,6 @@ mod tests {
             );
             assert_eq!(read_frame(&mut guest).await.unwrap(), None);
 
-            // Case 2: stalled guest stops reading; close_graceful aborts the
-            // writer once the grace period expires so draining sees EOF.
             let (host, mut guest) = UnixStream::pair().unwrap();
             let ch = test_guest_chan(host);
             let chunk = vec![0x55u8; 32 << 10];
@@ -1811,7 +1729,6 @@ mod tests {
         rt.block_on(async {
             let listener = tokio::net::UnixListener::bind(&sock).unwrap();
             let _server = tokio::spawn(async move {
-                // Accept and never answer `Connect`.
                 if let Ok((_conn, _)) = listener.accept().await {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
@@ -1842,7 +1759,6 @@ mod tests {
         rt.block_on(async {
             let q = GuestWriteQueue::default();
             q.mark_pump_started();
-            // Fill soft frame limit immediately with tiny frames (0 ms wait).
             let t = std::time::Instant::now();
             for i in 0..GUEST_QUEUE_SOFT_FRAMES {
                 assert_eq!(
@@ -1857,8 +1773,6 @@ mod tests {
             }
             assert!(t.elapsed() < std::time::Duration::from_millis(500));
 
-            // Subsequent frame waits step_wait and spills into headroom while
-            // under stall_timeout, and mark_eof never fails even when queued.
             assert_eq!(
                 q.enqueue_data_with_timeout(
                     MachineMsg::Data(vec![0xaa; 4]),
@@ -1879,7 +1793,6 @@ mod tests {
                 EnqueueOutcome::Stalled
             );
 
-            // mark_eof succeeds and drains all frames before QueuePop::DataEnd.
             q.mark_eof();
             let mut drained = 0usize;
             loop {
@@ -2212,7 +2125,6 @@ mod tests {
             writer.write_all(b"warmup").await.unwrap();
             writer.flush().await.unwrap();
 
-            // Stay idle past GUEST_STALL_TIMEOUT before bursting > SOFT.
             tokio::time::sleep(GUEST_STALL_TIMEOUT + std::time::Duration::from_millis(150)).await;
 
             let block = vec![0x7e; 8192];
@@ -2255,13 +2167,11 @@ mod tests {
                 connect_test_ssh(&env.home, proxy_config(test_host_key())).await;
 
             let guest_srv = tokio::spawn(async move {
-                // First connection: stalled channel (reads Exec, then never reads again).
                 let (mut stalled_conn, _) = env.listener.accept().await.unwrap();
                 accept_machine_hello(&mut stalled_conn).await;
                 let req1 = read_frame(&mut stalled_conn).await.unwrap().unwrap();
                 assert!(matches!(req1, MachineMsg::Exec(_)));
 
-                // Second connection: responsive echo channel.
                 let (mut healthy_conn, _) = env.listener.accept().await.unwrap();
                 accept_machine_hello(&mut healthy_conn).await;
                 let req2 = read_frame(&mut healthy_conn).await.unwrap().unwrap();
@@ -2284,7 +2194,6 @@ mod tests {
                         .unwrap();
                 });
 
-                // Keep stalled_conn alive without reading until test finishes.
                 echo_task.await.unwrap();
                 stalled_conn
             });
@@ -2295,10 +2204,6 @@ mod tests {
             let mut healthy_ch = client.channel_open_session().await.unwrap();
             healthy_ch.exec(true, "echo").await.unwrap();
 
-            // Blast stalled_ch past SOFT_BYTES, then continue feeding it every
-            // 25 ms so the server keeps hitting the 20 ms pacing path until
-            // GUEST_STALL_TIMEOUT triggers close_stalled, without saturating
-            // the client-side russh event_buffer ahead of healthy_ch.
             let stalled_writer = stalled_ch.make_writer();
             let blaster = tokio::spawn(async move {
                 let mut w = stalled_writer;
@@ -2313,9 +2218,6 @@ mod tests {
                 }
             });
 
-            // Meanwhile run 10 RPC round-trips across the 2s stall window;
-            // each must complete well under GUEST_STALL_TIMEOUT (2s) even
-            // under heavy CI scheduler contention.
             let mut max_rtt = std::time::Duration::ZERO;
             let mut healthy_writer = healthy_ch.make_writer();
             for i in 0..10u8 {
@@ -2350,7 +2252,6 @@ mod tests {
                 );
             }
 
-            // Stalled channel must close via close_stalled with notice.
             let mut stalled_notice = Vec::new();
             let mut stalled_closed = false;
             while let Some(msg) =
@@ -2378,7 +2279,6 @@ mod tests {
             blaster.abort();
             let _ = blaster.await;
 
-            // Healthy channel finishes normally.
             healthy_writer.shutdown().await.unwrap();
             drop(healthy_writer);
             let mut healthy_exit = None;
@@ -2422,7 +2322,6 @@ mod tests {
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::Exec(_))
                 ));
-                // Pause briefly so small frames fill >= SOFT_FRAMES before draining.
                 tokio::time::sleep(std::time::Duration::from_millis(60)).await;
                 let mut total_bytes = 0usize;
                 let mut got_end = false;
@@ -2476,8 +2375,6 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // Test both direct-tcpip and session channels when client sends EOF
-            // first and guest subsequently responds + sends MachineMsg::DataEnd.
             for is_session in [false, true] {
                 let env = TestSshEnv::new();
                 let (client, chans, _srv) =
@@ -2667,8 +2564,6 @@ mod tests {
                     Some(MachineMsg::DataEnd)
                 );
 
-                // Confirm host does NOT shut down the Unix stream (which would
-                // trigger SIGHUP in kat-init/exec.rs:207) after DataEnd.
                 assert!(
                     tokio::time::timeout(
                         std::time::Duration::from_millis(120),
@@ -2751,7 +2646,6 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            // D1: channel_close with and without channel_eof while guest is silent.
             for send_eof in [true, false] {
                 let env = TestSshEnv::new();
                 let (client, chans, _srv) =
@@ -2801,8 +2695,6 @@ mod tests {
                     .await;
             }
 
-            // D2: abrupt client transport drop without channel_close breaks Arc
-            // cycle and terminates silent guest pump_read promptly.
             let env = TestSshEnv::new();
             let (srv_stream, cli_stream) = tokio::io::duplex(64 * 1024);
             let chans = Arc::new(Mutex::new(HashMap::new()));
@@ -2833,7 +2725,6 @@ mod tests {
                     read_frame(&mut conn).await.unwrap(),
                     Some(MachineMsg::Exec(_))
                 ));
-                // Guest stays silent; abrupt client drop must close conn cleanly.
                 tokio::time::timeout(std::time::Duration::from_secs(2), read_frame(&mut conn))
                     .await
                     .unwrap()
@@ -2844,7 +2735,6 @@ mod tests {
             ch.exec(true, "silent-drop").await.unwrap();
             tokio::time::sleep(std::time::Duration::from_millis(40)).await;
 
-            // Drop client handle & transport abruptly without channel_close.
             drop(ch);
             drop(client);
 
@@ -2882,7 +2772,6 @@ mod tests {
             let env = TestSshEnv::new();
             let home = env.home.clone();
             let srv = tokio::spawn(async move {
-                // 1. Version mismatch in HelloAck.
                 let (mut c1, _) = env.listener.accept().await.unwrap();
                 assert!(matches!(
                     read_frame(&mut c1).await.unwrap(),
@@ -2898,7 +2787,6 @@ mod tests {
                 .await
                 .unwrap();
 
-                // 2. MachineMsg::Error reply.
                 let (mut c2, _) = env.listener.accept().await.unwrap();
                 assert!(matches!(
                     read_frame(&mut c2).await.unwrap(),
@@ -2908,11 +2796,9 @@ mod tests {
                     .await
                     .unwrap();
 
-                // 3. Immediate drop upon accept.
                 let (c3, _) = env.listener.accept().await.unwrap();
                 drop(c3);
 
-                // 4. EOF after reading Hello.
                 let (mut c4, _) = env.listener.accept().await.unwrap();
                 assert!(matches!(
                     read_frame(&mut c4).await.unwrap(),

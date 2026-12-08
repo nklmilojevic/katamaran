@@ -1,14 +1,3 @@
-//! virtio-fs behaviour that keeps the synchronous (vCPU) path safe: a
-//! blocking host open must not stall a vCPU, fsync works, and a whole-file
-//! copy becomes an APFS clone. Boots the system VM with xattr ownership (so a
-//! host FIFO can be shown to the guest as a regular file, whose open then
-//! blocks on the host) and runs containers from an image loaded from the
-//! host's Docker. Ignored by default; `cargo xtask test-vm` runs it.
-//!
-//! KAT_TEST_IMAGE (default debian:trixie, needs GNU coreutils) is loaded from
-//! the Docker context KAT_TEST_IMAGE_CONTEXT (default the current context).
-//! KAT_TEST_VM_BIN runs another `katamaran-vm`.
-
 use std::ffi::CString;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -19,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn root() -> PathBuf {
-    // Canonical, so the control socket path stays under SUN_LEN.
+    // EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
@@ -107,7 +96,6 @@ impl Vm {
     }
 }
 
-/// A failing assertion must not leave a VM running.
 impl Drop for Vm {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
@@ -121,7 +109,6 @@ impl Drop for Vm {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        // A wedged guest can outlive a killed daemon.
         let _ = Command::new("pkill")
             .args(["-9", "-f"])
             .arg(self.home.join("run/vm.json"))
@@ -141,7 +128,6 @@ fn ok(out: Output, what: &str) -> String {
     stdout
 }
 
-/// Run `cmd`, killing it and failing the test after `limit`.
 fn output_within(mut cmd: Command, limit: Duration, what: &str) -> Output {
     let mut child = cmd
         .stdout(Stdio::piped())
@@ -188,7 +174,6 @@ fn load_image(vm: &Vm) {
     ok(load, "docker load");
 }
 
-/// `docker run --rm` with the test directory mounted at the same path.
 fn run(vm: &Vm, dir: &Path, args: &[&str], script: &str) -> Command {
     let mut c = vm.docker();
     let mount = format!("{0}:{0}", dir.display());
@@ -200,7 +185,6 @@ fn run(vm: &Vm, dir: &Path, args: &[&str], script: &str) -> Command {
     c
 }
 
-/// libkrun's xattr ownership: what the guest sees as owner and mode.
 fn override_stat(path: &Path, value: &str) {
     let p = CString::new(path.as_os_str().as_bytes()).unwrap();
     let k = c"user.containers.override_stat";
@@ -217,7 +201,6 @@ fn override_stat(path: &Path, value: &str) {
     assert_eq!(r, 0, "setxattr: {}", std::io::Error::last_os_error());
 }
 
-/// APFS clone id: equal for files that share their data blocks.
 fn clone_id(path: &Path) -> u64 {
     #[repr(C)]
     struct Out {
@@ -226,7 +209,7 @@ fn clone_id(path: &Path) -> u64 {
     }
     let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
     al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
-    al.forkattr = 0x0000_0100; // ATTR_CMNEXT_CLONEID
+    al.forkattr = libc::ATTR_CMNEXT_CLONEID;
     let mut out = [0u8; 16];
     let p = CString::new(path.as_os_str().as_bytes()).unwrap();
     let r = unsafe {
@@ -235,7 +218,7 @@ fn clone_id(path: &Path) -> u64 {
             (&mut al as *mut libc::attrlist).cast(),
             out.as_mut_ptr().cast(),
             std::mem::size_of::<Out>(),
-            0x20, // FSOPT_ATTR_CMN_EXTENDED
+            libc::FSOPT_ATTR_CMN_EXTENDED,
         )
     };
     assert_eq!(r, 0, "getattrlist: {}", std::io::Error::last_os_error());
@@ -255,16 +238,11 @@ fn blocking_open_fsync_and_clone() {
         std::fs::write(dir.join(format!("files/f{i}")), i.to_string()).unwrap();
     }
 
-    // A FIFO that the guest sees as a regular file: its open blocks on the
-    // host until a writer appears, like a dataless iCloud file or a stalled
-    // network volume.
     let fifo = dir.join("stall");
     let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
     override_stat(&fifo, "0:0:0100644");
 
-    // Both containers run on vCPU 0: if the blocking open held that vCPU,
-    // the second container could not run at all.
     let mut blocker = run(
         &vm,
         &dir,
@@ -275,7 +253,6 @@ fn blocking_open_fsync_and_clone() {
     .stderr(Stdio::piped())
     .spawn()
     .expect("start blocker");
-    // Wait until the guest is inside the open.
     let started = Instant::now();
     loop {
         let mut ps = vm.docker();
@@ -318,8 +295,7 @@ fn blocking_open_fsync_and_clone() {
     assert!(wall < Duration::from_secs(20), "{wall:?}");
     assert_eq!(std::fs::read(dir.join("created")).unwrap(), b"new\n");
 
-    // Release the open: the blocked reader finishes once a writer appears.
-    // The open succeeds only while a host reader (the guest's open) waits.
+    // EXTERNAL: POSIX `open(2)` with `O_WRONLY | O_NONBLOCK` on a FIFO fails with `ENXIO` until a reader opens it.
     let started = Instant::now();
     let w = loop {
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_WRONLY | libc::O_NONBLOCK) };
@@ -342,7 +318,6 @@ fn blocking_open_fsync_and_clone() {
         thread::sleep(Duration::from_millis(100));
     }
 
-    // fsync and fdatasync through FUSE (F_BARRIERFSYNC on the host).
     ok_within(
         run(
             &vm,
@@ -358,7 +333,6 @@ fn blocking_open_fsync_and_clone() {
         8 << 20
     );
 
-    // cp --reflink=auto of 100 MB: copy_file_range becomes an APFS clone.
     let src = dir.join("big.src");
     let mut data = vec![0u8; 100 << 20];
     let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -400,7 +374,6 @@ fn blocking_open_fsync_and_clone() {
     vm.stop();
 }
 
-/// Sum of a FUSE opcode's counts in the VM's `fs ops` stats lines.
 fn fs_op_count(vm: &Vm, opcode: u32) -> u64 {
     let log = std::fs::read_to_string(vm.home.join("run/vm.log")).unwrap_or_default();
     let key = format!("{opcode}:");
@@ -417,7 +390,6 @@ fn fs_op_count(vm: &Vm, opcode: u32) -> u64 {
         .sum()
 }
 
-/// Wait out the fs stats reporter (every 2 s) so the counts are complete.
 fn settled_fs_op_count(vm: &Vm, opcode: u32) -> u64 {
     thread::sleep(Duration::from_secs(5));
     fs_op_count(vm, opcode)
@@ -452,8 +424,6 @@ fn caller_share_access_atime_queues_and_idle_polling() {
         std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    // access(2) answers as the host would for a caller that owns every
-    // file, for root and for another user, without asking the host.
     let script = "for u in 0 24128; do \
          setpriv --reuid=$u --regid=$u --clear-groups sh -c '\
            r=\"\"; for f in ro rw exe none missing; do for m in r w x e; do \
@@ -475,7 +445,6 @@ fn caller_share_access_atime_queues_and_idle_polling() {
         "{out}"
     );
 
-    // PHP's include pattern: file_exists() (access), open and read, stat.
     let includes = |rounds: u32| {
         let script = format!(
             "perl -MPOSIX -e 'for $r (1..{rounds}) {{ for $i (0..499) {{ $f = \"php/f$i.php\"; \
@@ -489,9 +458,6 @@ fn caller_share_access_atime_queues_and_idle_polling() {
         );
         assert_eq!(out.trim(), "ok");
     };
-    // The first round looks the files up, which the host just created.
-    // The first rounds look the files up and take the host's invalidations
-    // for their creation (a refetch of each file's attributes, once).
     includes(1);
     thread::sleep(Duration::from_secs(5));
     includes(1);
@@ -507,7 +473,6 @@ fn caller_share_access_atime_queues_and_idle_polling() {
         "{getattr} FUSE_GETATTR for 2000 stats after reads"
     );
 
-    // One request queue per vCPU (and the high-priority queue).
     let out = ok_within(
         run(
             &vm,
@@ -524,8 +489,6 @@ fn caller_share_access_atime_queues_and_idle_polling() {
         "{out}"
     );
 
-    // A ping-pong between two vCPUs: an idle vCPU that polls is woken
-    // without an IPI, so far fewer IPIs than wakeups.
     let script = "ipis() { awk '/^ *IPI/ { for (i = 2; i <= 3; i++) s += $i } END { print s }' /proc/interrupts; }; \
         cd /tmp && mkfifo a b || exit 1; \
         taskset -c 1 perl -e 'open R, \"<\", \"a\"; open W, \">\", \"b\"; while (sysread R, $x, 1) { syswrite W, $x }' & \

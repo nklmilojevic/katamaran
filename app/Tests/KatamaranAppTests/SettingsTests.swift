@@ -22,7 +22,6 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
 @Test func limitsFollowTheDaemonsChecks() {
     let l = ResourceLimits(hostCPUs: 10, hostMemoryBytes: 32 * gib)
     #expect(l.cpus == 1...10)
-    // config.rs: up to the Mac's memory minus 2 GiB.
     #expect(l.memoryGiB == 1...30)
     #expect(l.memoryTickMarks == 0)
     #expect(l.clampCPUs(0) == 1)
@@ -37,7 +36,6 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
     let l = ResourceLimits(hostCPUs: 8, hostMemoryBytes: 8 * gib)
     #expect(l.memoryGiB == 1...6)
     #expect(l.memoryTickMarks == 6)
-    // Never an empty range, even on a Mac the daemon would refuse anyway.
     #expect(ResourceLimits(hostCPUs: 0, hostMemoryBytes: 2 * gib).memoryGiB == 1...1)
     #expect(ResourceLimits(hostCPUs: 0, hostMemoryBytes: 2 * gib).cpus == 1...1)
 }
@@ -66,7 +64,6 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
     next.kubernetes = true
     next.disk_gib = 500
     #expect(NSDictionary(dictionary: next.values(changedFrom: base)) == ["launch_at_login": false, "mount": false, "kubernetes": true, "disk_gib": 500])
-    // An odd size from the CLI stays as it is unless memory itself changes.
     var odd = base
     odd.memory_mib = 1536
     next = odd
@@ -108,12 +105,10 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
 
 @Test func defaultMemoryMatchesTheDaemon() {
     let gib: UInt64 = 1 << 30
-    // config.rs default_memory_mib: half of the Mac, 2 to 16 GiB.
     #expect(ResourceLimits(hostCPUs: 8, hostMemoryBytes: 8 * gib).defaultMemoryGiB == 4)
     #expect(ResourceLimits(hostCPUs: 8, hostMemoryBytes: 18 * gib).defaultMemoryGiB == 9)
     #expect(ResourceLimits(hostCPUs: 8, hostMemoryBytes: 36 * gib).defaultMemoryGiB == 16)
     #expect(ResourceLimits(hostCPUs: 8, hostMemoryBytes: 128 * gib).defaultMemoryGiB == 16)
-    // Always a slider position.
     #expect(ResourceLimits(hostCPUs: 8, hostMemoryBytes: 3 * gib).defaultMemoryGiB == 1)
 }
 
@@ -143,19 +138,13 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
     #expect(FirstRun.bundleStamp(info: ["CFBundleShortVersionString": "  "]) == nil)
     #expect(FirstRun.bundleStamp(info: nil) == nil)
 
-    // Initial install runs setup.
     #expect(FirstRun.launchAction(setupDone: false, lastStamp: nil, currentStamp: "0.6.0 (250)") == .setup)
-    // Upgrade from an earlier release that had no version stamp runs setup.
     #expect(FirstRun.launchAction(setupDone: true, lastStamp: nil, currentStamp: "0.6.0 (250)") == .setup)
-    // Upgrade to a newer version or build runs setup.
     #expect(FirstRun.launchAction(setupDone: true, lastStamp: "0.5.0 (210)", currentStamp: "0.6.0 (250)") == .setup)
     #expect(FirstRun.launchAction(setupDone: true, lastStamp: "0.6.0 (250)", currentStamp: "0.6.0 (251)") == .setup)
-    // Same version only ensures the Docker context.
     #expect(FirstRun.launchAction(setupDone: true, lastStamp: "0.6.0 (250)", currentStamp: "0.6.0 (250)") == .useContext)
-    // Missing bundle version falls back to setupDone.
     #expect(FirstRun.launchAction(setupDone: true, lastStamp: nil, currentStamp: nil) == .useContext)
 
-    // Live daemon version mismatch triggers a one-shot upgrade.
     #expect(FirstRun.shouldUpgradeDaemon(daemonVersion: "0.1.0", appVersion: "0.6.0", alreadyTried: false, setupInFlight: false))
     #expect(!FirstRun.shouldUpgradeDaemon(daemonVersion: "0.6.0", appVersion: "0.6.0", alreadyTried: false, setupInFlight: false))
     #expect(!FirstRun.shouldUpgradeDaemon(daemonVersion: "0.1.0", appVersion: "0.6.0", alreadyTried: true, setupInFlight: false))
@@ -193,14 +182,12 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
     let f3 = MachineShellCommand.filename(for: "")
     #expect(f3.hasPrefix("katamaran-shell-machine-") && f3.hasSuffix(".command"))
 
-    // Distinct names that sanitize to the same stem must not collide.
     #expect(MachineShellCommand.filename(for: "a/b") != MachineShellCommand.filename(for: "a?b"))
     let longPrefix = String(repeating: "a", count: 70)
     #expect(MachineShellCommand.filename(for: longPrefix + "1") != MachineShellCommand.filename(for: longPrefix + "2"))
 }
 
 @Test func runCLIDrainsLargeStderrAndEnforcesTimeout() throws {
-    // Large stderr (> 64 KiB macOS pipe buffer) must not deadlock.
     do {
         try AppModel.runCLI(
             ["-c", "head -c 131072 /dev/zero | tr '\\0' 'x' >&2; exit 2"],
@@ -212,10 +199,8 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
         #expect(err.localizedDescription.count == 131072)
     }
 
-    // Standard input is nullDevice so reading stdin returns EOF immediately.
     try AppModel.runCLI(["-c", "cat >/dev/null"], executable: "/bin/sh", timeout: 5)
 
-    // Timeout terminates a hanging child process.
     let start = Date()
     do {
         try AppModel.runCLI(["-c", "sleep 30"], executable: "/bin/sh", timeout: 0.2)
@@ -225,7 +210,6 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
         #expect(Date().timeIntervalSince(start) < 3.0)
     }
 
-    // Timeout must not hang on stderr EOF if a grandchild inherits the stderr pipe.
     let grandchildStart = Date()
     do {
         try AppModel.runCLI(["-c", "(sleep 5) & sleep 5"], executable: "/bin/sh", timeout: 0.2)
@@ -292,7 +276,6 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
     let single = try JSONDecoder().decode(DaemonStatus.self, from: Data(singleJSON.utf8))
     #expect(single.portErrorSummary == "Port 80/tcp not forwarded")
 
-    // Service reveal skips failed ports and returns nil when every port failed.
     #expect(K8sGrouping.firstReachableLocalPort([80, 443], status: decoded) == nil)
     #expect(K8sGrouping.firstReachableLocalPort([80, 8080], status: decoded) == 8080)
     #expect(K8sGrouping.firstReachableLocalPort([80, 443], status: clean) == 80)
@@ -326,13 +309,10 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
      ]}
     """
     let decoded = try JSONDecoder().decode(DaemonStatus.self, from: Data(json.utf8))
-    // Alias-only port uses the bound alias.
     #expect(decoded.portHost(port: 8080) == "172.16.1.200")
     #expect(decoded.portURL(port: 8080)?.absoluteString == "http://172.16.1.200:8080")
-    // Multi-address port prefers localhost whenever 127.0.0.1 is bound.
     #expect(decoded.portHost(port: 8443) == "localhost")
     #expect(decoded.portURL(port: 8443)?.absoluteString == "http://localhost:8443")
-    // Port without addresses (older daemon) or not yet listed falls back to localhost.
     #expect(decoded.portHost(port: 9000) == "localhost")
     #expect(decoded.portURL(port: 9000)?.absoluteString == "http://localhost:9000")
     #expect(decoded.portHost(port: 9999) == "localhost")
@@ -346,9 +326,6 @@ private let base = Config(cpus: 4, memory_mib: 4096, mount: true, mount_path: ni
     #expect(legacy.effectiveConfig.disk_gib == nil)
     #expect(legacy.displayedDiskGiB == nil)
 
-    // Untouched default (disk_gib: 64, no disk_target_gib) with a smaller 8 GiB
-    // attached image: control is enabled and displays 64 GiB, unrelated edits
-    // omit disk_gib, and explicitly committing 64 GiB emits ["disk_gib": 64].
     let smallUnsetJSON = """
     {"state": "running", "since_ms": 0,
      "daemon": {"pid": 1, "home": "/tmp/k"},

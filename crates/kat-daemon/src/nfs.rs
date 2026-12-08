@@ -1,29 +1,3 @@
-//! The guest's files on the Mac: the NFS export of the guest's `kat-nfs`
-//! server, mounted at `~/Katamaran` with the Mac's own NFS client.
-//!
-//! Transport: libkrun listens on a free TCP port of 127.0.0.1, writes its
-//! number to `<state>/run/nfs/nfs.port`, and relays each connection to the
-//! guest's vsock port 2049. MOUNT and NFS share the port, so there is no
-//! portmapper. The mount is made by the user, without a password: macOS
-//! lets a user mount on a directory they own, forcing `nosuid,nodev`.
-//!
-//! The mount is made with `mount(2)` and XDR arguments of our own, naming
-//! the server `Katamaran`, so Finder shows "Katamaran" rather than an
-//! address. It cannot be a Unix socket: the kernel always names such a
-//! mount `<socket path>:/`, and Finder shows that server as "<".
-//! `/sbin/mount_nfs` is the fallback; it can only name the server by its
-//! address.
-//!
-//! Access: libkrun accepts only connections whose socket the kernel owns
-//! (pid 0 in the kernel's TCP table), which is the NFS client's; any
-//! process, root's included, is refused, so no local program can read the
-//! guest's files past the mount's permission checks.
-//!
-//! A dead NFS mount can hang every process that touches it, Finder
-//! included, so nothing here stats the mount point while a mount may be on
-//! it: the kernel's mount table (`getfsstat` with `MNT_NOWAIT`) is read
-//! instead.
-
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -40,45 +14,32 @@ use anyhow::{Context, bail};
 
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The server's name, which Finder shows.
 pub const SERVER: &str = "Katamaran";
 const ADDRESS: &str = "127.0.0.1";
+const ATTRCACHE_SECS: u32 = 1;
+const REQUEST_TIMEOUT_SECS: u32 = 1;
+const NFS_VERS: u32 = 3;
+const RSIZE: u32 = 1 << 20;
+const WSIZE: u32 = 1 << 20;
+const READDIR_SIZE: u32 = 64 << 10;
+const READAHEAD: u32 = 16;
+const SOFT_RETRY_COUNT: u32 = 3;
+const DEAD_TIMEOUT_SECS: u32 = 30;
 
-/// The source of our mount, as the kernel lists it.
 pub fn source() -> String {
     format!("{SERVER}:/")
 }
 
-/// The mount options, and why:
-/// - `vers=3`: stateless; nothing to recover after a VM restart but handles.
-/// - `soft,intr,timeo=10,retrans=3`: when the VM is gone a call fails after
-///   a few retries (about 10 s) instead of hanging forever, and a signal
-///   interrupts a waiting process.
-/// - `deadtimeout=30`: still unresponsive 30 s later, the kernel marks the
-///   mount dead and unmounts it by itself. A crashed daemon therefore never
-///   leaves a mount that freezes Finder for good.
-/// - `locallocks`: locks work (on the Mac only); the guest has no lock
-///   manager.
-/// - `nfc`: names go to Linux in NFC, as Linux programs write them.
-/// - `actimeo=1`: attributes and directory contents are reused for at most
-///   1 s, so a change made in a container shows up within a second. Opening
-///   a file always revalidates it (close-to-open consistency).
-/// - `rsize/wsize=1M, readahead=16, dsize=64K`: big transfers and up to
-///   16 MiB of sequential read-ahead over loopback.
-/// - `noatime`: reads from the Mac do not turn into access-time updates. It
-///   saves no guest writes: the guest's Docker data disk is already mounted
-///   `noatime`.
-///
-/// These are for `mount_nfs`; [`mount_args`] encodes the same.
 pub fn options(port: u16) -> String {
+    let timeo_tenths = REQUEST_TIMEOUT_SECS * 10;
     format!(
-        "vers=3,proto=tcp,port={port},mountport={port},soft,intr,timeo=10,retrans=3,\
-         deadtimeout=30,locallocks,nfc,actimeo=1,rsize=1048576,wsize=1048576,readahead=16,\
-         dsize=65536,noatime"
+        "vers={NFS_VERS},proto=tcp,port={port},mountport={port},soft,intr,timeo={timeo_tenths},retrans={SOFT_RETRY_COUNT},\
+         deadtimeout={DEAD_TIMEOUT_SECS},locallocks,nfc,actimeo={ATTRCACHE_SECS},rsize={RSIZE},wsize={WSIZE},readahead={READAHEAD},\
+         dsize={READDIR_SIZE},noatime"
     )
 }
 
-// The XDR mount arguments of the Mac's NFS client: `<nfs/nfs.h>`, and
+// EXTERNAL: The XDR mount arguments of the Mac's NFS client: `<nfs/nfs.h>`, and
 // `assemble_mount_args` in Apple's `mount_nfs.c`.
 const NFS_ARGSVERSION_XDR: u32 = 88;
 const NFS_XDRARGS_VERSION_0: u32 = 0;
@@ -109,8 +70,6 @@ const NFS_MFLAG_INTR: u32 = 1;
 const NFS_MFLAG_NFC: u32 = 14;
 const NFS_LOCK_MODE_LOCAL: u32 = 2;
 
-/// The flags `mount(2)` gets. A user's mount gets `nodev,nosuid` from the
-/// kernel anyway; asking for them keeps a mount by root the same.
 const MNT_FLAGS: libc::c_int = libc::MNT_NOATIME | libc::MNT_NODEV | libc::MNT_NOSUID;
 
 #[derive(Default)]
@@ -148,10 +107,8 @@ fn bits<const N: usize>(set: &[u32]) -> [u32; N] {
     b
 }
 
-/// The XDR arguments `mount(2)` takes for our NFS mount: what `mount_nfs`
-/// builds from [`options`], but with the server named [`SERVER`] at
-/// 127.0.0.1 and [`source`] as the mount's source. Attributes follow the
-/// order of their bits, as the kernel reads them.
+// EXTERNAL: Apple kernel NFS client decodes XDR mount attributes in ascending bit order (`<nfs/nfs.h>`).
+// The direct mount sets the source to `Katamaran:/` for Finder; the `mount_nfs` fallback uses `127.0.0.1:/`.
 pub fn mount_args(port: u16) -> Vec<u8> {
     let attrs = [
         NFS_MATTR_FLAGS,
@@ -177,6 +134,14 @@ pub fn mount_args(port: u16) -> Vec<u8> {
         NFS_MATTR_ATTRCACHE_ROOTDIR_MIN,
         NFS_MATTR_ATTRCACHE_ROOTDIR_MAX,
     ];
+    const ATTRCACHE_COUNT: usize = 4;
+    const FS_LOCATIONS_COUNT: u32 = 1;
+    const FS_SERVERS_COUNT: u32 = 1;
+    const FS_ADDRESSES_COUNT: u32 = 1;
+    const FS_SERVER_INFO_LEN: u32 = 0;
+    const FS_PATH_COMPONENTS: u32 = 0;
+    const FS_LOCATION_INFO_LEN: u32 = 0;
+
     let flags = bits::<1>(&[NFS_MFLAG_SOFT, NFS_MFLAG_INTR, NFS_MFLAG_NFC]);
     let mut x = Xdr::default();
     x.u32(NFS_ARGSVERSION_XDR);
@@ -186,44 +151,41 @@ pub fn mount_args(port: u16) -> Vec<u8> {
     x.bitmap(&bits::<2>(&attrs));
     let attrs_len = x.0.len();
     x.u32(0);
-    x.bitmap(&flags); // which flags are given
-    x.bitmap(&flags); // and their values
-    x.u32(3); // vers=3
-    x.u32(1 << 20); // rsize
-    x.u32(1 << 20); // wsize
-    x.u32(64 << 10); // dsize
-    x.u32(16); // readahead
-    for _ in 0..4 {
-        x.time(1); // actimeo=1: regular files and directories, min and max
+    x.bitmap(&flags);
+    x.bitmap(&flags);
+    x.u32(NFS_VERS);
+    x.u32(RSIZE);
+    x.u32(WSIZE);
+    x.u32(READDIR_SIZE);
+    x.u32(READAHEAD);
+    for _ in 0..ATTRCACHE_COUNT {
+        x.time(ATTRCACHE_SECS);
     }
     x.u32(NFS_LOCK_MODE_LOCAL);
     x.string("tcp");
-    x.u32(port.into()); // NFS
-    x.u32(port.into()); // MOUNT
-    x.time(1); // timeo=10, in tenths of a second
-    x.u32(3); // retrans
-    x.time(30); // deadtimeout
-    // One location: one server with one address, and the export's root.
-    x.u32(1);
-    x.u32(1);
+    x.u32(port.into());
+    x.u32(port.into());
+    x.time(REQUEST_TIMEOUT_SECS);
+    x.u32(SOFT_RETRY_COUNT);
+    x.time(DEAD_TIMEOUT_SECS);
+    x.u32(FS_LOCATIONS_COUNT);
+    x.u32(FS_SERVERS_COUNT);
     x.string(SERVER);
-    x.u32(1);
+    x.u32(FS_ADDRESSES_COUNT);
     x.string(ADDRESS);
-    x.u32(0); // server info
-    x.u32(0); // path components
-    x.u32(0); // location info
+    x.u32(FS_SERVER_INFO_LEN);
+    x.u32(FS_PATH_COMPONENTS);
+    x.u32(FS_LOCATION_INFO_LEN);
     x.u32(MNT_FLAGS as u32);
     x.string(&source());
-    x.time(1); // actimeo=1 for the root directory, min and max
-    x.time(1);
+    x.time(ATTRCACHE_SECS);
+    x.time(ATTRCACHE_SECS);
     let end = x.0.len();
     x.patch(args_len, (end - args_len + 4) as u32);
     x.patch(attrs_len, (end - attrs_len - 4) as u32);
     x.0
 }
 
-/// `<state>/run/nfs/nfs.port`, where libkrun writes its port, in a
-/// directory only this user can enter.
 pub fn port_file(run_dir: &Path) -> anyhow::Result<PathBuf> {
     let dir = run_dir.join("nfs");
     crate::ensure_private_dir(&dir)?;
@@ -263,11 +225,6 @@ fn mount_point_from(
         .map(|h| h.join("Katamaran"))
 }
 
-/// Where to mount: `--mount`, then `$KATAMARAN_MOUNT`, then `~/Katamaran`
-/// for the default state directory. An instance with its own
-/// `KATAMARAN_HOME` (a test or a second copy) mounts nothing unless told
-/// where, so it never takes `~/Katamaran` from the main one.
-/// Rejects empty and relative paths without falling through.
 pub fn mount_point(explicit: Option<&Path>) -> Option<PathBuf> {
     let env_mount = std::env::var_os("KATAMARAN_MOUNT");
     let env_home_set = std::env::var_os("KATAMARAN_HOME").is_some();
@@ -280,7 +237,6 @@ pub fn mount_point(explicit: Option<&Path>) -> Option<PathBuf> {
     )
 }
 
-/// A mount, as the kernel lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mounted {
     pub fstype: String,
@@ -288,12 +244,6 @@ pub struct Mounted {
 }
 
 impl Mounted {
-    /// Ours, on a mount point that is ours: NFS from `Katamaran:/`, from
-    /// `127.0.0.1:/` (the `mount_nfs` fallback), or from the Unix socket
-    /// next to `port_file` that earlier versions mounted (`<socket>:/`), so
-    /// that their mount is cleaned up too. A TCP mount's source does not
-    /// say which instance it belongs to; each instance has a mount point of
-    /// its own.
     pub fn is_ours(&self, port_file: &Path) -> bool {
         let old = port_file.with_file_name("nfs.sock");
         self.fstype == "nfs"
@@ -303,7 +253,6 @@ impl Mounted {
     }
 }
 
-/// Every mount: (mounted on, what). Never blocks on a dead server.
 pub fn mounts() -> Vec<(String, Mounted)> {
     fn text(c: &[libc::c_char]) -> String {
         let b: Vec<u8> = c
@@ -342,8 +291,8 @@ pub fn mounts() -> Vec<(String, Mounted)> {
     Vec::new()
 }
 
-/// The kernel lists a mount point by its real path; resolve the parent
-/// only, never the mount point itself.
+// EXTERNAL: The kernel lists a mount point by its real path, and stat/canonicalize on a stale
+// or unresponsive NFS mount leaf can block or fail; resolve only the parent directory.
 fn table_path(dir: &Path) -> PathBuf {
     match (
         dir.parent().and_then(|p| p.canonicalize().ok()),
@@ -354,8 +303,6 @@ fn table_path(dir: &Path) -> PathBuf {
     }
 }
 
-/// What is mounted on `dir`, if anything. Names compare without case, as
-/// the Mac's disks do by default.
 pub fn mounted_at(dir: &Path) -> Option<Mounted> {
     let want = table_path(dir);
     let want = want.to_string_lossy();
@@ -370,9 +317,6 @@ fn ensure_abs_dir(dir: &Path) -> anyhow::Result<()> {
     crate::config::validate_mount_path(dir)
 }
 
-/// Remove a mount of ours left on `dir` by a daemon that crashed: forced,
-/// since its server is gone. Anything else mounted there is left alone and
-/// is an error.
 pub fn recover(dir: &Path, port_file: &Path) -> anyhow::Result<bool> {
     ensure_abs_dir(dir)?;
     match mounted_at(dir) {
@@ -390,22 +334,9 @@ pub fn recover(dir: &Path, port_file: &Path) -> anyhow::Result<bool> {
     }
 }
 
-/// Mount the export on `dir`, creating it if needed. Refuses a directory
-/// with files of its own in it (Finder's litter aside): `~/katamaran` is the
-/// same folder on a case-insensitive disk.
-#[allow(dead_code)]
-pub fn mount(dir: &Path, port_file: &Path) -> anyhow::Result<Duration> {
-    mount_cancellable(dir, port_file, &AtomicBool::new(false))
-}
-
-/// Coordinates mount attempts per mount point so a new attempt waits until
-/// any earlier abandoned `mount(2)` finishes and cleans up its own mount.
 static IN_FLIGHT: LazyLock<Mutex<HashMap<String, Arc<InFlightMount>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Records mount points whose abandoned late `mount(2)` cleanup failed so
-/// shutdown cleanup or a subsequent mount surfaces and retries it instead of
-/// silently leaking a dead NFS mount.
 static FAILED_CLEANUPS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -483,9 +414,6 @@ impl InFlightMount {
         st.late_cleanup_failed = failed;
     }
 
-    /// Register a deferred shutdown cleanup callback if this mount is still in
-    /// flight. Returns `Ok(())` if registered (ownership transferred to the
-    /// in-flight mount worker), or `Err(cb)` if the mount already finished.
     fn register_shutdown_cleanup<U>(&self, cb: U) -> Result<(), U>
     where
         U: FnOnce() -> anyhow::Result<bool> + Send + 'static,
@@ -559,9 +487,6 @@ impl Drop for MountSlotGuard {
                 }
                 continue;
             }
-            // Acquire `IN_FLIGHT` before `slot.state` (the global lock order)
-            // and re-check `shutdown_cleanup` before marking `done = true` so
-            // no caller can register a deferred callback after we exit.
             let mut map = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
             let mut st = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.shutdown_cleanup.is_some() {
@@ -580,10 +505,6 @@ impl Drop for MountSlotGuard {
     }
 }
 
-/// Resolve `dir` by canonicalizing the longest existing ancestor strictly
-/// above `dir` (never stating `dir` itself, which may hold a dead NFS mount),
-/// so the key stays identical before and after missing parent directories are
-/// created.
 fn stable_mount_path(dir: &Path) -> PathBuf {
     let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let Some(name) = abs.file_name().map(std::ffi::OsStr::to_os_string) else {
@@ -667,7 +588,6 @@ fn unmount_exact(path: &Path, force: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Like [`mount`], but aborts promptly if `cancel` becomes `true`.
 pub fn mount_cancellable(
     dir: &Path,
     port_file: &Path,
@@ -801,9 +721,6 @@ enum MountOutcome {
     Finished(std::io::Result<()>),
 }
 
-/// Mount with `mount(2)`, which, unlike `mount_nfs`, can name the source.
-/// It runs on its own thread so that a server that never answers costs
-/// [`MOUNT_TIMEOUT`], not the daemon.
 fn mount_syscall(
     on_path: &Path,
     port_file: &Path,
@@ -897,8 +814,6 @@ where
     std::thread::Builder::new()
         .name("nfs-mount".into())
         .spawn(move || {
-            // Keep `slot_bg` alive until `mount_fn` and any abandoned cleanup
-            // have completed so no newer mount attempt can run concurrently.
             let _slot = slot_bg;
             let res = mount_fn(stop_worker);
             let succeeded = res.is_ok();
@@ -1248,25 +1163,14 @@ fn check_folder(dir: &Path) -> anyhow::Result<()> {
     check_dir_empty_fd(&fd, dir)
 }
 
-/// Unmount our mount on `dir`, if it is there: politely first, forced if
-/// something (a shell's cwd, an open Finder window) keeps it busy, because
-/// the server is about to go away. Returns whether a mount was removed.
 pub fn unmount(dir: &Path, port_file: &Path) -> anyhow::Result<bool> {
     unmount_impl(dir, port_file, false)
 }
 
-/// Force-unmount our mount on `dir` immediately (for when the VM has already
-/// died and a polite unmount would stall against a dead server).
 pub fn unmount_force(dir: &Path, port_file: &Path) -> anyhow::Result<bool> {
     unmount_impl(dir, port_file, true)
 }
 
-/// Wait briefly (up to `wait_timeout`) for any abandoned in-flight mount on
-/// `dir` to finish after VM shutdown, then perform a final forced unmount if
-/// an abandoned mount was in flight or its late cleanup failed. If `mount(2)`
-/// is still blocked when `wait_timeout` expires, transfer cleanup ownership to
-/// the in-flight mount worker (which still holds the mount slot) and return an
-/// error surfacing that shutdown cleanup is still pending.
 pub fn finish_shutdown_cleanup(
     dir: &Path,
     port_file: &Path,
@@ -1312,8 +1216,6 @@ where
                     );
                 }
                 Err(returned) => {
-                    // The in-flight mount finished right as `wait` timed out;
-                    // proceed with the final unmount synchronously below.
                     final_unmount = returned;
                 }
             }
@@ -1382,7 +1284,6 @@ mod tests {
         }
     }
 
-    /// Reads back what [`Xdr`] writes.
     struct Reader<'a>(&'a [u8]);
 
     impl Reader<'_> {
@@ -1444,7 +1345,7 @@ mod tests {
             assert_eq!(set(i), want.contains(&i), "attribute {i}");
         }
         assert_eq!(r.u32() as usize, r.0.len(), "attrs length covers the rest");
-        let flags = 1 | 1 << 1 | 1 << 14; // soft, intr, nfc
+        let flags = 1 | 1 << 1 | 1 << 14;
         assert_eq!(r.bitmap(), [flags]);
         assert_eq!(r.bitmap(), [flags]);
         assert_eq!(r.u32(), 3);
@@ -1504,7 +1405,6 @@ mod tests {
         assert_eq!(mounted_at(&d), None);
         assert!(!recover(&d, Path::new("/x/nfs.port")).unwrap());
         assert!(!unmount(&d, Path::new("/x/nfs.port")).unwrap());
-        // Something else mounted there is not ours to remove.
         assert!(recover(Path::new("/"), Path::new("/x/nfs.port")).is_err());
     }
 
@@ -1563,7 +1463,6 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
 
-        // Attempt 1: times out while its mount syscall is still blocked.
         let t1 = Duration::from_millis(50);
         let d1 = Instant::now() + t1;
         let slot1 = acquire_mount_slot(&dir, &cancel, d1, t1).unwrap();
@@ -1590,8 +1489,6 @@ mod tests {
         assert!(matches!(res1, Err(MountSyscallErr::TimedOut(_))));
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        // Attempt 2 starts on the same mount point while Attempt 1 is still in
-        // flight. It must wait until Attempt 1 finishes and cleans up.
         let dir2 = dir.clone();
         let ev2_m = events.clone();
         let ev2_u = events.clone();
@@ -1619,13 +1516,9 @@ mod tests {
             .is_ok()
         });
 
-        // Give attempt 2 time to block on the in-flight slot; it must not have
-        // executed its mount yet.
         std::thread::sleep(Duration::from_millis(50));
         assert!(events.lock().unwrap().is_empty());
 
-        // Now Attempt 1's late mount syscall succeeds. It must clean up its own
-        // mount before Attempt 2 runs, and Attempt 2's mount must stay intact.
         release_tx.send(()).unwrap();
         assert!(attempt2.join().unwrap());
         assert_eq!(
@@ -1638,8 +1531,6 @@ mod tests {
     fn late_mount_cleanup_retries_and_surfaces_persistent_failure() {
         use std::sync::atomic::AtomicUsize;
 
-        // Case 1: first forced-unmount attempt fails transiently; retry
-        // succeeds before the mount slot is released.
         let dir1 = std::env::temp_dir().join(format!("kat-nfs-retry-{}", std::process::id()));
         let cancel = AtomicBool::new(false);
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1671,16 +1562,12 @@ mod tests {
         assert!(matches!(res, Err(MountSyscallErr::TimedOut(_))));
         release_tx.send(()).unwrap();
 
-        // Waiting for the slot completes only after retry #2 succeeds.
         let d2 = Instant::now() + Duration::from_secs(2);
         let slot2 = acquire_mount_slot(&dir1, &cancel, d2, Duration::from_secs(2)).unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(failed_cleanup_error(&mount_slot_key(&dir1)), None);
         drop(slot2);
 
-        // Case 2: all late-cleanup retries fail -> failure is recorded and
-        // surfaced by `finish_shutdown_cleanup_with`, then cleared once a final
-        // forced unmount succeeds.
         let dir2 = std::env::temp_dir().join(format!("kat-nfs-fail-{}", std::process::id()));
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let d = Instant::now() + t;
@@ -1701,8 +1588,6 @@ mod tests {
         assert!(matches!(res, Err(MountSyscallErr::TimedOut(_))));
         release_tx.send(()).unwrap();
 
-        // Shutdown cleanup waits for the abandoned worker and surfaces both
-        // the prior late-cleanup failure and final failure if still failing.
         let err =
             finish_shutdown_cleanup_with(&dir2, Duration::from_secs(2), || bail!("still busy"))
                 .unwrap_err();
@@ -1710,7 +1595,6 @@ mod tests {
         assert!(msg.contains("still busy"), "{msg}");
         assert!(msg.contains("device busy"), "{msg}");
 
-        // Once the final forced unmount succeeds, the recorded failure clears.
         assert!(finish_shutdown_cleanup_with(&dir2, Duration::from_secs(2), || Ok(true)).unwrap());
         assert_eq!(failed_cleanup_error(&mount_slot_key(&dir2)), None);
     }
@@ -1722,8 +1606,6 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
-        // Start a mount that times out while `mount_fn` is still blocked, and
-        // whose first late cleanup attempt fails.
         let t = Duration::from_millis(40);
         let d = Instant::now() + t;
         let slot = acquire_mount_slot(&dir, &cancel, d, t).unwrap();
@@ -1748,9 +1630,6 @@ mod tests {
         );
         assert!(matches!(res, Err(MountSyscallErr::TimedOut(_))));
 
-        // Shutdown cleanup times out while `mount_fn` is still blocked: it must
-        // report an incomplete cleanup error and MUST NOT run `final_unmount`
-        // prematurely before the mount finishes.
         let ev_final = events.clone();
         let err = finish_shutdown_cleanup_with(&dir, Duration::from_millis(40), move || {
             ev_final.lock().unwrap().push("deferred_final_unmount");
@@ -1764,9 +1643,6 @@ mod tests {
             "final_unmount must not run before mount_fn finishes"
         );
 
-        // Now `mount_fn` finishes after shutdown's wait_timeout; its first late
-        // cleanup fails, so the deferred shutdown cleanup runs automatically
-        // while the mount slot is still held.
         release_tx.send(()).unwrap();
         let d2 = Instant::now() + Duration::from_secs(2);
         let slot2 = acquire_mount_slot(&dir, &cancel, d2, Duration::from_secs(2)).unwrap();
@@ -1899,12 +1775,10 @@ mod tests {
         assert!(check_folder(&link_dir).is_err());
         assert!(verify_mount_target(&regular_file).is_err());
 
-        // Empty directory with Finder metadata succeeds and resolves canonical F_GETPATH.
         std::fs::write(real_empty.join(".DS_Store"), b"").unwrap();
         let on_path = verify_mount_target(&real_empty).unwrap();
         assert_eq!(on_path, table_path(&real_empty));
 
-        // On case-insensitive APFS, different casing still matches table_path case-insensitively.
         let lower = base.join("katamaran");
         if lower.exists() {
             let on_lower = verify_mount_target(&lower).unwrap();
@@ -1915,7 +1789,6 @@ mod tests {
             );
         }
 
-        // Non-empty directory fails.
         std::fs::write(real_empty.join("data.txt"), b"x").unwrap();
         assert!(verify_mount_target(&real_empty).is_err());
 
@@ -1965,8 +1838,6 @@ mod tests {
         assert_eq!(strs[3], "127.0.0.1:/");
         assert_eq!(strs[4], "/Users/me/Katamaran");
 
-        // Slow child under mount_syscall_with_opts cancels promptly without blocking foreground
-        // and runs cleanup_on_abandoned_err before releasing the slot.
         let dir = std::env::temp_dir().join(format!("kat-nfs-slow-child-{}", std::process::id()));
         let cancel = AtomicBool::new(false);
         let cleaned = Arc::new(AtomicBool::new(false));
@@ -1999,13 +1870,11 @@ mod tests {
             "foreground returned slowly: {:?}",
             t0.elapsed()
         );
-        // Re-acquiring the slot waits for background kill + cleanup_on_abandoned_err.
         let d2 = Instant::now() + Duration::from_secs(2);
         let slot2 = acquire_mount_slot(&dir, &cancel, d2, Duration::from_secs(2)).unwrap();
         assert!(cleaned.load(Ordering::Acquire));
         drop(slot2);
 
-        // Slow child also cancels promptly when `cancel` flips true.
         static CANCEL_SLOW: AtomicBool = AtomicBool::new(false);
         CANCEL_SLOW.store(false, Ordering::SeqCst);
         let dir_c =
@@ -2086,10 +1955,6 @@ mod tests {
             from: source(),
         };
 
-        // Case 1: Foreign mount sits on `on_path` (and an unrelated pre-existing
-        // Katamaran mount exists in `before_ours`, while a stray new mount of
-        // ours appeared at `/Users/me/Redirected`). Must fail verification and
-        // MUST NOT unmount `on_path` or `before_ours`, only `/Users/me/Redirected`.
         let table = RefCell::new(vec![
             (on_path.display().to_string(), foreign.clone()),
             ("/Users/me/Existing".to_string(), ours.clone()),
@@ -2146,8 +2011,6 @@ mod tests {
             ]
         );
 
-        // Case 2: Nothing is mounted at `on_path` (`None`) -> must not call
-        // `unmount_fn(on_path, true)` or emit spurious cleanup errors.
         let unmounted_none = RefCell::new(Vec::<(PathBuf, bool)>::new());
         let err_none = verify_mounted_or_cleanup_with(
             dir,
@@ -2170,8 +2033,6 @@ mod tests {
         );
         assert!(unmounted_none.borrow().is_empty());
 
-        // Case 3: `on_path` holds OUR mount while `dir` resolves elsewhere
-        // (`on_path_ok == true`, `dir_ok == false`). `on_path` MUST be force-unmounted.
         let redirected_dir = Path::new("/Users/me/SwappedLink");
         let table2 = RefCell::new(vec![(on_path.display().to_string(), ours.clone())]);
         let unmounted2 = RefCell::new(Vec::<(PathBuf, bool)>::new());
@@ -2205,8 +2066,6 @@ mod tests {
         assert_eq!(*unmounted2.borrow(), vec![(on_path.to_path_buf(), true)]);
         assert!(table2.borrow().is_empty());
 
-        // Case 4: If `unmount_fn(on_path, true)` fails, `mounts_fn()` fallback
-        // must not retry `on_path` and duplicate the error.
         let table3 = vec![(on_path.display().to_string(), ours.clone())];
         let unmounted3_attempts = RefCell::new(Vec::<PathBuf>::new());
         let err3 = verify_mounted_or_cleanup_with(
@@ -2233,7 +2092,6 @@ mod tests {
         let msg3 = format!("{err3:#}");
         assert_eq!(msg3.matches("device busy").count(), 1, "{msg3}");
 
-        // Case 5: Both `on_path` and `dir` hold our mount -> succeeds with zero unmounts.
         let unmounted4 = RefCell::new(Vec::<(PathBuf, bool)>::new());
         verify_mounted_or_cleanup_with(
             dir,

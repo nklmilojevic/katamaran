@@ -49,7 +49,7 @@ By default, `kat k8s reset` keeps cached images in containerd's `k8s.io` namespa
 kat k8s reset --images
 ```
 
-Note that when Kubernetes starts again (`kat k8s start`), local Docker images in `moby` are mirrored back into `k8s.io` by automatic image sync.
+Note that when Kubernetes starts again (`kat k8s start`), local Docker images in `moby` are mirrored back into `k8s.io` by automatic image sync. If the guest accepts a reset request but disconnects before confirming completion, katamaran attempts to disable Kubernetes auto-start (and reports if saving config fails) because cluster data may have been deleted.
 
 ## Choose the k3s version
 

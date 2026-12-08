@@ -1,6 +1,3 @@
-//! Child process supervision for PID 1: containerd + dockerd with readiness
-//! and exit reporting to the host.
-
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -21,7 +18,6 @@ pub const CONTAINERD_SOCKET: &str = "/run/containerd/containerd.sock";
 pub const DOCKER_SOCKET: &str = "/run/docker.sock";
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Sends control messages to the host from any thread.
 #[derive(Clone)]
 pub struct Notifier(pub Arc<Mutex<File>>);
 
@@ -41,14 +37,11 @@ impl Notifier {
     }
 }
 
-/// The two services of the Docker stack, in start order.
 const CONTAINERD: usize = 0;
 const DOCKERD: usize = 1;
 const NAMES: [&str; 2] = ["containerd", "dockerd"];
-/// Stop timeouts, after which the service is killed. dockerd's covers
-/// containers the shutdown sequence did not stop already.
 const STOP_TIMEOUT: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
-/// Give up after this many restarts without a stable run.
+const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RESTARTS: u32 = 10;
 
 fn backoff() -> Backoff {
@@ -89,7 +82,6 @@ impl ExitState {
     }
 }
 
-/// A running service process.
 struct Service {
     name: &'static str,
     reaper: Reaper,
@@ -99,7 +91,6 @@ struct Service {
 }
 
 impl Service {
-    /// Spawn `program`; its exit is sent on `exits` as `(index, wait status)`.
     fn spawn(
         reaper: &Reaper,
         exits: &Sender<(usize, i32)>,
@@ -109,7 +100,6 @@ impl Service {
     ) -> io::Result<Arc<Service>> {
         let name = NAMES[index];
         sys::mkdir("/var/log")?;
-        // Appended, so a restarted service keeps the log of its crash.
         let log = File::options()
             .create(true)
             .append(true)
@@ -133,9 +123,6 @@ impl Service {
                 }
             });
         if let Err(e) = waiter {
-            // `reaper.signal_target` uses pidfd when available, or holds the
-            // reaper watch-table lock across the liveness check and kill(2) so
-            // `reap_loop` cannot reap and free the PID in between.
             reaper.signal_target(&target, libc::SIGKILL);
             return Err(e);
         }
@@ -152,7 +139,6 @@ impl Service {
         self.exit.has_exited()
     }
 
-    /// SIGTERM, wait up to `timeout`, then SIGKILL.
     fn stop(&self, timeout: Duration) {
         if self.has_exited() {
             return;
@@ -168,7 +154,7 @@ impl Service {
             if !self.has_exited() {
                 self.reaper.signal_target(&self.target, libc::SIGKILL);
             }
-            let _ = self.exit.wait_timeout(Duration::from_secs(2));
+            let _ = self.exit.wait_timeout(KILL_WAIT_TIMEOUT);
         }
         eprintln!(
             "kat-init: shutdown: {} stopped in {} ms",
@@ -178,7 +164,6 @@ impl Service {
     }
 }
 
-/// Poll `check` until it succeeds, the process exits or the timeout passes.
 fn wait_ready(name: &str, exit: &ExitState, check: impl Fn() -> bool) -> Result<(), String> {
     let deadline = Instant::now() + READY_TIMEOUT;
     loop {
@@ -202,11 +187,6 @@ fn wait_ready(name: &str, exit: &ExitState, check: impl Fn() -> bool) -> Result<
 struct ContainerdConfigState {
     path: Option<String>,
     generation: u64,
-    /// True once `containerd` has reached `Ready` with the current `path` and
-    /// `generation`. Only an unproven override is rolled back to the stock
-    /// config on startup failure; a proven-good override is retained across
-    /// later transient containerd restarts so a running k3s server never loses
-    /// CRI.
     proven_ready: bool,
     waiter: Option<ReloadWaiter>,
 }
@@ -224,10 +204,6 @@ struct Inner {
     containerd_config: Mutex<ContainerdConfigState>,
 }
 
-/// containerd and dockerd, started in order on a background thread and
-/// restarted with backoff when either exits. Each exit is reported to the
-/// host as `ServiceFailed`, and dockerd's return to service as
-/// `ServiceReady { name: "docker" }`.
 #[derive(Clone, Default)]
 pub struct DockerStack {
     inner: Arc<Inner>,
@@ -253,8 +229,6 @@ impl DockerStack {
         Ok(stack)
     }
 
-    /// The runtime config override currently configured for containerd, or
-    /// `None` when using the stock `/etc/containerd/config.toml`.
     pub fn containerd_config(&self) -> Option<String> {
         self.inner
             .containerd_config
@@ -286,9 +260,6 @@ impl DockerStack {
         }
     }
 
-    /// Switch containerd to `config` (or the stock `/etc/containerd/config.toml`
-    /// when `None`), restart it cleanly without reporting a failure or backoff,
-    /// and wait until the restarted containerd instance becomes ready or fails.
     pub fn reload_containerd_config(
         &self,
         config: Option<String>,
@@ -356,8 +327,10 @@ impl DockerStack {
         }
     }
 
-    /// Stop in reverse start order: dockerd first, then containerd. No
-    /// restart happens after this.
+    pub const STOP_BUDGET: Duration = STOP_TIMEOUT[DOCKERD]
+        .saturating_add(STOP_TIMEOUT[CONTAINERD])
+        .saturating_add(KILL_WAIT_TIMEOUT.saturating_mul(2));
+
     pub fn stop(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);
         fail_containerd_waiter(&self.inner, "docker stack is stopping".into());
@@ -441,9 +414,6 @@ fn fail_containerd_waiter(inner: &Inner, reason: String) {
     }
 }
 
-/// Roll back a failed newly activated runtime override config to the stock
-/// `/etc/containerd/config.toml` if no newer config change has superseded
-/// `failed_generation` and this override has not already been proven ready.
 fn rollback_containerd_config(inner: &Inner, failed_generation: u64) -> Option<String> {
     let mut cfg = inner
         .containerd_config
@@ -476,7 +446,6 @@ enum StartOutcome {
     Failed { error: String, spawned: bool },
 }
 
-/// Returns `true` if an unproven override config was rolled back to default.
 fn handle_containerd_failure(
     inner: &Inner,
     notifier: &Notifier,
@@ -509,10 +478,6 @@ fn handle_containerd_failure(
     fell_back
 }
 
-/// Pick which service is due to start at `now`, in dependency order
-/// (`CONTAINERD` before `DOCKERD`). If `DOCKERD` is due while `containerd` is
-/// not alive, defer `DOCKERD` into `dockerd_pending` so it starts once
-/// `containerd` becomes ready again.
 fn pick_due_start(
     retry_at: &mut [Option<Instant>; 2],
     dockerd_pending: &mut bool,
@@ -580,9 +545,6 @@ fn supervise(reaper: &Reaper, notifier: &Notifier, inner: &Inner) {
         if inner.stopping.load(Ordering::SeqCst) {
             return;
         }
-        // Drain all pending exit notifications before starting or retrying
-        // anything so containerd failures are never starved behind dockerd
-        // spawn backoff.
         while let Ok((i, status)) = exited.try_recv() {
             if inner.stopping.load(Ordering::SeqCst) {
                 return;
@@ -673,7 +635,6 @@ fn supervise(reaper: &Reaper, notifier: &Notifier, inner: &Inner) {
     }
 }
 
-/// Start service `i` and wait until it serves.
 fn start_one(
     reaper: &Reaper,
     exits: &Sender<(usize, i32)>,
@@ -685,12 +646,9 @@ fn start_one(
         .services
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    // Checked under the lock, so stop() never misses a service.
     if inner.stopping.load(Ordering::SeqCst) {
         return (StartOutcome::Stopping, None);
     }
-    // Read containerd_config under `services` lock so a concurrent
-    // reload_containerd_config cannot miss a spawn that picked up a stale config.
     let (containerd_cfg_path, containerd_run) = if i == CONTAINERD {
         let cfg = inner
             .containerd_config
@@ -751,7 +709,6 @@ fn start_one(
     (outcome, containerd_run)
 }
 
-/// `GET /_ping` over the Docker socket.
 fn docker_ping() -> bool {
     let Ok(mut s) = UnixStream::connect(DOCKER_SOCKET) else {
         return false;
@@ -789,19 +746,16 @@ mod tests {
         let t0 = Instant::now();
         let mut retry_at = [Some(t0), Some(t0)];
         let mut dockerd_pending = false;
-        // Containerd is always picked first when both are due.
         assert_eq!(
             pick_due_start(&mut retry_at, &mut dockerd_pending, false, t0),
             Some(CONTAINERD)
         );
-        // Dockerd due while containerd is not alive defers into dockerd_pending.
         assert_eq!(
             pick_due_start(&mut retry_at, &mut dockerd_pending, false, t0),
             None
         );
         assert!(dockerd_pending);
         assert_eq!(retry_at[DOCKERD], None);
-        // Once containerd is alive, a due dockerd retry starts immediately.
         retry_at[DOCKERD] = Some(t0);
         assert_eq!(
             pick_due_start(&mut retry_at, &mut dockerd_pending, true, t0),
@@ -826,14 +780,12 @@ mod tests {
             cfg.path = Some("/run/katamaran/containerd-cri.toml".into());
             cfg.generation = 2;
         }
-        // Stale generation does not roll back newer config.
         assert_eq!(rollback_containerd_config(&inner, 1), None);
         assert_eq!(
             inner.containerd_config.lock().unwrap().path.as_deref(),
             Some("/run/katamaran/containerd-cri.toml")
         );
 
-        // Matching generation clears path and bumps generation when unproven.
         assert_eq!(
             rollback_containerd_config(&inner, 2).as_deref(),
             Some("/run/katamaran/containerd-cri.toml")
@@ -858,12 +810,10 @@ mod tests {
             });
         }
 
-        // Initial activation reaches Ready: waiter succeeds and override is proven.
         mark_containerd_ready(&inner, 4);
         assert_eq!(rx.try_recv().unwrap(), Ok(()));
         assert!(inner.containerd_config.lock().unwrap().proven_ready);
 
-        // A subsequent transient restart failure must NOT discard the CRI override.
         assert_eq!(rollback_containerd_config(&inner, 4), None);
         let cfg = inner.containerd_config.lock().unwrap();
         assert_eq!(

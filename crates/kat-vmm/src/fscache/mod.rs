@@ -101,18 +101,14 @@ pub fn socket_path(control_socket: &Path) -> PathBuf {
     control_socket.with_file_name("fscache.sock")
 }
 
-/// FSEvents' latency: changes within it arrive together.
 const LATENCY: f64 = 0.01;
 /// When a batch is looked at again. A directory listing reads the host's
 /// attributes for all its entries at once and hands them out over its
 /// following requests, so this covers listings that take that long.
 pub const RECHECK: Duration = Duration::from_secs(2);
-/// How long all shares must hold only their root inode with no activity before
-/// the FSEvents stream is stopped.
 const IDLE_STOP: Duration = Duration::from_secs(5);
-/// `kFSEventStreamEventFlagItemIsHardlink`: a name now links an existing object.
+// EXTERNAL: `kFSEventStreamEventFlagItemIsHardlink`: a name now links an existing object.
 const ITEM_IS_HARDLINK: u32 = 0x10_0000;
-/// A name that may now hold another object than the guest found there.
 const ENTRY_FLAGS: u32 = flag::ITEM_REMOVED | flag::ITEM_RENAMED | ITEM_IS_HARDLINK;
 
 /// The inodes the guest holds, by host identity.
@@ -165,8 +161,6 @@ pub struct Share {
     pub cache: GuestCache,
 }
 
-/// A candidate high-churn directory excluded from FSEvents until the guest
-/// actually looks it up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Exclusion {
     path: PathBuf,
@@ -174,10 +168,6 @@ struct Exclusion {
     ino: u64,
 }
 
-/// Build the initial list of FSEvents exclusions strictly beneath `roots`
-/// (high-churn macOS directories like `~/Library` and `~/.Trash`, plus
-/// Katamaran's own state/disk directories). Exclusions are dropped dynamically
-/// if the guest ever looks up inside one of them.
 fn candidate_exclusions(
     roots: &[PathBuf],
     extra: &[PathBuf],
@@ -205,7 +195,6 @@ fn candidate_exclusions(
                 && roots.iter().any(|r| p.starts_with(r) && p != r)
         })
         .collect();
-    // Shortest paths first so a parent exclusion subsumes its descendants.
     dirs.sort_by_key(|p| (p.as_os_str().len(), p.clone()));
 
     let mut out: Vec<Exclusion> = Vec::new();
@@ -233,20 +222,12 @@ fn candidate_exclusions(
     out
 }
 
-/// Bounded channel depth so a paused or stalled VM cannot grow memory without limit.
 const QUEUE_BOUND: usize = 1024;
-/// Maximum total events retained across pending `RECHECK` batches before
-/// collapsing to a full rescan.
 const MAX_RECHECK_EVENTS: usize = 65_536;
-/// Write timeout on the guest socket so a stalled/paused guest does not wedge `serve`.
 const GUEST_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Read timeout for the guest's `KATF` ready handshake on connect.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Initial backoff between connect/handshake retries while the guest is booting.
 const CONNECT_RETRY_BACKOFF: Duration = Duration::from_millis(25);
-/// Maximum backoff between connect/handshake retries while the guest is booting.
 const CONNECT_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(1);
-/// Consecutive connect/handshake failures (~35s with 25ms base backoff) before logging a warning.
 const CONNECT_WARN_AFTER_FAILURES: u32 = 40;
 
 type NeedGuest = Arc<(Mutex<bool>, Condvar)>;

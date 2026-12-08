@@ -23,6 +23,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub(crate) use proto::nfs_proc;
 use proto::*;
 pub use proto::{Fattr, MAX_IO, PROG_MOUNT, PROG_NFS, Sattr, access, errno_status, nfsstat};
 use readdir::Listing;
@@ -35,11 +36,8 @@ use crate::nodes::{
 use crate::rpc::{self, Cred};
 use crate::xdr::{Garbage, Reader, Writer};
 
-/// Where a real node is, ready for `*at` calls.
 enum Loc {
-    /// A pinned anchor directory.
     Anchor(Arc<OwnedFd>),
-    /// A name in a directory.
     At(OwnedFd, Vec<u8>),
 }
 
@@ -51,7 +49,6 @@ impl Loc {
         }
     }
 
-    /// The node itself as a directory to work in.
     fn dir(&self) -> io::Result<OwnedFd> {
         match self {
             Loc::Anchor(fd) => fd.as_ref().try_clone(),
@@ -101,7 +98,7 @@ impl Real {
                     }
                     return fsops::fchmod(&fd, mode).map_err(st_err);
                 }
-                // Non-root chmodding a 0000 file/dir can fail O_RDONLY with EACCES;
+                // EXTERNAL: Non-root chmodding a 0000 file/dir can fail O_RDONLY with EACCES;
                 // fall through to the no-follow fallback below.
                 Err(e) if e.raw_os_error() == Some(libc::EACCES) => {}
                 Err(e) => return Err(walk_err(e)),
@@ -124,11 +121,8 @@ pub struct Server {
     layout: Layout,
     nodes: Mutex<Nodes>,
     listings: Mutex<HashMap<(Id, u64), Listing>>,
-    /// Container names last listed, and when that list last changed: the
-    /// `containers` directory's mtime.
     containers_seen: Mutex<(Vec<String>, (i64, u32))>,
     started: (i64, u32),
-    /// Write verifier; changes when the server restarts.
     verf: u64,
     next_listing: Mutex<u64>,
 }
@@ -187,8 +181,8 @@ impl Server {
 
     fn mount(&self, p: u32, cred: Cred, a: &mut Reader, w: &mut Writer) -> Result<bool, Garbage> {
         match p {
-            0 => {}
-            1 => {
+            mount_proc::NULL => {}
+            mount_proc::MNT => {
                 let path = a.opaque(1024)?;
                 match self.mount_path(path, cred) {
                     Ok((_, fh)) => {
@@ -200,17 +194,14 @@ impl Server {
                     }
                 }
             }
-            // DUMP: nobody is listed.
-            2 => {
+            mount_proc::DUMP => {
                 w.bool(false);
             }
-            // UMNT, UMNTALL: nothing to forget.
-            3 => {
+            mount_proc::UMNT => {
                 a.opaque(1024)?;
             }
-            4 => {}
-            // EXPORT: one export, "/", open to everyone who reaches it.
-            5 => {
+            mount_proc::UMNTALL => {}
+            mount_proc::EXPORT => {
                 w.bool(true).opaque(b"/").bool(false).bool(false);
             }
             _ => return Ok(false),
@@ -234,8 +225,8 @@ impl Server {
 
     fn nfs(&self, p: u32, cred: Cred, a: &mut Reader, w: &mut Writer) -> Result<bool, Garbage> {
         match p {
-            0 => {}
-            1 => {
+            nfs_proc::NULL => {}
+            nfs_proc::GETATTR => {
                 let fh = get_fh(a)?;
                 match self.node(fh).and_then(|id| self.attr(id, cred)) {
                     Ok(attr) => {
@@ -247,7 +238,7 @@ impl Server {
                     }
                 }
             }
-            2 => {
+            nfs_proc::SETATTR => {
                 let fh = get_fh(a)?;
                 let sattr = get_sattr(a)?;
                 let guard = if a.bool()? {
@@ -260,7 +251,7 @@ impl Server {
                 w.u32(r.err().unwrap_or(OK));
                 wcc(w, id.ok().and_then(|id| self.attr(id, cred).ok()));
             }
-            3 => {
+            nfs_proc::LOOKUP => {
                 let dir = get_fh(a)?;
                 let name = get_name(a)?;
                 let dir = self.node(dir);
@@ -275,7 +266,7 @@ impl Server {
                 }
                 post_op(w, dir.ok().and_then(|d| self.attr(d, cred).ok()));
             }
-            4 => {
+            nfs_proc::ACCESS => {
                 let fh = get_fh(a)?;
                 let want = a.u32()?;
                 let id = self.node(fh);
@@ -291,7 +282,7 @@ impl Server {
                     }
                 }
             }
-            5 => {
+            nfs_proc::READLINK => {
                 let fh = get_fh(a)?;
                 let id = self.node(fh);
                 match id.and_then(|id| self.readlink(id)) {
@@ -306,7 +297,7 @@ impl Server {
                     }
                 }
             }
-            6 => {
+            nfs_proc::READ => {
                 let fh = get_fh(a)?;
                 let (off, count) = (a.u64()?, a.u32()?);
                 let id = self.node(fh);
@@ -315,7 +306,7 @@ impl Server {
                     post_op(w, None);
                 }
             }
-            7 => {
+            nfs_proc::WRITE => {
                 let fh = get_fh(a)?;
                 let (off, count, _stable) = (a.u64()?, a.u32()?, a.u32()?);
                 let data = a.opaque(MAX_IO as usize)?;
@@ -338,7 +329,7 @@ impl Server {
                     }
                 }
             }
-            8 => {
+            nfs_proc::CREATE => {
                 let dir = get_fh(a)?;
                 let name = get_name(a)?;
                 let how = match a.u32()? {
@@ -351,7 +342,7 @@ impl Server {
                 let r = dir.and_then(|d| self.create(d, name, how, cred));
                 self.reply_new(w, dir, r, cred);
             }
-            9 => {
+            nfs_proc::MKDIR => {
                 let dir = get_fh(a)?;
                 let name = get_name(a)?;
                 let sattr = get_sattr(a)?;
@@ -359,7 +350,7 @@ impl Server {
                 let r = dir.and_then(|d| self.mkdir(d, name, sattr, cred));
                 self.reply_new(w, dir, r, cred);
             }
-            10 => {
+            nfs_proc::SYMLINK => {
                 let dir = get_fh(a)?;
                 let name = get_name(a)?;
                 let sattr = get_sattr(a)?;
@@ -368,22 +359,22 @@ impl Server {
                 let r = dir.and_then(|d| self.symlink(d, name, target, sattr, cred));
                 self.reply_new(w, dir, r, cred);
             }
-            11 => {
+            nfs_proc::MKNOD => {
                 let dir = get_fh(a)?;
                 get_name(a)?;
                 let dir = self.node(dir);
                 w.u32(NOTSUPP);
                 wcc(w, dir.ok().and_then(|d| self.attr(d, cred).ok()));
             }
-            12 | 13 => {
+            nfs_proc::REMOVE | nfs_proc::RMDIR => {
                 let dir = get_fh(a)?;
                 let name = get_name(a)?;
                 let dir = self.node(dir);
-                let r = dir.and_then(|d| self.remove(d, name, p == 13));
+                let r = dir.and_then(|d| self.remove(d, name, p == nfs_proc::RMDIR));
                 w.u32(r.err().unwrap_or(OK));
                 wcc(w, dir.ok().and_then(|d| self.attr(d, cred).ok()));
             }
-            14 => {
+            nfs_proc::RENAME => {
                 let from = get_fh(a)?;
                 let fname = get_name(a)?;
                 let to = get_fh(a)?;
@@ -394,7 +385,7 @@ impl Server {
                 wcc(w, from.ok().and_then(|d| self.attr(d, cred).ok()));
                 wcc(w, to.ok().and_then(|d| self.attr(d, cred).ok()));
             }
-            15 => {
+            nfs_proc::LINK => {
                 let file = get_fh(a)?;
                 let dir = get_fh(a)?;
                 let name = get_name(a)?;
@@ -404,13 +395,13 @@ impl Server {
                 post_op(w, file.ok().and_then(|f| self.attr(f, cred).ok()));
                 wcc(w, dir.ok().and_then(|d| self.attr(d, cred).ok()));
             }
-            16 | 17 => {
+            nfs_proc::READDIR | nfs_proc::READDIRPLUS => {
                 let fh = get_fh(a)?;
                 let cookie = a.u64()?;
                 let verf = u64::from_be_bytes(get_fixed8(a)?);
-                let plus = p == 17;
+                let plus = p == nfs_proc::READDIRPLUS;
                 if plus {
-                    a.u32()?; // dircount: maxcount alone bounds the reply
+                    let _dircount = a.u32()?;
                 }
                 let max = a.u32()?;
                 let id = self.node(fh);
@@ -420,7 +411,7 @@ impl Server {
                     post_op(w, id.ok().and_then(|d| self.attr(d, cred).ok()));
                 }
             }
-            18 => {
+            nfs_proc::FSSTAT => {
                 let fh = get_fh(a)?;
                 let id = self.node(fh);
                 match id.and_then(|id| self.fsstat(id)) {
@@ -441,7 +432,7 @@ impl Server {
                     }
                 }
             }
-            19 => {
+            nfs_proc::FSINFO => {
                 let fh = get_fh(a)?;
                 let id = self.node(fh);
                 match id.and_then(|id| self.attr(id, cred)) {
@@ -451,8 +442,7 @@ impl Server {
                         w.u32(MAX_IO).u32(MAX_IO).u32(4096);
                         w.u32(MAX_IO).u32(MAX_IO).u32(4096);
                         w.u32(32768).u64(i64::MAX as u64).u32(0).u32(1);
-                        // LINK | SYMLINK | HOMOGENEOUS | CANSETTIME
-                        w.u32(0x1b);
+                        w.u32(FSF3_LINK | FSF3_SYMLINK | FSF3_HOMOGENEOUS | FSF3_CANSETTIME);
                     }
                     Err(s) => {
                         w.u32(s);
@@ -460,7 +450,7 @@ impl Server {
                     }
                 }
             }
-            20 => {
+            nfs_proc::PATHCONF => {
                 let fh = get_fh(a)?;
                 let id = self.node(fh);
                 match id.and_then(|id| self.attr(id, cred)) {
@@ -476,7 +466,7 @@ impl Server {
                     }
                 }
             }
-            21 => {
+            nfs_proc::COMMIT => {
                 let fh = get_fh(a)?;
                 a.u64()?;
                 a.u32()?;
@@ -498,7 +488,6 @@ impl Server {
         Ok(true)
     }
 
-    /// CREATE, MKDIR and SYMLINK replies.
     fn reply_new(
         &self,
         w: &mut Writer,
@@ -548,7 +537,7 @@ impl Server {
             fsops::fstat(&path.anchor_fd),
             Ok(st) if st.ident() == path.anchor_ident && st.nlink > 0
         );
-        // On macOS (APFS), fstat() on an unlinked open directory still reports
+        // EXTERNAL: On macOS (APFS), fstat() on an unlinked open directory still reports
         // nlink == 2. Verify non-container anchors still resolve under layout.
         #[cfg(not(target_os = "linux"))]
         let anchor_ok = anchor_ok
@@ -583,7 +572,6 @@ impl Server {
         Ok(Real { loc, st })
     }
 
-    /// A real directory to create in or remove from; virtual ones refuse.
     fn real_dir(&self, id: Id) -> R<(Real, OwnedFd)> {
         match self.kind(id)? {
             Kind::Virtual(_) => return Err(ACCES),
@@ -606,7 +594,6 @@ impl Server {
         }
     }
 
-    /// Empty, read-only and root's: only their names matter.
     fn vfile_attr(&self, f: VFile) -> Fattr {
         Fattr {
             ftype: 1,
@@ -624,7 +611,6 @@ impl Server {
         }
     }
 
-    /// Whether `name` in `dir` is one of the virtual files.
     fn is_vfile(&self, dir: Id, name: &[u8]) -> bool {
         match self.kind(dir) {
             Ok(Kind::Virtual(v)) => VFile::in_dir(v).iter().any(|f| f.name().as_bytes() == name),
@@ -659,8 +645,6 @@ impl Server {
         }
     }
 
-    /// The `containers` directory changes whenever the set of running
-    /// containers does; its mtime says when that last happened.
     fn containers_mtime(&self) -> (i64, u32) {
         let anchors = self.layout.anchors(VDir::Containers);
         let names: Vec<String> = anchors.iter().map(|k| k.name().to_string()).collect();

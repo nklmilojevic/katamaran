@@ -116,7 +116,6 @@ enum SafeOpen {
     }
 }
 
-/// A row of the volumes, images or networks list.
 struct ResourceRow: Equatable {
     var key: String
     var title: String
@@ -125,12 +124,9 @@ struct ResourceRow: Equatable {
     var tint: NSColor
     var inUse: Bool
     var deletable: Bool
-    /// A status dot on the tile (pods).
     var dot: NSColor? = nil
 }
 
-/// What the shared resource list and detail views show: grouped rows, and
-/// the selection's details with Delete and an optional open action.
 @MainActor
 protocol ResourceSource: AnyObject {
     var listVC: ResourceListViewController { get }
@@ -138,17 +134,13 @@ protocol ResourceSource: AnyObject {
     var noun: String { get }
     var emptySymbol: String { get }
     var emptyMessage: String { get }
-    /// Whether the rows have been fetched at least once.
     var isLoaded: Bool { get }
-    /// The list's sections, in order; empty ones are left out.
     var groups: [(title: String, rows: [ResourceRow])] { get }
     func rows() -> [ResourceRow]
     func row(_ key: String) -> ResourceRow?
     func headerSubtitle(_ key: String) -> String
     func details(_ key: String) -> [NSView]
-    /// Changes whenever `details(key)` would produce different views.
     func detailVersion(_ key: String) -> AnyHashable?
-    /// Where the detail's open button goes (Finder, a browser), if anywhere.
     func reveal(_ key: String) -> URL?
     var revealTitle: String { get }
     var revealSymbol: String { get }
@@ -159,9 +151,6 @@ extension ResourceSource {
     func detailVersion(_ key: String) -> AnyHashable? { nil }
 }
 
-/// Volumes, images and networks share one layout: a list in "In Use" and
-/// "Unused" sections, and the selection's details with Delete. Subclasses
-/// say what's in them.
 @MainActor
 class ResourcePane: SectionPane, ResourceSource {
     let store: DockerStore
@@ -206,7 +195,6 @@ class ResourcePane: SectionPane, ResourceSource {
         if active { store.interest.insert(kind) } else { store.interest.remove(kind) }
     }
 
-    // Subclasses fill these in.
     func rows() -> [ResourceRow] { [] }
     func searchable(_ row: ResourceRow) -> [String] { [row.title, row.subtitle] }
     func details(_ key: String) -> [NSView] { [] }
@@ -422,10 +410,8 @@ final class ResourceDetailViewController: NSViewController {
     private(set) var key: String?
     private var shown: ResourceRow?
     private var shownDetail: AnyHashable?
-    /// Shown instead of the details (a pod's logs), below the header.
     private var body: NSView?
     private var bodyTop: NSLayoutYAxisAnchor?
-    /// Told after the selection changes, before the reload.
     var onSelect: (String?) -> Void = { _ in }
     var revealHandler: (URL) -> Void = { SafeOpen.revealResource($0) }
 
@@ -441,7 +427,6 @@ final class ResourceDetailViewController: NSViewController {
         }
     }
 
-    /// Show `view` in place of the details, or the details again with nil.
     func setBody(_ view: NSView?) {
         _ = self.view
         guard view !== body else { return }
@@ -530,7 +515,6 @@ final class ResourceDetailViewController: NSViewController {
         reveal.isHidden = pane.reveal(key).flatMap(SafeOpen.classifyReveal) == nil
         reveal.title = pane.revealTitle
         reveal.image = NSImage(systemSymbolName: pane.revealSymbol, accessibilityDescription: nil)
-        // Rebuilding the groups would reset the scroll position for nothing.
         let detail = pane.detailVersion(key)
         let needsDetails = detail != nil ? (detail != shownDetail) : (row != shown)
         if needsDetails {
@@ -551,7 +535,6 @@ final class ResourceDetailViewController: NSViewController {
     }
 }
 
-/// Containers as links in a details row.
 @MainActor
 final class ContainerLinks: NSStackView {
     var onSelect: (String) -> Void = { _ in }
@@ -577,8 +560,6 @@ final class ContainerLinks: NSStackView {
 
     required init(coder: NSCoder) { fatalError() }
 }
-
-// MARK: - Volumes
 
 @MainActor
 final class VolumesPane: ResourcePane {
@@ -658,8 +639,6 @@ final class VolumesPane: ResourcePane {
     }
 }
 
-// MARK: - Images
-
 @MainActor
 final class ImagesPane: ResourcePane {
     init(store: DockerStore) { super.init(store: store, kind: .images) }
@@ -718,7 +697,7 @@ final class ImagesPane: ResourcePane {
         let name = image(key)?.name ?? key
         let inUse = image(key).map { !store.containers(usingImage: $0).isEmpty } ?? false
         store.perform("Couldn’t delete \(name)") { client in
-            // Forcing an image that a container uses only untags it; let Docker say no instead.
+            // EXTERNAL: Forcing an image that a container uses only untags it; let Docker say no instead.
             try client.removeImage(key, force: !inUse)
         }
     }
@@ -733,8 +712,6 @@ final class ImagesPane: ResourcePane {
                      message: "That frees about \(bytes(size)). You can pull them again later.") { try $0.prune(.images) }
     }
 }
-
-// MARK: - Networks
 
 @MainActor
 final class NetworksPane: ResourcePane {

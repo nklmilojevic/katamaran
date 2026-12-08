@@ -1,7 +1,3 @@
-//! Keeping a running VM healthy: the guest clock after sleep, a watchdog
-//! for a hung guest, pausing across sleep, and restarting a VM process that
-//! died.
-
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::net::Shutdown;
@@ -17,9 +13,7 @@ use kat_proto::backoff::Backoff;
 
 use crate::vm::unix_now_ns;
 
-/// How long the host waits for the guest's ordered shutdown (about 30 s in
-/// the worst case, see kat-init `shutdown.rs`) before killing the VM.
-pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(45);
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(kat_proto::HOST_SHUTDOWN_DEADLINE_SECS);
 
 const CONTROL_QUEUE_FRAMES: usize = 256;
 const CONTROL_QUEUE_BYTES: usize = 4 << 20;
@@ -95,10 +89,6 @@ impl Drop for ControlHandle {
     }
 }
 
-/// The host side of the control channel, shared by the threads that write
-/// to it. Frames are serialized by a single background writer thread so no
-/// caller ever holds a mutex across blocking socket I/O and shutdown can
-/// abort stalled writes without toggling `O_NONBLOCK` on the shared socket.
 #[derive(Clone)]
 pub struct Control {
     handle: Arc<ControlHandle>,
@@ -367,21 +357,11 @@ fn writer_loop(shared: &ControlShared, sock: &mut UnixStream) {
     shared.cvar.notify_all();
 }
 
-// ---------------------------------------------------------------------------
-// Clock
-
-/// How often the drift detector samples.
 const CLOCK_CHECK: Duration = Duration::from_secs(5);
-/// Wall time running ahead of the guest's clock by more than this means
-/// the Mac slept (or its clock was set).
 const CLOCK_DRIFT: Duration = Duration::from_secs(1);
-/// Resync at least this often even without drift.
 const CLOCK_PERIOD: Duration = Duration::from_secs(10 * 60);
 
-/// Detects that the guest's clock fell behind. The guest counts time with
-/// the same counter as the host's `CLOCK_UPTIME_RAW`, which stops while the
-/// Mac sleeps; wall time does not. A gap between the two means the guest
-/// needs `SetTime` (kiri's wall-vs-monotonic check).
+// EXTERNAL: macOS `CLOCK_UPTIME_RAW` and HVF `CNTVCT_EL0` pause while the Mac sleeps whereas wall time advances.
 #[derive(Debug)]
 pub struct DriftDetector {
     last: Option<(u64, u64)>,
@@ -396,8 +376,6 @@ impl DriftDetector {
         }
     }
 
-    /// Feed a sample of wall and uptime clocks; returns the drift since the
-    /// previous sample if it exceeds the threshold.
     pub fn check(&mut self, wall_ns: u64, uptime_ns: u64) -> Option<i64> {
         let prev = self.last.replace((wall_ns, uptime_ns));
         let (w0, u0) = prev?;
@@ -413,8 +391,6 @@ fn uptime_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-/// Keeps the guest's wall clock right: on demand ([`ClockSync::resync`],
-/// for example on wake), when drift is detected, and periodically.
 pub struct ClockSync {
     nudge: Sender<&'static str>,
     paused: Arc<AtomicBool>,
@@ -491,14 +467,9 @@ impl ClockSync {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Watchdog
-
 const PING_EVERY: Duration = Duration::from_secs(5);
 const HANG_AFTER: Duration = Duration::from_secs(20);
 
-/// Tracks answers to pings. A guest that has not answered for `hang_after`
-/// is reported once, and its recovery once.
 #[derive(Debug)]
 pub struct HangDetector {
     hang_after: Duration,
@@ -515,7 +486,6 @@ impl HangDetector {
         }
     }
 
-    /// `Some(silence)` the first time the guest has been silent too long.
     pub fn check(&mut self, now: Instant) -> Option<Duration> {
         let silent = now.saturating_duration_since(self.last_answer);
         if !self.hung && silent >= self.hang_after {
@@ -525,21 +495,18 @@ impl HangDetector {
         None
     }
 
-    /// The guest answered. `Some(silence)` if it had been reported hung.
     pub fn answered(&mut self, now: Instant) -> Option<Duration> {
         let silent = now.saturating_duration_since(self.last_answer);
         self.last_answer = now;
         std::mem::replace(&mut self.hung, false).then_some(silent)
     }
 
-    /// Forget silence that was expected (the VM was paused).
     pub fn reset(&mut self, now: Instant) {
         self.last_answer = now;
         self.hung = false;
     }
 }
 
-/// Pings the guest and logs when it stops answering.
 pub struct Watchdog {
     detector: Arc<Mutex<HangDetector>>,
     paused: Arc<AtomicBool>,
@@ -637,11 +604,6 @@ impl Drop for Watchdog {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pause and restart
-
-/// Freeze or thaw the VM's vCPUs (handled in `kat_vmm::vmctl`). Returns
-/// how long the signal took to deliver.
 pub fn set_vm_paused(pid: i32, paused: bool) -> io::Result<Duration> {
     if pid <= 0 {
         return Err(io::Error::new(
@@ -661,8 +623,6 @@ pub fn set_vm_paused(pid: i32, paused: bool) -> io::Result<Duration> {
     Ok(t.elapsed())
 }
 
-/// When to restart a VM process that died: 1 s doubling to 1 min, starting
-/// over after 5 min of uptime, and giving up after 8 quick deaths in a row.
 pub struct Restarts {
     backoff: Backoff,
     max: u32,
@@ -682,7 +642,6 @@ impl Default for Restarts {
 }
 
 impl Restarts {
-    /// The delay before the next start, or `None` to give up.
     pub fn next(&mut self, ran_for: Duration) -> Option<Duration> {
         let delay = self.backoff.next(ran_for);
         (self.backoff.failures() <= self.max).then_some(delay)
@@ -699,13 +658,9 @@ pub(crate) mod tests {
     fn drift_needs_two_samples_and_a_gap() {
         let mut d = DriftDetector::new(Duration::from_secs(1));
         assert_eq!(d.check(1000 * S, 50 * S), None);
-        // Both advanced 5 s: no drift.
         assert_eq!(d.check(1005 * S, 55 * S), None);
-        // Wall advanced an hour while uptime advanced 5 s: the Mac slept.
         assert_eq!(d.check(4610 * S, 60 * S), Some(3600 * S as i64));
-        // Wall stepped back (clock set): also a resync.
         assert_eq!(d.check(4600 * S, 65 * S), Some(-15 * S as i64));
-        // Small slew is ignored.
         assert_eq!(d.check(4605 * S + S / 2, 70 * S), None);
     }
 
@@ -742,7 +697,6 @@ pub(crate) mod tests {
         let delays: Vec<_> = (0..8).map(|_| r.next(quick).unwrap().as_secs()).collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
         assert_eq!(r.next(quick), None);
-        // A long run starts over.
         assert_eq!(
             r.next(Duration::from_secs(600)),
             Some(Duration::from_secs(1))
@@ -753,7 +707,6 @@ pub(crate) mod tests {
     fn control_writes_whole_frames() {
         let (a, mut b) = UnixStream::pair().unwrap();
         let c = Control::new(&a).unwrap();
-        // More than the socket buffer holds, so the reader runs alongside.
         let reader = thread::spawn(move || {
             let mut n = 0;
             while let Some(m) = kat_proto::read_msg(&mut b).unwrap() {
@@ -829,12 +782,6 @@ pub(crate) mod tests {
             }])
         };
 
-        // Pause the writer while filling so `"control-writer"` cannot pop frames
-        // mid-fill. Put one 16 KiB head frame (larger than the kernel socket
-        // buffer) first, then fill `CONTROL_QUEUE_BYTES` (4 MiB) down to <14 B
-        // free and return a 512 KiB `blocked_msg`: even after unpausing,
-        // `"control-writer"` can pop at most the 16 KiB head frame before hitting
-        // the saturated kernel socket, so `blocked_msg` (512 KiB) can never fit.
         c.set_paused(true);
         let head_event = make_event(16 * 1024);
         c.try_send(&head_event).unwrap();
@@ -885,8 +832,6 @@ pub(crate) mod tests {
         saturate_send_buffer(&a);
         let c = Control::new(&a).unwrap();
 
-        // `Control` must never toggle `O_NONBLOCK` on the shared open file
-        // description used by `run.rs`'s blocking reader thread.
         let flags = unsafe { libc::fcntl(a.as_raw_fd(), libc::F_GETFL) };
         assert_eq!(flags & libc::O_NONBLOCK, 0);
 
@@ -943,18 +888,12 @@ pub(crate) mod tests {
             name: "x".repeat(16 * 1024),
         }]);
 
-        // 1. Pause Control while peer is not draining; queue absorbs frames,
-        //    and writer pauses cleanly without partial writes or spinning.
         c.set_paused(true);
         for seq in 0..10u64 {
             c.send(&Msg::Ping { seq }).unwrap();
         }
         c.set_paused(false);
 
-        // 2. Now send enough large frames to saturate the kernel send buffer
-        //    while the peer waits longer than `CONTROL_WRITE_SLICE` (250 ms)
-        //    so the writer hits SO_SNDTIMEO mid-burst and must retry without
-        //    corrupting frame boundaries.
         for _ in 0..8 {
             c.send(&big_payload).unwrap();
         }
@@ -990,7 +929,6 @@ pub(crate) mod tests {
             name: "x".repeat(32 * 1024),
         }]);
         while c.try_send(&big).is_ok() {}
-        // Let `writer_loop` fill the kernel send buffer and block in `sock.write`.
         thread::sleep(Duration::from_millis(300));
         while c.try_send(&Msg::Ping { seq: 0 }).is_ok() {}
         assert_eq!(
@@ -1013,17 +951,13 @@ pub(crate) mod tests {
         )
         .unwrap();
         clock.set_paused(true);
-        // Periodic ticks while paused must not kill ClockSync or enqueue SetTime.
         thread::sleep(Duration::from_millis(70));
 
-        // Now unpause while the peer is still unread so a `resync` hits
-        // `CONTROL_SEND_TIMEOUT` (TimedOut): ClockSync must stay alive and retry.
         c.set_paused(false);
         clock.set_paused(false);
         clock.resync("resume");
         thread::sleep(CONTROL_SEND_TIMEOUT + Duration::from_millis(150));
 
-        // Drain the socket on the peer side and verify `SetTime` still arrives.
         let (tx_time, rx_time) = mpsc::channel();
         let reader = thread::spawn(move || {
             while let Ok(Some(msg)) = kat_proto::read_msg(&mut b) {
@@ -1059,8 +993,6 @@ pub(crate) mod tests {
         w.set_paused(true);
         thread::sleep(Duration::from_millis(50));
 
-        // Unpause while peer is unread so Watchdog hits `TimedOut` once, then
-        // drain `b` and verify Watchdog keeps sending subsequent `Msg::Ping`.
         c.set_paused(false);
         w.set_paused(false);
         thread::sleep(CONTROL_SEND_TIMEOUT + Duration::from_millis(150));

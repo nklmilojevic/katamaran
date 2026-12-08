@@ -1,20 +1,9 @@
-//! gvproxy from containers/gvisor-tap-vsock (Apache-2.0): the userspace
-//! network stack behind the guest's virtio-net device. Built with the local Go
-//! toolchain from the pinned release plus our patches in
-//! vendor/patches/gvproxy, twice: the `gvproxy` binary, and `libgvproxy.dylib`
-//! (`-buildmode=c-shared`) that the VM process loads to run it in-process.
-//! Both need cgo: the DNS server asks the system resolver through dns_sd.
-//! `go mod download` checks the module against the Go checksum database, so
-//! the patches apply to the tagged source. Module and build caches live under
-//! target/go, so nothing outside the checkout is written.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, bail};
 
 const MODULE: &str = "github.com/containers/gvisor-tap-vsock";
-/// Tag v0.9.0 is commit 6dbb5d4fa0033356c72a201346f8350594229868 (2026-10-07).
 const VERSION: &str = "v0.9.0";
 const ZIP_SHA256: &str = "254f94916a2d035a0b9f68e82bd35675cb6a103f67f1803a84c259634ed85493";
 const ZIPHASH: &str = "h1:wu/FkG0i0ThG1FiloQOx45W99EnZBGn0YXwZ1OD/Kw4=";
@@ -57,17 +46,13 @@ pub fn build(root: &Path) -> anyhow::Result<()> {
         super::run(&mut download).context("download gvproxy (needs the Go toolchain)")
     })?;
 
-    // A fresh copy of the pristine module, patched.
     let src = root.join("target/gvproxy-src");
     if src.exists() {
         std::fs::remove_dir_all(&src)?;
     }
     super::run(Command::new("cp").arg("-R").arg(&pristine).arg(&src))?;
     super::run(Command::new("chmod").args(["-R", "u+w"]).arg(&src))?;
-    // Inside this checkout, `git apply` would find our repository and
-    // silently skip every path outside target/gvproxy-src; stop discovery
-    // above it so the patches apply to the copy. Reverse-checking each patch
-    // right after it applied proves its changes are there.
+    // EXTERNAL: `git-apply(1)` discovers the enclosing `.git` repo and skips paths outside `target/gvproxy-src` unless `GIT_CEILING_DIRECTORIES` stops discovery.
     let git = |args: &[&str], p: &Path| {
         let mut cmd = Command::new("git");
         cmd.args(args)
@@ -102,7 +87,7 @@ pub fn build(root: &Path) -> anyhow::Result<()> {
         .current_dir(&src);
     go_env(&mut build);
     super::run(&mut build).context("build libgvproxy.dylib")?;
-    // The C header cgo writes next to it; nothing includes it.
+    // EXTERNAL: The C header cgo writes next to it; nothing includes it.
     let _ = std::fs::remove_file(lib.with_extension("h"));
 
     let out = Command::new(&bin).arg("-version").output()?;
@@ -225,8 +210,6 @@ where
     {
         clean_module_cache(go_dir, pristine)?;
     }
-    // Always discard any pre-existing extracted directory so `download`
-    // re-extracts the source tree directly from the verified `.zip`.
     remove_dir_writable(pristine)?;
     download()?;
     if let Err(err) = verify_module_against(
@@ -288,7 +271,6 @@ fn verify_module_against(
     Ok(())
 }
 
-/// The patch files in `dir`, in the order they apply.
 fn patches(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| format!("read {}", dir.display()))?
@@ -299,8 +281,6 @@ fn patches(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// FNV-1a over the patches' names and contents, so a changed series
-/// rebuilds gvproxy.
 fn fingerprint(patches: &[PathBuf]) -> anyhow::Result<u64> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for p in patches {
@@ -375,30 +355,25 @@ mod tests {
 
         verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap();
 
-        // Corrupt zip
         std::fs::write(dl_dir.join(format!("{VERSION}.zip")), b"tampered zip").unwrap();
         let err =
             verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap_err();
         assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
 
-        // Restore zip, corrupt ziphash
         std::fs::write(dl_dir.join(format!("{VERSION}.zip")), b"fake zip").unwrap();
         std::fs::write(dl_dir.join(format!("{VERSION}.ziphash")), "h1:bad").unwrap();
         let err =
             verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap_err();
         assert!(err.to_string().contains("ziphash"), "{err}");
 
-        // Restore ziphash, corrupt go.sum
         std::fs::write(dl_dir.join(format!("{VERSION}.ziphash")), ZIPHASH).unwrap();
         std::fs::write(pristine.join("go.sum"), b"tampered go.sum").unwrap();
         let err =
             verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap_err();
         assert!(err.to_string().contains("go.sum"), "{err}");
 
-        // Verify real verify_downloaded_module rejects mismatched fake artifacts too
         assert!(verify_downloaded_module(&go_dir, &pristine).is_err());
 
-        // Missing go.mod is rejected
         std::fs::remove_file(pristine.join("go.mod")).unwrap();
         let err =
             verify_module_against(&go_dir, &pristine, &zip_sha, ZIPHASH, &go_sum_sha).unwrap_err();

@@ -7,7 +7,6 @@ pub type Ident = (u64, u64);
 pub const HANDLE_LEN: usize = 16;
 /// Maximum dynamic nodes kept in the table before leaf-LRU eviction runs.
 pub const MAX_NODES: usize = 65_536;
-/// Deepest path rebuilt; deeper (or cyclic) chains answer `STALE`.
 pub(super) const MAX_DEPTH: usize = 4096;
 pub(super) const FIRST_DYNAMIC: Id = 16;
 
@@ -95,7 +94,6 @@ impl VFile {
     }
 }
 
-/// Whether `id` is a fixed node, the same in every instance.
 pub(super) fn fixed(id: Id) -> bool {
     VDir::from_id(id).is_some() || VFile::from_id(id).is_some()
 }

@@ -1,6 +1,3 @@
-//! `katamaran run`: boot the full system VM in the foreground with the system
-//! image, the persistent data disk and the Docker socket, until Ctrl-C.
-
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::DirBuilderExt;
@@ -94,20 +91,14 @@ pub struct RunArgs {
     pub amd64: crate::amd64::Emulation,
 }
 
-/// Which forwarding path owns a port status event, so concurrent handoffs
-/// between published and automatic forwards on the same `(proto, port)` never
-/// erase each other's live status entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PortOrigin {
     Published,
     Automatic,
 }
 
-/// What [`run_vm`] reports while the VM runs, for the daemon's status.
 #[derive(Debug)]
 pub enum Event {
-    /// The host-side `data.img` has been cloned (if needed) and grown (if
-    /// requested); `bytes` is the final apparent size attached to the VM.
     DiskPrepared {
         bytes: u64,
     },
@@ -125,15 +116,12 @@ pub enum Event {
     PortFailed(PortOrigin, PortProto, u16, String),
     PortErrorClear(PortOrigin, PortProto, u16),
     Stats(GuestStats),
-    /// The VM died and starts again after `delay`; [`Event::Booted`] and
-    /// the rest follow as for the first boot.
     Restarting {
         why: String,
         delay: Duration,
     },
 }
 
-/// Metadata for a host sleep/wake notification forwarded into [`run_vm`].
 #[derive(Debug)]
 pub struct PowerNotice {
     pub event: PowerEvent,
@@ -159,99 +147,43 @@ impl PowerNotice {
     }
 }
 
-/// Requests to a running [`run_vm`].
 #[derive(Debug)]
 pub enum Control {
     Shutdown,
-    /// Ask the guest for an [`Event::Stats`].
     Stats,
-    /// The Mac is going to sleep or woke up. The sender, if any, is told
-    /// once the VM is ready for it (paused before sleep, when configured).
     Power(PowerNotice),
-    /// Ask the guest to give back memory before a pause ([`Msg::Reclaim`]);
-    /// the sender gets how much `MemFree` grew once the guest is done.
     Reclaim(Sender<Result<u64, String>>),
-    /// Freeze the vCPUs until [`Control::Resume`] (`kat pause`). Unlike a
-    /// pause for sleep, a wake does not resume it.
     Pause(Sender<Result<(), String>>),
-    /// Thaw a [`Control::Pause`] and resync the guest clock (`kat resume`).
     Resume(Sender<Result<(), String>>),
 }
 
 enum Input {
-    /// A message from the guest of VM session `.0`, or `None` when its
-    /// control channel closed.
     Guest(u64, Option<Msg>),
     Control(Control),
-    /// Result of applying a port forward change for VM session `.0`.
     Forward(u64, net::Event),
-    /// Result of mounting the guest's NFS share for VM session `.0`.
     Mounted(u64, PathBuf, Result<Duration, String>),
-    /// Shared listener descriptors were freed for VM session `.0`; retry any
-    /// capacity-blocked automatic forwards.
     ListenerCapacityAvailable(u64),
 }
 
-/// Coordinates guest `AutoForwardAdd` / `AutoForwardRemove` events with
-/// [`crate::autofwd::AutoForwards`].
-///
-/// Level-triggered: every automatic port the guest wants but that is not
-/// bound stays in `unbound`, and every signal that something on the Mac was
-/// released (listener capacity, a published port removed or its refusal
-/// cleared, a published remove attempted) retries all of them. Whatever
-/// blocked a bind (descriptor budget, a published listener still closing,
-/// another process), the forward binds as soon as a later release lets it,
-/// without another `AutoForwardAdd` from the guest. A failure is reported once
-/// per distinct error.
-///
-/// Published-to-automatic handoff: the guest sends `PortRemove` before
-/// `AutoForwardAdd` for the same port, but the published worker may not have
-/// closed its listener yet. While the latest published remove dispatched for
-/// the port has not been attempted, no bind is tried at all, so the automatic
-/// forward cannot bind only the addresses the published listener left free.
 struct AutoForwardTracker {
     forwards: crate::autofwd::AutoForwards,
-    /// Wanted automatic ports that are not bound, in arrival order.
     unbound: Vec<Unbound>,
-    /// For each port, the sequence number of the latest published remove
-    /// dispatched to the worker whose `RemoveDone` has not arrived. An
-    /// earlier remove's completion may arrive after the port was re-published
-    /// and removed again, so only the latest one counts.
     published_removing: std::collections::BTreeMap<(PortProto, u16), u64>,
-    /// Last sequence number handed out by [`Self::next_remove_seq`].
     remove_seq: u64,
 }
 
-/// Initial delay before retrying an unbound forward that failed to bind on the
-/// Mac (for example because an unrelated Mac process held the port).
 const UNBOUND_RETRY_INITIAL: Duration = Duration::from_millis(250);
-/// Maximum delay between retries for a still-wanted unbound forward.
 const UNBOUND_RETRY_MAX: Duration = Duration::from_secs(2);
-/// Maximum number of due automatic forwards retried in a single session-loop
-/// turn before yielding back to dispatch queued inputs.
 const UNBOUND_RETRY_BATCH: usize = 8;
 
-/// Outcome of polling the session input channel alongside automatic-forward
-/// retry deadlines.
 #[derive(Debug, PartialEq, Eq)]
 enum SessionPoll<T> {
-    /// A queued or freshly arrived input ready to dispatch.
     Input(T),
-    /// A scheduled retry deadline elapsed (either on idle timeout or yielded
-    /// between queued inputs so traffic cannot starve due retries).
     RetryDue,
-    /// All input senders dropped.
     Disconnected,
 }
 
-/// Interleaves session input reception with due automatic-forward retries so
-/// neither a busy input queue nor a backlog of due retries can starve the
-/// other.
 struct SessionPoller {
-    /// Alternates between receiving one queued input and running one bounded
-    /// retry batch whenever both are ready. Starts `true` so a queued guest
-    /// removal, published-handoff update, or shutdown is handled before an
-    /// overdue retry.
     prefer_input: bool,
 }
 
@@ -298,16 +230,9 @@ impl SessionPoller {
 
 struct Unbound {
     key: (PortProto, u16),
-    /// Errors already reported for this port, so repeated or alternating
-    /// failures across retries are logged and sent to status once each.
     reported: std::collections::BTreeSet<String>,
-    /// Whether the wait for a published remove was already logged.
     wait_logged: bool,
-    /// When to next retry binding this port on a timer (`Some` after an I/O
-    /// bind failure such as an external listener holding the port; `None`
-    /// while waiting for internal capacity or a published remove).
     retry_at: Option<Instant>,
-    /// Backoff for the next timer retry.
     retry_delay: Duration,
 }
 
@@ -321,7 +246,6 @@ impl AutoForwardTracker {
         }
     }
 
-    /// The guest wants `port` forwarded.
     fn add(&mut self, proto: PortProto, port: u16, on_event: &mut dyn FnMut(Event)) {
         self.add_at(proto, port, Instant::now(), on_event);
     }
@@ -349,7 +273,6 @@ impl AutoForwardTracker {
         self.try_bind(key, now, on_event);
     }
 
-    /// Try to bind one wanted, unbound port.
     fn try_bind(&mut self, key: (PortProto, u16), now: Instant, on_event: &mut dyn FnMut(Event)) {
         let (proto, port) = key;
         let Some(idx) = self.unbound.iter().position(|u| u.key == key) else {
@@ -412,14 +335,10 @@ impl AutoForwardTracker {
         }
     }
 
-    /// Earliest scheduled timer retry across wanted, unbound ports.
     fn next_retry_at(&self) -> Option<Instant> {
         self.unbound.iter().filter_map(|u| u.retry_at).min()
     }
 
-    /// Retry up to [`UNBOUND_RETRY_BATCH`] wanted, unbound ports whose timer
-    /// deadline has elapsed so a large backlog of retries cannot starve input
-    /// dispatch.
     fn retry_due(&mut self, now: Instant, on_event: &mut dyn FnMut(Event)) {
         let keys: Vec<_> = self
             .unbound
@@ -433,7 +352,6 @@ impl AutoForwardTracker {
         }
     }
 
-    /// Something on the Mac was released: retry every wanted, unbound port.
     fn retry_unbound(&mut self, on_event: &mut dyn FnMut(Event)) {
         let now = Instant::now();
         for u in &mut self.unbound {
@@ -445,7 +363,6 @@ impl AutoForwardTracker {
         }
     }
 
-    /// The guest no longer wants `port` forwarded.
     fn remove(&mut self, proto: PortProto, port: u16, on_event: &mut dyn FnMut(Event)) {
         let key = (proto, port);
         self.unbound.retain(|u| u.key != key);
@@ -462,13 +379,11 @@ impl AutoForwardTracker {
         }
     }
 
-    /// The sequence number for the next published remove.
     fn next_remove_seq(&mut self) -> u64 {
         self.remove_seq += 1;
         self.remove_seq
     }
 
-    /// Published remove `seq` for `port` was dispatched to the worker.
     fn published_removing(&mut self, proto: PortProto, port: u16, seq: u64) {
         let key = (proto, port);
         self.published_removing.insert(key, seq);
@@ -477,9 +392,6 @@ impl AutoForwardTracker {
         }
     }
 
-    /// The worker attempted published remove `seq` for `port`. If it is the
-    /// latest one dispatched, binds for the port may proceed; completions of
-    /// superseded removes are ignored.
     fn published_remove_done(
         &mut self,
         proto: PortProto,
@@ -496,14 +408,11 @@ impl AutoForwardTracker {
     }
 }
 
-/// How a VM session ended.
 enum End {
     Stopped,
     Crashed(String),
 }
 
-/// How long a sleep notification waits for the VM before letting the Mac
-/// sleep anyway.
 const POWER_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const FAILED_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
@@ -517,7 +426,6 @@ impl Drop for ExpireOnDrop {
     }
 }
 
-/// Hand a sleep or wake to `control` and wait until the VM handled it.
 pub fn forward_power(control: &Sender<Control>, event: PowerEvent) {
     let (ack, done) = mpsc::channel();
     let notice = PowerNotice::new(event, Some(ack));
@@ -527,7 +435,6 @@ pub fn forward_power(control: &Sender<Control>, event: PowerEvent) {
     }
 }
 
-/// The power event a signal simulates: SIGUSR1 sleep, SIGUSR2 wake.
 pub fn simulated_power(sig: i32) -> Option<PowerEvent> {
     match sig {
         libc::SIGUSR1 => Some(PowerEvent::WillSleep),
@@ -536,7 +443,6 @@ pub fn simulated_power(sig: i32) -> Option<PowerEvent> {
     }
 }
 
-/// `katamaran run`: the VM in the foreground until SIGINT or SIGTERM.
 pub fn run(args: RunArgs) -> anyhow::Result<()> {
     crate::config::validate_forward_addresses(&args.forward_addresses)?;
     let state = crate::state_dir()?;
@@ -544,7 +450,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
     let run_dir = state.join("run");
     crate::ensure_private_dir(&run_dir)?;
     let _lock = lock(&run_dir.join("katamaran.lock"))?;
-    // Before any thread is spawned (gvproxy's watcher is one).
+    // EXTERNAL: Call before spawning any threads: pthread_sigmask changes only this thread's mask, and new threads inherit their creator's mask.
     let signals = block_and_watch_signals()?;
     crate::autofwd::raise_nofile_limit();
     let (tx, rx) = mpsc::channel();
@@ -572,10 +478,6 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
     run_vm(&args, relay_budget, rx, &mut |_| {})
 }
 
-/// Boot the VM and serve it until [`Control::Shutdown`]. A VM that dies is
-/// cleaned up after and started again with backoff; `Err` means the first
-/// boot failed or the VM kept dying. The caller holds the state directory's
-/// lock and has blocked SIGINT and SIGTERM.
 pub fn run_vm(
     args: &RunArgs,
     relay_budget: crate::autofwd::RelayBudget,
@@ -585,14 +487,11 @@ pub fn run_vm(
     run_vm_with_disk_lock(args, relay_budget, control, None, on_event)
 }
 
-/// Like [`run_vm`], taking an already-acquired `<home>/run/disk.lock` guard
-/// for the first boot's `data.img` preparation (used by the daemon to keep
-/// `Config::load` and `prepare_data_disk` atomic with offline disk edits).
 pub fn run_vm_with_disk_lock(
     args: &RunArgs,
     relay_budget: crate::autofwd::RelayBudget,
     control: Receiver<Control>,
-    mut startup_disk_lock: Option<File>,
+    mut startup_disk_lock: Option<crate::config::DiskLock>,
     on_event: &mut dyn FnMut(Event),
 ) -> anyhow::Result<()> {
     crate::config::validate_forward_addresses(&args.forward_addresses)?;
@@ -623,7 +522,6 @@ pub fn run_vm_with_disk_lock(
         ) {
             Ok(End::Stopped) => return Ok(()),
             Ok(End::Crashed(why)) => why,
-            // A VM that never came up is a setup problem, not a crash.
             Err(e) if id == 1 => return Err(e),
             Err(e) => format!("{e:#}"),
         };
@@ -638,8 +536,6 @@ pub fn run_vm_with_disk_lock(
     }
 }
 
-/// Wait `delay` for a stop request, answering power events (there is no VM
-/// to pause). Returns true if a stop came.
 fn wait_for_stop(rx: &Receiver<Input>, delay: Duration) -> bool {
     let deadline = Instant::now() + delay;
     loop {
@@ -652,16 +548,13 @@ fn wait_for_stop(rx: &Receiver<Input>, delay: Duration) -> bool {
     }
 }
 
-/// Boot one VM and serve it until it is stopped or dies. Everything the
-/// session started (gvproxy, mounts, forwards, watchers) is gone when this
-/// returns, and the VM process has exited.
 fn session(
     args: &RunArgs,
     relay_budget: &crate::autofwd::RelayBudget,
     tx: &Sender<Input>,
     rx: &Receiver<Input>,
     id: u64,
-    startup_disk_lock: Option<File>,
+    startup_disk_lock: Option<crate::config::DiskLock>,
     on_event: &mut dyn FnMut(Event),
 ) -> anyhow::Result<End> {
     let state = crate::state_dir()?;
@@ -675,25 +568,18 @@ fn session(
 
     let data_img = data_dir.join("data.img");
     let disk_bytes = {
-        // Hold the short-lived disk preparation lock only across cloning and
-        // growing `data.img`, then release it before booting the VM so
-        // offline config edits remain unblocked while the VM runs.
-        let _disk_lock = match startup_disk_lock {
+        let disk_lock = match startup_disk_lock {
             Some(guard) => guard,
             None => crate::config::lock_disk(&state)?,
         };
-        cleanup_stale_disk_staging(&data_dir);
+        cleanup_stale_disk_staging(&data_dir, &disk_lock);
         prepare_data_disk(&data_img, &args.data_template, args.disk_gib)?
     };
     on_event(Event::DiskPrepared { bytes: disk_bytes });
     let docker_sock = run_dir.join("docker.sock");
-    // Unpublished container ports, relayed over vsock (see autofwd.rs).
     let auto_forward = !args.no_network && !args.no_auto_forward;
-    // The relay also carries ports published on the VM's loopback
-    // (`-p 127.0.0.1:...`), so it is there whenever the network is.
     let vsock_forward = !args.no_network;
     let autofwd_sock = run_dir.join("autofwd.sock");
-    // The guest's files on the Mac: (mount point, NFS port file).
     let nfs_port = nfs::port_file(&run_dir)
         .map_err(|e| eprintln!("katamaran: guest files will not be served: {e:#}"))
         .ok();
@@ -715,8 +601,6 @@ fn session(
     let gvproxy = if args.no_network {
         None
     } else {
-        // gvproxy in the VM process when built as a library, unless a
-        // gvproxy binary was asked for.
         let exe = std::env::current_exe()?.canonicalize()?;
         let library = exe.with_file_name("libgvproxy.dylib");
         let log = logs.join("gvproxy.log");
@@ -793,8 +677,6 @@ fn session(
             loopback_tcp: false,
         }))
         .collect(),
-        // The Mac's /Users appears at the same path in the guest, so bind
-        // mounts of host paths need no translation.
         shares: if args.no_share {
             vec![]
         } else {
@@ -862,8 +744,6 @@ fn session(
             Some(if !uses_published_relays {
                 net::spawn_forwarder(api, on_event)?
             } else {
-                // gvproxy's per-port sockets go next to its API socket, in
-                // the private run directory.
                 let sockets = g.api_socket.parent().unwrap_or(&run_dir).to_path_buf();
                 net::spawn_forwarder(
                     net::AddressesApi::with_budget(
@@ -880,7 +760,6 @@ fn session(
     };
 
     let control = lifecycle::Control::new(&running.conn)?;
-    // File changes on the Mac, for the paths guest processes watch.
     let shares = cfg
         .shares
         .iter()
@@ -891,8 +770,6 @@ fn session(
     let clock = ClockSync::start(control.clone())?;
     let watchdog = Watchdog::start(control.clone())?;
 
-    // Messages from the guest arrive on a reader thread, so the main thread
-    // can also react to control requests.
     {
         let mut reader = running.conn.try_clone()?;
         let tx = tx.clone();
@@ -997,16 +874,12 @@ fn serve_session_with(
 ) -> End {
     let mut mounted = false;
     let mut paused = false;
-    // Paused by `kat pause`: a wake must not resume it, only `kat resume`.
     let mut manual_paused = false;
     let mut pending_reclaim: Option<Sender<Result<u64, String>>> = None;
     let mount_cancel = Arc::new(AtomicBool::new(false));
     let mut mount_task: Option<thread::JoinHandle<()>> = None;
     let mut poller = SessionPoller::new();
 
-    // Discard any `WillSleep` queued before this VM entered its session loop,
-    // acknowledging it immediately while keeping `Shutdown` and other inputs
-    // in arrival order.
     let ready_at = Instant::now();
     let mut pending_inputs = std::collections::VecDeque::new();
     while let Ok(item) = rx.try_recv() {
@@ -1033,7 +906,6 @@ fn serve_session_with(
             }
         };
         match input {
-            // From an earlier session's reader or worker.
             Ok(Input::Guest(from, _))
             | Ok(Input::Forward(from, _))
             | Ok(Input::Mounted(from, _, _))
@@ -1041,8 +913,6 @@ fn serve_session_with(
                 if from != id => {}
             Ok(Input::Guest(_, Some(Msg::ServiceReady { name, .. }))) => {
                 println!("katamaran: {name} ready after {}", ms(t_spawn.elapsed()));
-                // dockerd restarted by the guest is ready again, but the
-                // mount is still there.
                 let docker = name == "docker" && !mounted;
                 on_event(Event::ServiceReady(name));
                 if docker {
@@ -1067,8 +937,6 @@ fn serve_session_with(
                             }
                         }
                     }
-                    // Online discard loses what it had queued when the VM
-                    // died; a trim gives that space back.
                     if id > 1 {
                         let _ = control.try_send(&Msg::Trim);
                     }
@@ -1121,12 +989,10 @@ fn serve_session_with(
                 on_event(Event::PortErrorClear(PortOrigin::Published, proto, port));
                 auto_forwards.retry_unbound(on_event);
             }
-            Ok(Input::Forward(_, net::Event::RemoveDone(proto, port, seq))) => {
+            Ok(Input::Forward(_, net::Event::RemoveAttemptFinished(proto, port, seq))) => {
                 auto_forwards.published_remove_done(proto, port, seq, on_event);
             }
             Ok(Input::Forward(_, net::Event::RemoveFailed(proto, port, why))) => {
-                // The guest no longer publishes the port: show the failure
-                // instead of a live forward while the worker keeps retrying.
                 on_event(Event::PortFailed(
                     PortOrigin::Published,
                     proto,
@@ -1135,8 +1001,6 @@ fn serve_session_with(
                 ));
             }
             Ok(Input::Forward(_, net::Event::Transient(proto, port, why))) => {
-                // Sent on the first failed attempt and when retries give up;
-                // a later `Forwarded` replaces it.
                 on_event(Event::PortFailed(
                     PortOrigin::Published,
                     proto,
@@ -1221,9 +1085,6 @@ fn serve_session_with(
                 let _ = tx.send(Ok(()));
             }
             Ok(Input::Control(Control::Resume(tx))) => {
-                // Thaw any pause, not only `kat pause`: if macOS never sends
-                // the wake after a `pause_on_sleep` freeze, `kat resume` is
-                // the way out.
                 if !manual_paused && !paused {
                     let _ = tx.send(Ok(()));
                     continue;
@@ -1281,13 +1142,10 @@ fn serve_session_with(
                 } else {
                     println!("katamaran: the Mac woke up");
                 }
-                // Paused by `kat pause`: already frozen for the sleep, and a
-                // wake must leave it frozen until `kat resume`.
                 if manual_paused {
                     notice.acknowledge();
                     continue;
                 }
-                // Before the ack: the Mac sleeps once it has it.
                 if pause_on_sleep {
                     match pause_fn(vm_pid as i32, sleeping) {
                         Ok(_) => {
@@ -1318,8 +1176,6 @@ fn serve_session_with(
                     let _ = h.join();
                 }
                 unmount(files, false);
-                // A stop must never turn into a restart, so failures here
-                // are reported, not returned.
                 let t = Instant::now();
                 let shutdown_sent = match control.send_shutdown(shutdown_write_timeout) {
                     Ok(()) => true,
@@ -1362,7 +1218,6 @@ fn serve_session_with(
                     let _ = h.join();
                 }
                 unmount(files, true);
-                // The disk must be closed before a new VM opens it.
                 let status = vm::wait_with_timeout(child, crash_wait_timeout)
                     .map_or_else(|e| format!("{e:#}"), |s| s.to_string());
                 vm::print_tail("guest console", console_log);
@@ -1372,8 +1227,6 @@ fn serve_session_with(
     }
 }
 
-/// Unmount the guest's files before the guest goes away, so nothing on the
-/// Mac is left waiting on a dead server.
 fn unmount(files: Option<&(PathBuf, PathBuf)>, force: bool) {
     let Some((dir, port_file)) = files else {
         return;
@@ -1390,8 +1243,7 @@ fn unmount(files: Option<&(PathBuf, PathBuf)>, force: bool) {
     }
 }
 
-/// Clone the data-disk template. On APFS `fs::copy` uses `fclonefileat`, so
-/// the copy is instant and stays sparse.
+// EXTERNAL: Rust `std::fs::copy` uses `fclonefileat` on macOS APFS, preserving sparseness.
 fn clone_template(template: &Path, dest: &Path) -> anyhow::Result<()> {
     if !template.is_file() {
         bail!(
@@ -1435,9 +1287,7 @@ fn clone_template(template: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Remove orphaned staging directories/files left behind if a previous disk
-/// preparation was killed mid-copy (`SIGKILL`). Must only run under `lock_disk`.
-fn cleanup_stale_disk_staging(data_dir: &Path) {
+fn cleanup_stale_disk_staging(data_dir: &Path, _disk_lock: &crate::config::DiskLock) {
     let Ok(entries) = fs::read_dir(data_dir) else {
         return;
     };
@@ -1454,10 +1304,6 @@ fn cleanup_stale_disk_staging(data_dir: &Path) {
     }
 }
 
-/// Ensure `data_img` exists (cloning `data_template` if missing) and grow it
-/// to `target_gib` GiB when requested. Validates `target_gib` before cloning
-/// the template so an invalid size never leaves a stray `data.img`. Returns
-/// the final apparent size of `data_img` in bytes.
 pub(crate) fn prepare_data_disk(
     data_img: &Path,
     data_template: &Path,
@@ -1483,8 +1329,6 @@ pub(crate) fn prepare_data_disk(
     }
 }
 
-/// Extend `data.img` to `target_gib` GiB (sparse on APFS). Never shrinks an
-/// existing image. Returns the final apparent size in bytes.
 fn grow_data_disk(path: &Path, target_gib: u32) -> anyhow::Result<u64> {
     if !(crate::config::MIN_DISK_GIB..=crate::config::MAX_DISK_GIB).contains(&target_gib) {
         bail!(
@@ -1522,7 +1366,6 @@ fn grow_data_disk(path: &Path, target_gib: u32) -> anyhow::Result<u64> {
     Ok(target_bytes)
 }
 
-/// Only one `katamaran run` or daemon may own the state directory at a time.
 pub fn lock(path: &Path) -> anyhow::Result<File> {
     let f = OpenOptions::new()
         .create(true)
@@ -1535,13 +1378,10 @@ pub fn lock(path: &Path) -> anyhow::Result<File> {
     Ok(f)
 }
 
-/// Block SIGINT, SIGTERM, SIGUSR1 and SIGUSR2 (simulated sleep and wake,
-/// see [`simulated_power`]) in every thread and deliver them on a channel
-/// instead. Must run before any other thread is spawned.
 pub fn block_and_watch_signals() -> anyhow::Result<mpsc::Receiver<i32>> {
     let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
     unsafe {
-        // A shell starts background jobs with SIGINT ignored, and an ignored
+        // EXTERNAL: A shell starts background jobs with SIGINT ignored, and an ignored
         // signal is discarded instead of being delivered to sigwait.
         libc::signal(libc::SIGINT, libc::SIG_DFL);
         libc::signal(libc::SIGTERM, libc::SIG_DFL);
@@ -1566,11 +1406,6 @@ pub fn block_and_watch_signals() -> anyhow::Result<mpsc::Receiver<i32>> {
     Ok(rx)
 }
 
-/// Build extra Linux kernel command-line arguments from `RunArgs`.
-///
-/// Only passes `kat.disk_gib=<gib>` when `args.disk_gib` was explicitly
-/// requested (from `config.toml` or `--disk-gib`), so `kat-init` leaves an
-/// already-padded custom `data.img` untouched on boots without a disk target.
 fn guest_cmdline_extra(args: &RunArgs, auto_forward: bool) -> String {
     let mut parts: Vec<String> = Vec::new();
     let base = args.cmdline.trim();
@@ -1594,9 +1429,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::sync::RwLock;
 
-    /// Serializes `run::tests` that spawn long-lived child processes (`sleep`)
-    /// against tests that bind and immediately rebind loopback sockets, avoiding
-    /// macOS's non-atomic `socket()` + `ioctl(FIOCLEX)` fd-inheritance window.
+    // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so `socket()` + `ioctl(FIOCLEX)` has a brief fd-inheritance window across concurrent spawns.
     static SPAWN_PORT_LOCK: RwLock<()> = RwLock::new(());
 
     #[derive(Parser)]
@@ -1633,8 +1466,6 @@ mod tests {
         use std::net::{Ipv4Addr, TcpListener};
         let _port_guard = SPAWN_PORT_LOCK.read().unwrap_or_else(|e| e.into_inner());
 
-        // Ports from a per-process range outside the ephemeral one, so a
-        // parallel test cannot take a port this test drops and rebinds.
         let mut next = 41_000 + ((std::process::id() % 1000) as u16) * 16;
         let mut bind_fresh = || loop {
             let port = next;
@@ -1671,10 +1502,6 @@ mod tests {
         let unbound =
             |t: &AutoForwardTracker| -> Vec<u16> { t.unbound.iter().map(|u| u.key.1).collect() };
 
-        // The worker has bound the published port, but its events are queued
-        // behind the guest's PortRemove and AutoForwardAdd: the automatic add
-        // waits without attempting a bind, then binds once the remove has
-        // been attempted, without a second AutoForwardAdd.
         let (published, port) = bind_fresh();
         let seq = tracker.next_remove_seq();
         tracker.published_removing(tcp, port, seq);
@@ -1698,9 +1525,6 @@ mod tests {
         tracker.remove(tcp, port, &mut |e| events.push(e));
         events.clear();
 
-        // Remove, re-publish, remove again: the first remove's completion
-        // arrives while the second published listener still owns the port.
-        // Only the latest remove's completion lets the bind proceed.
         let (first, port) = bind_fresh();
         let seq1 = tracker.next_remove_seq();
         tracker.published_removing(tcp, port, seq1);
@@ -1742,9 +1566,6 @@ mod tests {
         tracker.remove(tcp, port, &mut |e| events.push(e));
         events.clear();
 
-        // While a remove is in flight no bind is attempted even if the port
-        // looks free, so a published listener still holding some addresses
-        // cannot leave a partial automatic bind behind.
         let (free, port) = bind_fresh();
         drop(free);
         let seq = tracker.next_remove_seq();
@@ -1758,8 +1579,6 @@ mod tests {
         tracker.remove(tcp, port, &mut |e| events.push(e));
         events.clear();
 
-        // If the guest drops the automatic port first, a later release does
-        // not resurrect it.
         let (published, port) = bind_fresh();
         let seq = tracker.next_remove_seq();
         tracker.published_removing(tcp, port, seq);
@@ -1773,11 +1592,6 @@ mod tests {
         assert!(events.is_empty());
         assert!(!tracker.forwards.contains(port));
 
-        // The first remove attempt failed, so the published listener is still
-        // bound. Whether the automatic add arrives before or after that
-        // attempt, its bind fails and is reported once (not again on
-        // unrelated releases), then succeeds when a background retry reports
-        // the port removed.
         for add_after_done in [false, true] {
             let (stuck, port) = bind_fresh();
             let seq = tracker.next_remove_seq();
@@ -1819,7 +1633,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        // Tiny guest echo server for Upstream::AutoForward.
         let guest_sock = dir.join("autofwd.sock");
         let guest_listener = UnixListener::bind(&guest_sock).unwrap();
         let guest_stop = Arc::new(AtomicBool::new(false));
@@ -1843,9 +1656,7 @@ mod tests {
             }
         });
 
-        // Pick distinct high ports without opening throwaway listening sockets
-        // (which a parallel test subprocess could briefly inherit during
-        // macOS's non-atomic `socket()` + `FIOCLEX` window).
+        // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so avoiding throwaway probe sockets prevents parallel test subprocesses from inheriting them.
         let mut next_port = 38_000 + ((std::process::id() % 1000) as u16) * 16;
         let mut free_port = || {
             loop {
@@ -1862,7 +1673,6 @@ mod tests {
             }
         };
 
-        // Shared budget of 2 listener fds (2 single-address ports total).
         let budget = crate::autofwd::RelayBudget::with_limits(2, 4);
         let mut tracker =
             AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
@@ -1879,10 +1689,6 @@ mod tests {
         let p3 = free_port();
         let p4 = free_port();
 
-        // A host conflict (port already in use) is reported and the port stays
-        // wanted, to be retried on later releases.
-        // From the test's own range, not the ephemeral one, so a parallel
-        // test cannot take it once `busy` is dropped below.
         let busy_port = free_port();
         let busy = TcpListener::bind(("127.0.0.1", busy_port)).unwrap();
         tracker.add(PortProto::Tcp, busy_port, &mut |e| events.push(e));
@@ -1897,7 +1703,6 @@ mod tests {
                 .any(|u| u.key == (PortProto::Tcp, busy_port))
         );
 
-        // Fill both available listener slots.
         tracker.add(PortProto::Tcp, p1, &mut |e| events.push(e));
         assert!(matches!(
             events.pop(),
@@ -1910,7 +1715,6 @@ mod tests {
         ));
         assert_eq!(budget.listener_fds(), 2);
 
-        // Next two ports are capacity-blocked and retained as pending.
         tracker.add(PortProto::Tcp, p3, &mut |e| events.push(e));
         assert!(matches!(
             events.pop(),
@@ -1922,15 +1726,12 @@ mod tests {
             Some(Event::PortFailed(PortOrigin::Automatic, PortProto::Tcp, p, _)) if p == p4
         ));
 
-        // Guest cancels p4 before any slot frees up.
         tracker.remove(PortProto::Tcp, p4, &mut |e| events.push(e));
         assert!(matches!(
             events.pop(),
             Some(Event::PortErrorClear(PortOrigin::Automatic, PortProto::Tcp, p)) if p == p4
         ));
 
-        // Stopping p1 frees 3 descriptors and automatically resumes p3 without
-        // a second AutoForwardAdd from the guest.
         tracker.remove(PortProto::Tcp, p1, &mut |e| events.push(e));
         assert_eq!(events.len(), 2);
         assert!(matches!(
@@ -1953,8 +1754,6 @@ mod tests {
         s.read_to_string(&mut resp).unwrap();
         assert_eq!(resp, format!("{p3}:ok"));
 
-        // Once the other process frees the conflicting port, the next release
-        // binds it without another AutoForwardAdd.
         drop(busy);
         tracker.remove(PortProto::Tcp, p3, &mut |e| events.push(e));
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1977,8 +1776,6 @@ mod tests {
         ));
         events.clear();
 
-        // Cross-forwarder release: a published forwarder releasing a slot fires
-        // the subscription callback so `retry_unbound` resumes an auto port.
         let (wake_tx, wake_rx) = mpsc::channel();
         let _sub = budget.subscribe_listener_release(move || {
             let _ = wake_tx.send(());
@@ -2044,8 +1841,6 @@ mod tests {
             }
         };
 
-        // Budget of 1 listener fd (1 single-address port total) so we can verify
-        // capacity-blocked ports do not schedule a polling timer.
         let budget = crate::autofwd::RelayBudget::with_limits(1, 4);
         let mut tracker =
             AutoForwardTracker::new(crate::autofwd::AutoForwards::with_limits_and_budget(
@@ -2065,19 +1860,15 @@ mod tests {
             events.pop(),
             Some(Event::PortFailed(PortOrigin::Automatic, PortProto::Tcp, p, _)) if p == busy_port
         ));
-        // Initial retry scheduled after UNBOUND_RETRY_INITIAL (250ms).
         let first_retry = tracker.next_retry_at().expect("timer retry scheduled");
         assert_eq!(first_retry, base + UNBOUND_RETRY_INITIAL);
 
-        // Retrying while still held backs off (500ms) without repeating PortFailed.
         tracker.retry_due(first_retry, &mut |e| events.push(e));
         assert!(events.is_empty(), "duplicate error must not re-emit");
         let second_retry = tracker.next_retry_at().expect("second retry scheduled");
         assert_eq!(second_retry, first_retry + UNBOUND_RETRY_INITIAL * 2);
 
-        // External listener exits with no Katamaran release event: timer retry binds it.
-        // Loop briefly in case a parallel test subprocess inherited `busy`'s fd
-        // during macOS's non-atomic `socket()` + `FIOCLEX` window.
+        // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so a parallel test subprocess can briefly inherit `busy`'s fd.
         drop(busy);
         let mut retry_now = second_retry;
         let bound_deadline = Instant::now() + Duration::from_secs(3);
@@ -2096,7 +1887,6 @@ mod tests {
         ));
         assert_eq!(tracker.next_retry_at(), None);
 
-        // Capacity-blocked port does NOT schedule a polling timer (it wakes via budget release).
         let cap_port = free_port();
         tracker.add_at(PortProto::Tcp, cap_port, retry_now, &mut |e| events.push(e));
         assert!(matches!(
@@ -2154,8 +1944,6 @@ mod tests {
         ));
         let first_retry = tracker.next_retry_at().expect("timer retry scheduled");
 
-        // Release the external listener while unrelated messages are already
-        // queued in the session channel.
         drop(busy);
         let (tx, rx) = mpsc::channel::<usize>();
         for i in 0..8 {
@@ -2163,9 +1951,6 @@ mod tests {
         }
         let mut poller = SessionPoller::new();
 
-        // First poll dispatches one queued message (preserving queued removal,
-        // handoff, or shutdown handling), and the very next poll yields
-        // RetryDue without waiting for the remaining 7 queued messages to drain.
         assert_eq!(
             poller.next(&rx, tracker.next_retry_at(), first_retry),
             SessionPoll::Input(0)
@@ -2175,9 +1960,7 @@ mod tests {
             SessionPoll::RetryDue
         );
 
-        // Retry until bound (tolerating macOS's brief non-atomic FIOCLEX fd
-        // inheritance window by parallel test subprocesses) while keeping
-        // unrelated messages queued in `rx`.
+        // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so parallel test subprocesses can briefly hold an inherited listener fd across close.
         let mut retry_now = first_retry;
         let mut dispatched_before_bind = vec![0usize];
         let mut next_msg_id = 8usize;
@@ -2187,7 +1970,6 @@ mod tests {
             if !events.is_empty() || Instant::now() >= bound_deadline {
                 break;
             }
-            // Keep the channel nonempty across any transient retry backoff.
             tx.send(next_msg_id).unwrap();
             next_msg_id += 1;
             retry_now = tracker.next_retry_at().unwrap_or(retry_now);
@@ -2209,16 +1991,12 @@ mod tests {
                 if p == busy_port && a == &[Ipv4Addr::LOCALHOST]
         ));
         assert_eq!(tracker.next_retry_at(), None);
-        // Unrelated messages are still queued and were not required to drain
-        // before the timer retry bound the port.
         let remaining: Vec<_> = rx.try_iter().collect();
         assert!(
             remaining.len() >= 7,
             "expected queued inputs to still remain after retry bound port, got {remaining:?}"
         );
 
-        // A queued guest removal ahead of an overdue retry is processed first
-        // so the removed port is not spuriously bound.
         let removed_port = free_port();
         let hold = TcpListener::bind((Ipv4Addr::LOCALHOST, removed_port)).unwrap();
         tracker.add_at(PortProto::Tcp, removed_port, retry_now, &mut |e| {
@@ -2250,8 +2028,6 @@ mod tests {
             "removed port must clear its error and not bind after queued removal: {events:?}"
         );
 
-        // When idle, SessionPoller still waits via recv_timeout and wakes on
-        // the scheduled deadline.
         let (_itx, irx) = mpsc::channel::<usize>();
         let mut idle_poller = SessionPoller::new();
         let now = Instant::now();
@@ -2260,9 +2036,6 @@ mod tests {
             SessionPoll::RetryDue
         );
 
-        // When more than UNBOUND_RETRY_BATCH ports are due simultaneously,
-        // retry_due bounds work per turn so queued inputs interleave between
-        // retry batches.
         let mut held = Vec::new();
         let batch_base = Instant::now();
         for _ in 0..(UNBOUND_RETRY_BATCH + 2) {
@@ -2285,8 +2058,6 @@ mod tests {
             SessionPoll::RetryDue
         );
         tracker.retry_due(batch_due, &mut |e| events.push(e));
-        // Exactly UNBOUND_RETRY_BATCH moved forward; 2 remain due at batch_due,
-        // and the next poll interleaves queued input before the second batch.
         assert_eq!(tracker.next_retry_at(), Some(batch_due));
         assert_eq!(
             batch_poller.next(&brx, tracker.next_retry_at(), batch_due),
@@ -2323,11 +2094,9 @@ mod tests {
         f.set_len(64u64 << 30).unwrap();
         drop(f);
 
-        // Same size is a no-op.
         assert_eq!(grow_data_disk(&img, 64).unwrap(), 64u64 << 30);
         assert_eq!(fs::metadata(&img).unwrap().len(), 64u64 << 30);
 
-        // Growing extends apparent size sparsely and preserves existing bytes.
         assert_eq!(grow_data_disk(&img, 200).unwrap(), 200u64 << 30);
         let meta = fs::metadata(&img).unwrap();
         assert_eq!(meta.len(), 200u64 << 30);
@@ -2340,11 +2109,9 @@ mod tests {
         File::open(&img).unwrap().read_exact(&mut head).unwrap();
         assert_eq!(&head, b"btrfs-header");
 
-        // Smaller target never truncates.
         assert_eq!(grow_data_disk(&img, 128).unwrap(), 200u64 << 30);
         assert_eq!(fs::metadata(&img).unwrap().len(), 200u64 << 30);
 
-        // Invalid sizes fail.
         assert!(grow_data_disk(&img, 32).is_err());
         assert!(grow_data_disk(&img, crate::config::MAX_DISK_GIB + 1).is_err());
 
@@ -2361,7 +2128,6 @@ mod tests {
             run: RunArgs,
         }
 
-        // Omitting --disk-gib leaves it unset so smaller custom templates are not grown.
         let default_args = Wrapper::try_parse_from(["run"]).unwrap().run;
         assert_eq!(default_args.disk_gib, None);
 
@@ -2381,7 +2147,6 @@ mod tests {
             .run;
         assert_eq!(max_args.disk_gib, Some(crate::config::MAX_DISK_GIB));
 
-        // Out-of-range sizes fail during argument parsing, before session can clone a template.
         assert!(Wrapper::try_parse_from(["run", "--disk-gib", "0"]).is_err());
         assert!(Wrapper::try_parse_from(["run", "--disk-gib", "32"]).is_err());
         let over_str = (crate::config::MAX_DISK_GIB + 1).to_string();
@@ -2403,19 +2168,16 @@ mod tests {
 
         let dest = dir.join("data.img");
 
-        // Invalid target fails BEFORE cloning the template.
         assert!(prepare_data_disk(&dest, &template, Some(32)).is_err());
         assert!(
             !dest.exists(),
             "failed range check must not create data.img"
         );
 
-        // Omitting target keeps an intentionally smaller custom template at its exact size.
         let prepared = prepare_data_disk(&dest, &template, None).unwrap();
         assert_eq!(prepared, small_bytes);
         assert_eq!(fs::metadata(&dest).unwrap().len(), small_bytes);
 
-        // Explicit growth extends the existing image and returns the new size.
         let grown = prepare_data_disk(&dest, &template, Some(128)).unwrap();
         assert_eq!(grown, 128u64 << 30);
         assert_eq!(fs::metadata(&dest).unwrap().len(), 128u64 << 30);
@@ -2433,8 +2195,6 @@ mod tests {
             run: RunArgs,
         }
 
-        // Omitting disk_gib omits kat.disk_gib= so already-padded custom images
-        // are not expanded by kat-init on boot.
         let unset = Wrapper::try_parse_from(["run", "--cmdline", "kat.nofile=1048576"])
             .unwrap()
             .run;
@@ -2444,7 +2204,6 @@ mod tests {
             "kat.nofile=1048576 kat.autoforward=0"
         );
 
-        // Explicit disk_gib (including 64 GiB) forwards kat.disk_gib=<n>.
         let explicit_64 = Wrapper::try_parse_from(["run", "--disk-gib", "64"])
             .unwrap()
             .run;
@@ -2476,8 +2235,6 @@ mod tests {
         lifecycle::tests::saturate_send_buffer(&host);
         let control = lifecycle::Control::new(&host).unwrap();
 
-        // Saturate Control's bounded queue against an unread, pre-saturated
-        // socket so `send` blocks deterministically until shutdown/close.
         let blocked_msg = lifecycle::tests::saturate_control_queue(&control);
         let c_blocked = control.clone();
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -2522,7 +2279,6 @@ mod tests {
                 ))))
                 .unwrap();
             sleep_ack_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-            // Stats while the control queue is full must not stall the loop.
             tx_driver.send(Input::Control(Control::Stats)).unwrap();
             tx_driver.send(Input::Control(Control::Shutdown)).unwrap();
         });
@@ -2652,9 +2408,6 @@ mod tests {
                 ))
                 .unwrap();
             let _ = fs::write(&watch_file, b"change");
-            // Wait up to 250ms (touching a second file if the first write raced
-            // ahead of Watcher's initial scan) for Watcher to block alongside
-            // `blocked_sender` on Control, staying well below Control::send's 2s timeout.
             let dl = Instant::now() + Duration::from_millis(250);
             let mut touched = false;
             while control_obs.blocked_senders() < 2 && Instant::now() < dl {
@@ -2762,18 +2515,15 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
 
-        // 1. Pre-boot WillSleep already in `rx` before entering the loop.
         let (pre_ack_tx, pre_ack_rx) = mpsc::channel();
         let pre_notice = PowerNotice::new(PowerEvent::WillSleep, Some(pre_ack_tx));
         let pre_queued_at = pre_notice.queued_at;
         tx.send(Input::Control(Control::Power(pre_notice))).unwrap();
 
-        // 2. Expired WillSleep arriving later in-loop (e.g. after forward_power timed out).
         let (exp_ack_tx, exp_ack_rx) = mpsc::channel();
         let expired_notice = PowerNotice::new(PowerEvent::WillSleep, Some(exp_ack_tx));
         expired_notice.expired.store(true, Ordering::Release);
 
-        // Ensure `ready_at` is strictly later than `pre_ack`'s `queued_at`.
         while Instant::now() <= pre_queued_at {
             std::hint::spin_loop();
         }
@@ -2824,8 +2574,6 @@ mod tests {
         );
 
         assert!(matches!(end, End::Stopped));
-        // Both stale WillSleep notices were acknowledged, but ONLY the fresh
-        // post-ready WillSleep paused (and Shutdown resumed) the VM.
         assert!(pre_ack_rx.recv_timeout(Duration::from_secs(2)).is_ok());
         assert!(exp_ack_rx.recv_timeout(Duration::from_secs(2)).is_ok());
         assert_eq!(
@@ -2870,13 +2618,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let tx_driver = tx.clone();
         let driver = thread::spawn(move || {
-            // After `ready_at`, so nothing here counts as a pre-boot notice.
             thread::sleep(Duration::from_millis(20));
             let send = |c: Control| tx_driver.send(Input::Control(c)).unwrap();
             let wait = |r: mpsc::Receiver<Result<(), String>>| {
                 r.recv_timeout(Duration::from_secs(2)).unwrap()
             };
-            // Reclaim: the guest's answer is delivered like any guest message.
             let (rtx, rrx) = mpsc::channel();
             send(Control::Reclaim(rtx));
             thread::sleep(Duration::from_millis(20));
@@ -2893,7 +2639,6 @@ mod tests {
             let (p, pr) = mpsc::channel();
             send(Control::Pause(p));
             let paused = wait(pr);
-            // A wake and another sleep must leave the manual pause alone.
             for event in [PowerEvent::Woke, PowerEvent::WillSleep, PowerEvent::Woke] {
                 let (a, ar) = mpsc::channel();
                 send(Control::Power(PowerNotice::new(event, Some(a))));
@@ -2944,9 +2689,6 @@ mod tests {
         assert_eq!(paused, Ok(()));
         assert_eq!(resumed, Ok(()));
         assert_eq!(resumed_again, Ok(()));
-        // One freeze, one thaw: the wakes did not resume, the sleep did not
-        // pause again, the second resume was a no-op, and shutdown found the
-        // VM already running.
         assert_eq!(
             pause_calls,
             vec![(vm_pid as i32, true), (vm_pid as i32, false)]
@@ -2989,7 +2731,6 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let tx_driver = tx.clone();
         let driver = thread::spawn(move || {
-            // After `ready_at`, so the sleep notice counts.
             thread::sleep(Duration::from_millis(20));
             let send = |c: Control| tx_driver.send(Input::Control(c)).unwrap();
             let power = |event| {
@@ -2997,12 +2738,10 @@ mod tests {
                 send(Control::Power(PowerNotice::new(event, Some(a))));
                 ar.recv_timeout(Duration::from_secs(2)).unwrap();
             };
-            // `pause_on_sleep` freezes the VM; macOS never sends the wake.
             power(PowerEvent::WillSleep);
             let (r, rr) = mpsc::channel();
             send(Control::Resume(r));
             let resumed = rr.recv_timeout(Duration::from_secs(2)).unwrap();
-            // A late wake after all is harmless.
             power(PowerEvent::Woke);
             send(Control::Shutdown);
             resumed
@@ -3039,8 +2778,6 @@ mod tests {
 
         assert!(matches!(end, End::Stopped));
         assert_eq!(driver.join().unwrap(), Ok(()));
-        // Frozen by the sleep, thawed by `kat resume` (not a no-op), then the
-        // late wake's resume, which libkrun ignores on a running VM.
         assert_eq!(
             pause_calls,
             vec![
@@ -3109,8 +2846,6 @@ mod tests {
             let (p, pr) = mpsc::channel();
             tx_driver.send(Input::Control(Control::Pause(p))).unwrap();
             pr.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
-            // Flood more than `CONTROL_QUEUE_FRAMES` (256) stats ticks while paused;
-            // none may enqueue into the paused control channel.
             for _ in 0..320 {
                 tx_driver.send(Input::Control(Control::Stats)).unwrap();
             }
@@ -3118,7 +2853,6 @@ mod tests {
             let (r, rr) = mpsc::channel();
             tx_driver.send(Input::Control(Control::Resume(r))).unwrap();
             rr.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
-            // Give ClockSync a moment to deliver `resync("resume")`.
             thread::sleep(Duration::from_millis(40));
             tx_driver.send(Input::Control(Control::Shutdown)).unwrap();
         });
@@ -3195,8 +2929,6 @@ mod tests {
             ));
 
         let (tx, rx) = mpsc::channel();
-        // Pick two distinct free privileged ports so we verify AutoForwardAdd
-        // does not bind `free_low_auto` while LoopbackPortAdd binds `free_low_pub`.
         let (free_low_auto, probe1) =
             crate::net::try_test_low_port(crate::net::LoopbackTcpListener::bind);
         let (free_low_pub, probe2) =
@@ -3276,7 +3008,8 @@ mod tests {
         fs::write(dir.join(".data.img.unpack.tmp.99999.0"), "stale").unwrap();
         fs::write(dir.join("data.img"), "live").unwrap();
 
-        cleanup_stale_disk_staging(&dir);
+        let disk_lock = crate::config::lock_disk(&dir).unwrap();
+        cleanup_stale_disk_staging(&dir, &disk_lock);
 
         assert!(!dir.join(".clone-template.99999.0").exists());
         assert!(!dir.join(".data.img.unpack.tmp.99999.0").exists());

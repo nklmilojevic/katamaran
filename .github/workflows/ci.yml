@@ -35,6 +35,8 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Verify vendor/patches parity
         run: cargo --locked xtask check-patches
+      - name: Check no-comments policy
+        run: cargo --locked xtask check-comments
       # The forwarding tests deliver payloads through both the standalone
       # gvproxy binary and the default in-process libgvproxy.dylib with an
       # lo0 alias on regular and privileged ports; require both so that

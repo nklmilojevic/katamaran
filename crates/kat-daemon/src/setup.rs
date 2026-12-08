@@ -1,16 +1,3 @@
-//! `katamaran setup` and `katamaran uninstall`: the LaunchAgent that runs
-//! the daemon, the Docker context and the `kat` symlink.
-//!
-//! A home other than `~/.katamaran` (`KATAMARAN_HOME`, used by development
-//! copies and tests) always gets a suffix on everything it installs: the
-//! label `dev.katamaran.daemon.<suffix>`, the context `katamaran-<suffix>`
-//! and the link `kat-<suffix>`, so it never touches the real ones.
-//!
-//! launchctl is used in its modern forms only (see `man launchctl`):
-//! `bootstrap gui/<uid> <plist>`, `bootout gui/<uid>/<label>`,
-//! `kickstart gui/<uid>/<label>` and `print gui/<uid>/<label>` (exit status
-//! only; its output is not an API).
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -45,7 +32,6 @@ pub struct UninstallArgs {
     pub suffix: Option<String>,
 }
 
-/// The names one installation uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
     pub suffix: Option<String>,
@@ -96,7 +82,6 @@ impl Identity {
     }
 }
 
-/// `~/.katamaran-app` → `app`; `/tmp/test-home-12` → `test-home-12`.
 pub fn derive_suffix(home: &Path) -> String {
     let base = home
         .file_name()
@@ -145,7 +130,6 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Extract the first `ProgramArguments` entry from a LaunchAgent XML plist.
 fn plist_executable(text: &str) -> Option<String> {
     let after_key = text.split_once("<key>ProgramArguments</key>")?.1;
     let after_array = after_key.split_once("<array>")?.1;
@@ -154,9 +138,6 @@ fn plist_executable(text: &str) -> Option<String> {
     Some(xml_unescape(raw))
 }
 
-/// The LaunchAgent: `katamaran daemon --start`, restarted after a crash
-/// (not after a clean exit, so `uninstall` and `daemon.shutdown` stick),
-/// with time to stop the VM on SIGTERM.
 pub fn plist(
     label: &str,
     exe: &Path,
@@ -251,8 +232,6 @@ fn atomic_write_plist(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Point an installed LaunchAgent's RunAtLoad at `value`. launchd reads it
-/// at the next login, which is exactly when it matters.
 pub fn set_run_at_load(value: bool, label: Option<&str>) -> anyhow::Result<()> {
     let resolved;
     let label = match label {
@@ -291,7 +270,6 @@ pub fn service_target(label: &str) -> String {
     format!("gui/{}/{label}", uid())
 }
 
-/// Whether launchd has the service loaded (`launchctl print` succeeds).
 pub fn is_loaded(label: &str) -> bool {
     Command::new("launchctl")
         .args(["print", &service_target(label)])
@@ -317,7 +295,6 @@ fn launchctl(args: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Start the installed LaunchAgent now, if there is one. Returns whether it was.
 pub fn kickstart_if_installed() -> anyhow::Result<bool> {
     let label = Identity::resolve(None)?.label();
     if !is_loaded(&label) {
@@ -327,10 +304,6 @@ pub fn kickstart_if_installed() -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Restart the installed LaunchAgent for the currently running binary, if one
-/// is loaded. If the existing plist points at a different executable, rewrite
-/// and reload it first (subject to `guard_unsuffixed`) so launchd starts this
-/// binary rather than the old one.
 pub fn restart_launchd_for_current_exe() -> anyhow::Result<bool> {
     let id = Identity::resolve(None)?;
     let label = id.label();
@@ -378,8 +351,6 @@ pub fn restart_launchd_for_current_exe() -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Refuse to install the real label from a development build, unless asked
-/// to: a build under `target/` is a development copy.
 fn guard_unsuffixed(id: &Identity, exe: &Path) -> anyhow::Result<()> {
     if id.suffix.is_some() {
         return Ok(());
@@ -406,10 +377,6 @@ pub fn setup(args: SetupArgs) -> anyhow::Result<()> {
     let label = id.label();
     let cfg = Config::load(&home)?;
 
-    // Remember whether the VM was active so an upgrade brings it back even when
-    // `launch_at_login` is off (RunAtLoad = false). A daemon that is not
-    // launchd's must also make way, or the agent's daemon would find the home
-    // locked.
     let sock = crate::client::socket_path()?;
     let mut was_up = false;
     let mut running_pid = None;
@@ -482,12 +449,10 @@ pub fn uninstall(args: UninstallArgs) -> anyhow::Result<()> {
         .and_then(|mut c| c.status().ok())
         .map(|s| s.daemon.pid);
     if is_loaded(&label) {
-        // launchd sends SIGTERM; the daemon stops the VM before it exits.
         launchctl(&["bootout", &service_target(&label)])?;
         wait_gone(&sock, running_pid, Duration::from_secs(70))?;
         println!("Stopped and unloaded {label}");
     }
-    // A daemon started by the CLI rather than launchd.
     if let Ok(mut c) = Client::connect(&sock) {
         let pid = c.status().ok().map(|s| s.daemon.pid);
         c.call(&crate::api::Call::Shutdown)?;
@@ -525,7 +490,6 @@ enum PidWait {
     StillAlive,
 }
 
-/// Wait until nothing answers on the daemon socket and (if known) its lock/PID has exited.
 pub fn wait_gone(sock: &Path, pid: Option<u32>, timeout: Duration) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     let lock_path = sock.parent().map(|p| p.join("katamaran.lock"));
@@ -535,8 +499,6 @@ pub fn wait_gone(sock: &Path, pid: Option<u32>, timeout: Duration) -> anyhow::Re
             .as_deref()
             .map(check_lock_held)
             .unwrap_or((false, false));
-        // If `katamaran.lock` exists, it is an authoritative liveness anchor
-        // that avoids waiting on a recycled PID after the daemon already exited.
         if !sock_up && has_lock && !lock_held {
             return Ok(());
         }
@@ -571,7 +533,6 @@ pub fn wait_gone(sock: &Path, pid: Option<u32>, timeout: Duration) -> anyhow::Re
     }
 }
 
-/// Returns `(lock_file_exists, currently_locked_by_another_process)`.
 fn check_lock_held(lock_path: &Path) -> (bool, bool) {
     let f = match OpenOptions::new().read(true).open(lock_path) {
         Ok(f) => f,
@@ -587,7 +548,6 @@ fn check_lock_held(lock_path: &Path) -> (bool, bool) {
     }
 }
 
-/// Wait up to `timeout` for `pid` to exit using kqueue `EVFILT_PROC` (`NOTE_EXIT`).
 fn wait_pid_exit_slice(pid: u32, timeout: Duration) -> PidWait {
     let Ok(pid_i) = i32::try_from(pid) else {
         return PidWait::Exited;
@@ -646,11 +606,9 @@ fn pid_alive(pid: u32) -> bool {
     if pid <= 0 {
         return false;
     }
-    // Signal 0 only checks process existence without delivering a signal.
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
-/// Wait until launchd finishes tearing down `label` after `bootout`.
 fn wait_unloaded(label: &str, timeout: Duration) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     while is_loaded(label) {
@@ -707,9 +665,6 @@ fn docker(args: &[&str]) -> anyhow::Result<std::process::Output> {
     }
 }
 
-/// Ensure the `katamaran` Docker context exists and is set as the default.
-/// No-op for suffixed/isolated homes (`KATAMARAN_HOME` / `KATAMARAN_LABEL_SUFFIX`)
-/// so development copies and tests never hijack the user's Docker context.
 pub fn ensure_default_docker_context() -> anyhow::Result<()> {
     let id = Identity::resolve(None)?;
     if id.suffix.is_some() {
@@ -780,8 +735,6 @@ fn bin_dir() -> anyhow::Result<PathBuf> {
     Ok(user_home()?.join(".local/bin"))
 }
 
-/// Put `name` → `exe` in ~/.local/bin, replacing only an earlier link to a
-/// katamaran binary.
 fn link(name: &str, exe: &Path) -> anyhow::Result<String> {
     let dir = bin_dir()?;
     if !dir.is_dir() {
@@ -887,7 +840,6 @@ mod tests {
         assert!(p.contains("<key>RunAtLoad</key>\n\t<true/>"));
         assert!(p.contains("<key>Crashed</key>\n\t\t<true/>"));
         assert!(p.contains("<string>/tmp/home/logs/launchd.log</string>"));
-        // plutil is the reference parser for launchd plists.
         let dir = std::env::temp_dir().join(format!("kat-plist-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("t.plist");
@@ -926,12 +878,9 @@ mod tests {
         assert!(!pid_alive(0));
         assert!(!pid_alive(u32::MAX));
         assert!(pid_alive(std::process::id()));
-        // Non-existent socket with no PID returns immediately.
         let sock = std::env::temp_dir().join(format!("kat-missing-{}.sock", std::process::id()));
         wait_gone(&sock, None, Duration::from_secs(1)).unwrap();
 
-        // Released `katamaran.lock` lets wait_gone return even if the recorded PID
-        // was recycled to an unrelated live process (simulated by our own PID).
         let dir = std::env::temp_dir().join(format!("kat-wait-gone-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -956,7 +905,6 @@ mod tests {
         drop(guard);
         wait_gone(&lock_sock, Some(std::process::id()), Duration::from_secs(1)).unwrap();
 
-        // Without katamaran.lock, wait_gone tracks a child PID exit promptly via EVFILT_PROC.
         let _ = fs::remove_file(&lock_file);
         let mut child = Command::new("sleep")
             .arg("0.05")
@@ -969,7 +917,6 @@ mod tests {
         wait_gone(&lock_sock, Some(cpid), Duration::from_secs(2)).unwrap();
         let _ = child.wait();
 
-        // is_executable_file requires at least one execute bit.
         let non_exec = dir.join("docker-noexec");
         fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
         fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();

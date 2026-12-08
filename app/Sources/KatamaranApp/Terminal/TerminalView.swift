@@ -1,19 +1,13 @@
+// Adapted from Thurm (https://github.com/nklmilojevic/thurm), Apache-2.0.
 import AppKit
 import CKatTerm
 import QuartzCore
 
-/// A terminal grid on a Metal layer, with keyboard (input methods included), mouse, selection,
-/// scrollback and the clipboard. Adapted from Thurm's TerminalView: the engine is local
-/// (`KatTerminal`) and its input goes to `send`.
 final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
     let term: KatTerminal
-    /// Bytes for the program.
     var send: (Data) -> Void = { _ in }
-    /// The grid got a new size (cols, rows).
     var onResize: (Int, Int) -> Void = { _, _ in }
-    /// Keystroke-to-screen times (ms), for measuring input latency.
     var onLatency: ((Double) -> Void)?
-    /// No program attached: keys go nowhere.
     var inputEnabled = true
 
     private let renderer = TerminalRenderer()
@@ -26,13 +20,11 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
 
     private var markedText = NSMutableAttributedString()
     private var markedLabel: NSTextField?
-    /// Text input methods committed during the current `keyDown` (nil outside it).
     private var keyTextAccumulator: [String]?
     private var keyCommandIssued = false
     private var pressedButton: UInt8?
     private var rightPressReported = false
     private var scrollAccumulator: CGFloat = 0
-    /// When the oldest key not yet answered on screen was pressed.
     private var keyTime: CFTimeInterval?
 
     static let padding = CGSize(width: 8, height: 6)
@@ -48,8 +40,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    // MARK: Layer
-
     override func makeBackingLayer() -> CALayer {
         let layer = CAMetalLayer()
         layer.device = MetalContext.shared?.device
@@ -58,7 +48,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         layer.isOpaque = true
         layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
-        // While resizing, keep the last frame unscaled at the top left until the next one.
         layer.contentsGravity = .topLeft
         layer.needsDisplayOnBoundsChange = false
         return layer
@@ -88,8 +77,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
     }
 
     private var modes: UInt32 { renderer.snapshot.info.modes }
-
-    // MARK: Window attachment, size, appearance
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
@@ -142,7 +129,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         metalLayer?.backgroundColor = NSColor(rgb: t.background).cgColor
     }
 
-    /// The terminal's background, for chrome drawn around it.
     var backgroundColor: NSColor { NSColor(rgb: theme.background) }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -161,7 +147,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         renderNow(force: true)
     }
 
-    /// The font changed: new metrics, new grid size.
     func fontChanged() {
         shaper = FontShaper.shared(scale: backingScale)
         updateGridSize()
@@ -174,7 +159,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
                                           height: max(1, (bounds.height * s).rounded()))
     }
 
-    /// The grid that fits the view (also before it is in a window, from the main screen's scale).
     func fittingGrid() -> (cols: Int, rows: Int) {
         guard let s = shaper ?? FontShaper.shared(scale: backingScale) else { return (80, 24) }
         let w = bounds.width * backingScale - CGFloat(2 * padXPixels)
@@ -194,18 +178,13 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         onResize(c, r)
     }
 
-    // MARK: Rendering
-
-    /// Output arrived (any thread): draw soon, once.
     func outputArrived() { renderSignal.signal() }
 
-    /// `outputArrived` for the reader thread.
     var outputSignal: @Sendable () -> Void {
         let s = renderSignal
         return { s.signal() }
     }
 
-    /// Draws when the grid changed (or always with `force`).
     func renderNow(force: Bool = false) {
         guard window != nil, !isHiddenOrHasHiddenAncestor, let layer = metalLayer,
               let shaper = shaper ?? FontShaper.shared(scale: backingScale)
@@ -228,8 +207,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         renderer.draw(layer: layer, params: params, presented: presented)
         if markedText.length > 0 { updateMarkedTextOverlay() }
     }
-
-    // MARK: Focus
 
     override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
@@ -254,16 +231,13 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         send(data)
     }
 
-    // MARK: Keyboard
-
     private var optionIsAlt: Bool { UserDefaults.standard.bool(forKey: "terminalOptionAsAlt") }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown, window?.firstResponder === self else { return false }
         let flags = event.modifierFlags
-        // Command shortcuts belong to the menu.
         if flags.contains(.command) { return false }
-        // Control combinations (Ctrl+Tab, Ctrl+Return, ...) would otherwise be eaten by AppKit.
+        // EXTERNAL: Control combinations (Ctrl+Tab, Ctrl+Return, ...) would otherwise be eaten by AppKit.
         if flags.contains(.control) {
             keyDown(with: event)
             return true
@@ -279,7 +253,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         let action = event.isARepeat ? KeyActionCode.repeating : KeyActionCode.press
 
         if flags.contains(.command) {
-            // Not a menu shortcut: line editing as in other macOS terminals, else forward.
             if handleCommandFallback(event) { return }
             sendKey(event, action: action, text: nil, optionIsAlt: false)
             return
@@ -289,8 +262,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         let hadMarked = hasMarkedText()
 
         if optionAlt && !hadMarked {
-            // Option is Alt: send the unmodified character with the Alt modifier and skip
-            // macOS composition (so Option+e does not start a dead key).
             var text: String? = nil
             if !flags.contains(.control),
                let t = event.characters(byApplyingModifiers: flags.intersection([.shift, .capsLock])),
@@ -310,9 +281,8 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         if !committed.isEmpty {
             let text = committed.joined()
             if hadMarked {
-                // Input method / dead key commit: plain text, not a key press.
                 typeText(text)
-                // Some input methods (Korean) commit and pass the key on too.
+                // EXTERNAL: Some input methods (Korean) commit and pass the key on too.
                 if keyCommandIssued {
                     sendKey(event, action: action, text: nil, optionIsAlt: false)
                 }
@@ -322,11 +292,9 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
             return
         }
         if hadMarked || hasMarkedText() {
-            // Composition ended and the input method passed the key on.
             if keyCommandIssued && !hasMarkedText() {
                 sendKey(event, action: action, text: nil, optionIsAlt: false)
             }
-            // Otherwise the input method consumed the key (preedit update / cancel).
             return
         }
         sendKey(event, action: action, text: nil, optionIsAlt: false)
@@ -349,14 +317,11 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
                            action: down ? KeyActionCode.press : KeyActionCode.release, text: nil, baseLayout: 0))
     }
 
-    /// Encodes a key event for the program.
     private func sendKey(_ event: NSEvent, action: UInt8, text: String?, optionIsAlt: Bool) {
         let keyCode = event.keyCode
         let named = KeyMapping.named[keyCode]
-        // Option never composes text on named keys (arrows, F-keys...), so it is always Alt there.
         let mods = KeyMapping.mods(event.modifierFlags, optionIsAlt: optionIsAlt || named != nil)
         if let named {
-            // Keypad keys keep their text (digits, operators) for the legacy encoding.
             let keyText = KeyMapping.isKeypad(keyCode) ? text : nil
             sendInput(term.key(kind: KeyKind.named, code: named, mods: mods, action: action, text: keyText,
                                baseLayout: 0))
@@ -375,16 +340,12 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
                            baseLayout: base == code ? 0 : base))
     }
 
-    /// Text typed outside a key press (input methods, the character palette, dictation).
     private func typeText(_ text: String) {
         guard inputEnabled, !text.isEmpty else { return }
         term.scrollToBottom()
         send(Data(text.utf8))
     }
 
-    /// Command shortcuts the menu has no item for: line editing as in other macOS terminals,
-    /// Cmd+Backspace deletes to the line's start (Ctrl+U), Cmd+Left/Right go to its start/end
-    /// (Ctrl+A/Ctrl+E); Cmd+K clears the screen.
     private func handleCommandFallback(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags
         guard flags.isDisjoint(with: [.shift, .control, .option]) else { return false }
@@ -393,14 +354,12 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         case 0x33: text = "\u{15}"
         case 0x7B: text = "\u{01}"
         case 0x7C: text = "\u{05}"
-        case 0x28: text = "\u{0C}" // K
+        case 0x28: text = "\u{0C}"
         default: return false
         }
         typeText(text)
         return true
     }
-
-    // MARK: NSTextInputClient
 
     func insertText(_ string: Any, replacementRange: NSRange) {
         let text: String
@@ -421,7 +380,7 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
     }
 
     override func doCommand(by selector: Selector) {
-        // Return, arrows and Ctrl combinations are sent as key events after interpretKeyEvents
+        // EXTERNAL: Return, arrows and Ctrl combinations are sent as key events after interpretKeyEvents
         // returns (never beep); note that the input method passed it on.
         if keyTextAccumulator != nil { keyCommandIssued = true }
     }
@@ -471,7 +430,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         return NSRect(x: x, y: y, width: cell.width, height: cell.height)
     }
 
-    /// The text an input method is composing, over the cursor.
     private func updateMarkedTextOverlay() {
         guard markedText.length > 0 else {
             markedLabel?.removeFromSuperview()
@@ -502,8 +460,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
                              height: max(label.frame.height, rect.height))
     }
 
-    // MARK: Edit actions
-
     @objc func copy(_ sender: Any?) {
         let text = term.selectionText
         guard !text.isEmpty else { return }
@@ -533,8 +489,6 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         default: return true
         }
     }
-
-    // MARK: Mouse
 
     private struct CellPosition {
         var col: Int
@@ -664,10 +618,8 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         if event.phase == .began || event.phase == .mayBegin { scrollAccumulator = 0 }
         var delta = event.scrollingDeltaY
         if event.hasPreciseScrollingDeltas {
-            // Trackpad: points → lines.
             delta /= max(1, CGFloat(s.cellHeight) / backingScale)
         } else if delta != 0 {
-            // Mouse wheel: whole notches, three lines each.
             delta = (delta < 0 ? min(-1, delta.rounded()) : max(1, delta.rounded())) * 3
         }
         scrollAccumulator += delta
@@ -681,15 +633,12 @@ final class TerminalView: NSView, NSTextInputClient, NSMenuItemValidation {
         renderNow()
     }
 
-    // MARK: Accessibility
-
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .textArea }
     override func accessibilityLabel() -> String? { "Terminal" }
     override func accessibilityValue() -> Any? { term.screenText }
 }
 
-/// Coalesces "output arrived" from the reader thread into one render on the main queue.
 final class RenderSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = false
@@ -711,7 +660,6 @@ final class RenderSignal: @unchecked Sendable {
 }
 
 extension NSColor {
-    /// 0xRRGGBB, sRGB.
     convenience init(rgb: UInt32) {
         self.init(srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
                   blue: CGFloat(rgb & 0xFF) / 255, alpha: 1)

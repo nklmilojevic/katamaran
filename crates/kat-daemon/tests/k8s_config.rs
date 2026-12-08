@@ -1,9 +1,3 @@
-//! Real-VM end-to-end verification for Kubernetes `k8s_disable`, `k8s_args`,
-//! and normalized `~/.katamaran/k3s-config.yaml` (`K3S_CONFIG_FILE`).
-//!
-//! Ignored by default; run with `cargo xtask test-vm` (or `cargo xtask build &&
-//! cargo test --release -p kat-daemon --test k8s_config -- --ignored`).
-
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -104,12 +98,6 @@ fn seed_k3s_cache(home: &Path) {
     }
 }
 
-/// Boots a real VM and starts real `k3s server` with `k8s_disable`, `k8s_args`,
-/// and a `k3s-config.yaml` exercising block/flow sequences, `+` append keys,
-/// comments, and quoted scalars. Confirms that k3s parses Katamaran's
-/// canonical JSON `K3S_CONFIG_FILE`, merges both CLI and YAML settings, treats
-/// comment-only YAML edits as a clean no-op, and refuses silent no-op starts
-/// when effective settings change while running.
 #[test]
 #[ignore = "boots the system VM with k3s; run with `cargo xtask test-vm`"]
 fn k3s_applies_extra_args_and_normalized_config_yaml() {
@@ -172,8 +160,6 @@ fn k3s_applies_extra_args_and_normalized_config_yaml() {
         c
     };
 
-    // Real k3s must have parsed both CLI `k8s_args` and the canonical JSON
-    // `K3S_CONFIG_FILE` (including `+` append merge and flow/block lists).
     let labels = run_ok(
         &mut kubectl_cmd(&["get", "nodes", "-o", "jsonpath={.items[0].metadata.labels}"]),
         "kubectl get node labels",
@@ -189,7 +175,6 @@ fn k3s_applies_extra_args_and_normalized_config_yaml() {
         );
     }
 
-    // Both CLI `k8s_disable=traefik` and YAML `disable: ["servicelb"]` took effect.
     let deployments = run_ok(
         &mut kubectl_cmd(&["get", "deployments", "-n", "kube-system", "-o", "name"]),
         "kubectl get kube-system deployments",
@@ -207,7 +192,6 @@ fn k3s_applies_extra_args_and_normalized_config_yaml() {
         "servicelb should be disabled; daemonsets:\n{ds}"
     );
 
-    // Comment/formatting-only YAML edit keeps `kat k8s start` a clean no-op.
     std::fs::write(
         &yaml_path,
         "# Updated comment only\n\
@@ -220,7 +204,6 @@ fn k3s_applies_extra_args_and_normalized_config_yaml() {
         "comment-only YAML edit no-op start",
     );
 
-    // Effective YAML edit while running must be refused until `kat k8s stop`.
     std::fs::write(
         &yaml_path,
         "node-label: [katamaran.dev/yaml-a=changed]\n\

@@ -35,7 +35,7 @@ enum TestSocket {
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw SocketError.io(errno) }
-        // Set SO_NOSIGPIPE on the listening socket so accepted sockets inherit it atomically;
+        // EXTERNAL: Set SO_NOSIGPIPE on the listening socket so accepted sockets inherit it atomically;
         // calling setsockopt(c, SO_NOSIGPIPE) after accept() fails with EINVAL on macOS if the
         // peer already closed, which would otherwise kill the test runner with SIGPIPE (signal 13).
         guard setNoSigPipe(fd) else {
@@ -163,8 +163,6 @@ enum TestSocket {
         }
     }
 
-    /// Holds `fd` open (HTTP/1.1 keep-alive) without closing from the server side,
-    /// returning once the peer closes its end or `timeout` elapses.
     static func waitForPeerClose(_ fd: Int32, timeout: TimeInterval) -> (peerClosed: Bool, elapsed: Duration) {
         let clock = ContinuousClock()
         let start = clock.now
@@ -207,8 +205,6 @@ enum TestSocket {
         }
     }
 
-    /// Serves a single HTTP/1.1 keep-alive response on a fresh Unix socket and reports
-    /// whether and how quickly the client closed the connection before `holdTimeout`.
     static func serveKeepAlive(
         prefix: String,
         response: String,
@@ -227,7 +223,6 @@ enum TestSocket {
             defer { close(c) }
             _ = readHTTPRequest(c)
             writeAll(c, response)
-            // Keep the socket open without closing (HTTP/1.1 keep-alive) until the peer closes or holdTimeout expires.
             cont.yield(waitForPeerClose(c, timeout: holdTimeout))
         }.start()
         return (path, stream)

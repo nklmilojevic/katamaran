@@ -10,17 +10,10 @@ use kat_proto::PortProto;
 
 use super::api::{ForwardApi, ForwardError};
 
-/// The host's view of the forwards: which ports are exposed and which the
-/// Mac refused. A refused port is reported once and retried only after the
-/// guest stops and starts listening on it again.
 pub struct Forwards<A: ForwardApi> {
     pub(super) api: A,
     active: BTreeSet<(PortProto, u16)>,
-    /// Active ports whose last `unexpose` failed ambiguously; a re-add must
-    /// verify or recreate the upstream before treating the port as live.
     remove_failed: BTreeSet<(PortProto, u16)>,
-    /// Non-active ports (e.g. refused after a failed rollback, or transient
-    /// expose) that may still own upstream state requiring `unexpose` on remove.
     cleanup_pending: BTreeSet<(PortProto, u16)>,
     refused: BTreeMap<(PortProto, u16), String>,
 }
@@ -34,12 +27,7 @@ pub enum Event {
     CapacityWait(PortProto, u16, String),
     Removed(PortProto, u16),
     RemoveFailed(PortProto, u16, String),
-    /// The worker made its first attempt at `PortChange::Remove` number `.2`
-    /// for the port: emitted exactly once per remove, right after that
-    /// attempt's own events. A failed attempt keeps retrying in the
-    /// background and reports `Removed` / `RefusedCleared` on success. The
-    /// session matches it against the latest remove it sent.
-    RemoveDone(PortProto, u16, u64),
+    RemoveAttemptFinished(PortProto, u16, u64),
 }
 
 impl<A: ForwardApi> Forwards<A> {
@@ -60,8 +48,6 @@ impl<A: ForwardApi> Forwards<A> {
                 Ok(()) => {
                     self.remove_failed.remove(&key);
                     self.cleanup_pending.remove(&key);
-                    // Re-report the forward: its failed removal was shown in
-                    // status, and the listener may have been rebound.
                     Some(Event::Forwarded(
                         proto,
                         port,
@@ -149,9 +135,6 @@ impl<A: ForwardApi> Forwards<A> {
             Ok(()) => {
                 self.active.remove(&key);
                 self.remove_failed.remove(&key);
-                // The Mac side is gone, but gvproxy may still hold upstream
-                // state (its unexpose failed after the listeners closed):
-                // keep it for the worker's cleanup retry.
                 if self.api.has_pending_cleanup(proto, port) {
                     self.cleanup_pending.insert(key);
                 } else {
@@ -170,13 +153,10 @@ impl<A: ForwardApi> Forwards<A> {
         self.api.port_label(proto, port)
     }
 
-    /// Whether `port` is an active forward (as opposed to a refused port whose
-    /// removal only cleans up gvproxy state).
     fn is_active(&self, proto: PortProto, port: u16) -> bool {
         self.active.contains(&(proto, port))
     }
 
-    /// Whether a removed port still has gvproxy state to clean up.
     fn needs_cleanup(&self, proto: PortProto, port: u16) -> bool {
         let key = (proto, port);
         !self.active.contains(&key) && self.cleanup_pending.contains(&key)
@@ -190,8 +170,6 @@ impl<A: ForwardApi> Forwards<A> {
 
 pub enum PortChange {
     Add(PortProto, u16),
-    /// Remove the port; `.2` is a caller-chosen sequence number echoed back
-    /// in [`Event::RemoveDone`].
     Remove(PortProto, u16, u64),
 }
 
@@ -201,9 +179,6 @@ enum WorkerMsg {
     Shutdown,
 }
 
-/// Handle to the port-forwarder worker thread. Dropping it signals shutdown,
-/// closes the command channel, and waits for any in-flight operation plus RAII
-/// listener and socket cleanup before a restart can bind them again.
 pub struct Forwarder {
     pub(super) shutdown: Arc<AtomicBool>,
     _capacity_sub: Option<crate::autofwd::CapacitySubscription>,
@@ -249,8 +224,6 @@ enum PendingOp {
     Remove,
 }
 
-/// Apply guest port changes on a worker thread, so a slow gvproxy call never
-/// holds up the control loop. Reports each resulting [`Event`] to `on_event`.
 pub fn spawn_forwarder(
     api: impl ForwardApi + Send + 'static,
     on_event: impl FnMut(Event) + Send + 'static,
@@ -278,7 +251,6 @@ pub(super) fn spawn_forwarder_with<A: ForwardApi + Send + 'static>(
             let mut fwd = Forwards::new(api);
             let mut pending: BTreeMap<(PortProto, u16), (PendingOp, Instant, u32)> =
                 BTreeMap::new();
-            // FIFO queue of ports waiting for daemon listener descriptors.
             let mut capacity_wait: Vec<(PortProto, u16)> = Vec::new();
             let retry_max = TRANSIENT_RETRY_MAX.max(retry_base);
             loop {
@@ -342,15 +314,9 @@ pub(super) fn spawn_forwarder_with<A: ForwardApi + Send + 'static>(
                                     );
                                 }
                             }
-                            // Nothing was forwarded (the add was still being
-                            // retried or waited for capacity): clear any
-                            // error the cancelled add reported.
                             None => on_event(Event::RefusedCleared(proto, port)),
                         }
-                        // The first attempt is done; failures keep retrying
-                        // in the background and report `Removed` or
-                        // `RefusedCleared` when they succeed.
-                        on_event(Event::RemoveDone(proto, port, seq));
+                        on_event(Event::RemoveAttemptFinished(proto, port, seq));
                     }
                     Ok(WorkerMsg::CapacityAvailable) => {
                         let queued = std::mem::take(&mut capacity_wait);
@@ -475,10 +441,6 @@ pub(super) fn spawn_forwarder_with<A: ForwardApi + Send + 'static>(
     })
 }
 
-/// The event to report for a failed remove. Only an active forward may
-/// still be listening on the Mac; for a non-active port (refused, cancelled,
-/// or whose Mac listeners already closed), the failure only concerns gvproxy
-/// cleanup (retried in the background), so its error is cleared instead.
 fn removal_failure(e: Event, was_active: bool) -> Event {
     match e {
         Event::RemoveFailed(proto, port, _) if !was_active => Event::RefusedCleared(proto, port),
@@ -486,7 +448,6 @@ fn removal_failure(e: Event, was_active: bool) -> Event {
     }
 }
 
-/// Log a failed remove: for a non-active port it only concerns gvproxy cleanup.
 pub(super) fn report_removal_failure(e: &Event, addrs: &str, was_active: bool, retrying: bool) {
     match e {
         Event::RemoveFailed(proto, port, why) if !was_active => {
@@ -513,7 +474,7 @@ fn report(e: &Event, addrs: &str) {
             "katamaran: cannot forward {addrs}:{port}/{} ({why}); skipped",
             proto.as_str()
         ),
-        Event::RefusedCleared(..) | Event::RemoveDone(..) => {}
+        Event::RefusedCleared(..) | Event::RemoveAttemptFinished(..) => {}
         Event::Transient(proto, port, why) => eprintln!(
             "katamaran: transient error forwarding {addrs}:{port}/{} ({why})",
             proto.as_str()
@@ -535,8 +496,6 @@ fn report(e: &Event, addrs: &str) {
     }
 }
 
-/// The Mac addresses forwards listen on, for log lines: `127.0.0.1`, or
-/// `{127.0.0.1,172.16.1.200}`.
 pub fn addrs_label(addrs: &[Ipv4Addr]) -> String {
     match addrs {
         [one] => one.to_string(),

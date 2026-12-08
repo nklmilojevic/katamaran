@@ -1,12 +1,3 @@
-//! Optional single-node Kubernetes (k3s) inside the guest, served to the
-//! host on [`kat_proto::K8S_PORT`] (see [`kat_proto::k8s`]).
-//!
-//! Nothing runs until Kubernetes is enabled: when disabled, the only footprint
-//! is the idle vsock listener. When started, `k3s` shares Katamaran's existing
-//! `containerd` (`/run/containerd/containerd.sock`), uses `host-gw` flannel
-//! and `nftables` kube-proxy, and mirrors locally built Docker images from the
-//! `moby` namespace into `k8s.io`.
-
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -57,20 +48,11 @@ const BIN: &str = "/var/lib/katamaran/k3s/bin/k3s";
 const VERSION_FILE: &str = "/var/lib/katamaran/k3s/bin/version";
 const DATA_DIR: &str = "/var/lib/katamaran/k3s/data";
 const DATA_VERSION_FILE: &str = "/var/lib/katamaran/k3s/data/.katamaran-version";
-/// Copy of the datastore version kept beside `state.db` in `server/db/`,
-/// written before every launch of k3s against an existing datastore. Unlike
-/// `.katamaran-version`, it travels with any backup or restore of `server/` or
-/// of the `server/db/` directory, so an unmarked datastore that a
-/// tracking-enabled release ever opened still records the newest k3s that may
-/// have opened it. Excluded from `snapshot_datastore`.
 const SERVER_VERSION_STAMP: &str = ".katamaran-k3s-version";
 const KUBELET_DIR: &str = "/var/lib/katamaran/k3s/data/agent/kubelet";
 const LEGACY_KUBELET_DIR: &str = "/var/lib/kubelet";
 const KUBECONFIG: &str = "/var/lib/katamaran/k3s/kubeconfig.yaml";
 const KUBECONFIG_MODE: &str = "0600";
-/// Katamaran-owned copy of the host's `~/.katamaran/k3s-config.yaml`, selected
-/// via `K3S_CONFIG_FILE` only when supplied so any manually managed
-/// `/etc/rancher/k3s/config.yaml` inside the guest is left untouched.
 const K3S_CONFIG_PATH: &str = "/var/lib/katamaran/k3s/config.yaml";
 const LOG_FILE: &str = "/var/log/k3s.log";
 const PROXY_DIR: &str = "/run/katamaran/k8s-proxy";
@@ -80,16 +62,8 @@ pub const API_ADDR: &str = "127.0.0.1:6443";
 
 const READY_TIMEOUT: Duration = Duration::from_secs(180);
 const OP_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(210);
-/// containerd's runtime state for `k8s.io` tasks (each task's rootfs mount
-/// lives under `<this>/<id>/rootfs`).
 const K8S_TASK_STATE_DIR: &str = "/run/containerd/io.containerd.runtime.v2.task/k8s.io";
-/// How long the VM shutdown sequence waits for the k8s stop thread before it
-/// cuts off Kubernetes cleanup (see [`abandon_shutdown_stop`]) and moves on.
-/// Leaves room within the host's ~45 s shutdown deadline for the Docker stack
-/// stop (~19 s), the process sweep, and the data-disk sync.
 pub const SHUTDOWN_K8S_BUDGET: Duration = Duration::from_secs(18);
-/// SIGTERM grace for k3s during VM shutdown: short enough (with the SIGKILL
-/// reap) that workload cleanup still fits in [`SHUTDOWN_K8S_BUDGET`].
 const SHUTDOWN_K3S_STOP_TIMEOUT: Duration = Duration::from_secs(6);
 const RESET_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -108,42 +82,22 @@ const IMAGE_GC_LEASE_EXPIRES: &str = "5m";
 const MAX_K8S_CONNS: usize = 256;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Internal k3s/Kubernetes control-plane ports that must not be auto-forwarded
-/// to the Mac's `127.0.0.1` by `ports::watch` (`6443` has its own dedicated
-/// vsock relay on `K8S_API_PORT`).
 const INTERNAL_PORTS: [u16; 6] = [6443, 6444, 10250, 10256, 10257, 10259];
 
 static SERVICE: OnceLock<Arc<K8s>> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
-/// Set by the shutdown sequence once it stops waiting for the k8s stop thread
-/// ([`abandon_shutdown_stop`]). Kubernetes workload cleanup checks it before
-/// every command, so whatever is still running in the guest k8s service stops
-/// issuing `ctr` / `ip` / `nft` / unmount calls while the Docker stack stops,
-/// the process sweep runs, and the data disk is synced. A command already in
-/// flight fails harmlessly once containerd stops, and the sweep kills it.
 static SHUTDOWN_K8S_ABANDONED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// Set on the shutdown sequence's own k8s stop thread, the only caller that
-    /// keeps cleaning up after `SHUTTING_DOWN` is set.
     static IS_SHUTDOWN_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether Kubernetes workload cleanup must stop issuing commands: shutdown
-/// cut it off, or the VM is shutting down and this is not the shutdown stop
-/// itself (a reset or stop still holding `op_lock` yields so the shutdown
-/// stop can take over promptly).
 fn workload_cleanup_cut_off() -> bool {
     SHUTDOWN_K8S_ABANDONED.load(Ordering::SeqCst)
         || (SHUTTING_DOWN.load(Ordering::SeqCst) && !IS_SHUTDOWN_STOP.with(|c| c.get()))
 }
 
-/// Make a workload-cleanup command refuse to `exec` once shutdown has cut
-/// Kubernetes cleanup off. The check runs in the forked child, so a command
-/// forked after [`abandon_shutdown_stop`] (for example after the shutdown
-/// process sweep) never runs, closing the gap between the parent's
-/// [`workload_cleanup_cut_off`] check and the spawn.
 fn guard_cleanup_command(cmd: &mut Command) -> &mut Command {
     // SAFETY: the closure only performs an atomic load, which is
     // async-signal-safe.
@@ -159,9 +113,6 @@ fn guard_cleanup_command(cmd: &mut Command) -> &mut Command {
 static FORWARDED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
 static IMAGE_SYNC_LOCK: Mutex<SyncLogState> = Mutex::new(SyncLogState::new());
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-/// A k3s child that survived SIGKILL after its `Running` handle was dropped,
-/// tracked by its own exit notification (never by a reusable pid lookup).
-/// While it has not exited, nothing may read or modify the datastore.
 struct UnreapedK3s {
     pid: i32,
     has_exited: Box<dyn FnMut() -> bool + Send>,
@@ -176,7 +127,6 @@ fn note_unreaped_k3s(pid: i32, has_exited: impl FnMut() -> bool + Send + 'static
     });
 }
 
-/// Refuse datastore operations while an earlier k3s child has not exited.
 fn ensure_no_unreaped_k3s() -> Result<(), String> {
     let mut slot = UNREAPED_K3S.lock().unwrap_or_else(|e| e.into_inner());
     let Some(unreaped) = slot.as_mut() else {
@@ -193,8 +143,6 @@ fn ensure_no_unreaped_k3s() -> Result<(), String> {
     ))
 }
 
-/// Wrapper around `UnixStream` that checks `SHUTTING_DOWN` on socket read
-/// timeouts without losing partially read frame bytes.
 struct ShutdownReader<'a>(&'a mut UnixStream);
 
 impl Read for ShutdownReader<'_> {
@@ -233,8 +181,6 @@ pub fn active_internal_ports() -> &'static [u16] {
     }
 }
 
-/// NodePort and LoadBalancer ports exposed by Kubernetes services, reported
-/// to the host by `ports::watch` so `127.0.0.1:<port>` reaches the cluster.
 pub fn forwarded_ports() -> BTreeSet<u16> {
     if !ACTIVE.load(Ordering::Relaxed) {
         return BTreeSet::new();
@@ -245,16 +191,19 @@ pub fn forwarded_ports() -> BTreeSet<u16> {
         .clone()
 }
 
-/// The `k8s_args` and canonical JSON output of `k3s-config.yaml` (or `None`
-/// when absent) a k3s instance was started with.
-type StartSettings = (Vec<String>, Option<String>);
+struct StartSettings {
+    extra_args: Vec<String>,
+    normalized_config_json: Option<String>,
+}
 
 fn check_running_settings_match(
     running: &StartSettings,
     requested_args: &[String],
     requested_config_json: Option<&str>,
 ) -> Result<(), String> {
-    if running.0 == requested_args && running.1.as_deref() == requested_config_json {
+    if running.extra_args == requested_args
+        && running.normalized_config_json.as_deref() == requested_config_json
+    {
         return Ok(());
     }
     Err(
@@ -289,12 +238,10 @@ pub struct K8s {
     state: Mutex<State>,
 }
 
-/// Whether the host passed `kat.k8s=1` on the kernel command line.
 pub fn enabled_in_cmdline(cmdline: &str) -> bool {
     cmdline.split_whitespace().any(|arg| arg == "kat.k8s=1")
 }
 
-/// Start listening on [`K8S_PORT`]. Does not start k3s itself.
 pub fn start_service(
     reaper: Reaper,
     notifier: Notifier,
@@ -349,19 +296,10 @@ pub fn start_service(
     Ok(svc)
 }
 
-/// Mark the VM as shutting down so every guest Kubernetes operation (reset,
-/// start, helpers with `abort_on_shutdown`) stops at its next check and no new
-/// one starts. The shutdown sequence calls this first, before anything that
-/// could fail (such as spawning the stop thread).
 pub fn begin_shutdown() {
     SHUTTING_DOWN.store(true, Ordering::SeqCst);
 }
 
-/// Stop k3s for VM shutdown. Every guest Kubernetes operation (including
-/// reset) checks `SHUTTING_DOWN` between steps and runs long work in killable
-/// helpers that abort on shutdown, so `op_lock` is normally released quickly.
-/// The shutdown sequence runs this on its own thread and waits at most
-/// [`SHUTDOWN_K8S_BUDGET`]; see [`abandon_shutdown_stop`].
 pub fn stop_for_shutdown() {
     begin_shutdown();
     IS_SHUTDOWN_STOP.with(|c| c.set(true));
@@ -370,10 +308,6 @@ pub fn stop_for_shutdown() {
     }
 }
 
-/// Called by the shutdown sequence when [`stop_for_shutdown`] did not finish
-/// within [`SHUTDOWN_K8S_BUDGET`]: Kubernetes workload cleanup stops issuing
-/// commands, k3s and any helpers are left to the process sweep, and leftover
-/// mounts are detached by [`detach_mounts_for_shutdown`].
 pub fn abandon_shutdown_stop() {
     SHUTDOWN_K8S_ABANDONED.store(true, Ordering::SeqCst);
 }
@@ -433,15 +367,12 @@ fn write_atomic_inner(target: &Path, bytes: &[u8], forced_mode: Option<u32>) -> 
     sync_dir(parent)
 }
 
-/// fsync `dir` so a rename or link inside it survives a crash. The datastore
-/// version files must be durable before k3s is allowed to touch the datastore.
 fn sync_dir(dir: &Path) -> Result<(), String> {
     File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| format!("sync {}: {e}", dir.display()))
 }
 
-/// Swap the downloaded k3s binary into `bin` and record `version` in `version_file`.
 fn commit_installed_binary(
     tmp: &Path,
     bin: &Path,
@@ -451,9 +382,6 @@ fn commit_installed_binary(
     commit_installed_binary_with(tmp, bin, version_file, version, write_atomic)
 }
 
-/// Invalidate any previous version marker before swapping the executable into
-/// `bin`, so a failed or interrupted marker write cannot leave the previous
-/// version string describing the newly installed binary.
 fn commit_installed_binary_with(
     tmp: &Path,
     bin: &Path,
@@ -700,7 +628,6 @@ fn ensure_symlink(link: &str, target: &str) -> Result<(), String> {
             fs::remove_file(p).map_err(|e| format!("replace symlink {link}: {e}"))?;
         }
         Ok(meta) if meta.is_dir() => {
-            // Only remove an empty directory; never recursively delete unrelated files.
             fs::remove_dir(p).map_err(|e| {
                 format!(
                     "refusing to replace non-empty directory {link} with symlink to {target}: {e}"

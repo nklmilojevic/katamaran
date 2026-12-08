@@ -1,5 +1,3 @@
-//! A blocking client for the daemon's control API (see [`crate::api`]).
-
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -29,7 +27,6 @@ impl Client {
         })
     }
 
-    /// Connect to this home's daemon, if one is running.
     pub fn connect_default() -> anyhow::Result<Client> {
         let path = socket_path()?;
         Client::connect(&path).with_context(|| {
@@ -70,8 +67,6 @@ impl Client {
         }
     }
 
-    /// Like [`Client::call`], passing the notifications that arrive before
-    /// the response to `on_note` as (method, params).
     pub fn call_notified(
         &mut self,
         call: &Call,
@@ -102,8 +97,6 @@ impl Client {
         Ok(serde_json::from_value(self.call(&Call::Status)?)?)
     }
 
-    /// Follow a log: `on_chunk` gets the tail, then every addition, until it
-    /// returns false or the daemon goes away.
     pub fn follow(
         &mut self,
         params: api::LogsParams,

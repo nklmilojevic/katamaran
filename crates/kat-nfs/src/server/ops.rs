@@ -1,5 +1,3 @@
-//! File and directory mutation/I/O operations for the NFSv3 server.
-
 use std::os::fd::OwnedFd;
 use std::time::Instant;
 
@@ -72,7 +70,6 @@ impl Server {
         }
     }
 
-    /// The opened regular file behind `id`, checked to still be that file.
     fn open_file(&self, id: Id, flags: libc::c_int) -> R<(OwnedFd, Stat)> {
         match self.kind(id)? {
             Kind::Virtual(_) => return Err(ISDIR),
@@ -109,8 +106,6 @@ impl Server {
             return Ok(());
         }
         let max_count = ((i64::MAX as u64 - off).min(count as u64)) as usize;
-        // Read straight into the reply: status, post-read attributes, count,
-        // eof, then the data as an opaque.
         let mark = w.len();
         w.u32(OK);
         let attr_pos = w.len();
@@ -163,8 +158,6 @@ impl Server {
         Ok(fattr(&fsops::fstat(&fd).map_err(st_err)?, id, cred))
     }
 
-    /// Record a new entry and give it the directory's owner unless the
-    /// client named one.
     fn adopt(
         &self,
         dir: Id,
@@ -209,7 +202,6 @@ impl Server {
     ) -> R<(Id, [u8; HANDLE_LEN], Fattr)> {
         let name = self.new_name(name)?;
         if self.is_vfile(dir, name) {
-            // UNCHECKED would open the file for writing.
             return Err(if let Create::Unchecked(_) = how {
                 ACCES
             } else {
@@ -244,7 +236,6 @@ impl Server {
                         setup
                     }
                     Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-                        // A retransmission of a create that already worked.
                         let st = fsops::statat(&d, name).map_err(st_err)?;
                         if st.is_reg() && st.atime.0 == a as i64 && st.mtime.0 == m as i64 {
                             let (id, fh) = self
@@ -298,7 +289,7 @@ impl Server {
                     if created_new {
                         let uid = s.uid.map_or(parent.st.uid, |u| stored(u, cred.uid));
                         let gid = s.gid.map_or(parent.st.gid, |g| stored(g, cred.gid));
-                        // Own before chmod so setuid/setgid bits are not stripped on Linux.
+                        // EXTERNAL: Own before chmod so setuid/setgid bits are not stripped on Linux.
                         fsops::fchown(&fd, Some(uid), Some(gid)).map_err(st_err)?;
                         fsops::fchmod(&fd, mode).map_err(st_err)?;
                     }
@@ -345,8 +336,6 @@ impl Server {
                 fsops::openat(&d, name, libc::O_RDONLY | libc::O_DIRECTORY, 0).map_err(st_err)?;
             let uid = s.uid.map_or(parent.st.uid, |u| stored(u, cred.uid));
             let gid = s.gid.map_or(parent.st.gid, |g| stored(g, cred.gid));
-            // Own before chmod so setgid bits are not stripped on Linux; exactly the
-            // mode asked for, whatever the process umask.
             fsops::fchown(&fd, Some(uid), Some(gid)).map_err(st_err)?;
             fsops::fchmod(&fd, mode).map_err(st_err)?;
             if s.atime.is_some() || s.mtime.is_some() {
@@ -412,7 +401,7 @@ impl Server {
         let src = fsops::statat(&fd, fname).map_err(st_err)?;
         let dst = fsops::statat(&td, tname).ok();
         fsops::renameat(&fd, fname, &td, tname).map_err(st_err)?;
-        // POSIX rename between two hard links to the same file is a no-op.
+        // EXTERNAL: POSIX rename between two hard links to the same file is a no-op.
         if dst.is_some_and(|d| d.ident() == src.ident()) {
             return Ok(());
         }

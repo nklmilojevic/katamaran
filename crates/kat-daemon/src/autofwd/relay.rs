@@ -16,14 +16,9 @@ const LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const COPY_BUF_SIZE: usize = 64 << 10;
 const RELAY_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How the Mac's forwarded listener reaches the container's service inside the guest.
 #[derive(Clone, Debug)]
 pub enum Upstream {
-    /// Dial `kat-init`'s `AUTO_FORWARD_PORT` Unix socket and send the target
-    /// port as a `u16` little-endian header first.
     AutoForward(PathBuf),
-    /// Dial `<dir>/<port>.sock` directly (backed by gvproxy's host-side Unix
-    /// forwarder; no port header).
     PerPort(PathBuf),
 }
 
@@ -109,12 +104,6 @@ struct LiveRelaysInner {
     next_id: u64,
 }
 
-/// Registry of active client relay tasks for one forwarder session.
-///
-/// Removing a single port only stops that port's accept tasks so in-flight
-/// connections outlive the removal; tearing down the entire forwarder signals
-/// cancellation across all relay tasks and drains them bounded by
-/// [`RELAY_DRAIN_TIMEOUT`].
 #[derive(Clone)]
 pub(super) struct LiveRelays {
     state: Arc<Mutex<LiveRelaysInner>>,

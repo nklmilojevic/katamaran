@@ -1,74 +1,29 @@
-//! Re-label an amd64-only OCI image as the guest's native platform so
-//! Kubernetes can run it under the registered x86-64 emulator.
-//!
-//! containerd's CRI image service (through at least v2.4) resolves every
-//! image against the node platform (`linux/arm64` and its arm variants), with
-//! no configuration to accept other platforms. An image that only has a
-//! `linux/amd64` manifest locally is therefore invisible to kubelet even though
-//! the binfmt-registered emulator (Rosetta or qemu) runs its binaries fine, as
-//! `docker run` does.
-//!
-//! Rewriting is purely metadata-driven so neither guest PID 1 memory nor the
-//! shared guest data disk ever holds a second copy of image layers:
-//!
-//! 1. [`prepare_rewrite_from_store`] traverses the OCI descriptor graph in
-//!    `moby`'s content store within a strict aggregate metadata byte and blob
-//!    budget (reading only JSON metadata blobs, never layer payloads, and
-//!    dropping parsed JSON trees before recursing), selects a locally complete
-//!    `linux/amd64` variant, and computes the rewritten `linux/<native_arch>`
-//!    config and manifest while retaining the original layer descriptors.
-//! 2. [`crate::containerd_grpc::publish_rewritten_image`] links those existing
-//!    shared layer blobs into `k8s.io` via containerd's shared-content gRPC
-//!    commit path (zero disk copies, zero layer bytes transferred), writes only
-//!    the rewritten config and manifest blobs with GC child labels, re-checks
-//!    the `moby` source digest, and publishes the tag in `k8s.io`.
-
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-/// Aggregate cap on raw JSON metadata bytes read across the entire descriptor
-/// graph walk and rewrite of one image. Generously above 4 MiB so large
-/// configs/indexes succeed, while strictly bounding guest PID 1 heap even
-/// across nested indexes.
 pub const MAX_TOTAL_METADATA_BYTES: usize = 16 << 20;
 
-/// Cap on the number of metadata blobs inspected during a single image walk so
-/// pathological indexes cannot spin or exhaust PID 1 memory.
 const MAX_METADATA_BLOBS: usize = 64;
 
-/// Cap on the number of uncached content-store stat lookups (`Content.Info`)
-/// performed while walking a single image's descriptor graph. Each uncached
-/// digest queried via [`BlobStore::batch_blob_sizes`] during prefetch also
-/// consumes one lookup from this budget.
 pub(crate) const MAX_STAT_LOOKUPS: usize = 512;
 
-/// Number of platform-eligible child digests (or leaf layers) prefetched per
-/// bounded batch presence query so trailing absent siblings are not queried
-/// once an ideal baseline candidate is found earlier in the index.
 const PREFETCH_BATCH_SIZE: usize = 64;
 
-/// Maximum OCI index nesting depth traversed per branch. Hitting this cap fails
-/// only the overly deep branch so shallower sibling manifests remain usable.
 const MAX_INDEX_DEPTH: usize = 4;
 
 const MT_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const MT_DOCKER_LIST: &str = "application/vnd.docker.distribution.manifest.list.v2+json";
 const MT_OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
-/// Typed error returned by [`BlobStore::read_json_blob`] so metadata-budget
-/// exhaustion can be distinguished from fatal content-store I/O errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobReadError {
-    /// The requested blob alone exceeded the remaining `max_bytes` budget.
     TooLarge(String),
-    /// Any other store, command, or I/O failure.
     Other(String),
 }
 
-/// Platform fields extracted from an OCI image config JSON blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigPlatform {
     pub os: String,
@@ -77,37 +32,16 @@ pub struct ConfigPlatform {
     pub os_features: Vec<String>,
 }
 
-/// Read-only content-addressed blob lookup backed by containerd's `moby`
-/// content store (or an in-memory map in tests).
 pub trait BlobStore {
-    /// Look up the authoritative stored size (in bytes) of `digest`
-    /// (`sha256:<hex>`).
-    ///
-    /// Returns `Ok(Some(size))` when present locally, `Ok(None)` when absent
-    /// (`NOT_FOUND`), or `Err(...)` on store/RPC failure.
     fn blob_size(&mut self, digest: &str) -> Result<Option<u64>, String>;
 
-    /// Batch presence and size lookup for `digests`, returning ONLY the subset
-    /// of digests that exist locally along with their authoritative byte sizes.
-    /// Absent digests are omitted from the returned map.
     fn batch_blob_sizes(&mut self, digests: &[&str]) -> Result<HashMap<String, u64>, String>;
 
-    /// Read a JSON metadata blob, failing with [`BlobReadError::TooLarge`]
-    /// before fetching its payload when the blob's authoritative stored size
-    /// exceeds `max_bytes`.
     fn read_json_blob(&mut self, digest: &str, max_bytes: usize) -> Result<Vec<u8>, BlobReadError>;
 
-    /// Stream-inspect `(os, architecture, variant, os.features)` of a config
-    /// JSON blob without buffering the full blob or enforcing the rewrite
-    /// metadata byte budget (so >16 MiB platformless native configs never
-    /// block native sync).
     fn inspect_config_platform(&mut self, digest: &str) -> Result<Option<ConfigPlatform>, String>;
 }
 
-/// True when `name` is pinned to a content digest (e.g. `repo@sha256:...`,
-/// `repo:tag@sha256:...`, or a bare `sha256:...` digest) rather than a mutable
-/// tag. Rewritten manifests have a new digest and must never be published under
-/// a digest-pinned reference.
 pub fn is_digest_reference(name: &str) -> bool {
     if name.contains('@') {
         return true;
@@ -119,9 +53,9 @@ pub fn is_digest_reference(name: &str) -> bool {
     )
 }
 
-/// Strict native platform specification matching containerd's
-/// `platforms.OnlyStrict(platforms.DefaultSpec())` (used by
-/// `ctr images export --local`).
+// EXTERNAL: Strict native platform specification matching containerd's
+// `platforms.OnlyStrict(platforms.DefaultSpec())` (used by
+// `ctr images export --local`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativePlatform<'a> {
     pub os: &'a str,
@@ -156,20 +90,11 @@ impl<'a> NativePlatform<'a> {
     }
 }
 
-/// Platforms listed by `ctr images ls` that match the guest's strict native
-/// platform (`platforms.DefaultStrict()`), including normalized variant.
-///
-/// Katamaran's arm64 guest kernel disables `CONFIG_COMPAT` (no 32-bit ARM
-/// execution) and `ctr images export --local` defaults to `DefaultStrict()`
-/// (`linux/arm64`, where `8`, `v8`, and `v8.0` normalize to baseline `""`,
-/// rejecting both `linux/arm/*` and non-baseline variants such as
-/// `linux/arm64/v8.2`).
 pub fn has_native_platform(platforms: &str, native_arch: &str) -> bool {
     let target = NativePlatform::linux(native_arch, None);
     platform_list(platforms).any(|(os, arch, var)| target.matches_strict(os, arch, var, &[]))
 }
 
-/// True when `ctr images ls` lists a `linux/amd64` platform variant.
 pub fn has_amd64_platform(platforms: &str) -> bool {
     platform_list(platforms).any(|(os, arch, _)| {
         os.eq_ignore_ascii_case("linux") && normalize_arch_variant(arch, None).0 == "amd64"
@@ -186,8 +111,8 @@ fn platform_list(platforms: &str) -> impl Iterator<Item = (&str, &str, Option<&s
     })
 }
 
-/// Normalize `(architecture, variant)` following containerd's
-/// `platforms.Normalize` rules.
+// EXTERNAL: Normalize amd64 and arm64 `(architecture, variant)` pairs following containerd's
+// `platforms.Normalize` rules.
 fn normalize_arch_variant(arch: &str, variant: Option<&str>) -> (String, Option<String>) {
     let arch = arch.to_ascii_lowercase();
     let variant = variant
@@ -229,8 +154,6 @@ fn format_amd64_platform(variant: Option<&str>) -> String {
     }
 }
 
-/// Rank amd64 platforms so baseline `linux/amd64` is preferred over
-/// microarchitecture variants when multiple amd64 variants are locally complete.
 fn amd64_platform_rank(platform: &str) -> (u8, &str) {
     match platform {
         "linux/amd64" => (0, ""),
@@ -241,75 +164,33 @@ fn amd64_platform_rank(platform: &str) -> (u8, &str) {
     }
 }
 
-/// Metadata-only rewrite plan built purely from `moby`'s content store without
-/// reading or copying any layer payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewritePlan {
-    /// Expected target digest of the top-level image in `moby`.
     pub source_digest: String,
-    /// Selected `linux/amd64[/variant]` platform string (preserving the root
-    /// index's immediate descriptor platform when explicit).
     pub selected_platform: String,
-    /// Ordered `sha256:<hex>` layer digests referenced by the rewritten
-    /// manifest (matching containerd's `containerd.io/gc.ref.content.l.<idx>`
-    /// GC label order).
     pub layer_digests: Vec<String>,
-    /// Rewritten `linux/<native_arch>` config blob hex digest and bytes.
     pub new_config_hex: String,
     pub new_config_bytes: Vec<u8>,
-    /// Rewritten single-platform manifest blob hex digest, bytes, and media type.
     pub new_manifest_hex: String,
     pub new_manifest_bytes: Vec<u8>,
     pub manifest_media_type: String,
-    /// Target native architecture (e.g. `"arm64"`).
     pub native_arch: String,
 }
 
-/// Result of [`prepare_rewrite_from_store`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrepareRewrite {
-    /// A locally complete `linux/amd64` manifest was found and rewritten.
     Ready(Box<RewritePlan>),
-    /// The root blob exists, but no complete `linux/amd64` manifest is locally
-    /// present in the content store.
     NotAvailable,
-    /// The root digest itself is absent from the content store (concurrent
-    /// retag or deletion).
     RootMissing,
 }
 
-/// Result of [`has_complete_native_manifest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeManifestCheck {
-    /// A locally complete `linux/<native_arch>` manifest (manifest, config,
-    /// and all layer blobs) is present in the content store.
     Complete,
-    /// The root blob exists, but no complete `linux/<native_arch>` manifest is
-    /// present locally (strictly matching `native_arch`, never accepting
-    /// 32-bit `linux/arm/*` fallbacks).
     Incomplete,
-    /// The root digest itself is absent from the content store (concurrent
-    /// retag or deletion).
     RootMissing,
 }
 
-/// Verify whether `root_digest` in `store` resolves to a locally complete
-/// native manifest under containerd v2.4.2's `images.Manifest` +
-/// `platforms.OnlyStrict(target)` selection rules.
-///
-/// Specifically:
-/// - Matches `(os, architecture, variant)` strictly against `target` (never
-///   accepting 32-bit `linux/arm/*` or non-baseline variants such as
-///   `linux/arm64/v8.2` on a baseline `linux/arm64` guest).
-/// - Follows containerd's `images.Manifest` stable descriptor ranking and
-///   `limit = 1` selection (explicit matching platform before platformless,
-///   descending `os.features` length, preserving index order on ties): if the
-///   selected descriptor is missing locally, returns `Incomplete` immediately
-///   rather than scanning past it to a later sibling that containerd won't pick.
-/// - When the selected descriptor explicitly declares a strictly matching
-///   platform, verifies config and layer presence via stat lookups without
-///   fetching the config JSON body (so large native image configs > 16 MiB
-///   never hit the rewrite metadata byte budget).
 pub fn has_complete_native_manifest(
     root_digest: &str,
     target: NativePlatform<'_>,
@@ -347,19 +228,12 @@ pub fn has_complete_native_manifest(
     Ok(NativeManifestCheck::Incomplete)
 }
 
-/// Digests of a rewritten image published into `k8s.io`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rewritten {
-    /// Digest of the new single-platform manifest.
     pub manifest: String,
-    /// Digest of the new image config (the image ID kubelet sees).
     pub config: String,
 }
 
-/// Resolve a locally complete `linux/amd64` manifest from `store` starting at
-/// `root_digest`, rewrite its config and manifest for `linux/<native_arch>`,
-/// and return a metadata-only [`RewritePlan`] without reading or copying any
-/// layer payloads.
 pub fn prepare_rewrite_from_store(
     root_digest: &str,
     native_arch: &str,
@@ -397,8 +271,6 @@ fn build_rewrite_plan(
     native_arch: &str,
     cand: Candidate,
 ) -> Result<RewritePlan, String> {
-    // Parse and rewrite config first, then drop the Value immediately before
-    // parsing the manifest so peak parsed JSON stays at one document.
     let (new_config_hex, new_config_bytes) = {
         let mut config: Value = serde_json::from_slice(&cand.config_bytes)
             .map_err(|e| format!("parse image config: {e}"))?;
@@ -421,7 +293,7 @@ fn build_rewrite_plan(
             .ok_or("manifest config is not an object")?;
         config_desc.insert("digest".into(), json!(format!("sha256:{new_config_hex}")));
         config_desc.insert("size".into(), json!(new_config_bytes.len()));
-        // Drop any OCI inline `data` bytes so the rewritten descriptor cannot
+        // EXTERNAL: Drop any OCI inline `data` bytes so the rewritten descriptor cannot
         // carry the original amd64 config bytes alongside the new digest/size.
         config_desc.remove("data");
 
@@ -485,9 +357,6 @@ enum PrefetchOutcome {
     BudgetExhausted(String),
 }
 
-/// Wrapper enforcing aggregate byte, metadata-blob, and stat-lookup caps across
-/// an image's descriptor graph walk, while caching per-digest stat results so
-/// each digest is queried at most once.
 struct BudgetedStore<'a, S: BlobStore> {
     inner: &'a mut S,
     remaining_bytes: usize,
@@ -530,9 +399,6 @@ impl<'a, S: BlobStore> BudgetedStore<'a, S> {
         Ok(StatOutcome::Size(size))
     }
 
-    /// Populate `size_cache` for uncached digests in `digests` up to
-    /// `remaining_stats` using a bounded batch presence query so total stat
-    /// RPCs stay strictly bounded by `MAX_STAT_LOOKUPS`.
     fn prefetch_sizes(&mut self, digests: &[&str]) -> Result<PrefetchOutcome, String> {
         let mut seen = HashSet::new();
         let uncached: Vec<&str> = digests
@@ -667,9 +533,6 @@ impl PlatformDesc {
         true
     }
 
-    /// Strict match matching containerd's `platforms.OnlyStrict(target)`
-    /// (requires explicit `os` and `architecture`, matching normalized
-    /// `variant`, and every required `os.features` entry supported by `target`).
     fn matches_strict(&self, target: NativePlatform<'_>) -> bool {
         let (Some(os), Some(arch)) = (self.os.as_deref(), self.architecture.as_deref()) else {
             return false;
@@ -677,8 +540,6 @@ impl PlatformDesc {
         target.matches_strict(os, arch, self.variant.as_deref(), &self.os_features)
     }
 
-    /// Explicit normalized `linux/amd64[/variant]` selector when this
-    /// descriptor declares an architecture; `None` when omitted.
     fn explicit_amd64_selector(&self) -> Option<String> {
         self.architecture.as_ref()?;
         Some(format_amd64_platform(self.variant.as_deref()))
@@ -703,16 +564,10 @@ struct Candidate {
     desc_media_type: Option<String>,
     manifest_bytes: Vec<u8>,
     config_bytes: Vec<u8>,
-    /// Leaf platform used to prefer baseline `linux/amd64` over microarch variants.
     leaf_platform: String,
-    /// Selected platform preserving the root index's immediate descriptor
-    /// platform when explicit.
     selected_platform: String,
 }
 
-/// Parse a JSON blob into a compact [`ParsedBlob`] and immediately drop the
-/// intermediate `serde_json::Value` so parent JSON trees are never held across
-/// recursive calls.
 fn classify_blob(raw: &[u8], desc_media_type: Option<&str>) -> Option<ParsedBlob> {
     let parsed: Value = serde_json::from_slice(raw).ok()?;
     let media_type = desc_media_type
@@ -766,8 +621,6 @@ fn classify_blob(raw: &[u8], desc_media_type: Option<&str>) -> Option<ParsedBlob
     })
 }
 
-/// Parse only `(os, architecture, variant)` from a config blob and immediately
-/// drop the `serde_json::Value`.
 fn inspect_config_platform(raw: &[u8]) -> Option<(String, String, Option<String>)> {
     let parsed: Value = serde_json::from_slice(raw).ok()?;
     let os = parsed.get("os")?.as_str()?.to_string();
@@ -779,16 +632,12 @@ fn inspect_config_platform(raw: &[u8]) -> Option<(String, String, Option<String>
     Some((os, arch, variant))
 }
 
-/// Stream-parse only top-level `os`, `architecture`, `variant`, and
-/// `os.features` from an OCI/Docker image config JSON stream using O(1) memory,
-/// skipping arbitrarily large fields (e.g. >16 MiB `history` or `config.Labels`)
-/// without buffering the config blob.
-///
-/// Always drains trailing bytes after the closing `}` so upstream producers
-/// such as `ctr content get` exit cleanly without `EPIPE`.
 pub fn parse_config_platform_reader(r: impl Read) -> Result<Option<ConfigPlatform>, String> {
     let mut scanner = JsonStreamScanner::new(r);
     let result = scanner.parse_config_platform()?;
+    // EXTERNAL: Drain `ctr content get` stdout to EOF so trailing bytes past the
+    // closing brace do not leave the subprocess writing to a closed pipe before
+    // `linux/k8s/images/ctr.rs::inspect_ctr_config_platform` checks for a zero exit status.
     scanner.drain_to_eof()?;
     Ok(result)
 }
@@ -871,7 +720,6 @@ impl<R: Read> JsonStreamScanner<R> {
         Ok(None)
     }
 
-    /// Skip the remainder of a JSON string after its opening `"` has been consumed.
     fn skip_string_rest(&mut self) -> Result<bool, String> {
         while let Some(b) = self.next_byte()? {
             match b {
@@ -883,8 +731,6 @@ impl<R: Read> JsonStreamScanner<R> {
         Ok(false)
     }
 
-    /// Read a JSON string starting at its opening `"` up to `max_raw_bytes`,
-    /// delegating escape/UTF-16 decoding to `serde_json` on the bounded slice.
     fn read_bounded_string(&mut self, max_raw_bytes: usize) -> Result<BoundedString, String> {
         if self.next_byte()? != Some(b'"') {
             return Ok(BoundedString::Invalid);
@@ -894,12 +740,13 @@ impl<R: Read> JsonStreamScanner<R> {
         let mut escaped = false;
         while let Some(b) = self.next_byte()? {
             if raw.len() >= max_raw_bytes {
-                if escaped {
-                    // Already consumed the escaped byte `b`; continue scanning.
-                } else if b == b'"' {
-                    return Ok(BoundedString::TooLong);
-                } else if b == b'\\' && self.next_byte()?.is_none() {
-                    return Ok(BoundedString::Invalid);
+                if !escaped {
+                    if b == b'"' {
+                        return Ok(BoundedString::TooLong);
+                    }
+                    if b == b'\\' && self.next_byte()?.is_none() {
+                        return Ok(BoundedString::Invalid);
+                    }
                 }
                 return if self.skip_string_rest()? {
                     Ok(BoundedString::TooLong)
@@ -922,7 +769,6 @@ impl<R: Read> JsonStreamScanner<R> {
         Ok(BoundedString::Invalid)
     }
 
-    /// Skip any JSON value in O(1) memory without recursion.
     fn skip_value(&mut self) -> Result<bool, String> {
         let Some(first) = self.skip_ws()? else {
             return Ok(false);
@@ -992,7 +838,6 @@ impl<R: Read> JsonStreamScanner<R> {
                         }
                     }
                     BoundedString::TooLong => {
-                        // Preserve non-emptiness if an unexpectedly long feature name exists.
                         if features.len() < 256 {
                             features.push("<oversized-os-feature>".into());
                         }
@@ -1123,14 +968,6 @@ impl<R: Read> JsonStreamScanner<R> {
     }
 }
 
-/// Walk `digest` (a manifest, or an OCI index / Docker manifest list, including
-/// nested and platform-less descriptors) to find a locally complete
-/// `linux/amd64` image manifest.
-///
-/// Hitting [`MAX_INDEX_DEPTH`] or exhausting the metadata byte/blob budget only
-/// stops the affected branch/ranking (recording the first error in `notes`) so
-/// any already-found complete candidate is preserved, while fatal store read
-/// errors still propagate immediately.
 fn walk_amd64_manifest<S: BlobStore>(
     digest: &str,
     desc_media_type: Option<&str>,
@@ -1176,8 +1013,6 @@ fn walk_amd64_manifest<S: BlobStore>(
             notes,
         ),
         ParsedBlob::Index(children) => {
-            // Drop `raw` immediately before recursing so ancestor index bytes
-            // are never retained on the stack.
             drop(raw);
             if depth >= MAX_INDEX_DEPTH {
                 if notes.depth_err.is_none() {
@@ -1401,14 +1236,11 @@ fn walk_native_manifest<S: BlobStore>(
                 }
                 return Ok(false);
             }
-            // Mirror containerd v2.4.2's `images.Manifest` (`LimitManifests` +
-            // `OnlyStrict(target)`): keep only descriptors with omitted platform
-            // or strict platform match, stable-sort explicit platform matches
-            // ahead of omitted platform (preserving index order on ties, since
-            // `onlyStrict.Less` is false between two matching descriptors), then
-            // take ONLY the first entry (`limit = 1`). Never scan past a missing
-            // selected descriptor to a later equally ranked sibling that
-            // containerd will not select.
+            // EXTERNAL: For a featureless `linux/<arch>` target, containerd v2.4.2's
+            // `images.Manifest` (`core/images/image.go`, with `OnlyStrict(target)`) keeps omitted-platform
+            // and strict-match descriptors, places explicit matches ahead of omitted-platform
+            // entries while preserving index order on ties (`onlyStrict.Less` is false between
+            // equal matches), and selects only the first entry (`limit = 1`).
             let mut matching: Vec<ChildDescriptor> = children
                 .into_iter()
                 .filter(|c| match &c.platform {
@@ -1424,7 +1256,7 @@ fn walk_native_manifest<S: BlobStore>(
             let Some(selected) = matching.into_iter().next() else {
                 return Ok(false);
             };
-            // Only the immediate selected descriptor's platform can skip
+            // EXTERNAL: Only the immediate selected descriptor's platform can skip
             // reading the leaf config — never inherit an ancestor index's
             // platform into a platformless leaf (matching containerd v2.4.2's
             // `images.Manifest`).
@@ -1484,16 +1316,12 @@ fn resolve_native_leaf_manifest<S: BlobStore>(
         }
     }
 
-    // When the leaf descriptor itself explicitly declared a strictly matching
-    // native platform (e.g. `linux/arm64`), containerd's `images.Manifest`
-    // trusts that descriptor platform without opening the config body.
+    // EXTERNAL: containerd v2.4.2's `images.Manifest` uses an explicit matching
+    // platform on the selected leaf descriptor without opening the config body.
     if explicit_platform_matched {
         return Ok(true);
     }
 
-    // For a single-manifest root or a platformless leaf descriptor, stream-read
-    // only the config's platform fields without buffering the full blob or
-    // hitting the 16 MiB amd64-rewrite metadata byte cap.
     let Some(cfg) = store.inspect_config_platform(&config_digest)? else {
         return Ok(false);
     };
@@ -1521,11 +1349,8 @@ mod tests {
 
     struct MemStore {
         blobs: HashMap<String, Vec<u8>>,
-        /// Optional digest whose read triggers a fatal (non-budget) I/O error.
         fail_digest: Option<String>,
-        /// Digests that must never be read (only checked via `blob_size`/`batch_blob_sizes`).
         forbid_read: Vec<String>,
-        /// Recorded batch sizes passed to `batch_blob_sizes`.
         batch_sizes: Vec<usize>,
     }
 
@@ -1776,8 +1601,6 @@ mod tests {
 
     #[test]
     fn enforces_aggregate_metadata_byte_budget_when_no_candidate_found() {
-        // Five 4 MiB JSON blobs (20 MiB total) exceed MAX_TOTAL_METADATA_BYTES (16 MiB)
-        // even though each individual blob is well below the limit.
         let mut store = MemStore::new();
         let pad = "a".repeat(4 << 20);
         let mut children = Vec::new();
@@ -1805,10 +1628,6 @@ mod tests {
         assert!(err.contains("aggregate limit"), "{err}");
     }
 
-    /// Regression test: when an index lists a complete `linux/amd64/v3`
-    /// candidate first and later siblings exhaust either the 64-blob budget or
-    /// the 16 MiB aggregate byte budget while searching for a baseline variant,
-    /// `prepare_rewrite_from_store` must keep the already-found `v3` candidate.
     #[test]
     fn keeps_complete_amd64_v3_candidate_when_ranking_exhausts_blob_or_byte_budget() {
         let mut store = MemStore::new();
@@ -1833,7 +1652,6 @@ mod tests {
             .unwrap(),
         );
 
-        // 1. Exhaust 64-blob budget after the v3 candidate.
         let mut many_children = vec![json!({
             "mediaType": MT_OCI_MANIFEST,
             "digest": v3_m_d,
@@ -1868,7 +1686,6 @@ mod tests {
         assert_eq!(plan_blobs.selected_platform, "linux/amd64/v3");
         assert_eq!(plan_blobs.layer_digests, vec![layer_d.clone()]);
 
-        // 2. Exhaust 16 MiB aggregate byte budget after the v3 candidate.
         let pad = "b".repeat(4 << 20);
         let mut heavy_children = vec![json!({
             "mediaType": MT_OCI_MANIFEST,
@@ -1904,7 +1721,6 @@ mod tests {
         assert_eq!(plan_bytes.selected_platform, "linux/amd64/v3");
         assert_eq!(plan_bytes.layer_digests, vec![layer_d]);
 
-        // 3. When NO usable candidate exists and blob budget runs out, surface the budget error.
         let mut no_cand_children = Vec::new();
         for i in 0..(MAX_METADATA_BLOBS + 5) {
             let filler = store.insert(
@@ -1932,7 +1748,6 @@ mod tests {
             "{err}"
         );
 
-        // 4. Fatal non-budget read failures still propagate rather than being swallowed.
         let broken_sibling = store.insert(b"placeholder".to_vec());
         let fatal_root = store.insert(
             serde_json::to_vec(&json!({
@@ -2259,10 +2074,6 @@ mod tests {
         assert!(!is_digest_reference("localhost:5000/app:latest"));
     }
 
-    /// Regression test: oversized metadata siblings must be rejected before
-    /// fetching their payloads (based on authoritative stored size, not the
-    /// index's declared size) and must not block a smaller valid amd64 sibling
-    /// listed afterward.
     #[test]
     fn oversized_siblings_reject_before_fetching_payload_and_allow_later_small_candidate() {
         struct SizeGuardedStore {
@@ -2322,7 +2133,6 @@ mod tests {
         let layer_d = format!("sha256:{}", "1".repeat(64));
         store.sizes.insert(layer_d.clone(), 1024);
 
-        // Two oversized local siblings whose index descriptors falsely claim size: 64.
         let oversized_a = format!("sha256:{}", "a".repeat(64));
         let oversized_b = format!("sha256:{}", "b".repeat(64));
         store
@@ -2381,11 +2191,6 @@ mod tests {
         );
     }
 
-    /// Regression test: 256 distinct absent `linux/amd64` descriptors (4
-    /// prefetch chunks, within `MAX_STAT_LOOKUPS`) listed before the only
-    /// locally complete `linux/amd64` descriptor in an OCI index succeed and
-    /// return the complete candidate (`> MAX_STAT_LOOKUPS` budget exhaustion
-    /// is covered by `prefetch_sizes_enforces_max_stat_lookups_and_bounds_cache`).
     #[test]
     fn absent_eligible_siblings_within_budget_find_complete_candidate() {
         let mut store = MemStore::new();
@@ -2484,7 +2289,6 @@ mod tests {
             "prefetch queried {total_prefetched} digests > {MAX_STAT_LOOKUPS}"
         );
 
-        // Also verify `BudgetedStore.size_cache` stays capped at MAX_SIZE_CACHE_ENTRIES.
         let mut raw = MemStore::new();
         let mut budgeted = BudgetedStore::new(
             &mut raw,
@@ -2499,11 +2303,6 @@ mod tests {
         assert!(budgeted.size_cache.len() <= MAX_SIZE_CACHE_ENTRIES);
     }
 
-    /// Regression test: an OCI index advertising `linux/arm64` (whose blobs are
-    /// missing), `linux/arm/v7` (locally complete), and `linux/amd64` (locally
-    /// complete) must NOT be treated as native `arm64` complete — `arm/v7` is
-    /// unusable on Katamaran's kernel without CONFIG_COMPAT, so sync must fall
-    /// through to rewriting `linux/amd64`.
     #[test]
     fn native_manifest_check_rejects_32bit_arm_fallback_when_arm64_missing() {
         let mut store = MemStore::new();
@@ -2553,7 +2352,6 @@ mod tests {
                      "platform": {"os": "linux", "architecture": "arm64"}},
                     {"mediaType": MT_OCI_MANIFEST, "digest": arm32_manifest, "size": 128,
                      "platform": {"os": "linux", "architecture": "arm", "variant": "v7"}},
-                    // Also include a platformless descriptor pointing to the 32-bit arm/v7 manifest.
                     {"mediaType": MT_OCI_MANIFEST, "digest": arm32_manifest, "size": 128},
                     {"mediaType": MT_OCI_MANIFEST, "digest": amd64_manifest, "size": 128,
                      "platform": {"os": "linux", "architecture": "amd64"}},
@@ -2577,13 +2375,6 @@ mod tests {
         assert_eq!(plan.layer_digests, vec![amd64_layer]);
     }
 
-    /// Regression test: `has_complete_native_manifest` follows containerd v2.4.2's
-    /// `images.Manifest` (`LimitManifests(..., 1)` + `OnlyStrict`) stable-first
-    /// selection: a missing first `linux/arm64` descriptor is NEVER masked by a
-    /// complete second equally ranked `linux/arm64` sibling, so fallback to a
-    /// complete `linux/amd64` sibling remains available; explicit `linux/arm64/v8`
-    /// still beats an earlier platformless entry; missing layers report
-    /// `Incomplete`; and absent roots report `RootMissing`.
     #[test]
     fn native_manifest_check_follows_containerd_stable_first_selection() {
         let mut store = MemStore::new();
@@ -2638,7 +2429,6 @@ mod tests {
         );
         let target = NativePlatform::linux("arm64", None);
 
-        // 1. Missing layer on selected arm64 manifest -> Incomplete.
         let incomplete_idx = store.insert(
             serde_json::to_vec(&json!({
                 "schemaVersion": 2,
@@ -2657,10 +2447,6 @@ mod tests {
             NativeManifestCheck::Incomplete
         );
 
-        // 2. Two equally ranked `linux/arm64` entries where the first is missing
-        //    locally and the second + `linux/amd64` are complete: containerd
-        //    selects the first entry (`limit = 1`), so the probe MUST return
-        //    `Incomplete` (allowing sync to fall back to rewriting `amd64`).
         let missing_first_arm64 = format!("sha256:{}", "d".repeat(64));
         let shadowed_idx = store.insert(
             serde_json::to_vec(&json!({
@@ -2688,8 +2474,6 @@ mod tests {
         };
         assert_eq!(plan.layer_digests, vec![amd64_layer]);
 
-        // 3. Explicit `linux/arm64/v8` descriptor ranks strictly ahead of an
-        //    earlier platformless entry (matching `LimitManifests`) -> Complete.
         let missing_platformless = format!("sha256:{}", "e".repeat(64));
         let explicit_wins_idx = store.insert(
             serde_json::to_vec(&json!({
@@ -2708,7 +2492,6 @@ mod tests {
             NativeManifestCheck::Complete
         );
 
-        // 4. Absent root digest -> RootMissing.
         assert_eq!(
             has_complete_native_manifest(&format!("sha256:{}", "0".repeat(64)), target, &mut store)
                 .unwrap(),
@@ -2716,11 +2499,6 @@ mod tests {
         );
     }
 
-    /// Regression test: on a baseline `linux/arm64` guest (`platforms.DefaultStrict()`),
-    /// a non-baseline `linux/arm64/v8.2` manifest (either explicitly declared on an
-    /// index descriptor or inside a platformless leaf config) is NOT accepted by
-    /// `ctr images export --local`, so `has_complete_native_manifest` returns
-    /// `Incomplete` and lets sync rewrite the complete `linux/amd64` sibling.
     #[test]
     fn native_manifest_check_rejects_arm64_v82_on_baseline_arm64_guest() {
         let mut store = MemStore::new();
@@ -2762,7 +2540,6 @@ mod tests {
 
         let baseline = NativePlatform::linux("arm64", None);
 
-        // 1. Index with explicit `linux/arm64/v8.2` + `linux/amd64`.
         let v82_idx = store.insert(
             serde_json::to_vec(&json!({
                 "schemaVersion": 2,
@@ -2787,12 +2564,10 @@ mod tests {
         };
         assert_eq!(plan.layer_digests, vec![amd64_layer]);
 
-        // 2. Platformless leaf manifest whose config declares `arm64/v8.2`.
         assert_eq!(
             has_complete_native_manifest(&v82_manifest, baseline, &mut store).unwrap(),
             NativeManifestCheck::Incomplete
         );
-        // Same manifest DOES match an explicit `arm64/v8.2` strict target.
         assert_eq!(
             has_complete_native_manifest(
                 &v82_manifest,
@@ -2804,20 +2579,8 @@ mod tests {
         );
     }
 
-    /// Regression test: `has_complete_native_manifest` covers:
-    /// 1. Explicit `linux/arm64/v8` descriptor with a config larger than
-    ///    `MAX_TOTAL_METADATA_BYTES` succeeds without reading the config body.
-    /// 2. Platformless single-manifest (and platformless index child) with a
-    ///    `linux/arm64` config larger than `MAX_TOTAL_METADATA_BYTES` streams
-    ///    platform fields in O(1) memory and returns `Complete` without hitting
-    ///    the rewrite metadata budget.
-    /// 3. Platformless single-manifest with a `linux/amd64` config larger than
-    ///    `MAX_TOTAL_METADATA_BYTES` returns `Incomplete` on the native probe
-    ///    while `prepare_rewrite_from_store` still enforces the 16 MiB cap.
     #[test]
     fn native_manifest_check_handles_oversized_explicit_and_platformless_configs() {
-        /// Zero-allocation synthetic reader streaming a >16 MiB OCI config JSON:
-        /// `{"history":"aaaa...(>16MiB)...","os":"linux","architecture":"<arch>","variant":"v8.0"}`
         struct SyntheticHugeConfigReader {
             prefix: &'static [u8],
             suffix: Vec<u8>,
@@ -3022,7 +2785,6 @@ mod tests {
             forbid_read: vec![huge_arm64_cfg.clone(), arm64_layer],
         };
 
-        // 1. Explicit `linux/arm64/v8` descriptor: succeeds without opening the >16 MiB config.
         assert_eq!(
             has_complete_native_manifest(
                 &explicit_idx_d,
@@ -3033,8 +2795,6 @@ mod tests {
             NativeManifestCheck::Complete
         );
 
-        // 2. Platformless single manifest & platformless index child with >16 MiB
-        //    `linux/arm64/v8.0` config: stream-parses platform in O(1) memory -> Complete!
         store.forbid_read.retain(|d| d != &huge_arm64_cfg);
         assert_eq!(
             has_complete_native_manifest(
@@ -3055,9 +2815,6 @@ mod tests {
             NativeManifestCheck::Complete
         );
 
-        // 3. Platformless >16 MiB `linux/amd64` config: native probe returns
-        //    `Incomplete` (not an error), while amd64 rewrite still enforces the
-        //    16 MiB `MAX_TOTAL_METADATA_BYTES` budget.
         assert_eq!(
             has_complete_native_manifest(
                 &amd64_manifest_d,
@@ -3072,11 +2829,6 @@ mod tests {
         assert!(rewrite_err.contains("exceeded"), "{rewrite_err}");
     }
 
-    /// Regression test: containerd `platforms` v1.0.0-rc.5 normalizes
-    /// `linux/arm64/v8.0` as baseline `linux/arm64`, rejects descriptors
-    /// requiring unsupported `os.features`, and checks each leaf's own
-    /// descriptor platform rather than inheriting an ancestor index's platform
-    /// into a platformless leaf.
     #[test]
     fn native_manifest_check_matches_v80_os_features_and_nested_platformless_leaf() {
         let mut store = MemStore::new();
@@ -3111,8 +2863,6 @@ mod tests {
         );
         let target = NativePlatform::linux("arm64", None);
 
-        // 1. `linux/arm64/v8.0` normalizes to baseline `linux/arm64` in both
-        //    `has_native_platform` and `has_complete_native_manifest`.
         assert!(has_native_platform("linux/arm64/v8.0,linux/amd64", "arm64"));
         let v80_idx = store.insert(
             serde_json::to_vec(&json!({
@@ -3132,9 +2882,6 @@ mod tests {
             NativeManifestCheck::Complete
         );
 
-        // 2. Missing first `linux/arm64` descriptor requiring an unsupported OS
-        //    feature is excluded by `OnlyStrict(DefaultSpec())`, allowing the
-        //    complete second plain `linux/arm64` descriptor to be selected.
         let missing_featured = format!("sha256:{}", "e".repeat(64));
         let features_idx = store.insert(
             serde_json::to_vec(&json!({
@@ -3157,10 +2904,6 @@ mod tests {
             NativeManifestCheck::Complete
         );
 
-        // 3. Nested index marked `linux/arm64` pointing to a platformless leaf
-        //    whose config is `linux/amd64` MUST NOT inherit the ancestor index's
-        //    platform match — it must read the leaf config and return `Incomplete`
-        //    so sync can fall back to rewriting the complete `amd64` sibling.
         let nested_idx = store.insert(
             serde_json::to_vec(&json!({
                 "schemaVersion": 2,
@@ -3194,5 +2937,52 @@ mod tests {
             panic!("expected Ready amd64 rewrite when nested platformless leaf is amd64");
         };
         assert_eq!(plan.layer_digests, vec![amd64_layer]);
+    }
+
+    #[test]
+    fn bounded_string_cutoff_handles_escaped_quotes_and_trailing_backslash() {
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""ab",0"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::Value(ref v) if v == "ab"
+        ));
+        assert_eq!(s.next_byte().unwrap(), Some(b','));
+        assert_eq!(s.next_byte().unwrap(), Some(b'0'));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""abc",3"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::TooLong
+        ));
+        assert_eq!(s.next_byte().unwrap(), Some(b','));
+        assert_eq!(s.next_byte().unwrap(), Some(b'3'));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""ab\"c",1"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::TooLong
+        ));
+        assert_eq!(s.next_byte().unwrap(), Some(b','));
+        assert_eq!(s.next_byte().unwrap(), Some(b'1'));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""abc\"d",2"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::TooLong
+        ));
+        assert_eq!(s.next_byte().unwrap(), Some(b','));
+        assert_eq!(s.next_byte().unwrap(), Some(b'2'));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""abc\"#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::Invalid
+        ));
+
+        let mut s = JsonStreamScanner::new(std::io::Cursor::new(br#""abc\""#));
+        assert!(matches!(
+            s.read_bounded_string(4).unwrap(),
+            BoundedString::Invalid
+        ));
     }
 }

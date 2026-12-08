@@ -141,7 +141,6 @@ final class InfoTabView: NSView, ContainerTabView {
     }
 }
 
-/// A Compose project: its services, where it lives.
 @MainActor
 final class ProjectInfoView: NSView {
     private let content = ScrollingStack()

@@ -1,7 +1,3 @@
-//! `Exec` and `Connect` on the machine port: a process in a machine (through
-//! lxc-attach and a login `su`) or a TCP connection to one, relayed over the
-//! vsock stream as `Data`/`Stdout`/`Stderr` frames.
-
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddrV4, SocketAddrV6, TcpStream};
@@ -53,8 +49,11 @@ enum PollFrame {
     Eof,
 }
 
-/// Incremental nonblocking frame decoder using per-call `MSG_DONTWAIT` so the
-/// shared socket file description stays blocking for `ExecWriter` writes.
+fn forget_child(target: &Mutex<Option<ChildTarget>>) {
+    *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+// EXTERNAL: O_NONBLOCK is per open file description, so recv_nonblock passes MSG_DONTWAIT per call to keep the shared socket blocking for ExecWriter writes.
 #[derive(Default)]
 struct FrameReader {
     len_buf: [u8; 4],
@@ -232,8 +231,6 @@ fn stdin_worker(
             break;
         }
         if pfds[0].revents != 0 {
-            // Child already exited (or spawn failed): drop `stdin`/`master`
-            // cleanly without sending SIGHUP.
             return;
         }
         if pfds[1].revents != 0 {
@@ -253,7 +250,7 @@ fn stdin_worker(
                                 }
                             }
                         }
-                        // A pty has no EOF of its own; the line discipline's ^D
+                        // EXTERNAL: A pty has no EOF of its own; the line discipline's ^D
                         // is the closest.
                         MachineMsg::DataEnd if tty => {
                             if let Some(s) = stdin.as_ref() {
@@ -288,13 +285,10 @@ fn stdin_worker(
     }
     drop(stdin);
     drop(master);
-    // The client went away: hang up the session like a closed terminal,
-    // unless the child has already been reaped.
     signal_child(&reaper, &target, libc::SIGHUP);
 }
 
-/// Copy `from` into `kind` frames until EOF (or EIO: a pty whose last
-/// slave closed).
+// EXTERNAL: Linux read(2) on a pty master returns EIO once the last slave closes.
 fn pump(mut from: File, w: Writer, kind: fn(Vec<u8>) -> MachineMsg) {
     let mut buf = vec![0u8; CHUNK];
     loop {
@@ -322,8 +316,6 @@ fn pump(mut from: File, w: Writer, kind: fn(Vec<u8>) -> MachineMsg) {
     }
 }
 
-/// Run `spec` (already resolved to a machine and user) and relay it until
-/// it exits.
 pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> io::Result<()> {
     let script = lxc::script(&spec.cwd, &spec.env, &spec.argv);
     let term = spec
@@ -402,13 +394,12 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
         Ok(p) => p,
         Err(e) => {
             signal_child(reaper, &target, libc::SIGKILL);
-            *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            forget_child(&target);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Err(e);
         }
     };
 
-    // Input from the host until it hangs up or the child exits.
     let tty = spec.tty.is_some();
     let target_in = target.clone();
     let reaper_in = reaper.clone();
@@ -421,7 +412,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
         Ok(h) => h,
         Err(e) => {
             signal_child(reaper, &target, libc::SIGKILL);
-            *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            forget_child(&target);
             drop(cancel_w);
             let _ = exited.recv_timeout(Duration::from_secs(2));
             return Err(e);
@@ -438,7 +429,7 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
             Ok(h) => outputs.push(h),
             Err(e) => {
                 signal_child(reaper, &target, libc::SIGKILL);
-                *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                forget_child(&target);
                 w.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
                 drop(cancel_w);
                 let _ = stdin_thread.join();
@@ -449,13 +440,11 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
     }
 
     let status = exited.recv().unwrap_or(-1);
-    // Clear the child handle before waking the stdin reader so it never sends
-    // SIGHUP or Signal after the reaper has reaped the process.
-    *target.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    forget_child(&target);
     drop(cancel_w);
     let _ = stdin_thread.join();
 
-    // A pty's reader ends when the last slave closes, which background
+    // EXTERNAL: A pty's reader ends when the last slave closes, which background
     // processes in the machine can delay; don't wait for it forever.
     for o in outputs {
         for _ in 0..200 {
@@ -473,8 +462,6 @@ pub fn exec(reaper: &Reaper, conn: UnixStream, spec: &ExecSpec, user: &str) -> i
     send_exit_and_close(&w, code)
 }
 
-/// Dial `127.0.0.1:port`, falling back to `[::1]:port`, in the current
-/// network namespace.
 fn dial_loopback(port: u16) -> io::Result<TcpStream> {
     let timeout = Duration::from_secs(5);
     TcpStream::connect_timeout(
@@ -489,10 +476,7 @@ fn dial_loopback(port: u16) -> io::Result<TcpStream> {
     })
 }
 
-/// Dial `127.0.0.1:port` (or `[::1]:port`) inside the machine's pinned network
-/// namespace fd, so services bound to the machine's loopback are reachable
-/// without ever racing PID reuse. The socket keeps the namespace it was made
-/// in; the short-lived thread that switched namespaces then exits.
+// EXTERNAL: Linux setns(2) is thread-scoped and a socket keeps the network namespace it was created in.
 fn dial_in_netns(netns: &Arc<OwnedFd>, port: u16) -> io::Result<TcpStream> {
     let ns = netns.clone();
     thread::Builder::new()
@@ -507,8 +491,6 @@ fn dial_in_netns(netns: &Arc<OwnedFd>, port: u16) -> io::Result<TcpStream> {
         .unwrap_or_else(|_| Err(io::Error::other("dial thread panicked")))
 }
 
-/// Relay a TCP connection to `port` in a machine: on its loopback, or on
-/// its address when nothing listens there.
 pub fn connect(conn: UnixStream, netns: Arc<OwnedFd>, ip: Ipv4Addr, port: u16) -> io::Result<()> {
     let tcp = match dial_in_netns(&netns, port).or_else(|_| {
         TcpStream::connect_timeout(&SocketAddrV4::new(ip, port).into(), Duration::from_secs(5))
@@ -586,15 +568,12 @@ mod tests {
                 target2,
             );
         });
-        // Send only 2 bytes of a 4-byte frame length prefix so FrameReader sits
-        // mid-frame, then close the cancel pipe without closing `host`.
         host.write_all(&[10, 0]).unwrap();
         thread::sleep(Duration::from_millis(20));
         let t = Instant::now();
         drop(cancel_w);
         h.join().unwrap();
         assert!(t.elapsed() < Duration::from_secs(1));
-        // `in_w` must have been dropped when `stdin_worker` exited.
         let mut buf = [0u8; 1];
         assert_eq!(File::from(in_r).read(&mut buf).unwrap(), 0);
         drop(host);
@@ -685,8 +664,6 @@ mod tests {
             }
         });
 
-        // Wait until `stdin_worker` has started writing to `in_w` and filled
-        // the unread pipe buffer, then cancel while `in_r` stays open unread.
         let mut pfd = libc::pollfd {
             fd: in_r.as_raw_fd(),
             events: libc::POLLIN,
@@ -701,7 +678,6 @@ mod tests {
         h.join().unwrap();
         assert!(t.elapsed() < Duration::from_secs(1));
 
-        // Cancel path must return without sending SIGHUP to the child.
         assert!(exited.try_recv().is_err());
 
         drop(in_r);
@@ -712,7 +688,6 @@ mod tests {
 
     #[test]
     fn pump_reads_nonblocking_fd_across_wouldblock_and_exits_on_eof_or_eio() {
-        // 1. Non-blocking pipe: waits across WouldBlock and exits cleanly on EOF.
         let (out_r, out_w) = sys::pipe().unwrap();
         sys::set_nonblocking(&out_r).unwrap();
         let (mut host, guest) = UnixStream::pair().unwrap();
@@ -741,8 +716,6 @@ mod tests {
         }
         assert_eq!(got, b"first-second");
 
-        // 2. Non-blocking PTY master: reads across WouldBlock and exits on EIO
-        // when the last slave closes.
         let Ok((master, slave)) = sys::openpty(24, 80) else {
             return;
         };
@@ -782,7 +755,6 @@ mod tests {
         use std::net::TcpListener;
         use std::os::fd::FromRawFd;
 
-        // 1. IPv4 loopback listener connects directly.
         let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
         let v4_port = v4.local_addr().unwrap().port();
         let mut s4 = dial_loopback(v4_port).unwrap();
@@ -792,7 +764,6 @@ mod tests {
         a4.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"v4");
 
-        // 2. IPv6-only `[::1]:port` listener (IPV6_V6ONLY=1) succeeds via fallback.
         unsafe {
             let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
             if fd < 0 {
@@ -818,7 +789,7 @@ mod tests {
             );
             let mut sa: libc::sockaddr_in6 = std::mem::zeroed();
             sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sa.sin6_addr.s6_addr[15] = 1; // ::1
+            sa.sin6_addr.s6_addr[15] = 1;
             if libc::bind(
                 owned.as_raw_fd(),
                 (&raw const sa).cast(),

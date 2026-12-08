@@ -14,17 +14,12 @@ enum ContainerTab: Int, CaseIterable {
     }
 }
 
-/// One tab of the detail pane.
 @MainActor
 protocol ContainerTabView: NSView {
-    /// The container (and its inspect data, once fetched) to show; nil for none.
     func show(_ c: ContainerSummary?, _ inspect: ContainerInspect?)
-    /// Streams run only while the tab is on screen.
     func setActive(_ active: Bool)
 }
 
-/// The selected container or project: a header with its actions, then the tab
-/// the toolbar picked.
 @MainActor
 final class ContainerDetailViewController: NSViewController {
     private let store: DockerStore
@@ -111,7 +106,6 @@ final class ContainerDetailViewController: NSViewController {
 
     var selectInList: ((String) -> Void)?
 
-    /// What the list selected: "container:<id>", "project:<name>" or nil.
     func show(key k: String?) {
         if k != key {
             key = k
@@ -262,7 +256,6 @@ final class ContainerDetailViewController: NSViewController {
     }
 }
 
-/// Icon, name and state of the selection, with its buttons.
 @MainActor
 final class DetailHeader: NSView {
     private let tile = IconTile(size: 36)
@@ -345,7 +338,6 @@ final class DetailHeader: NSView {
     @objc private func doDelete() { onAction(.remove) }
 }
 
-/// Any view as a group row, with the row's insets.
 @MainActor
 final class PaddedRow: NSView {
     init(_ content: NSView) {

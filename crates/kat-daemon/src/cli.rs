@@ -1,5 +1,3 @@
-//! The user-facing commands that talk to the daemon.
-
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -62,9 +60,6 @@ pub enum ConfigCmd {
     },
 }
 
-/// Make sure a daemon answers, starting one if needed.
-/// If an idle daemon is running a different version, recycle it so the current
-/// binary takes over cleanly.
 pub fn ensure_daemon() -> anyhow::Result<Client> {
     ensure_daemon_inner(false)
 }
@@ -118,7 +113,6 @@ fn verify_restarted_version(actual: &str, expected: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Run `katamaran daemon` detached from this terminal.
 fn spawn_daemon() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     Command::new(exe)
@@ -186,8 +180,6 @@ pub fn stop() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The VM process's physical footprint right now. Measured here rather than
-/// read from the status sample, which the daemon refreshes only periodically.
 fn footprint_mib(c: &mut Client) -> Option<u64> {
     let pid = c.status().ok()?.vm?.pid?;
     crate::daemon::proc_usage(pid).map(|(_, bytes)| bytes >> 20)
@@ -272,7 +264,6 @@ pub fn status(args: StatusArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The compact human view of a status.
 pub fn summary(s: &Status) -> String {
     summary_for(s, env!("CARGO_PKG_VERSION"))
 }
@@ -484,17 +475,10 @@ enum ConfigTarget {
     Daemon(Client),
     Offline {
         _config_lock: std::fs::File,
-        _disk_lock: Option<std::fs::File>,
+        _disk_lock: Option<config::DiskLock>,
     },
 }
 
-/// Either connect to the running daemon or acquire the short-lived per-home
-/// config lock (and, for disk edits, the short-lived disk preparation lock).
-///
-/// Unlike `katamaran.lock` (held for a foreground VM's entire lifetime),
-/// `config.lock` and `disk.lock` are only held during config saves and
-/// host-side `data.img` preparation, so settings remain editable while an
-/// already-started foreground VM runs.
 fn connect_or_lock_offline(
     home: &Path,
     sock: &Path,
@@ -522,8 +506,6 @@ fn connect_or_lock_offline(
                 _disk_lock: Some(disk_lock),
             });
         }
-        // Release config.lock before waiting so unrelated config saves and
-        // daemon RPCs stay unblocked while disk preparation finishes.
         drop(config_lock);
         if Instant::now() >= deadline {
             bail!(
@@ -534,9 +516,6 @@ fn connect_or_lock_offline(
     }
 }
 
-/// Apply `values` offline while holding `<home>/run/config.lock` (plus
-/// `<home>/run/disk.lock` when editing disk), or via daemon RPC if a daemon
-/// is listening.
 fn apply_config_set_at(
     home: &Path,
     sock: &Path,
@@ -573,7 +552,6 @@ fn apply_config_set_at(
 }
 
 pub fn config(cmd: ConfigCmd) -> anyhow::Result<()> {
-    // Settings work without a daemon too; the file is the source of truth.
     let home = crate::state_dir()?;
     let sock = client::socket_path()?;
     match cmd {
@@ -594,7 +572,6 @@ pub fn config(cmd: ConfigCmd) -> anyhow::Result<()> {
         }
         ConfigCmd::Set { pairs } => {
             let values = parse_pairs(&pairs)?;
-            // Settings that apply at the next Kubernetes start.
             let k8s_opts_set = ["k8s_disable", "k8s_args", "k8s_version"]
                 .iter()
                 .any(|k| values.contains_key(*k));
@@ -622,12 +599,9 @@ fn should_show_k8s_restart_hint(
     view: &ConfigView,
     k8s_state: Option<&str>,
 ) -> bool {
-    // A start in progress may already have read the saved settings, so a
-    // starting cluster gets the hint too (at worst one unneeded restart).
     k8s_opts_set && !view.k8s_toggled && matches!(k8s_state, Some("running" | "starting"))
 }
 
-/// `["cpus", "2"]` or `["cpus=2", "memory=8G"]`.
 pub fn parse_pairs(args: &[String]) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
     if args.len() == 2 && !args[0].contains('=') {
@@ -753,7 +727,6 @@ mod tests {
         assert!(!text.contains("port err"), "{text}");
         assert!(text.contains("pending"), "{text}");
 
-        // Pending also triggers when only disk_gib changed.
         let mut disk_pending = s.clone();
         disk_pending.config.cpus = 4;
         disk_pending.config.memory_mib = 4096;
@@ -765,8 +738,6 @@ mod tests {
             "{disk_text}"
         );
 
-        // Retaining a larger foreground-grown image reports 500 GiB attached
-        // without creating perpetual pending work when config stays unset.
         let mut retained = s.clone();
         retained.config.cpus = 4;
         retained.config.memory_mib = 4096;
@@ -784,8 +755,6 @@ mod tests {
             "retained larger disk must not show pending: {retained_text}"
         );
 
-        // If another setting changes while retaining a larger disk, pending
-        // reports the effective 500 GiB disk size rather than claiming a shrink.
         let mut retained_cpu = retained.clone();
         retained_cpu.config.cpus = 2;
         let retained_cpu_text = summary(&retained_cpu);
@@ -794,8 +763,6 @@ mod tests {
             "{retained_cpu_text}"
         );
 
-        // If another setting changes while retaining a smaller custom image
-        // under default disk_gib, pending keeps the smaller 8 GiB size.
         let mut retained_small = s.clone();
         retained_small.config.cpus = 2;
         retained_small.config.memory_mib = 4096;
@@ -809,8 +776,6 @@ mod tests {
             "{retained_small_text}"
         );
 
-        // Explicitly configuring disk=64G against an attached 8 GiB image
-        // shows pending growth to 64 GiB after a restart.
         let mut explicit_small = s.clone();
         explicit_small.config.cpus = 4;
         explicit_small.config.memory_mib = 4096;
@@ -824,9 +789,6 @@ mod tests {
             "{explicit_small_text}"
         );
 
-        // Setting disk=100G on a running 100 GiB pre-padded image that booted
-        // without an explicit target flags pending filesystem-only growth;
-        // once restarted with requested_disk_gib = Some(100), pending clears.
         let mut padded_100 = s.clone();
         padded_100.config.cpus = 4;
         padded_100.config.memory_mib = 4096;
@@ -847,9 +809,6 @@ mod tests {
             summary(&padded_100)
         );
 
-        // Raising an explicit target on a larger padded image (100G -> 150G on
-        // a 200 GiB backing image) flags pending, while lowering (150G -> 100G)
-        // or removing the target does not.
         let mut padded_200 = s.clone();
         padded_200.config.cpus = 4;
         padded_200.config.memory_mib = 4096;
@@ -879,8 +838,6 @@ mod tests {
             summary(&padded_200)
         );
 
-        // A fractional 63.5 GiB image raised explicitly to 64 GiB still shows
-        // pending growth to 64 GiB (not masked by GiB ceil rounding).
         let mut fractional = s.clone();
         fractional.config.cpus = 4;
         fractional.config.memory_mib = 4096;
@@ -899,8 +856,6 @@ mod tests {
         );
         assert_eq!(format_disk_bytes((64u64 << 30) - 4096), "63.9 GiB");
 
-        // A guest resize failure keeps a restart pending even when the host
-        // image and applied target already match the saved target.
         let mut resize_failed = s.clone();
         resize_failed.config.cpus = 4;
         resize_failed.config.memory_mib = 4096;
@@ -980,7 +935,6 @@ mod tests {
             cmd: ConfigCmd,
         }
 
-        // Explicit `--` allows bare hyphen-leading values.
         let w = Wrapper::try_parse_from(["config", "set", "--", "k8s_args", "--disable=traefik"])
             .unwrap();
         let ConfigCmd::Set { pairs } = w.cmd else {
@@ -992,7 +946,6 @@ mod tests {
             Some("--disable=traefik")
         );
 
-        // Inline `k8s_args=...` works directly without `--`.
         let w2 = Wrapper::try_parse_from([
             "config",
             "set",
@@ -1010,7 +963,6 @@ mod tests {
         );
         assert_eq!(map2.get("k8s_disable").map(String::as_str), Some("traefik"));
 
-        // `--help` after a setting still triggers Clap's help output.
         let err = Wrapper::try_parse_from(["config", "set", "cpus=2", "--help"])
             .err()
             .expect("expected DisplayHelp");
@@ -1033,13 +985,11 @@ mod tests {
             k8s_toggled: false,
         };
 
-        // Running cluster receiving unchanged kubernetes=on + new k8s_disable shows the hint.
         assert!(should_show_k8s_restart_hint(true, &view, Some("running")));
         assert!(should_show_k8s_restart_hint(true, &view, Some("starting")));
         assert!(!should_show_k8s_restart_hint(true, &view, Some("stopped")));
         assert!(!should_show_k8s_restart_hint(false, &view, Some("running")));
 
-        // When kubernetes actually toggled (daemon starts or stops k3s), suppress the hint.
         view.k8s_toggled = true;
         assert!(!should_show_k8s_restart_hint(true, &view, Some("running")));
     }
@@ -1057,7 +1007,6 @@ mod tests {
         let sock = run_dir.join(api::SOCKET_NAME);
         let vm_lock_path = run_dir.join("katamaran.lock");
 
-        // Pre-existing 64 GiB image with saved target = 500 GiB.
         std::fs::File::create(data_dir.join("data.img"))
             .unwrap()
             .set_len(64u64 << 30)
@@ -1068,12 +1017,8 @@ mod tests {
         };
         cfg.save(&home).unwrap();
 
-        // Hold katamaran.lock for the entire test to simulate a foreground
-        // `katamaran run` owning the home (no daemon.sock).
         let _vm_lock = crate::run::lock(&vm_lock_path).expect("acquire katamaran.lock");
 
-        // 1. While startup disk preparation holds disk.lock (before extending
-        //    data.img), an offline disk shrink edit MUST fail.
         let disk_prep_lock = config::lock_disk(&home).expect("acquire disk.lock");
         let mut shrink = std::collections::BTreeMap::new();
         shrink.insert("disk".into(), "200G".into());
@@ -1091,15 +1036,11 @@ mod tests {
         );
         assert_eq!(config::Config::load(&home).unwrap().disk_gib, Some(500));
 
-        // 2. Unrelated offline config edits STILL succeed even while both
-        //    katamaran.lock and disk.lock are held.
         let mut cpu_edit = std::collections::BTreeMap::new();
         cpu_edit.insert("cpus".into(), "1".into());
         apply_config_set_at(&home, &sock, cpu_edit, false, Duration::from_millis(80)).unwrap();
         assert_eq!(config::Config::load(&home).unwrap().cpus, 1);
 
-        // 3. If a daemon binds daemon.sock while disk.lock is held,
-        //    connect_or_lock_offline switches over to Daemon(client).
         let sock_for_thread = sock.clone();
         let binder = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(40));
@@ -1112,10 +1053,6 @@ mod tests {
         binder.join().unwrap();
         let _ = std::fs::remove_file(&sock);
 
-        // 4. Once disk preparation finishes (extending data.img to 500 GiB and
-        //    releasing disk.lock) while the foreground VM STILL holds
-        //    katamaran.lock: unrelated edits continue working, shrink is
-        //    rejected against the 500 GiB image, and growing succeeds.
         std::fs::OpenOptions::new()
             .write(true)
             .open(data_dir.join("data.img"))

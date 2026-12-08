@@ -30,12 +30,9 @@ use relay::{LimitLog, LiveRelays, RelayPermit, relay_connection};
 
 const ACCEPT_ERR_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Why [`AutoForwards::add`] failed to start listening on a port.
 #[derive(Debug)]
 pub enum AddError {
-    /// Process or class descriptor budget could not accommodate this port.
     CapacityExhausted(String),
-    /// Binding the host loopback sockets failed.
     Io(io::Error),
 }
 
@@ -83,21 +80,15 @@ impl Drop for Forward {
                 }
             });
         }
-        // Release `_listener_permits` before signaling subscribers so waking
-        // callers immediately observe freed descriptor budget.
         self._listener_permits.clear();
         self.budget.notify_listener_released();
     }
 }
 
-/// Host listeners mirroring guest listening ports (`127.0.0.1:<port>` or custom
-/// `forward_addresses`), backed by the shared multi-thread Tokio runtime.
 pub struct AutoForwards {
     upstream: Upstream,
     addrs: Vec<Ipv4Addr>,
     active: HashMap<u16, Forward>,
-    /// Retained per-port relay counters outliving `remove(port)` so draining
-    /// relays still count against `per_port` if a port is quickly re-added.
     port_conns: HashMap<u16, Arc<AtomicUsize>>,
     active_conns: Arc<AtomicUsize>,
     max_class_conns: usize,
@@ -249,9 +240,6 @@ impl AutoForwards {
         )
     }
 
-    /// Best-effort preflight check requiring the minimum descriptor any valid
-    /// port bind needs (one socket), serialized under the shared listener bind
-    /// lock so concurrent failed binds never trigger spurious rejections.
     pub fn check_listener_capacity(&mut self) -> Result<(), AddError> {
         self.reap_exited();
         let _bind_guard = self.budget.lock_listener_bind();
@@ -265,8 +253,6 @@ impl AutoForwards {
         Ok(())
     }
 
-    /// Bind and forward `port`. Returns `Ok(true)` if newly added, `Ok(false)`
-    /// if already forwarded cleanly.
     pub fn add(&mut self, port: u16) -> Result<bool, AddError> {
         self.reap_exited();
         if self.active.contains_key(&port) {
@@ -395,8 +381,6 @@ impl AutoForwards {
 
 impl Drop for AutoForwards {
     fn drop(&mut self) {
-        // Drop listeners before draining relays so no new connections arrive while
-        // existing relays unwind.
         self.active.clear();
         self.relays.shutdown_and_drain();
     }

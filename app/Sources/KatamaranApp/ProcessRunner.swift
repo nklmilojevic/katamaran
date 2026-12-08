@@ -1,7 +1,5 @@
 import Foundation
 
-/// Runs a `Process` with bounded asynchronous pipe draining (`readabilityHandler`),
-/// `SIGTERM` -> `SIGKILL` timeout escalation, and bounded post-exit EOF grace.
 enum ProcessRunner {
     enum CaptureOverflow: Sendable {
         case keepHead

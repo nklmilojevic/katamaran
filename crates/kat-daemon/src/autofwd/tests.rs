@@ -86,7 +86,6 @@ where
     }
 }
 
-/// A fake guest: reads the port header, answers "<port>:" and echoes.
 fn fake_guest(dir: &Path) -> MockUnixServer {
     bind_mock_unix_server(dir.join("autofwd.sock"), |mut conn| async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -104,7 +103,6 @@ fn fake_guest(dir: &Path) -> MockUnixServer {
     })
 }
 
-/// A fake gvproxy PerPort upstream: answers "gv:" and echoes.
 fn fake_per_port_server(dir: &Path, port: u16) -> MockUnixServer {
     bind_mock_unix_server(Upstream::socket(dir, port), |mut conn| async move {
         use tokio::io::AsyncWriteExt;
@@ -117,9 +115,7 @@ fn fake_per_port_server(dir: &Path, port: u16) -> MockUnixServer {
     })
 }
 
-/// Bind a fresh port outside macOS's ephemeral range (49152..=65535)
-/// directly via `fwd.add`, avoiding a throwaway probe listener whose fd
-/// could briefly be inherited by a parallel test subprocess on macOS.
+// EXTERNAL: macOS default ephemeral port range is `49152..=65535` and `socket()` + `FIOCLEX` is non-atomic across parallel test spawns.
 fn add_free_port(fwd: &mut AutoForwards) -> u16 {
     use std::sync::atomic::AtomicU16;
     static NEXT: AtomicU16 = AtomicU16::new(0);
@@ -137,7 +133,6 @@ fn add_free_port(fwd: &mut AutoForwards) -> u16 {
 fn round_trip(port: u16, msg: &str) -> String {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
-    // Written while the echo is read, or both directions' buffers fill.
     let mut w = s.try_clone().unwrap();
     let msg = msg.to_string();
     let writer = thread::spawn(move || {
@@ -162,11 +157,9 @@ fn forwards_connections_with_their_port_until_removed() {
     assert!(!fwd.add(a).unwrap(), "added twice");
     let b = add_free_port(&mut fwd);
     assert_eq!(round_trip(a, "hello"), format!("{a}:hello"));
-    // Large enough to need many reads in both directions.
     let big = "x".repeat(4 << 20);
     assert_eq!(round_trip(b, &big), format!("{b}:{big}"));
 
-    // A relayed connection outlives the forward's removal.
     let mut open = TcpStream::connect(("127.0.0.1", a)).unwrap();
     open.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     open.write_all(b"x").unwrap();
@@ -175,7 +168,7 @@ fn forwards_connections_with_their_port_until_removed() {
     assert_eq!(head, format!("{a}:x").as_bytes());
     assert!(fwd.remove(a));
     assert!(!fwd.remove(a));
-    // Poll briefly in case a parallel test subprocess (gvproxy) inherited
+    // EXTERNAL: Poll briefly in case a parallel test subprocess (gvproxy) inherited
     // the listener during macOS's non-atomic socket()+FIOCLEX window.
     let assert_closed = |port: u16| {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -193,7 +186,6 @@ fn forwards_connections_with_their_port_until_removed() {
     open.read_exact(&mut tail).unwrap();
     assert_eq!(&tail, b"y");
 
-    // The Mac's port is busy: refused, nothing kept.
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port();
     assert!(fwd.add(busy_port).is_err());
@@ -219,7 +211,6 @@ fn remove_shuts_down_promptly_and_enforces_concurrency_cap() {
     );
     let port = add_free_port(&mut fwd);
 
-    // Hold two open relayed connections (fills the cap of 2).
     let mut c1 = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     c1.write_all(b"a").unwrap();
@@ -231,8 +222,6 @@ fn remove_shuts_down_promptly_and_enforces_concurrency_cap() {
     c2.write_all(b"b").unwrap();
     c2.read_exact(&mut buf).unwrap();
 
-    // A third concurrent connection is rejected immediately (EOF / reset),
-    // never silently queued until the read timeout expires.
     let mut c3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
     c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut one = [0u8; 1];
@@ -250,9 +239,6 @@ fn remove_shuts_down_promptly_and_enforces_concurrency_cap() {
     }
     drop(c3);
 
-    // Removing the forward signals the accept task via the shutdown watch
-    // channel and awaits it, so it returns promptly even while existing
-    // connections remain open.
     let t = std::time::Instant::now();
     assert!(fwd.remove(port));
     assert!(
@@ -260,9 +246,8 @@ fn remove_shuts_down_promptly_and_enforces_concurrency_cap() {
         "remove took {:?}",
         t.elapsed()
     );
-    // The listening socket is closed once remove() returns. Poll briefly on
-    // AddrInUse in case a parallel test subprocess briefly inherited the fd
-    // during macOS's non-atomic socket()+FIOCLEX window.
+    // EXTERNAL: On macOS, a test child spawned between socket() and FIOCLEX
+    // can keep the listener open after remove() returns, causing AddrInUse.
     let bind_deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         match TcpListener::bind(("127.0.0.1", port)) {
@@ -280,7 +265,6 @@ fn remove_shuts_down_promptly_and_enforces_concurrency_cap() {
         }
     }
 
-    // Releasing slots restores capacity when re-added.
     let _ = c1.shutdown(Shutdown::Both);
     let _ = c2.shutdown(Shutdown::Both);
     drop(c1);
@@ -305,7 +289,6 @@ fn per_port_upstream_relays_to_the_ports_socket() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut fwd = AutoForwards::with(Upstream::PerPort(dir.clone()), &[Ipv4Addr::LOCALHOST]);
     let port = add_free_port(&mut fwd);
-    // What gvproxy serves for the port: here, an echo with a marker.
     let server = fake_per_port_server(&dir, port);
     assert_eq!(round_trip(port, "hello"), "gv:hello");
     drop(server);
@@ -317,8 +300,6 @@ fn per_port_upstream_relays_to_the_ports_socket() {
 
 #[test]
 fn published_conn_limit_scales_with_nofile_headroom() {
-    // Every nofile tier strictly partitions forwarding descriptors into
-    // non-overlapping listener + relay pools inside usable headroom.
     assert_eq!(process_fd_budget(Some(256)), (42, 43));
     let b256 = RelayBudget::with_limits(42, 43);
     assert!(b256.max_fds() <= 128);
@@ -366,10 +347,6 @@ fn published_conn_limit_scales_with_nofile_headroom() {
     );
     assert_eq!(process_fd_budget(None), (682, PROCESS_MAX_RELAY_CONNS));
 
-    // Automatic forwards reserve half of both the shared relay ceiling and
-    // the listener descriptor ceiling when published TCP also uses daemon
-    // relays, and can use the full budget when published ports go straight
-    // through gvproxy.
     assert_eq!(
         auto_conn_limit_for_budget(&b256, true),
         ConnLimit::Shared(21)
@@ -391,8 +368,6 @@ fn published_conn_limit_scales_with_nofile_headroom() {
     );
     assert_eq!(auto_listener_fd_limit_for_budget(&bmax, true), Some(341));
 
-    // Soft-limit raise calculation: lifts launchd's 256 soft limit to
-    // TARGET_PROCESS_NOFILE, respects lower hard/kernel caps, never lowers.
     assert_eq!(
         target_nofile_for_limits(256, libc::RLIM_INFINITY, None),
         Some(TARGET_PROCESS_NOFILE)
@@ -419,7 +394,7 @@ fn published_conn_limit_scales_with_nofile_headroom() {
         None
     );
 
-    // macOS enforces min(RLIMIT_NOFILE, kern.maxfilesperproc), including
+    // EXTERNAL: macOS enforces min(RLIMIT_NOFILE, kern.maxfilesperproc), including
     // when RLIMIT_NOFILE is RLIM_INFINITY.
     assert_eq!(
         process_fd_budget(effective_nofile_limit(Some(10_240), Some(1024))),
@@ -445,10 +420,6 @@ fn published_conn_limit_scales_with_nofile_headroom() {
 fn raise_nofile_limit_lifts_256_soft_limit_to_full_budget() {
     const CHILD_ENV: &str = "KATAMARAN_TEST_NOFILE_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
-        // Isolated single-test child process: simulate macOS launchd's
-        // 256 soft limit and verify `RelayBudget::from_process_limits()`
-        // raises it to the full default forwarding budget (clamped by
-        // `kern.maxfilesperproc` when lower).
         let mut lim = libc::rlimit {
             rlim_cur: 0,
             rlim_max: 0,
@@ -512,8 +483,6 @@ fn listener_descriptors_are_capped_and_reclaimed_without_active_clients() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 2 listener fds = 2 single-address ports (1 listener socket fd each),
-    // plus a disjoint pool of 4 relays.
     let shared = RelayBudget::with_limits(2, 4);
     let guest = fake_guest(&dir);
     let mut fwd = AutoForwards::with_limits_and_budget(
@@ -532,8 +501,6 @@ fn listener_descriptors_are_capped_and_reclaimed_without_active_clients() {
     assert_eq!(shared.listener_fds(), 2);
     assert_eq!(shared.active_fds(), 2);
 
-    // Even with zero active clients, a 3rd idle port is rejected before
-    // opening any sockets.
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let p3 = probe.local_addr().unwrap().port();
     drop(probe);
@@ -545,12 +512,8 @@ fn listener_descriptors_are_capped_and_reclaimed_without_active_clients() {
     assert_eq!(shared.listener_fds(), 2);
     assert!(!fwd.contains(p3));
 
-    // Live relays still work at 100% listener saturation thanks to the
-    // disjoint relay descriptor pool.
     assert_eq!(round_trip(p1, "still-works"), format!("{p1}:still-works"));
 
-    // Removing a port reclaims its 1 descriptor once its listener task exits,
-    // allowing a new port to bind.
     assert!(fwd.remove(p1));
     assert_eq!(shared.listener_fds(), 1);
     assert!(fwd.add(p3).unwrap());
@@ -578,9 +541,6 @@ fn listener_budget_charges_only_bound_sockets_with_missing_alias_and_low_port() 
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Only 1 listener fd available (1 socket), yet two addresses are configured
-    // (localhost + an unassigned alias). Filtering unassigned addresses first
-    // lets localhost bind within 1 fd.
     let shared = RelayBudget::with_limits(1, 4);
     let guest = fake_guest(&dir);
     let mut fwd = AutoForwards::with_limits_and_budget(
@@ -598,7 +558,6 @@ fn listener_budget_charges_only_bound_sockets_with_missing_alias_and_low_port() 
     assert!(fwd.remove(high));
     assert_eq!(shared.listener_fds(), 0);
 
-    // Privileged low port also succeeds in 1 fd.
     let (low, added) = crate::net::try_test_low_port(|p| fwd.add(p));
     assert!(added);
     assert_eq!(shared.listener_fds(), 1);
@@ -606,8 +565,6 @@ fn listener_budget_charges_only_bound_sockets_with_missing_alias_and_low_port() 
     assert!(fwd.remove(low));
     assert_eq!(shared.listener_fds(), 0);
 
-    // Direct bind_on_reserved check: when a bind runs out of slots, zero
-    // reservations remain leaked.
     let slots = Arc::new(AtomicUsize::new(0));
     let (_low2, (listener, permits)) = crate::net::try_test_low_port(|p| {
         LoopbackTcpListener::bind_on_reserved(&[Ipv4Addr::LOCALHOST, missing], p, || {
@@ -631,9 +588,6 @@ fn capacity_preflight_serializes_with_failed_concurrent_bind_reservation() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Only 1 shared listener fd available. Simulate an in-flight bind
-    // holding the bind lock and reserving 1 slot before failing without
-    // calling `notify_listener_released`.
     let shared = RelayBudget::with_limits(1, 4);
     let mut published = AutoForwards::with_limits_and_budget(
         Upstream::PerPort(dir.clone()),
@@ -686,9 +640,6 @@ fn automatic_listeners_reserve_descriptor_budget_for_published_ports() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // 4 shared listener fds (4 single-address ports total): automatic
-    // forwards are capped at 2 fds (2 ports), reserving 2 fds (2 ports) for
-    // published Docker/Kubernetes services.
     let shared = RelayBudget::with_limits(4, 4);
     let guest_sock = fake_guest(&dir);
     let mut auto = AutoForwards::with_limits_and_budget(
@@ -710,24 +661,20 @@ fn automatic_listeners_reserve_descriptor_budget_for_published_ports() {
     let _a2 = add_free_port(&mut auto);
     assert_eq!(shared.listener_fds(), 2);
 
-    // 3rd automatic port hits its class ceiling (2/2), leaving half free.
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let a3 = probe.local_addr().unwrap().port();
     drop(probe);
     assert!(auto.add(a3).is_err());
     assert_eq!(shared.listener_fds(), 2);
 
-    // Published services still bind 2 ports using their reserved half.
     let p1 = add_free_port(&mut published);
     let _p2 = add_free_port(&mut published);
     assert_eq!(shared.listener_fds(), 4);
 
-    // Published port relays normally while listener budget is 4/4 full.
     let pub_server = fake_per_port_server(&dir, p1);
     assert_eq!(round_trip(p1, "ok"), "gv:ok");
     drop(pub_server);
 
-    // 3rd published port hits the shared listener ceiling (4/4).
     let probe2 = TcpListener::bind("127.0.0.1:0").unwrap();
     let p3 = probe2.local_addr().unwrap().port();
     drop(probe2);
@@ -747,8 +694,6 @@ fn automatic_cap_reserves_shared_capacity_for_published_ports() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
-    // Shared budget of 4 with published relays enabled: automatic forwards
-    // are capped at 2, leaving 2 slots reserved for published services.
     let shared = RelayBudget::new(4);
     let guest_sock = fake_guest(&dir);
     let mut auto = AutoForwards::with_limits_and_budget(
@@ -779,13 +724,11 @@ fn automatic_cap_reserves_shared_capacity_for_published_ports() {
         s
     };
 
-    // Saturate the automatic forwarder's entire subordinate ceiling (2/2).
     let a1 = open_auto(b"1");
     let a2 = open_auto(b"2");
     assert_conn_rejected(auto_port);
     assert_eq!(shared.active(), 2);
 
-    // Published port still succeeds using the reserved shared capacity.
     assert_eq!(round_trip(pub_port, "reserved"), "gv:reserved");
 
     drop(pub_server);
@@ -807,7 +750,6 @@ fn session_teardown_drains_lingering_client_and_returns_shared_budget() {
     let shared = RelayBudget::new(2);
     let guest_sock = fake_guest(&dir);
 
-    // Session 1: a Mac client connects and keeps its write half open.
     let mut session1 = AutoForwards::with_limit_and_budget(
         Upstream::AutoForward(guest_sock.to_path_buf()),
         &[Ipv4Addr::LOCALHOST],
@@ -824,16 +766,12 @@ fn session_teardown_drains_lingering_client_and_returns_shared_budget() {
     lingering.read_exact(&mut head).unwrap();
     assert_eq!(shared.active(), 1);
 
-    // Simulate VM restart: drop session 1 while `lingering` stays open on
-    // the client side (write half NOT closed). Teardown must shut down the
-    // relay sockets and reclaim the shared budget slot immediately.
     drop(session1);
     assert_eq!(
         shared.active(),
         0,
         "session teardown must drain lingering relays and return budget permits"
     );
-    // The lingering client observes EOF / reset rather than hanging forever.
     let mut one = [0u8; 1];
     match lingering.read(&mut one) {
         Ok(0) => {}
@@ -850,7 +788,6 @@ fn session_teardown_drains_lingering_client_and_returns_shared_budget() {
         }
     }
 
-    // Session 2 reuses the same daemon-lifetime budget with full capacity.
     let mut session2 = AutoForwards::with_limit_and_budget(
         Upstream::AutoForward(guest_sock.to_path_buf()),
         &[Ipv4Addr::LOCALHOST],
@@ -893,7 +830,6 @@ fn shared_budget_caps_combined_published_and_automatic_forwards() {
     let auto_port = add_free_port(&mut auto);
     let pub_port = add_free_port(&mut published);
 
-    // Echo server behind the PerPort Unix socket for `pub_port`.
     let pub_server = fake_per_port_server(&dir, pub_port);
 
     let open_echo = |port: u16, prefix: &str, tag: &[u8]| -> TcpStream {
@@ -906,19 +842,14 @@ fn shared_budget_caps_combined_published_and_automatic_forwards() {
         s
     };
 
-    // 2 automatic relays + 1 published relay fills the shared budget of 3.
     let a1 = open_echo(auto_port, &format!("{auto_port}:"), b"1");
     let a2 = open_echo(auto_port, &format!("{auto_port}:"), b"2");
     let p1 = open_echo(pub_port, "gv:", b"3");
     assert_eq!(shared.active(), 3);
 
-    // Both forwarders are now capped by the shared budget even though
-    // neither subordinate limit (10) has been reached.
     assert_conn_rejected(auto_port);
     assert_conn_rejected(pub_port);
 
-    // Dropping an automatic connection frees shared capacity for a
-    // published connection to succeed.
     let _ = a1.shutdown(Shutdown::Both);
     drop(a1);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -994,20 +925,15 @@ fn per_port_limit_isolates_busy_port_and_enforces_aggregate_cap() {
         s
     };
 
-    // Fill port `a`'s per-port quota of 2 (total = 2/3).
     let a1 = open_active(a, b"1");
     let a2 = open_active(a, b"2");
     assert_conn_rejected(a);
 
-    // Unrelated port `b` still gets a slot (per-port isolation; total = 3/3).
     let b1 = open_active(b, b"3");
 
-    // Now the shared aggregate cap (3) is full across `a` + `b`, so both
-    // `b` (under its own per-port cap of 2) and `c` (0 open) are rejected.
     assert_conn_rejected(b);
     assert_conn_rejected(c);
 
-    // Releasing one connection on `a` frees aggregate capacity so `c` works.
     let _ = a1.shutdown(Shutdown::Both);
     drop(a1);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -1053,7 +979,6 @@ fn per_port_limit_counts_draining_relays_after_port_is_re_added() {
         s
     };
 
-    // Fill the port's quota, then remove it: established relays drain.
     let a = add_free_port(&mut fwd);
     let mut a1 = open_active(a, b"1");
     let a2 = open_active(a, b"2");
@@ -1063,11 +988,9 @@ fn per_port_limit_counts_draining_relays_after_port_is_re_added() {
     a1.read_exact(&mut echo).unwrap();
     assert_eq!(&echo, b"still");
 
-    // Re-adding the port must still count those draining relays.
     assert!(fwd.add(a).unwrap());
     assert_conn_rejected(a);
 
-    // Once they close, the port gets its quota back.
     let _ = a1.shutdown(Shutdown::Both);
     let _ = a2.shutdown(Shutdown::Both);
     drop(a1);
@@ -1114,7 +1037,6 @@ fn per_port_limit_counts_draining_relays_after_port_is_re_added() {
         "per-port relay counter did not release"
     );
 
-    // Inactive, drained counters are pruned on the next add.
     fwd.remove(a);
     add_free_port(&mut fwd);
     assert!(!fwd.port_conns.contains_key(&a));
@@ -1135,7 +1057,6 @@ fn tokio_accept_filters_disallowed_peers_and_second_socket_is_not_starved() {
     let p0 = l0.local_addr().unwrap().port();
     let p1 = l1.local_addr().unwrap().port();
 
-    // Socket 0 rejects 127.0.0.1 peers; socket 1 accepts unfiltered.
     let multi = LoopbackTcpListener::from_listeners_filtered_for_test(
         vec![l0, l1],
         vec![Ipv4Addr::new(172, 16, 1, 200)],
@@ -1249,7 +1170,6 @@ fn reap_exited_reclaims_permits_and_allows_readd() {
     let port = add_free_port(&mut fwd);
     assert!(fwd.contains(port));
     assert_eq!(budget.listener_fds(), MIN_LISTENER_FDS);
-    // Simulate listener accept task exit.
     fwd.active
         .get(&port)
         .unwrap()
@@ -1258,10 +1178,9 @@ fn reap_exited_reclaims_permits_and_allows_readd() {
     assert!(!fwd.contains(port));
     assert!(fwd.ports().is_empty());
 
-    // Reaping frees permits and allows re-adding the same port.
     fwd.remove(port);
     assert_eq!(budget.listener_fds(), 0);
-    // Poll briefly on AddrInUse in case a parallel test subprocess briefly
+    // EXTERNAL: Poll briefly on AddrInUse in case a parallel test subprocess briefly
     // inherited the listener fd during macOS's non-atomic socket()+FIOCLEX window.
     let readd_deadline = Instant::now() + Duration::from_secs(2);
     let readded = loop {
@@ -1299,7 +1218,6 @@ fn upstream_connect_tracks_socket_and_wakes_on_shutdown() {
         .unwrap();
     drop(tracked);
 
-    // Once shutdown_and_drain closes relays, connect_tracked returns Ok(None).
     relays.shutdown_and_drain();
     assert!(
         crate::runtime::block_on(upstream.connect_tracked(8080, &relays))

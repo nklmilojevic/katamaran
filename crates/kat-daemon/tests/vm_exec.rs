@@ -1,7 +1,3 @@
-//! Root shell and command execution inside the Linux VM itself (`kat vm shell`
-//! and `kat vm exec`). Ignored by default; `cargo xtask test-vm` builds
-//! everything and runs it.
-
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -16,7 +12,7 @@ const BOOT_CMD_TIMEOUT: Duration = Duration::from_secs(180);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn root() -> PathBuf {
-    // Canonical, so socket paths stay under SUN_LEN.
+    // EXTERNAL: macOS sockaddr_un.sun_path is 104 bytes including the NUL terminator.
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
@@ -24,7 +20,6 @@ fn katamaran() -> PathBuf {
     root().join("target/release/katamaran")
 }
 
-/// Ensures a spawned child is killed and reaped even if a test assertion panics.
 struct ChildGuard(Option<Child>);
 
 impl ChildGuard {
@@ -42,7 +37,6 @@ impl ChildGuard {
         };
         let status = child.try_wait()?;
         if status.is_some() {
-            // Already reaped by `try_wait`.
             self.0 = None;
         }
         Ok(status)
@@ -62,9 +56,6 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Run `katamaran <args>` with a hard wall-clock `timeout`, concurrently
-/// draining stdout and stderr (and feeding optional stdin on a worker thread).
-/// Kills and reaps the child on timeout so [`Daemon::drop`] always runs.
 fn run_cli_bounded(home: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -> Output {
     let mut cmd = Command::new(katamaran());
     cmd.args(args)
@@ -161,7 +152,6 @@ fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
     }
 }
 
-/// Read from `fd` into `acc` until `acc` contains `needle` or `deadline` passes.
 fn read_fd_until(fd: i32, acc: &mut String, needle: &str, deadline: Instant) {
     let mut buf = [0u8; 4096];
     while !acc.contains(needle) {
@@ -221,9 +211,6 @@ fn write_all_fd(fd: i32, mut data: &[u8]) {
     }
 }
 
-/// Exercise `kat vm shell` attached to a real host PTY: verify automatic PTY
-/// allocation, raw mode, live window resizing, clean exit, and host termios
-/// restoration.
 fn verify_host_pty_shell_and_resize(home: &Path) {
     let (mut master_raw, mut slave_raw) = (0, 0);
     let mut initial_ws = libc::winsize {
@@ -269,9 +256,7 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     assert_ne!(before.c_lflag & libc::ICANON, 0);
     assert_ne!(before.c_lflag & libc::ECHO, 0);
 
-    // A wrapper shell is the session leader (as a login shell would be), so
-    // kat's exit neither revokes the controlling tty (letting us inspect the
-    // restored termios afterwards) nor waits for its output to drain.
+    // EXTERNAL: macOS XNU revokes the controlling tty when a session leader exits, so a wrapper shell keeps the PTY open for termios inspection.
     let mut cmd = Command::new("/bin/sh");
     cmd.args(["-c", "\"$0\" vm shell; echo KAT_EXIT=$?; read _"])
         .arg(katamaran())
@@ -293,16 +278,13 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     let deadline = Instant::now() + CMD_TIMEOUT;
     let mut output = String::new();
 
-    // 1. Confirm auto-PTY allocation inside the guest. Split the marker across
-    // printf arguments so terminal echo of the command line cannot satisfy the
-    // check before the guest actually runs `test -t 0 && test -t 1`.
+    // EXTERNAL: PTY echo outputs the command line before execution, so the marker is split across printf arguments.
     write_all_fd(
         master.as_raw_fd(),
         b"test -t 0 && test -t 1 && printf '%s%s\\n' HOST_PTY _OK\n",
     );
     read_fd_until(master.as_raw_fd(), &mut output, "HOST_PTY_OK", deadline);
 
-    // 2. Confirm host terminal entered raw mode while interactive shell runs.
     let mut during: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(
         unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut during) },
@@ -314,7 +296,6 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
         "expected raw mode on host PTY"
     );
 
-    // 3. Resize the host PTY and confirm the guest observes the new dimensions.
     let resized_ws = libc::winsize {
         ws_row: 42,
         ws_col: 132,
@@ -325,7 +306,6 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
         unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &resized_ws) },
         0
     );
-    // Allow the 200ms resize watcher to deliver Resize, then poll `stty size`.
     let resize_deadline = (Instant::now() + Duration::from_secs(5)).min(deadline);
     loop {
         thread::sleep(Duration::from_millis(300));
@@ -356,14 +336,12 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
         );
     }
 
-    // 4. Exit cleanly (the wrapper reports kat's status) and confirm host
-    // termios was restored.
     write_all_fd(master.as_raw_fd(), b"exit 0\n");
     read_fd_until(master.as_raw_fd(), &mut output, "KAT_EXIT=0", deadline);
 
     let mut after: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), &mut after) }, 0);
-    // macOS sets the transient kernel state bit PENDIN when restoring canonical mode.
+    // EXTERNAL: macOS sets the transient kernel state bit PENDIN when restoring canonical mode.
     assert_eq!(
         after.c_lflag & !libc::PENDIN,
         before.c_lflag & !libc::PENDIN,
@@ -372,9 +350,7 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     assert_eq!(after.c_iflag, before.c_iflag, "host c_iflag not restored");
     assert_eq!(after.c_oflag, before.c_oflag, "host c_oflag not restored");
     assert_eq!(after.c_cflag, before.c_cflag, "host c_cflag not restored");
-    // Let the wrapper's `read` return, and keep reading the master until it is
-    // reaped: on macOS an exiting session leader waits (`ttywait`) for its
-    // controlling tty's output (here, the echoed newline) to drain.
+    // EXTERNAL: macOS XNU `ttywait` blocks an exiting session leader until its controlling PTY output drains.
     write_all_fd(master.as_raw_fd(), b"\n");
     let mut buf = [0u8; 4096];
     while child.try_wait().unwrap().is_none() {
@@ -390,10 +366,7 @@ fn verify_host_pty_shell_and_resize(home: &Path) {
     }
 }
 
-/// Reset `signals` to `SIG_DFL` and unblock them in a spawned child so
-/// signal-forwarding tests do not depend on the parent shell's dispositions
-/// (e.g., POSIX non-interactive background shells set `SIGINT` to `SIG_IGN`,
-/// which `kat vm exec` intentionally respects).
+// EXTERNAL: With job control disabled, POSIX shells set `SIGINT` to `SIG_IGN` for asynchronous commands.
 fn reset_signals_in_child(cmd: &mut Command, signals: &'static [libc::c_int]) {
     unsafe {
         cmd.pre_exec(move || {
@@ -416,8 +389,6 @@ fn reset_signals_in_child(cmd: &mut Command, signals: &'static [libc::c_int]) {
     }
 }
 
-/// Exercise non-PTY `SIGINT` forwarding: the guest traps `INT` and `HUP`
-/// differently and must receive `SIGINT`, not a disconnect-induced `SIGHUP`.
 fn verify_non_pty_sigint_forwarding(home: &Path) {
     let mut cmd = Command::new(katamaran());
     cmd.args([
@@ -549,8 +520,6 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
     );
     let _daemon = Daemon::spawn(&home);
 
-    // Running `kat vm exec` while the VM is stopped auto-starts it cleanly
-    // without polluting stdout.
     let uid = ok(
         &run_cli_bounded(
             &home,
@@ -562,8 +531,6 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
     );
     assert_eq!(uid.trim(), "0");
 
-    // Runs in the VM's own namespaces (not an LXC machine): hostname is
-    // katamaran, PID 1 is kat-init, containerd socket and sysctls are visible.
     assert_eq!(
         ok(&cli(&home, &["vm", "exec", "--", "hostname"]), "hostname").trim(),
         "katamaran"
@@ -576,7 +543,6 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
         .trim(),
         "init"
     );
-    // Containerd socket may take a moment after vm-exec is already serving.
     wait_until(
         "containerd socket inside VM",
         Duration::from_secs(30),
@@ -623,9 +589,6 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
     );
     assert!(limits.contains("Max open files"), "{limits}");
 
-    // Only the host can open exec sessions: guest root (strictly more capable
-    // than any container workload) gets no session via vsock loopback, the
-    // guest's own CID, or the host CID on the exec port.
     let probe = cli(&home, &["vm", "exec", "--", "/proc/1/exe", "vm-exec-probe"]);
     let probe_out = String::from_utf8_lossy(&probe.stdout);
     eprintln!("{probe_out}");
@@ -638,7 +601,6 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
     }
     assert!(!probe_out.contains("ACCEPTED"), "{probe_out}");
 
-    // Stdout and stderr stay separate without a PTY, and exit codes propagate.
     let split = cli(
         &home,
         &[
@@ -654,11 +616,9 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
     assert_eq!(String::from_utf8_lossy(&split.stdout), "to-out\n");
     assert_eq!(String::from_utf8_lossy(&split.stderr), "to-err\n");
 
-    // Stdin piping works cleanly.
     let echoed = cli_with_stdin(&home, &["vm", "exec", "--", "cat"], b"hello from mac\n");
     assert_eq!(ok(&echoed, "stdin cat"), "hello from mac\n");
 
-    // Workdir and env flags work; invalid workdir returns an error.
     assert_eq!(
         ok(
             &cli(&home, &["vm", "exec", "-w", "/var/log", "--", "pwd"]),
@@ -693,7 +653,6 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
         "ok=1"
     );
 
-    // `-t` / `--tty` allocates a real PTY inside the guest.
     let pty = ok(
         &cli(
             &home,
@@ -711,24 +670,19 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
     );
     assert!(pty.contains("is-tty"), "{pty:?}");
 
-    // Canonical PTY EOF works after piped input without a trailing newline.
     let pty_partial = ok(
         &cli_with_stdin(&home, &["vm", "exec", "-t", "--", "cat"], b"partial-no-nl"),
         "pty partial line eof",
     );
     assert!(pty_partial.contains("partial-no-nl"), "{pty_partial:?}");
 
-    // Host terminal auto-allocation, resize propagation, and termios restoration.
     verify_host_pty_shell_and_resize(&home);
 
-    // Non-PTY SIGINT forwards INT rather than triggering a disconnect HUP.
     verify_non_pty_sigint_forwarding(&home);
 
-    // `kat vm shell` with piped stdin runs `/bin/sh` as root in `/root`.
     let piped_shell = cli_with_stdin(&home, &["vm", "shell"], b"id -u\npwd\n");
     assert_eq!(ok(&piped_shell, "vm shell piped"), "0\n/root\n");
 
-    // `kat vm shell -- <cmd>` also works.
     assert_eq!(
         ok(
             &cli(&home, &["vm", "shell", "--", "uname", "-s"]),
@@ -738,7 +692,6 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
         "Linux"
     );
 
-    // Missing executable surfaces a clear error.
     let missing = cli(&home, &["vm", "exec", "--", "/no/such/binary"]);
     assert!(!missing.status.success());
     assert!(
@@ -747,10 +700,6 @@ fn vm_shell_and_exec_run_as_root_in_vm_namespaces() {
     );
 }
 
-/// Spawn the real `katamaran vm exec` binary against a mock `vm-exec.sock`
-/// inheriting shared blocking output and input pipes, verify all inherited
-/// pipe descriptors remain blocking while active, terminate it with `SIGTERM`,
-/// and verify they are still blocking afterward.
 #[test]
 fn non_pty_sigterm_restores_shared_pipe_flags_in_subprocess() {
     use kat_proto::vm_exec::{self, VmExecMsg};
@@ -831,14 +780,10 @@ fn non_pty_sigterm_restores_shared_pipe_flags_in_subprocess() {
     reset_signals_in_child(&mut cmd, &[libc::SIGTERM]);
     let mut child = ChildGuard::new(cmd.spawn().expect("spawn katamaran vm exec"));
 
-    // Wait for `READY\n` so we know run_session_io has entered its relay loop.
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut out = String::new();
     read_fd_until(out_r.as_raw_fd(), &mut out, "READY", deadline);
 
-    // Every inherited stdio descriptor MUST remain blocking while the CLI is
-    // actively relaying so rival processes sharing any open file description
-    // never see spurious EAGAIN.
     assert_eq!(
         unsafe { libc::fcntl(in_r.as_raw_fd(), libc::F_GETFL) } & libc::O_NONBLOCK,
         0,
@@ -900,9 +845,6 @@ fn non_pty_sigterm_restores_shared_pipe_flags_in_subprocess() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Exercise the real `katamaran vm exec` binary (and its hidden `vm-io-relay`
-/// helper) with distinct dup'd stdout/stderr descriptors (`2>&1`) on a blocking
-/// pipe, verifying exact frame ordering and untouched `O_NONBLOCK` flags.
 #[test]
 fn merged_stdout_and_stderr_preserve_order_in_subprocess() {
     use kat_proto::vm_exec::{self, VmExecMsg};
@@ -999,10 +941,6 @@ fn merged_stdout_and_stderr_preserve_order_in_subprocess() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Exercise the real `katamaran vm exec` binary inside a controlling PTY where
-/// stdout is attached directly to the PTY slave and stderr is opened via
-/// `/dev/tty` (different `st_rdev`, same underlying terminal), verifying exact
-/// guest stdout/stderr frame ordering.
 #[test]
 fn direct_pty_stdout_and_dev_tty_stderr_preserve_order_in_subprocess() {
     use kat_proto::vm_exec::{self, VmExecMsg};
@@ -1075,13 +1013,10 @@ fn direct_pty_stdout_and_dev_tty_stderr_preserve_order_in_subprocess() {
     let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
     let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
     unsafe {
-        // Keep `master` out of the child so EOF arrives as soon as the child
-        // and its output relay helper close the slave side.
         assert_eq!(
             libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC),
             0
         );
-        // Disable output post-processing so `\n` is not translated to `\r\n`.
         let mut t: libc::termios = std::mem::zeroed();
         assert_eq!(libc::tcgetattr(slave.as_raw_fd(), &mut t), 0);
         t.c_oflag &= !libc::OPOST;
@@ -1106,8 +1041,6 @@ fn direct_pty_stdout_and_dev_tty_stderr_preserve_order_in_subprocess() {
             if tty_fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Confirm direct slave and `/dev/tty` genuinely have different
-            // `st_rdev` on this host while writing to the same PTY.
             let mut st_slave: libc::stat = std::mem::zeroed();
             let mut st_tty: libc::stat = std::mem::zeroed();
             if libc::fstat(slave_fd, &mut st_slave) != 0

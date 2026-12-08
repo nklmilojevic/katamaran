@@ -11,9 +11,7 @@ use super::state::{BatchTargets, Change, Held, Meta, State};
 use super::{HOLD, MAX_HELD, MAX_MOVED_OUT, debug};
 
 impl State {
-    /// The guest events for a batch of FSEvents, and for watched paths to
-    /// look at again in full.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn process(
         &mut self,
         batch: Vec<fsevents::Event>,
@@ -108,7 +106,6 @@ impl State {
         rescan_all: bool,
         now: Instant,
     ) -> Vec<FsEvent> {
-        // Entries to look at, by watched directory, and watched paths, in order.
         let BatchTargets {
             mut named,
             selves,
@@ -235,12 +232,11 @@ impl State {
                 && (o.size, o.mtime) == (n.size, n.mtime)
                 && n.born >= node.since
             {
-                // Made after the guest's watch, its attributes changed after
+                // EXTERNAL: Made after the guest's watch, its attributes changed after
                 // the snapshot (macOS adds an xattr to a new file just after).
                 old = None;
             }
             if old != new {
-                // Only a path an event named can have its event still to come.
                 let named = flags.contains_key(&path);
                 let flags = flags.get(&path).copied().unwrap_or(0);
                 changes.push(Change {
@@ -265,7 +261,6 @@ impl State {
                 old = new.and_then(|n| n.before(node.since)).unwrap_or(old);
             }
             if old != new {
-                // Only a path an event named can have its event still to come.
                 let named = flags.contains_key(&path);
                 let flags = flags.get(&path).copied().unwrap_or(0);
                 changes.push(Change {
@@ -285,9 +280,6 @@ impl State {
         self.events(&changes, now)
     }
 
-    /// Held paths explained by this batch go back in, before its changes:
-    /// those named again, those whose object arrived somewhere, and those
-    /// whose time is up.
     pub(super) fn resume(
         &mut self,
         changes: Vec<Change>,
@@ -304,7 +296,6 @@ impl State {
             h.until <= now || flags.contains_key(&h.path) || arrived.contains(&h.old.ino)
         });
         for h in due {
-            // Whether the path holds something again, as last looked at.
             let back = match &h.parent {
                 Some(dir) => self
                     .nodes
@@ -313,7 +304,7 @@ impl State {
                 None => self.nodes.get(&h.path).map(|n| n.meta.is_some()),
             };
             let Some(back) = back else {
-                continue; // no longer watched
+                continue;
             };
             out.push(Change {
                 flags: flags.get(&h.path).copied().unwrap_or(0),
@@ -329,9 +320,7 @@ impl State {
         out
     }
 
-    /// An object renamed into a watched directory from a watched path this
-    /// batch does not name (FSEvents' event for the source is still to come)
-    /// is found by inode in the snapshots, and the source taken as changed.
+    // EXTERNAL: macOS FSEvents can deliver a rename destination event in an earlier batch than its source path.
     fn sources(&mut self, changes: &mut Vec<Change>, seen: &HashSet<(Option<PathBuf>, PathBuf)>) {
         let left: HashSet<u64> = changes
             .iter()
@@ -364,7 +353,7 @@ impl State {
             }
             let new = Meta::at(&path);
             if new.is_some_and(|n| n.ino == old.ino) {
-                continue; // another hard link
+                continue;
             }
             match &parent {
                 Some(dir) => {
@@ -406,9 +395,6 @@ impl State {
     }
 
     fn events(&mut self, changes: &[Change], now: Instant) -> Vec<FsEvent> {
-        // Renames: an object that left one watched entry and arrived at
-        // another in the same batch. Moved-from goes out right before its
-        // moved-to, at whichever of the two comes first.
         let mut left: HashMap<u64, usize> = HashMap::new();
         for (i, c) in changes.iter().enumerate() {
             if c.parent.is_some()
@@ -417,8 +403,6 @@ impl State {
                 left.entry(o.ino).or_insert(i);
             }
         }
-        // Source to destination and back; one change can be both, for
-        // different objects (a file renamed over another that moves on).
         let mut to_of: HashMap<usize, usize> = HashMap::new();
         let mut from_of: HashMap<usize, usize> = HashMap::new();
         let mut moved_away: HashSet<u64> = HashSet::new();
@@ -436,16 +420,14 @@ impl State {
         }
 
         let mut out = Vec::new();
-        // Sources whose rename went out.
         let mut done: HashSet<usize> = HashSet::new();
         for (i, c) in changes.iter().enumerate() {
-            // A path keeps flags from its earlier events: a file renamed
+            // EXTERNAL: A path keeps flags from its earlier events: a file renamed
             // into place and later removed says both.
             let removed = c.flags & flag::ITEM_REMOVED != 0;
             let renamed = c.flags & flag::ITEM_RENAMED != 0 && !removed;
             let created = c.flags & flag::ITEM_CREATED != 0;
             let Some(dir) = &c.parent else {
-                // The watched path itself.
                 let op = match (c.old, c.new) {
                     (Some(o), Some(n)) if o.ino == n.ino => o.change(&n).map(|op| (op, n)),
                     (Some(o), None) if moved_away.contains(&o.ino) || renamed => {
@@ -540,7 +522,6 @@ impl State {
                 match from_of.get(&i) {
                     Some(&j) => {
                         if done.insert(j) {
-                            // The source comes later in the batch: emit both now.
                             let cookie = self.next_cookie();
                             let from = &changes[j];
                             let from_name = from.path.file_name().unwrap().to_string_lossy();
@@ -550,7 +531,6 @@ impl State {
                             self.emit(&mut out, dir, &name, FsOp::MovedTo, n, cookie);
                         }
                     }
-                    // The other half of a rename the last batch reported moved out.
                     None if moved_out.is_some() => {
                         let (_, cookie, _) = self.moved_out.swap_remove(moved_out.unwrap());
                         self.emit(&mut out, dir, &name, FsOp::MovedTo, n, cookie);
@@ -571,7 +551,6 @@ impl State {
         out
     }
 
-    /// Wait for FSEvents to say why `c`'s path went.
     fn hold(&mut self, c: &Change, old: Meta) -> bool {
         let Some(until) = c.hold else {
             return false;
@@ -611,8 +590,6 @@ impl State {
     }
 }
 
-/// Canonicalize `path`, or its longest existing ancestor with the remaining
-/// non-existent normal components re-joined. Rejects dangling symlinks.
 pub(super) fn canonicalize_or_ancestor(path: &Path) -> Option<PathBuf> {
     let mut cur = path.to_path_buf();
     let mut tail = Vec::new();

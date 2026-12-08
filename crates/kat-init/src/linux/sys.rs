@@ -1,5 +1,3 @@
-//! Thin wrappers over the syscalls PID 1 needs.
-
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -40,7 +38,6 @@ pub fn mount(
     Ok(())
 }
 
-/// Move an existing mount to `target`.
 pub fn move_mount(src: &str, target: &str) -> io::Result<()> {
     mkdir(target)?;
     let src_c = CString::new(src)?;
@@ -85,8 +82,6 @@ pub fn umount_detach(target: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Unescape octal escape sequences (`\040`, `\011`, `\012`, `\134`) used in
-/// `/proc/self/mountinfo` mount point paths.
 pub fn unescape_mountinfo_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -126,9 +121,6 @@ pub fn is_strict_submount(path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Parse `/proc/self/mountinfo` and return all mount points matching any of
-/// `prefixes` (retaining repeated/stacked mounts), sorted deepest nested mount
-/// first and topmost stacked mount first.
 #[cfg(test)]
 pub fn mounts_under_prefixes(mountinfo: &str, prefixes: &[&str]) -> Vec<String> {
     let mut mounts: Vec<(usize, String)> = Vec::new();
@@ -145,10 +137,6 @@ pub fn mounts_under_prefixes(mountinfo: &str, prefixes: &[&str]) -> Vec<String> 
     mounts.into_iter().map(|(_, mp)| mp).collect()
 }
 
-/// Parse `/proc/self/mountinfo` and return mount points strictly nested under
-/// `strict_prefixes` (excluding the prefix mount point itself) OR matching/under
-/// `inclusive_prefixes`, sorted deepest nested mount first and topmost stacked
-/// mount first.
 pub fn submounts_for_shutdown(
     mountinfo: &str,
     strict_prefixes: &[&str],
@@ -170,10 +158,7 @@ pub fn submounts_for_shutdown(
     mounts.into_iter().map(|(_, mp)| mp).collect()
 }
 
-/// Make `new_root` the root of the filesystem, as `switch_root` does: move it
-/// over `/` and chroot into it. The initramfs stays underneath, unreachable.
-/// Unlike pivot_root this works from an initramfs, and because the new root
-/// is a real mount, containers can still pivot_root inside it.
+// EXTERNAL: Linux pivot_root(2) fails on initramfs; moving new_root over `/` and chrooting lets containers pivot_root inside it.
 pub fn switch_root(new_root: &str) -> io::Result<()> {
     let root = CString::new(new_root)?;
     let dot = CString::new(".")?;
@@ -231,7 +216,6 @@ pub fn validate_ifname(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Bring a network interface up (`ip link set <name> up`).
 pub fn link_up(name: &str) -> io::Result<()> {
     validate_ifname(name)?;
     unsafe {
@@ -317,16 +301,12 @@ pub fn vsock_listen(port: u32) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
-/// Returns `true` when `accept4` on an `AF_VSOCK` listener populated a valid
-/// `sockaddr_vm` whose peer CID is [`libc::VMADDR_CID_HOST`] (`2`).
 pub fn vsock_peer_is_host(addr: &libc::sockaddr_vm, len: libc::socklen_t) -> bool {
     len as usize == mem::size_of::<libc::sockaddr_vm>()
         && addr.svm_family == libc::AF_VSOCK as libc::sa_family_t
         && addr.svm_cid == libc::VMADDR_CID_HOST
 }
 
-/// Accept a vsock connection with `SOCK_CLOEXEC`, rejecting any peer whose
-/// `svm_family != AF_VSOCK` or `svm_cid != VMADDR_CID_HOST`.
 pub fn vsock_accept_host(listener: &OwnedFd) -> io::Result<OwnedFd> {
     loop {
         let mut addr: libc::sockaddr_vm = unsafe { mem::zeroed() };
@@ -365,7 +345,6 @@ pub fn vsock_accept_host(listener: &OwnedFd) -> io::Result<OwnedFd> {
     }
 }
 
-/// CAS-bounded active connection counter guard.
 pub struct ConnGuard(Arc<AtomicUsize>);
 
 impl ConnGuard {
@@ -389,9 +368,6 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Wait up to `timeout` for `fd` to become readable without setting persistent
-/// socket timeouts (`SO_RCVTIMEO`). Returns `Ok(true)` if readable/hangup/error
-/// is signaled, `Ok(false)` on timeout.
 pub fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + timeout;
     loop {
@@ -423,10 +399,6 @@ pub fn poll_readable(fd: RawFd, timeout: Duration) -> io::Result<bool> {
     }
 }
 
-/// Enforces a single wall-clock `deadline` across every read/write syscall on
-/// `conn` using `poll` + `MSG_DONTWAIT`, so an idle or trickling peer cannot
-/// retain a connection slot past the handshake budget and no persistent socket
-/// timeouts remain on the descriptor once the session starts.
 pub struct DeadlineStream<'a> {
     conn: &'a mut UnixStream,
     deadline: Instant,
@@ -594,7 +566,6 @@ pub fn pidfd_send_signal(pidfd: &OwnedFd, sig: i32) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether the process referred to by `pidfd` has not yet exited.
 pub fn pidfd_alive(pidfd: &OwnedFd) -> bool {
     let mut pfd = libc::pollfd {
         fd: pidfd.as_raw_fd(),
@@ -613,7 +584,6 @@ pub fn pidfd_alive(pidfd: &OwnedFd) -> bool {
     }
 }
 
-/// Linux signals are `1..=64` (`_NSIG - 1`, i.e. up to `SIGRTMAX`).
 pub fn valid_signal(sig: i32) -> bool {
     (1..=64).contains(&sig)
 }
@@ -627,8 +597,7 @@ pub fn winsize(rows: u16, cols: u16) -> libc::winsize {
     }
 }
 
-/// Allocate a PTY master/slave pair with `O_CLOEXEC` set atomically on both
-/// descriptors so concurrent forks in other threads can never inherit them.
+// EXTERNAL: Linux ioctl_tty(2) TIOCGPTPEER opens the PTY slave atomically with O_CLOEXEC, avoiding fd-inheritance races across concurrent forks.
 pub fn openpty(rows: u16, cols: u16) -> io::Result<(OwnedFd, OwnedFd)> {
     let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
     let master_raw = unsafe { libc::open(c"/dev/ptmx".as_ptr(), flags) };

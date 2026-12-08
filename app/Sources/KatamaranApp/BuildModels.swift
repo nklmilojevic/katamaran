@@ -1,16 +1,8 @@
 import Foundation
 
-// MARK: - Build history models
-//
-// From `docker buildx history ls --format json` (one object per line) and
-// `docker buildx history inspect <id> --format json`. Buildx adds and drops
-// fields between versions, so nearly everything is optional.
-
 enum BuildStatus: String, Equatable {
     case running, completed, failed, canceled
 
-    /// `ls` says Running, Completed or Error (a canceled build is an Error
-    /// there); `inspect` says running, completed, failed or canceled.
     init(_ raw: String) {
         switch raw.lowercased() {
         case "running": self = .running
@@ -30,7 +22,6 @@ enum BuildStatus: String, Equatable {
     }
 }
 
-/// One line of `history ls`.
 struct BuildRecord: Equatable, Decodable {
     var ref: String
     var name: String
@@ -75,12 +66,10 @@ struct BuildRecord: Equatable, Decodable {
         cachedSteps = try c.decodeIfPresent(Int.self, forKey: .cachedSteps) ?? 0
     }
 
-    /// "default/default/m5hfid…" → "m5hfid…", what `history inspect` and `rm` take.
     var id: String { ref.split(separator: "/").last.map(String.init) ?? ref }
     var status: BuildStatus { BuildStatus(rawStatus) }
     var isRunning: Bool { status == .running }
 
-    /// "docker/sso (local)" → ("docker/sso", "local"): Compose and Bake put the target in parentheses.
     var title: String { BuildRecord.split(name).title }
     var target: String? { BuildRecord.split(name).target }
 
@@ -96,14 +85,12 @@ struct BuildRecord: Equatable, Decodable {
         return (completedAt ?? Date()).timeIntervalSince(start)
     }
 
-    /// Every line of `history ls --format json`; lines that don't parse are skipped.
     static func parseList(_ data: Data) -> [BuildRecord] {
         let d = JSONDecoder()
         return data.split(separator: 0x0A).compactMap { try? d.decode(BuildRecord.self, from: Data($0)) }
     }
 }
 
-/// `history inspect --format json`.
 struct BuildInfo: Equatable, Decodable {
     var Name: String?
     var Ref: String?
@@ -115,8 +102,7 @@ struct BuildInfo: Equatable, Decodable {
     var Platform: [String]?
     var StartedAt: String?
     var CompletedAt: String?
-    /// Nanoseconds.
-    var Duration: Int64?
+    var durationNanoseconds: Int64?
     var Status: String?
     var Error: BuildError?
     var NumCompletedSteps: Int?
@@ -146,14 +132,10 @@ struct BuildInfo: Equatable, Decodable {
     struct BuildError: Equatable, Decodable {
         var Code: Int?
         var Message: String?
-        /// The failing step's name.
         var Name: String?
-        /// The failing step's last lines.
         var Logs: [String]?
-        /// Base64 of the Dockerfile excerpt around the failing line.
         var Sources: String?
 
-        /// The Dockerfile excerpt, decoded.
         var source: String? {
             guard let s = Sources, let d = Data(base64Encoded: s) else { return nil }
             let text = String(decoding: d, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -163,7 +145,8 @@ struct BuildInfo: Equatable, Decodable {
 
     enum CodingKeys: String, CodingKey {
         case Name, Ref, Context, Dockerfile, VCSRepository, VCSRevision, Target, Platform, StartedAt, CompletedAt
-        case Duration, Status, Error, NumCompletedSteps, NumTotalSteps, NumCachedSteps, BuildArgs, Labels
+        case durationNanoseconds = "Duration"
+        case Status, Error, NumCompletedSteps, NumTotalSteps, NumCachedSteps, BuildArgs, Labels
         case Materials, Attachments
     }
 
@@ -176,12 +159,12 @@ struct BuildInfo: Equatable, Decodable {
         VCSRepository = try? c.decodeIfPresent(String.self, forKey: .VCSRepository)
         VCSRevision = try? c.decodeIfPresent(String.self, forKey: .VCSRevision)
         Target = try? c.decodeIfPresent(String.self, forKey: .Target)
-        // A list in current buildx, a string in some older ones.
+        // HOLD: A list in current buildx, a string in some older ones.
         Platform = (try? c.decodeIfPresent([String].self, forKey: .Platform))
             ?? (try? c.decodeIfPresent(String.self, forKey: .Platform)).flatMap { $0.map { [$0] } }
         StartedAt = try? c.decodeIfPresent(String.self, forKey: .StartedAt)
         CompletedAt = try? c.decodeIfPresent(String.self, forKey: .CompletedAt)
-        Duration = try? c.decodeIfPresent(Int64.self, forKey: .Duration)
+        durationNanoseconds = try? c.decodeIfPresent(Int64.self, forKey: .durationNanoseconds)
         Status = try? c.decodeIfPresent(String.self, forKey: .Status)
         Error = try? c.decodeIfPresent(BuildError.self, forKey: .Error)
         NumCompletedSteps = try? c.decodeIfPresent(Int.self, forKey: .NumCompletedSteps)
@@ -198,9 +181,8 @@ struct BuildInfo: Equatable, Decodable {
     var status: BuildStatus? { Status.map(BuildStatus.init) }
     var startedAt: Date? { StartedAt.flatMap(parseDockerDate) }
     var completedAt: Date? { CompletedAt.flatMap(parseDockerDate) }
-    var seconds: Double? { Duration.map { Double($0) / 1e9 } }
+    var seconds: Double? { durationNanoseconds.map { Double($0) / 1e9 } }
 
-    /// What it was built for: as asked, else what the image manifests or base images say.
     var platforms: [String] {
         if let p = Platform, !p.isEmpty { return p }
         var out: [String] = []
@@ -214,7 +196,6 @@ struct BuildInfo: Equatable, Decodable {
         return out
     }
 
-    /// Base images and other inputs, without the `pkg:docker/` noise: "alpine@3.20".
     var baseImages: [String] {
         (Materials ?? []).compactMap { m in
             guard var s = m.URI, s.hasPrefix("pkg:docker/") else { return nil }
@@ -227,8 +208,6 @@ struct BuildInfo: Equatable, Decodable {
     var composeProject: String? { Labels?.first { $0.Name == ComposeLabel.project }?.Value }
     var composeService: String? { Labels?.first { $0.Name == ComposeLabel.service }?.Value }
 
-    /// The Dockerfile on this Mac, when it's a local build and the file is still there.
-    /// Compose builds may leave out the context; their project's directory stands in.
     func dockerfileURL(projectDirs: [String: String] = [:], exists: (String) -> Bool = FileManager.default.fileExists) -> URL? {
         let file = Dockerfile ?? "Dockerfile"
         guard !file.contains("://"), file != "-" else { return nil }
@@ -239,14 +218,12 @@ struct BuildInfo: Equatable, Decodable {
         return candidates.map { ($0 as NSString).standardizingPath }.first(where: exists).map { URL(fileURLWithPath: $0) }
     }
 
-    /// The context, shortened for display: a local path with `~`, or the URL as is.
     var contextDisplay: String? {
         guard let c = Context, !c.isEmpty else { return nil }
         return c.hasPrefix("/") ? (c as NSString).abbreviatingWithTildeInPath : c
     }
 }
 
-/// Build arguments that probably hold credentials are masked in the UI and in copied commands.
 enum BuildSecrets {
     private static let words = ["TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASS", "PWD", "CREDENTIAL", "AUTH",
                                 "PRIVATE", "APIKEY", "API_KEY", "ACCESS_KEY", "_KEY", "KEY_", "CERT", "SIGNATURE"]
@@ -263,10 +240,8 @@ enum BuildSecrets {
     }
 }
 
-/// What a build produced, read from its export step's progress lines.
 struct BuildOutput: Equatable {
     var tags: [String] = []
-    /// "Docker image", "Pushed to registry", "Local directory", "Tar archive", "OCI archive".
     var kind: String?
 
     init(tags: [String] = [], kind: String? = nil) {
@@ -293,7 +268,6 @@ struct BuildOutput: Equatable {
         if kind == nil, steps.contains(where: { $0.name.lowercased().hasPrefix("exporting") }) { kind = "Exported" }
     }
 
-    /// "docker.io/library/nginx:latest" → "nginx:latest", "docker.io/demo/ok:latest" → "demo/ok:latest".
     static func short(_ ref: String) -> String {
         var s = ref
         if s.hasPrefix("docker.io/") { s.removeFirst("docker.io/".count) }
@@ -302,8 +276,6 @@ struct BuildOutput: Equatable {
     }
 }
 
-// MARK: - List
-
 struct BuildSection: Equatable {
     enum Kind: String { case running = "Running", today = "Today", yesterday = "Yesterday", earlier = "Earlier" }
     var kind: Kind
@@ -311,8 +283,6 @@ struct BuildSection: Equatable {
 }
 
 enum BuildList {
-    /// Running builds first, then the rest by day; newest first in each.
-    /// A non-empty `query` keeps builds whose name, target, ID or status contains it.
     static func sections(_ all: [BuildRecord], query: String = "", now: Date = Date(),
                          calendar: Calendar = .current, status: (BuildRecord) -> BuildStatus = \.status) -> [BuildSection] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
@@ -337,7 +307,6 @@ enum BuildList {
         }
     }
 
-    /// "2 running · 14 builds", "14 builds · 3 failed" or "No builds", for the window subtitle.
     static func summary(_ all: [BuildRecord], status: (BuildRecord) -> BuildStatus = \.status) -> String {
         if all.isEmpty { return "No builds" }
         let running = all.filter { status($0) == .running }.count
@@ -349,7 +318,6 @@ enum BuildList {
         return parts.joined(separator: " · ")
     }
 
-    /// "4 of 9 cached", or nil before any step finished.
     static func cacheSummary(cached: Int, total: Int) -> String? {
         guard total > 0 else { return nil }
         if cached == 0 { return "none cached" }
@@ -357,7 +325,6 @@ enum BuildList {
     }
 }
 
-/// A build's length as BuildKit prints it: "0.4s", "7.8s", "1m 12s", "1h 3m".
 func buildDuration(_ secs: Double) -> String {
     if secs < 10 { return String(format: "%.1fs", max(secs, 0)) }
     let s = Int(secs.rounded())
@@ -366,15 +333,11 @@ func buildDuration(_ secs: Double) -> String {
     return "\(s / 3600)h \((s % 3600) / 60)m"
 }
 
-/// A running build's clock: "0:07", "12:30", "1:02:03".
 func elapsedClock(_ secs: Double) -> String {
     let s = max(Int(secs), 0)
     return s < 3600 ? String(format: "%d:%02d", s / 60, s % 60) : String(format: "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-// MARK: - Commands to copy
-
-/// `docker` command lines aimed at this VM's engine, whatever the user's current context.
 enum BuildCommands {
     static func base(_ socket: String) -> String { "docker -H \(shellQuote("unix://" + socket))" }
 
@@ -385,8 +348,6 @@ enum BuildCommands {
         "\(base(socket)) buildx history inspect --builder default \(shellQuote(id))"
     }
 
-    /// The same build again, when its context is a local directory or a URL.
-    /// Secret-looking build args are passed by name, so the shell supplies them.
     static func rebuild(_ info: BuildInfo, tags: [String], socket: String) -> String? {
         guard let ctx = info.Context, !ctx.isEmpty else { return nil }
         var parts = ["\(base(socket)) build"]

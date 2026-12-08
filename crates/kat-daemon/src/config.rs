@@ -1,6 +1,3 @@
-//! `<home>/config.toml`: the VM's resources and options. The daemon reads it
-//! at every VM start, so a change applies on the next start.
-
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -22,65 +19,27 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub cpus: u8,
-    /// A ceiling, not a reservation: memory the guest frees goes back to
-    /// macOS, so the default is generous (see [`default_memory_mib`]).
     pub memory_mib: u32,
-    /// Explicitly configured data disk size ceiling in GiB (sparse on APFS;
-    /// grows `data.img` at the next VM start, never shrinks). `None` uses the
-    /// default (`DEFAULT_DISK_GIB` = 64 GiB) without forcing growth of an
-    /// intentionally smaller `data.img`, and is omitted from `config.toml` so
-    /// older versions (which deny unknown keys) still read saved configs after
-    /// a rollback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_gib: Option<u32>,
-    /// Show the guest's files on the Mac over NFS.
     pub mount: bool,
-    /// Where the guest's files appear; empty means `~/Katamaran` (nothing
-    /// when `KATAMARAN_HOME` is set, so development copies stay apart).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mount_path: Option<PathBuf>,
-    /// Start the daemon, and with it the VM, when the user logs in.
     pub launch_at_login: bool,
-    /// Freeze the VM's vCPUs while the Mac sleeps, so it does no work in the
-    /// Mac's dark wakes.
     pub pause_on_sleep: bool,
-    /// Forward `<port>` on the Mac's `forward_addresses` to container ports
-    /// that were not published with `-p`.
     pub auto_forward: bool,
-    /// The Mac addresses forwarded ports listen on: `127.0.0.1`, and any
-    /// alias added to `lo0` (e.g. `sudo ifconfig lo0 alias 172.16.1.200`).
-    /// Host listeners are strictly IPv4 (matching gvproxy `AddressesApi`), so
-    /// IPv6 addresses such as `::1` are rejected; guest-side `::1` services
-    /// remain reachable via `autofwd` and `ssh -L` `direct-tcpip`.
     #[serde(skip_serializing_if = "is_default_forward_addresses")]
     pub forward_addresses: Vec<Ipv4Addr>,
-    /// How x86-64 (amd64) programs run in the guest.
     pub amd64: Emulation,
-    /// Run an optional single-node Kubernetes (k3s) cluster inside the VM.
     pub kubernetes: bool,
-    /// The open-files limit (RLIMIT_NOFILE, soft and hard) the guest sets at
-    /// boot; containerd, dockerd and workloads inherit it unless they set
-    /// their own. Not written when default, so older versions, which deny
-    /// unknown keys, still read a saved config.
     #[serde(skip_serializing_if = "is_default_nofile")]
     pub nofile: u32,
-    /// The k3s release to run, e.g. `v1.32.5+k3s1`; unset means the build
-    /// this katamaran release pins ([`crate::k8s::K3S_VERSION`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub k8s_version: Option<String>,
-    /// Bundled k3s components to disable (for example `["traefik"]`), passed as `--disable=<name>`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub k8s_disable: Vec<String>,
-    /// Extra arguments appended to `k3s server`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub k8s_args: Vec<String>,
-    /// Guest kernel sysctls (`key = "value"`) applied at boot before services
-    /// start, overriding built-in defaults when the same key is listed.
-    /// Omitted from `config.toml` when empty so older versions (which deny
-    /// unknown keys) still read a saved config.
-    ///
-    /// MUST stay the last field in `Config`: TOML tables must follow all scalar
-    /// and array fields so `toml::to_string` never hits `ValueAfterTable`.
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -92,7 +51,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            // Idle vCPUs cost nothing, so the VM gets every core by default.
             cpus: Host::current().cpus.min(u32::from(u8::MAX)) as u8,
             memory_mib: default_memory_mib(Host::current()),
             disk_gib: None,
@@ -113,13 +71,6 @@ impl Default for Config {
     }
 }
 
-/// Legacy-compatible wire payload of [`Config`] carried inside
-/// [`crate::api::Status`] and [`crate::api::ConfigView`].
-///
-/// Omits `disk_gib` so older CLIs (whose `Config` uses `deny_unknown_fields`)
-/// can still decode `status` and `config.get` replies from a newer daemon.
-/// The saved disk target is exposed instead as an additive top-level
-/// `disk_gib` field on those enclosing RPC responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WireConfig {
@@ -194,8 +145,6 @@ impl From<Config> for WireConfig {
 }
 
 impl WireConfig {
-    /// Recombine this wire config with the enclosing response's additive fields
-    /// (`disk_gib` and `sysctls`).
     pub fn into_config(self, disk_gib: Option<u32>, sysctls: BTreeMap<String, String>) -> Config {
         Config {
             cpus: self.cpus,
@@ -218,7 +167,6 @@ impl WireConfig {
     }
 }
 
-/// The keys `config get` and `config set` accept.
 pub const KEYS: [&str; 16] = [
     "cpus",
     "memory_mib",
@@ -238,19 +186,12 @@ pub const KEYS: [&str; 16] = [
     "sysctls",
 ];
 
-/// What Docker Desktop, OrbStack and Colima give containers.
-pub const DEFAULT_NOFILE: u32 = 1 << 20;
-/// Below this, dockerd and containerd themselves run short.
-pub const MIN_NOFILE: u32 = 1024;
-/// Within the kernel's ceiling for `fs.nr_open`.
-pub const MAX_NOFILE: u32 = 1 << 30;
+pub use kat_proto::{DEFAULT_NOFILE, MAX_NOFILE, MIN_NOFILE};
 
 fn is_default_nofile(n: &u32) -> bool {
     *n == DEFAULT_NOFILE
 }
 
-/// Upper bound on the total size of extra k3s server arguments so they stay well
-/// within the host-guest protocol frame limit.
 pub const MAX_K8S_ARGS_BYTES: usize = 64 << 10;
 
 pub fn default_forward_addresses() -> Vec<Ipv4Addr> {
@@ -261,7 +202,6 @@ fn is_default_forward_addresses(v: &[Ipv4Addr]) -> bool {
     v == [Ipv4Addr::LOCALHOST]
 }
 
-/// Accepts `127.0.0.1,172.16.1.200` (commas or spaces); empty resets to the default.
 fn parse_addresses(v: &str) -> anyhow::Result<Vec<Ipv4Addr>> {
     if v.trim().is_empty() {
         return Ok(default_forward_addresses());
@@ -275,8 +215,6 @@ fn parse_addresses(v: &str) -> anyhow::Result<Vec<Ipv4Addr>> {
         .collect()
 }
 
-/// Check that a list of forward addresses is non-empty and contains distinct
-/// IPv4 host addresses (not wildcard, multicast, or broadcast).
 pub fn validate_forward_addresses(addrs: &[Ipv4Addr]) -> anyhow::Result<()> {
     if addrs.is_empty() {
         bail!("forward_addresses must list at least one address");
@@ -292,21 +230,15 @@ pub fn validate_forward_addresses(addrs: &[Ipv4Addr]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The smallest guest that still runs dockerd comfortably.
 pub const MIN_MEMORY_MIB: u32 = 1024;
 
-/// Default and minimum data-disk ceiling in GiB (matches the 64 GiB template).
-pub const DEFAULT_DISK_GIB: u32 = 64;
-pub const MIN_DISK_GIB: u32 = DEFAULT_DISK_GIB;
-/// Upper sanity limit for the sparse data-disk ceiling (16 TiB).
-pub const MAX_DISK_GIB: u32 = 16 * 1024;
+pub use kat_proto::{MAX_DISK_GIB, MIN_DISK_GIB};
+pub const DEFAULT_DISK_GIB: u32 = MIN_DISK_GIB;
 
 pub const fn default_disk_gib() -> u32 {
     DEFAULT_DISK_GIB
 }
 
-/// Half of the Mac's memory, between 2 and 16 GiB, and within what
-/// [`Config::validate`] accepts.
 pub const fn default_memory_mib(host: Host) -> u32 {
     let half = host.memory_mib / 2;
     let v = if half < 2048 {
@@ -320,7 +252,6 @@ pub const fn default_memory_mib(host: Host) -> u32 {
     if v > max { max } else { v }
 }
 
-/// What the Mac keeps for itself: 2 GiB.
 const fn max_memory_mib(host: Host) -> u32 {
     let max = host.memory_mib.saturating_sub(2048);
     if max < MIN_MEMORY_MIB {
@@ -335,7 +266,6 @@ impl Config {
         home.join(FILE_NAME)
     }
 
-    /// The saved config, or the defaults when there is none yet.
     pub fn load(home: &Path) -> anyhow::Result<Config> {
         let path = Config::path(home);
         match fs::read_to_string(&path) {
@@ -351,7 +281,6 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Write atomically, so a crash never leaves half a file.
     pub fn save(&self, home: &Path) -> anyhow::Result<()> {
         crate::ensure_private_state_dir(home)?;
         let path = Config::path(home);
@@ -388,7 +317,6 @@ impl Config {
         Ok(())
     }
 
-    /// Effective data-disk ceiling in GiB (`DEFAULT_DISK_GIB` when unset).
     pub fn disk_gib(&self) -> u32 {
         self.disk_gib.unwrap_or(DEFAULT_DISK_GIB)
     }
@@ -424,7 +352,6 @@ impl Config {
         })
     }
 
-    /// Set one key from its text form and check the result against `host`.
     pub fn set(&mut self, key: &str, value: &str, host: &Host) -> anyhow::Result<()> {
         let mut next = self.clone();
         let value = value.trim();
@@ -456,8 +383,6 @@ impl Config {
             "k8s_version" => {
                 next.k8s_version = match value {
                     "" | "default" => None,
-                    // Only a bare version number gets the `v`; anything else is
-                    // validated as typed, so errors quote the user's input.
                     v if v.starts_with(|c: char| c.is_ascii_digit()) => Some(format!("v{v}")),
                     v => Some(v.to_string()),
                 }
@@ -475,7 +400,6 @@ impl Config {
         Ok(())
     }
 
-    /// Extra `k3s server` flags derived from `k8s_disable` and `k8s_args`.
     pub fn k8s_server_extra_args(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(self.k8s_disable.len() + self.k8s_args.len());
         for component in &self.k8s_disable {
@@ -485,8 +409,6 @@ impl Config {
         out
     }
 
-    /// Apply a batch of key-value changes atomically, validating against
-    /// `host` and refusing to shrink an existing `<home>/data/data.img`.
     pub fn apply_values(
         &mut self,
         values: &std::collections::BTreeMap<String, String>,
@@ -517,23 +439,11 @@ impl Config {
         Ok(())
     }
 
-    /// Whether a VM started with `self` has to restart to use `saved`.
-    /// `launch_at_login` applies to launchd directly, and Kubernetes settings
-    /// (`kubernetes`, `k8s_version`, `k8s_disable`, `k8s_args`) apply when k3s starts.
     #[cfg(test)]
     pub fn needs_restart_for(&self, saved: &Config) -> bool {
         self.needs_restart_for_disk_bytes(saved, u64::from(self.disk_gib()) << 30)
     }
 
-    /// Like [`Self::needs_restart_for`], comparing an explicitly configured
-    /// `saved.disk_gib` against both the VM's exact `attached_disk_bytes` and
-    /// its applied explicit target `self.disk_gib`.
-    ///
-    /// A restart is required when a saved explicit target either exceeds the
-    /// attached backing image size or is newly set / increased relative to the
-    /// target this VM booted with (so filesystem-only growth on a pre-padded
-    /// image still prompts a restart for `kat-init` to expand Btrfs). Lowering
-    /// or removing `disk_gib` never triggers a restart.
     pub fn needs_restart_for_disk_bytes(&self, saved: &Config, attached_disk_bytes: u64) -> bool {
         let applied = Config {
             disk_gib: saved.disk_gib,
@@ -575,23 +485,14 @@ impl Config {
         }
         validate_forward_addresses(&self.forward_addresses)?;
         kat_proto::sysctl::validate_map(&self.sysctls).map_err(anyhow::Error::msg)?;
-        // `k8s_disable` / `k8s_args` are deliberately not checked here: this
-        // runs on every load, and a bad Kubernetes setting in a hand-edited
-        // config.toml must fail only the Kubernetes start, not the VM.
         Ok(())
     }
 
-    /// Full check of `k8s_disable` and `k8s_args`, the same one the guest
-    /// applies before starting k3s. Run at every Kubernetes start; `set`
-    /// checks only the key being set (see [`Config::validate_k8s_key`]).
     pub fn validate_k8s_settings(&self) -> anyhow::Result<()> {
         self.validate_k8s_key("k8s_disable")?;
         self.validate_k8s_key("k8s_args")
     }
 
-    /// Check one of `k8s_disable` / `k8s_args`, plus the combined size limit.
-    /// Checking only the key being set lets `kat config set` repair a
-    /// hand-edited config.toml in which both keys are invalid.
     fn validate_k8s_key(&self, key: &str) -> anyhow::Result<()> {
         match key {
             "k8s_disable" => {
@@ -615,7 +516,6 @@ impl Config {
         Ok(())
     }
 
-    /// The k3s release to run: `k8s_version`, or the pinned build.
     pub fn k3s_version(&self) -> &str {
         self.k8s_version
             .as_deref()
@@ -644,14 +544,12 @@ pub(crate) fn validate_mount_path(p: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The oldest Kubernetes minor the guest's k3s flags work with: kube-proxy's
-/// `NFTablesProxyMode` feature gate is enabled by default from 1.31, and the
-/// guest rootfs ships `nft` (Alpine's `nftables` package) so releases whose
-/// bundled `k3s-root` lacks `nft` (such as v1.31.0–v1.31.5) still work.
+// EXTERNAL: The oldest Kubernetes minor the guest's k3s flags work with: kube-proxy's
+// `NFTablesProxyMode` feature gate is enabled by default from 1.31, and the
+// guest rootfs ships `nft` (Alpine's `nftables` package) so releases whose
+// bundled `k3s-root` lacks `nft` (such as v1.31.0–v1.31.5) still work.
 const MIN_K8S_MINOR: u32 = 31;
 
-/// A k3s release tag, `v<major>.<minor>.<patch>[-<pre>]+k3s<n>`, no older
-/// than v1.[`MIN_K8S_MINOR`].
 pub(crate) fn validate_k8s_version(v: &str) -> anyhow::Result<()> {
     let bad = || {
         anyhow::anyhow!(
@@ -664,7 +562,6 @@ pub(crate) fn validate_k8s_version(v: &str) -> anyhow::Result<()> {
             }
         )
     };
-    // Digits only, without leading zeros: release tags never pad numbers.
     let canonical_number = |n: &str| {
         !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (n == "0" || !n.starts_with('0'))
     };
@@ -723,7 +620,6 @@ fn validate_k8s_disable_item(item: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse a comma-separated list of k3s component names (empty clears the list).
 fn parse_k8s_disable(v: &str) -> anyhow::Result<Vec<String>> {
     let v = v.trim();
     if v.is_empty() {
@@ -740,8 +636,6 @@ fn parse_k8s_disable(v: &str) -> anyhow::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Split shell-style whitespace-separated arguments (supporting single quotes,
-/// double quotes, and backslash escapes). An empty string clears the list.
 fn parse_k8s_args(v: &str) -> anyhow::Result<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -830,9 +724,6 @@ fn format_k8s_args(args: &[String]) -> String {
         .join(" ")
 }
 
-/// Deserialize `sysctls` from either a TOML table (supporting both quoted flat
-/// keys and unquoted dotted keys that TOML parses as nested tables, with string
-/// or integer leaf values) or a comma-separated `"k=v,k2=v2"` string.
 fn deserialize_sysctls<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -972,14 +863,8 @@ where
     Ok(out)
 }
 
-/// Short-lived lock file serializing `config.toml` read-modify-write updates
-/// across offline CLI edits and the daemon. Unlike `katamaran.lock`, it is
-/// never held while a VM runs.
 pub const CONFIG_LOCK_NAME: &str = "config.lock";
 
-/// Short-lived lock file serializing host-side `data.img` preparation
-/// (cloning/growing) with offline disk shrink checks. Dropped immediately
-/// after `data.img` is prepared, before the VM boots.
 pub const DISK_LOCK_NAME: &str = "disk.lock";
 
 fn open_lock_file(home: &Path, name: &str) -> anyhow::Result<(PathBuf, File)> {
@@ -1027,23 +912,23 @@ fn try_lock_nonblocking(home: &Path, name: &str) -> anyhow::Result<Option<File>>
     }
 }
 
-/// Acquire the cross-process lock protecting `config.toml` updates.
 pub fn lock_config(home: &Path) -> anyhow::Result<File> {
     lock_blocking(home, CONFIG_LOCK_NAME)
 }
 
-/// Acquire the cross-process lock protecting `data.img` preparation.
-pub fn lock_disk(home: &Path) -> anyhow::Result<File> {
-    lock_blocking(home, DISK_LOCK_NAME)
+#[derive(Debug)]
+pub struct DiskLock {
+    _file: File,
 }
 
-/// Try to acquire the `data.img` preparation lock without blocking.
-pub fn try_lock_disk(home: &Path) -> anyhow::Result<Option<File>> {
-    try_lock_nonblocking(home, DISK_LOCK_NAME)
+pub fn lock_disk(home: &Path) -> anyhow::Result<DiskLock> {
+    lock_blocking(home, DISK_LOCK_NAME).map(|file| DiskLock { _file: file })
 }
 
-/// Current apparent size of `<home>/data/data.img` in bytes, or `Ok(None)`
-/// when the image does not exist yet.
+pub fn try_lock_disk(home: &Path) -> anyhow::Result<Option<DiskLock>> {
+    Ok(try_lock_nonblocking(home, DISK_LOCK_NAME)?.map(|file| DiskLock { _file: file }))
+}
+
 pub fn data_disk_bytes(home: &Path) -> std::io::Result<Option<u64>> {
     match fs::metadata(home.join("data/data.img")) {
         Ok(m) => Ok(Some(m.len())),
@@ -1052,12 +937,10 @@ pub fn data_disk_bytes(home: &Path) -> std::io::Result<Option<u64>> {
     }
 }
 
-/// Convert a data-disk byte length into whole GiB (rounding up partial GiB).
 pub fn bytes_to_gib(bytes: u64) -> u32 {
     u32::try_from(bytes.div_ceil(1 << 30)).unwrap_or(u32::MAX)
 }
 
-/// Accepts `64`, `500G`, `500GB`, `500GiB`, `1T`, `1TB` and `1TiB`.
 fn parse_gib(v: &str) -> anyhow::Result<u32> {
     let lower = v.to_ascii_lowercase();
     let (num, mult) = if let Some(n) = lower
@@ -1080,7 +963,6 @@ fn parse_gib(v: &str) -> anyhow::Result<u32> {
         .with_context(|| format!("disk: {v:?} is too large"))
 }
 
-/// Accepts `4096`, `4096M`, `4096MiB`, `4G` and `4GiB`.
 fn parse_mib(v: &str) -> anyhow::Result<u32> {
     let lower = v.to_ascii_lowercase();
     let (num, mult) = if let Some(n) = lower
@@ -1114,7 +996,6 @@ fn parse_bool(v: &str) -> anyhow::Result<bool> {
     }
 }
 
-/// What the Mac can give the VM.
 #[derive(Debug, Clone, Copy)]
 pub struct Host {
     pub cpus: u32,
@@ -1153,7 +1034,6 @@ fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
 mod tests {
     use super::*;
 
-    // More cores than any test Mac, so the default (this Mac's count) is valid.
     const HOST: Host = Host {
         cpus: 255,
         memory_mib: 32768,
@@ -1213,7 +1093,6 @@ mod tests {
         assert!(cfg.set("disk", "500M", &HOST).is_err());
         assert!(cfg.set("disk", "lots", &HOST).is_err());
         assert!(cfg.set("unknown_key", "1", &HOST).is_err());
-        // A rejected value leaves the config as it was.
         assert_eq!(cfg, Config::default());
     }
 
@@ -1250,7 +1129,6 @@ mod tests {
         assert_eq!(default_memory_mib(host(18)), 9216);
         assert_eq!(default_memory_mib(host(36)), 16384);
         assert_eq!(default_memory_mib(host(128)), 16384);
-        // Never more than validate() accepts.
         assert_eq!(default_memory_mib(host(3)), 1024);
         for gib in [3, 4, 8, 16, 24, 36, 64, 128] {
             let cfg = Config {
@@ -1330,7 +1208,6 @@ mod tests {
         let started = cfg.clone();
         cfg.set("k8s_version", "v1.32.5+k3s1", &HOST).unwrap();
         assert_eq!(cfg.k3s_version(), "v1.32.5+k3s1");
-        // Read at each Kubernetes start, not at VM start.
         assert!(!started.needs_restart_for(&cfg));
         let text = toml::to_string(&cfg).unwrap();
         assert!(text.contains("k8s_version = \"v1.32.5+k3s1\""), "{text}");
@@ -1383,7 +1260,6 @@ mod tests {
         let mut cfg = Config::parse("").unwrap();
         assert_eq!(cfg.forward_addresses, [Ipv4Addr::LOCALHOST]);
         assert_eq!(cfg.get("forward_addresses").unwrap(), "127.0.0.1");
-        // The default stays out of the file, so older versions still read it.
         assert!(!toml::to_string(&cfg).unwrap().contains("forward_addresses"));
         let started = cfg.clone();
         cfg.set("forward_addresses", "127.0.0.1, 172.16.1.200", &HOST)
@@ -1429,7 +1305,6 @@ mod tests {
         assert!(Config::parse("forward_addresses = []").is_err());
         assert_eq!(cfg, Config::default());
 
-        // Non-empty separator-only input is rejected and must not reset aliases.
         let alias = Ipv4Addr::new(172, 16, 1, 200);
         cfg.set("forward_addresses", "127.0.0.1,172.16.1.200", &HOST)
             .unwrap();
@@ -1440,7 +1315,6 @@ mod tests {
             );
             assert_eq!(cfg.forward_addresses, [Ipv4Addr::LOCALHOST, alias]);
         }
-        // Only a truly blank input resets to the default.
         cfg.set("forward_addresses", "   ", &HOST).unwrap();
         assert_eq!(cfg.forward_addresses, [Ipv4Addr::LOCALHOST]);
     }
@@ -1468,7 +1342,6 @@ mod tests {
         assert_eq!(cfg.get("disk_gib").unwrap(), "64");
         assert_eq!(cfg.get("disk").unwrap(), "64");
 
-        // Explicitly setting 64G distinguishes an explicit target from an omitted default.
         let mut explicit_default = Config::default();
         explicit_default.set("disk", "64G", &HOST).unwrap();
         assert_eq!(explicit_default.disk_gib, Some(64));
@@ -1481,15 +1354,9 @@ mod tests {
             Config::default()
                 .needs_restart_for_disk_bytes(&explicit_default, (63u64 << 30) + (512u64 << 20),)
         );
-        // Newly setting an explicit target (even equal to the backing image size)
-        // requires a restart so kat-init can expand any pre-padded Btrfs filesystem;
-        // once applied, the same target does not require another restart.
         assert!(Config::default().needs_restart_for_disk_bytes(&explicit_default, 64u64 << 30));
         assert!(!explicit_default.needs_restart_for_disk_bytes(&explicit_default, 64u64 << 30));
 
-        // Pre-padded 100 GiB / 200 GiB images: setting disk=100G from unset or
-        // increasing 100G -> 150G requires a restart, while lowering or removing
-        // disk_gib does not.
         let target_100 = Config {
             disk_gib: Some(100),
             ..Config::default()
@@ -1532,7 +1399,6 @@ mod tests {
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
 
-        // Before data.img exists, disk can be set and lowered freely (>= 64 GiB).
         let mut cfg = Config::default();
         cfg.apply_values(&map(&[("disk", "500G")]), &HOST, &home)
             .unwrap();
@@ -1541,8 +1407,6 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.disk_gib, Some(128));
 
-        // Once data.img is 200 GiB on disk, shrinking below 200 GiB is refused
-        // and leaves the config (including other keys in the same batch) intact.
         let img = data_dir.join("data.img");
         let f = fs::File::create(&img).unwrap();
         f.set_len(200u64 << 30).unwrap();
@@ -1558,7 +1422,6 @@ mod tests {
         );
         assert_eq!(cfg, before);
 
-        // Setting equal or larger size succeeds.
         cfg.apply_values(&map(&[("disk", "200G")]), &HOST, &home)
             .unwrap();
         assert_eq!(cfg.disk_gib, Some(200));
@@ -1566,7 +1429,6 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.disk_gib, Some(500));
 
-        // Changing unrelated keys still works even if config.toml has no disk_gib.
         let mut smaller = Config::default();
         assert_eq!(smaller.disk_gib, None);
         smaller
@@ -1611,7 +1473,6 @@ mod tests {
 
         let home = temp_home("disk-default-omit");
         let mut cfg = Config::default();
-        // Saving an unrelated setting leaves disk_gib out of config.toml.
         cfg.set("mount", "off", &HOST).unwrap();
         cfg.save(&home).unwrap();
         let text = fs::read_to_string(Config::path(&home)).unwrap();
@@ -1633,7 +1494,6 @@ mod tests {
         );
         assert_eq!(Config::load(&home).unwrap(), cfg);
 
-        // Explicitly setting disk_gib (including 64G or 500G) IS persisted and round-trips.
         cfg.set("disk", "64G", &HOST).unwrap();
         cfg.save(&home).unwrap();
         let text = fs::read_to_string(Config::path(&home)).unwrap();
@@ -1662,7 +1522,6 @@ mod tests {
                 .collect::<std::collections::BTreeMap<_, _>>()
         };
 
-        // 1. `<home>/data` as a regular file triggers NotADirectory (even as root).
         let data_path = home.join("data");
         fs::write(&data_path, b"not a directory").unwrap();
         let mut cfg = Config::default();
@@ -1677,7 +1536,6 @@ mod tests {
         assert_eq!(cfg, before);
         fs::remove_file(&data_path).unwrap();
 
-        // 2. Unsearchable `<home>/data` directory triggers PermissionDenied (when non-root).
         fs::create_dir_all(&data_path).unwrap();
         fs::File::create(data_path.join("data.img"))
             .unwrap()
@@ -1714,7 +1572,6 @@ mod tests {
         assert_eq!(cfg.get("k8s_disable").unwrap(), "");
         assert_eq!(cfg.get("k8s_args").unwrap(), "");
 
-        // Empty lists are omitted from serialized config.toml.
         let default_toml = toml::to_string(&cfg).unwrap();
         assert!(!default_toml.contains("k8s_disable"), "{default_toml}");
         assert!(!default_toml.contains("k8s_args"), "{default_toml}");
@@ -1749,22 +1606,18 @@ mod tests {
             ]
         );
 
-        // Display format round-trips through set().
         let formatted = cfg.get("k8s_args").unwrap();
         let mut reparsed = Config::default();
         reparsed.set("k8s_args", &formatted, &HOST).unwrap();
         assert_eq!(reparsed.k8s_args, cfg.k8s_args);
 
-        // TOML round-trips cleanly.
         let toml_text = toml::to_string(&cfg).unwrap();
         assert!(toml_text.contains("k8s_disable = ["), "{toml_text}");
         assert!(toml_text.contains("k8s_args = ["), "{toml_text}");
         assert_eq!(Config::parse(&toml_text).unwrap(), cfg);
 
-        // Changing k8s_disable or k8s_args does not require restarting the VM.
         assert!(!Config::default().needs_restart_for(&cfg));
 
-        // Setting empty strings clears both lists.
         cfg.set("k8s_disable", "", &HOST).unwrap();
         cfg.set("k8s_args", "", &HOST).unwrap();
         assert!(cfg.k8s_disable.is_empty());
@@ -1781,8 +1634,6 @@ mod tests {
         assert!(cfg.set("k8s_args", "--foo=\"unterminated", &HOST).is_err());
         assert!(cfg.set("k8s_args", "--foo\\", &HOST).is_err());
         assert!(cfg.set("k8s_args", "''", &HOST).is_err());
-        // Hand-edited values load (the VM must still start) but fail the
-        // Kubernetes-start check.
         for text in ["k8s_args = [\"\"]\n", "k8s_disable = [\"--traefik\"]\n"] {
             let loaded = Config::parse(text).unwrap();
             assert!(loaded.validate_k8s_settings().is_err(), "{text}");
@@ -1795,7 +1646,6 @@ mod tests {
         let home = std::env::temp_dir().join(format!("kat-cfg-stale-{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(&home).unwrap();
-        // Every name this process can pick for its next few saves.
         let n = TMP_COUNTER.load(Ordering::Relaxed);
         for i in n..n + 4 {
             fs::write(
@@ -1824,16 +1674,13 @@ mod tests {
         }
         cfg.set("k8s_args", "--disable=traefik", &host).unwrap();
 
-        // A hand-edited config.toml with a reserved flag still loads (so the
-        // VM and Docker start) and can be repaired with `config set`.
         let mut loaded =
             Config::parse("k8s_args = [\"--token=x\", \"\"]\nk8s_disable = [\"traefik \"]\n")
                 .unwrap();
         assert!(loaded.validate_k8s_settings().is_err());
-        // Each bad key can be repaired on its own, in either order.
         loaded.set("cpus", "2", &host).unwrap();
         loaded.set("k8s_args", "", &host).unwrap();
-        assert!(loaded.validate_k8s_settings().is_err()); // k8s_disable still bad
+        assert!(loaded.validate_k8s_settings().is_err());
         loaded.set("k8s_disable", "traefik", &host).unwrap();
         loaded.validate_k8s_settings().unwrap();
     }
@@ -1917,7 +1764,6 @@ mod tests {
         assert!(text.contains("[sysctls]"), "{text}");
         assert_eq!(Config::parse(&text).unwrap(), cfg);
 
-        // Clearing restores default and omits [sysctls] from config.toml.
         cfg.set("sysctls", "", &HOST).unwrap();
         assert!(cfg.sysctls.is_empty());
         assert!(!toml::to_string(&cfg).unwrap().contains("sysctls"));
@@ -1936,7 +1782,6 @@ mod tests {
         assert_eq!(quoted.sysctls["fs.inotify.max_user_instances"], "16384");
         assert_eq!(quoted.sysctls["vm.max_map_count"], "524288");
 
-        // Unquoted dotted keys in TOML create nested tables, which are flattened back to dotted keys.
         let unquoted = Config::parse(
             r#"
 [sysctls]
@@ -1947,17 +1792,14 @@ vm.max_map_count = "524288"
         .unwrap();
         assert_eq!(unquoted.sysctls, quoted.sysctls);
 
-        // Inline comma-separated string form also parses cleanly.
         let inline_str = Config::parse(
             r#"sysctls = "fs.inotify.max_user_instances=16384,vm.max_map_count=524288""#,
         )
         .unwrap();
         assert_eq!(inline_str.sysctls, quoted.sysctls);
 
-        // Empty [sysctls] table is valid and leaves map empty.
         assert!(Config::parse("[sysctls]\n").unwrap().sysctls.is_empty());
 
-        // Invalid TOML shapes are rejected.
         for bad in [
             "[sysctls]\n\"vm.max_map_count\" = true\n",
             "[sysctls]\n\"vm.max_map_count\" = 1.5\n",

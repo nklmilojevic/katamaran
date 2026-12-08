@@ -27,7 +27,7 @@ pub mod flag {
         MUST_SCAN_SUB_DIRS | USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED | MOUNT | UNMOUNT;
 }
 
-/// `kFSEventStreamEventIdSinceNow`.
+// EXTERNAL: `kFSEventStreamEventIdSinceNow`.
 const SINCE_NOW: u64 = u64::MAX;
 
 /// One delivered event: path, flags.
@@ -263,7 +263,7 @@ extern "C" fn tear_down(stream: *mut c_void) {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // Deliver what the stream has seen (its callbacks run on the queue
+        // EXTERNAL: Deliver what the stream has seen (its callbacks run on the queue
         // meanwhile), then stop it on its own serial queue, so no callback
         // runs while it stops. Never dropped from that queue.
         // SAFETY: the queue lives for the process; the stream is ours.
@@ -319,7 +319,6 @@ mod tests {
     fn start_rejects_empty_roots_and_on_events_handles_nulls_and_panics() {
         assert!(Stream::start(&[], &[], 0.01, |_| {}).is_err());
 
-        // Null pointers / zero count are ignored without crashing.
         on_events(
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -337,7 +336,6 @@ mod tests {
             std::ptr::null(),
         );
 
-        // Null path entries are skipped and panics in sink are caught.
         let info = Box::new(Info {
             sink: Box::new(|_| panic!("boom")),
         });

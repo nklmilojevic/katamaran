@@ -1,10 +1,3 @@
-//! The Mac user inside a new machine: same name and uid (so files on the
-//! /Users share and in the machine agree), a group of the same id, a home
-//! directory from /etc/skel, membership in the distro's admin group and
-//! passwordless sudo. The account files are edited on the stopped rootfs, so
-//! no distro tool is needed; only sudo itself is installed after the first
-//! boot when the image lacks it.
-
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsString};
 use std::fs::{self, File};
@@ -14,14 +7,10 @@ use std::os::unix::fs::{PermissionsExt, lchown};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Groups that grant admin rights on some distro; the user joins the ones
-/// the image has.
 const ADMIN_GROUPS: [&str; 3] = ["sudo", "wheel", "adm"];
 const MAX_SYMLINK_HOPS: usize = 40;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Resolve `rel` strictly inside `rootfs`, interpreting absolute symlinks
-/// relative to `rootfs` (never PID 1's `/`) and clamping `..` at `rootfs`.
 pub(super) fn resolve_in_rootfs(rootfs: &Path, rel: impl AsRef<Path>) -> io::Result<PathBuf> {
     let mut parts: Vec<OsString> = Vec::new();
     let mut pending: VecDeque<OsString> = VecDeque::new();
@@ -306,7 +295,6 @@ pub fn passwd(text: &str, user: &str, uid: u32, home: &str, shell: &str) -> Stri
     out
 }
 
-/// The user's own group, and the user added to the admin groups.
 pub fn group(text: &str, user: &str, gid: u32) -> String {
     let mut out = String::new();
     for line in without(text, user).lines() {
@@ -328,13 +316,12 @@ pub fn group(text: &str, user: &str, gid: u32) -> String {
             out.push('\n');
         }
     }
-    // A gid taken by a distro group (on Debian 20 is dialout, not staff)
+    // EXTERNAL: A gid taken by a distro group (on Debian 20 is dialout, not staff)
     // still gets the user's group: the name is what matters to tools.
     out.push_str(&format!("{user}:x:{gid}:\n"));
     out
 }
 
-/// No password: login is through katamaran (shell, ssh), sudo needs none.
 pub fn shadow(text: &str, user: &str) -> String {
     let mut out = without(text, user);
     out.push_str(&format!("{user}:*:19000:0:99999:7:::\n"));
@@ -363,8 +350,6 @@ fn copy_tree(from: &Path, to: &Path, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Run as root in the machine after its first boot: wait for the network,
-/// then install sudo with the distro's package manager if it is missing.
 pub const FIRST_BOOT: &str = r#"
 has_route() {
     while read -r _ dst _; do [ "$dst" = 00000000 ] && return 0; done < /proc/net/route
@@ -452,18 +437,15 @@ mod tests {
         fs::create_dir_all(d.join("usr/bin")).unwrap();
         fs::create_dir_all(d.join("etc")).unwrap();
         fs::write(d.join("usr/bin/bash"), "").unwrap();
-        // Absolute symlink /bin -> /usr/bin stays inside rootfs.
         std::os::unix::fs::symlink("/usr/bin", d.join("bin")).unwrap();
         assert_eq!(
             resolve_in_rootfs(&d, "bin/bash").unwrap(),
             d.join("usr/bin/bash")
         );
-        // `..` is clamped at rootfs.
         assert_eq!(
             resolve_in_rootfs(&d, "../../etc/passwd").unwrap(),
             d.join("etc/passwd")
         );
-        // Self-referencing absolute symlink fails as a loop instead of escaping.
         std::os::unix::fs::symlink("/etc/hostname", d.join("etc/hostname")).unwrap();
         assert!(resolve_in_rootfs(&d, "etc/hostname").is_err());
         fs::remove_dir_all(&d).unwrap();
@@ -481,7 +463,6 @@ mod tests {
         fs::write(rootfs.join("etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
         fs::write(rootfs.join("etc/group"), "root:x:0:\n").unwrap();
         fs::write(rootfs.join("etc/shadow"), "root:*:1::::::\n").unwrap();
-        // Plant symlink at predictable old tmp name AND at sudoers.d/katamaran -> outside.
         std::os::unix::fs::symlink(&outside, rootfs.join("etc/passwd.katamaran-tmp")).unwrap();
         std::os::unix::fs::symlink(&outside, rootfs.join("etc/sudoers.d/katamaran")).unwrap();
 
@@ -493,19 +474,16 @@ mod tests {
             fs::symlink_metadata(&outside).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        // sudoers.d/katamaran was replaced atomically with a regular file (not following symlink).
         let sudo_meta = fs::symlink_metadata(rootfs.join("etc/sudoers.d/katamaran")).unwrap();
         assert!(sudo_meta.file_type().is_file());
         assert_eq!(sudo_meta.permissions().mode() & 0o777, 0o440);
 
-        // FIFO target in edit() is rejected immediately without blocking.
         let fifo = rootfs.join("etc/fifo_passwd");
         let fifo_c = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
         let err = edit(&fifo, |_| "hijack\n".into()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        // Symlink target passed directly to edit() is rejected via AT_SYMLINK_NOFOLLOW.
         let sym_target = rootfs.join("etc/sym_passwd");
         std::os::unix::fs::symlink(&outside, &sym_target).unwrap();
         let err = edit(&sym_target, |_| "hijack\n".into()).unwrap_err();

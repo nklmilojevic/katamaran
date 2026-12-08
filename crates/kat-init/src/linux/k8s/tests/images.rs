@@ -52,8 +52,6 @@ docker.io/library/web:1   application/vnd.oci.image.manifest.v1+json           s
     assert_eq!(app.platforms.as_deref(), Some("linux/amd64"));
     assert_eq!(app.label(SOURCE_DIGEST_LABEL), None);
 
-    // Comma-embedded ownership marker in another label's value must NEVER
-    // match SOURCE_DIGEST_LABEL or be mistaken for a Katamaran mirror.
     let web = &images["docker.io/library/web:1"];
     assert_eq!(web.platforms.as_deref(), Some("linux/amd64,linux/arm64/v8"));
     assert_eq!(web.label(SOURCE_DIGEST_LABEL), None);
@@ -83,7 +81,6 @@ docker.io/library/web:1   application/vnd.oci.image.manifest.v1+json           s
         SyncAction::ReportDivergedTag
     );
 
-    // Missing or mismatched ctr platform row produces `platforms: None` -> Relist.
     let retagged = &images["docker.io/library/retagged:1"];
     assert_eq!(retagged.platforms, None);
     assert_eq!(
@@ -151,7 +148,6 @@ fn probe_failure_preserves_ambiguous_mirrors_without_blocking_others() {
     let failed_probe: Result<NativeAvailability, String> =
         Err("containerd Content.Info timed out".into());
 
-    // Ambiguous multi-arch image: probe failure leaves existing mirror untouched and reports error.
     let n_multi = classify_native_availability(
         "app:multi",
         &multi,
@@ -174,7 +170,6 @@ fn probe_failure_preserves_ambiguous_mirrors_without_blocking_others() {
         SyncAction::ReportProbeError
     );
 
-    // Non-ambiguous amd64-only and arm64-only images still proceed without the probe.
     let n_amd = classify_native_availability(
         "app:amd",
         &amd64_only,
@@ -246,11 +241,6 @@ fn check_digest_mismatch_requests_relist() {
     );
 }
 
-/// Regression test: an unlabelled `k8s.io` tag is never replaced by an
-/// amd64 rewrite. Its native completeness only decides how it is reported:
-/// incomplete arm64 (conflict reported to the user), verified arm64
-/// (silently preserved), probe error (preserved, error reported), and
-/// stale digest (relist).
 #[test]
 fn unlabelled_destination_index_requires_verified_local_arm64_content() {
     let moby_amd64 = ctr_img("sha256:moby-amd64", "linux/amd64", &[]);
@@ -265,8 +255,6 @@ fn unlabelled_destination_index_requires_verified_local_arm64_content() {
         "arm64"
     ));
 
-    // 1. Only amd64 blobs cached under k8s.io's multi-arch index -> Absent ->
-    //    conflict reported, tag never replaced.
     let incomplete_probe: Result<NativeAvailability, String> = Ok(NativeAvailability::Absent);
     let dest_incomplete =
         classify_dest_native_availability(Some(&k8s_multi_index), Some(&incomplete_probe), "arm64");
@@ -284,7 +272,6 @@ fn unlabelled_destination_index_requires_verified_local_arm64_content() {
         SyncAction::ReportUnownedDestination
     );
 
-    // 2. Verified complete local arm64 content in k8s.io -> Present: preserved, but reported because it differs from Docker.
     let complete_probe: Result<NativeAvailability, String> = Ok(NativeAvailability::Present);
     let dest_complete =
         classify_dest_native_availability(Some(&k8s_multi_index), Some(&complete_probe), "arm64");
@@ -302,7 +289,6 @@ fn unlabelled_destination_index_requires_verified_local_arm64_content() {
         SyncAction::ReportDivergedTag
     );
 
-    // 3. Probe error on k8s.io -> ProbeFailed -> ReportProbeError (preserve!).
     let err_probe: Result<NativeAvailability, String> = Err("k8s.io probe failed".into());
     let dest_err =
         classify_dest_native_availability(Some(&k8s_multi_index), Some(&err_probe), "arm64");
@@ -320,7 +306,6 @@ fn unlabelled_destination_index_requires_verified_local_arm64_content() {
         SyncAction::ReportProbeError
     );
 
-    // 4. Stale / concurrently retagged k8s.io digest -> Stale -> Relist!
     let stale_probe: Result<NativeAvailability, String> = Ok(NativeAvailability::Stale);
     let dest_stale =
         classify_dest_native_availability(Some(&k8s_multi_index), Some(&stale_probe), "arm64");
@@ -364,7 +349,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         ],
     );
 
-    // Emulation on: missing / stale -> rewrite; matching rewritten -> skip.
     assert_eq!(
         plan_sync_action(
             "app:dev",
@@ -402,9 +386,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         SyncAction::MirrorRewrite
     );
 
-    // Emulation on: preserve an existing unlabelled native Kubernetes image
-    // when its local arm64 content is verified complete, re-list if drifted,
-    // and report (never replace) an unlabelled amd64-only tag in k8s.io.
     assert_eq!(
         plan_sync_action(
             "app:dev",
@@ -464,9 +445,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
     ));
     assert!(!is_published_mirror_manifest(br#"{"schemaVersion":2}"#));
     assert!(!is_published_mirror_manifest(b"not json"));
-    // A legacy unlabelled copy (e.g. an amd64 image mirrored unchanged by
-    // 0.10.0, #41) is never adopted or deleted: it is reported with the
-    // retag workaround instead.
     let k8s_unchanged_copy = ctr_img(&amd64_idx.digest, "linux/amd64", &[]);
     assert_eq!(
         plan_sync_action(
@@ -481,10 +459,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         SyncAction::ReportUnownedDestination
     );
     let k8s_unchanged_multi = ctr_img(&amd64_idx.digest, "linux/amd64,linux/arm64/v8", &[]);
-    // When emulation is off or unknown and Kubernetes has a different
-    // unlabelled image under the same tag, report the emulation cause
-    // directly (not ReportDivergedTag with a retag workaround that still
-    // cannot mirror).
     let k8s_native_old = ctr_img("sha256:old-native", "linux/arm64", &[]);
     assert_eq!(
         plan_sync_action(
@@ -523,9 +497,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         SyncAction::ReportUnownedDestination
     );
 
-    // Emulation disabled for an amd64-only image: keep (never delete)
-    // an up-to-date Katamaran mirror, and report unmirrored amd64 tags
-    // (whether k8s.io has no copy, a stale mirror, or a different image).
     assert_eq!(
         plan_sync_action(
             "app:dev",
@@ -587,10 +558,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         SyncAction::ReportEmulationDisabled
     );
 
-    // Emulation status Unknown (e.g. transient binfmt_misc read error): NEVER
-    // retire existing working Katamaran mirrors and NEVER publish new amd64
-    // rewrites (report them instead), while still allowing native arm64
-    // images to sync.
     assert_eq!(
         plan_sync_action(
             "app:dev",
@@ -630,8 +597,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         }
     );
 
-    // Native content present over a previously rewritten copy: replace natively
-    // and clear the stale source-digest label.
     assert_eq!(
         plan_sync_action(
             "app:dev",
@@ -647,9 +612,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         }
     );
 
-    // Digest-pinned amd64-only reference: never rewrite; keep an existing
-    // rewritten copy while emulation is on (retire only when explicitly
-    // off); mirror natively when native content is present.
     let digest_ref = "docker.io/library/app@sha256:1111111111111111111111111111111111111111111111111111111111111111";
     assert_eq!(
         plan_sync_action(
@@ -687,7 +649,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         ),
         SyncAction::KeepMirrorEmulationOff
     );
-    // amd64 = off: a digest ref is not reported as an emulation skip.
     assert_eq!(
         plan_sync_action(
             digest_ref,
@@ -700,10 +661,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         ),
         SyncAction::Skip
     );
-    // Emulation on, but the source's platforms are unresolved (`-`) or
-    // have no amd64 variant: never delete the existing working mirror.
-    // (A resolved non-amd64 source is reported as leaving the previous
-    // build in place; an unresolved list just keeps it.)
     for (platforms, want) in [
         ("-", SyncAction::Skip),
         ("linux/s390x", SyncAction::ReportStaleMirror),
@@ -723,9 +680,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
             "platforms {platforms}"
         );
     }
-    // Emulation unknown (e.g. registration failed): an amd64 tag with no
-    // up-to-date mirror is reported, never silently skipped; an existing
-    // mirror is kept.
     assert_eq!(
         plan_sync_action(
             "app:dev",
@@ -753,8 +707,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         }
     );
 
-    // Mixed 32-bit ARM + amd64 tag with NO arm64 variant: Katamaran's arm64
-    // guest kernel disables CONFIG_COMPAT, so sync must rewrite amd64.
     let arm32_and_amd64 = ctr_img("sha256:mixed", "linux/arm/v7,linux/amd64", &[]);
     let native_mixed = classify_native_availability(
         "app:mixed",
@@ -778,9 +730,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         SyncAction::MirrorRewrite
     );
 
-    // Non-baseline `linux/arm64/v8.2` + `linux/amd64` on baseline arm64 guest:
-    // `ctr images export --local` (`DefaultStrict()`) rejects `v8.2`, so sync
-    // must rewrite `linux/amd64`.
     let v82_and_amd64 = ctr_img("sha256:v82", "linux/arm64/v8.2,linux/amd64", &[]);
     let native_v82 = classify_native_availability(
         "app:v82",
@@ -804,9 +753,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         SyncAction::MirrorRewrite
     );
 
-    // Baseline alias `linux/arm64/v8.0` + `linux/amd64`: containerd's
-    // `DefaultStrict()` normalizes `v8.0` to baseline `arm64`, so a
-    // complete native probe must select `MirrorNative` instead of rewriting.
     let v80_and_amd64 = ctr_img("sha256:v80", "linux/arm64/v8.0,linux/amd64", &[]);
     assert!(needs_native_probe(
         "app:v80",
@@ -840,8 +786,6 @@ fn plan_sync_action_handles_emulation_off_unknown_and_digest_refs() {
         }
     );
 
-    // Non-arm64/non-amd64 source over a different unlabelled k8s tag
-    // reports ReportStaleMirror rather than ReportDivergedTag.
     let s390x = ctr_img("sha256:s390x", "linux/s390x", &[]);
     assert_eq!(
         plan_sync_action(
@@ -882,8 +826,6 @@ fn needs_native_probe_skips_same_unlabelled_digest_when_action_cannot_change() {
     let digest_ref = "docker.io/library/app@sha256:1111111111111111111111111111111111111111111111111111111111111111";
     let failed_probe: Result<NativeAvailability, String> = Err("transient rpc timeout".into());
 
-    // Emulation Disabled or Unknown with same unlabelled digest: no action
-    // can differ, so skip probing and ignore transient probe failures.
     for mode in [EmulationMode::Disabled, EmulationMode::Unknown] {
         assert!(!needs_native_probe(
             "app:dev",
@@ -915,8 +857,6 @@ fn needs_native_probe_skips_same_unlabelled_digest_when_action_cannot_change() {
         );
     }
 
-    // Digest-pinned reference with same unlabelled digest: never rewritten,
-    // so skip probing even when emulation is enabled.
     assert!(!needs_native_probe(
         digest_ref,
         &multi,
@@ -925,8 +865,6 @@ fn needs_native_probe_skips_same_unlabelled_digest_when_action_cannot_change() {
         "arm64"
     ));
 
-    // Tagged image with emulation Enabled and same unlabelled digest: MUST
-    // still probe so an unusable amd64-only legacy copy is reported.
     assert!(needs_native_probe(
         "app:dev",
         &multi,
@@ -935,8 +873,6 @@ fn needs_native_probe_skips_same_unlabelled_digest_when_action_cannot_change() {
         "arm64"
     ));
 
-    // Missing, diverged, or Katamaran-rewritten destination: probe still
-    // matters even when emulation is off (decides MirrorNative vs report).
     for dst in [None, Some(&k8s_diff), Some(&k8s_rewritten)] {
         assert!(needs_native_probe(
             "app:dev",
@@ -950,7 +886,6 @@ fn needs_native_probe_skips_same_unlabelled_digest_when_action_cannot_change() {
 
 #[test]
 fn root_missing_relists_only_when_tag_changed_and_errors_when_dangling() {
-    // Native probe: RootMissing with unchanged digest -> Err (no relist).
     let err = classify_native_check_outcome(
         "moby",
         "sha256:dangling",
@@ -961,7 +896,6 @@ fn root_missing_relists_only_when_tag_changed_and_errors_when_dangling() {
     assert!(err.contains("root manifest blob sha256:dangling"), "{err}");
     assert!(err.contains("moby"), "{err}");
 
-    // Native probe: RootMissing after concurrent retag or delete -> Stale (relist).
     assert_eq!(
         classify_native_check_outcome(
             "moby",
@@ -983,7 +917,6 @@ fn root_missing_relists_only_when_tag_changed_and_errors_when_dangling() {
         NativeAvailability::Stale
     );
 
-    // Prepare rewrite: RootMissing with unchanged digest -> Err (no relist).
     let err = classify_prepare_root_missing(
         "app:dev",
         "sha256:dangling",
@@ -992,11 +925,9 @@ fn root_missing_relists_only_when_tag_changed_and_errors_when_dangling() {
     .unwrap_err();
     assert!(err.contains("root manifest blob sha256:dangling"), "{err}");
 
-    // Prepare rewrite: RootMissing after retag or deletion -> Ok (relist).
     classify_prepare_root_missing("app:dev", "sha256:old", Ok(Some("sha256:new".into()))).unwrap();
     classify_prepare_root_missing("app:dev", "sha256:old", Ok(None)).unwrap();
 
-    // Prepare rewrite: re-check RPC failure -> Err.
     let err = classify_prepare_root_missing("app:dev", "sha256:old", Err("grpc timeout".into()))
         .unwrap_err();
     assert!(err.contains("grpc timeout"), "{err}");
@@ -1025,11 +956,9 @@ fn sync_log_state_deduplicates_per_image_and_digest_and_prunes_removed() {
     assert!(!state.should_log(n1.clone()));
     assert!(state.should_log(n2.clone()));
     assert!(!state.should_log(n2.clone()));
-    // A different digest logs once again.
     assert!(state.should_log(n2_updated.clone()));
     assert!(!state.should_log(n2_updated.clone()));
 
-    // Retaining only n2_updated prunes n1 and n2 so re-adding n1 logs again.
     let active = BTreeSet::from([n2_updated.clone()]);
     state.retain_active(&active);
     assert!(!state.should_log(n2_updated));
@@ -1045,7 +974,6 @@ fn docker_event_watcher_syncs_once_on_subscribe_checks_status_and_backs_off_on_e
     let listener = UnixListener::bind(&sock).unwrap();
 
     let server = thread::spawn(move || {
-        // Connection 1: 200 OK -> 1 initial sync + 1 tag event -> clean EOF.
         let (mut s1, _) = listener.accept().unwrap();
         let mut req = [0u8; 256];
         let _ = s1.read(&mut req);
@@ -1058,14 +986,12 @@ fn docker_event_watcher_syncs_once_on_subscribe_checks_status_and_backs_off_on_e
         .unwrap();
         drop(s1);
 
-        // Connection 2: non-200 status -> must error without syncing.
         let (mut s2, _) = listener.accept().unwrap();
         let _ = s2.read(&mut req);
         s2.write_all(b"HTTP/1.0 500 Internal Server Error\r\n\r\nboom\n")
             .unwrap();
         drop(s2);
 
-        // Connection 3: immediate EOF before headers -> Ok without syncing.
         let (mut s3, _) = listener.accept().unwrap();
         let _ = s3.read(&mut req);
         drop(s3);
@@ -1074,7 +1000,6 @@ fn docker_event_watcher_syncs_once_on_subscribe_checks_status_and_backs_off_on_e
     let stop = AtomicBool::new(false);
     let mut sync_calls = 0usize;
     watch_docker_image_events_with(&sock, &stop, || sync_calls += 1).unwrap();
-    // Exactly 2 syncs: 1 right after subscribing + 1 for the "tag" event.
     assert_eq!(sync_calls, 2);
 
     let mut err_syncs = 0usize;
@@ -1089,8 +1014,6 @@ fn docker_event_watcher_syncs_once_on_subscribe_checks_status_and_backs_off_on_e
     server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 
-    // Clean EOF (`Ok(())`) must wait for the backoff before reconnecting
-    // instead of tight-spinning.
     let loop_stop = AtomicBool::new(false);
     let mut attempts = 0usize;
     let started = Instant::now();
@@ -1118,7 +1041,6 @@ fn docker_event_watcher_coalesces_bursts_preserves_partial_lines_and_caps_oversi
     let listener = UnixListener::bind(&sock).unwrap();
 
     let server = thread::spawn(move || {
-        // 1. Burst of 20 tag events in one write -> coalesced into 1 sync after initial.
         let (mut s1, _) = listener.accept().unwrap();
         let mut req = [0u8; 256];
         let _ = s1.read(&mut req);
@@ -1129,7 +1051,6 @@ fn docker_event_watcher_coalesces_bursts_preserves_partial_lines_and_caps_oversi
         s1.write_all(&burst).unwrap();
         drop(s1);
 
-        // 2. Partial line split across a delay -> preserved and processed intact.
         let (mut s2, _) = listener.accept().unwrap();
         let _ = s2.read(&mut req);
         s2.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"Action\":")
@@ -1138,7 +1059,6 @@ fn docker_event_watcher_coalesces_bursts_preserves_partial_lines_and_caps_oversi
         s2.write_all(b"\"pull\"}\n").unwrap();
         drop(s2);
 
-        // 3. Oversized event line exceeding MAX_EVENT_LINE_BYTES without newline -> InvalidData.
         let (mut s3, _) = listener.accept().unwrap();
         let _ = s3.read(&mut req);
         s3.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
@@ -1165,12 +1085,6 @@ fn docker_event_watcher_coalesces_bursts_preserves_partial_lines_and_caps_oversi
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Regression test: `MobyContentStore` queries authoritative sizes lazily
-/// (single-digest and bounded-batch `Content.Info` lookups), never
-/// enumerates unrelated `moby` blobs, caches lookups across batch and
-/// single checks, handles 256 absent siblings before the only complete
-/// amd64 manifest, distinguishes `NOT_FOUND` from RPC failures, and
-/// rejects oversized blobs before invoking the payload fetcher.
 #[test]
 fn moby_content_store_uses_lazy_cached_info_and_rejects_oversized_before_fetch() {
     use sha2::{Digest, Sha256};
@@ -1246,7 +1160,6 @@ fn moby_content_store_uses_lazy_cached_info_and_rejects_oversized_before_fetch()
         serde_json::json!({"mediaType": "application/vnd.oci.image.index.v1+json", "digest": huge_a, "size": 10}),
         serde_json::json!({"mediaType": "application/vnd.oci.image.index.v1+json", "digest": huge_b, "size": 10}),
     ];
-    // Prepend 256 distinct absent amd64 siblings before the only locally complete manifest.
     for i in 0..256u64 {
         manifests.push(serde_json::json!({
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
@@ -1284,8 +1197,6 @@ fn moby_content_store_uses_lazy_cached_info_and_rejects_oversized_before_fetch()
         (cfg_d.clone(), cfg.len() as u64),
         (layer_d.clone(), 512),
     ]);
-    // Simulate thousands of unrelated blobs in `moby`: filtered queries
-    // must never touch them.
     for i in 0..5_000u64 {
         sizes.insert(format!("sha256:unrelated{i:055}"), 16 << 10);
     }
@@ -1344,8 +1255,6 @@ fn moby_content_store_uses_lazy_cached_info_and_rejects_oversized_before_fetch()
     drop(store);
     assert!(!fetched.contains(&huge_a) && !fetched.contains(&huge_b));
 
-    // Small single-manifest 1-layer case (config + layer = 2 digests) also
-    // resolves via direct cached lookups without scanning unrelated blobs.
     let mut small_store = MobyContentStore::new(
         MockMeta {
             sizes: &sizes,
@@ -1374,11 +1283,10 @@ fn moby_content_store_uses_lazy_cached_info_and_rejects_oversized_before_fetch()
         panic!("expected Ready plan for small single-manifest 1-layer image");
     };
     assert_eq!(small_plan.layer_digests, vec![layer_d]);
-    assert_eq!(small_store.meta.queried.len(), 3); // manifest, config, layer
+    assert_eq!(small_store.meta.queried.len(), 3);
     assert!(small_store.meta.queried.values().all(|&n| n == 1));
-    assert_eq!(small_store.meta.batch_sizes, vec![2]); // [config, layer]
+    assert_eq!(small_store.meta.batch_sizes, vec![2]);
 
-    // RPC errors on Content.Info must propagate instead of looking like RootMissing.
     let mut err_single_store = MobyContentStore::new(
         MockMeta {
             sizes: &sizes,
@@ -1394,7 +1302,6 @@ fn moby_content_store_uses_lazy_cached_info_and_rejects_oversized_before_fetch()
         .unwrap_err();
     assert!(err.contains("grpc-status 13"), "{err}");
 
-    // RPC errors on batched Content.List must also propagate instead of looking like NotAvailable.
     let mut err_batch_store = MobyContentStore::new(
         MockMeta {
             sizes: &sizes,
@@ -1437,10 +1344,6 @@ fn combine_mirror_results_preserves_exporter_and_importer_errors_and_timeouts() 
 
 #[test]
 fn oversized_moby_listing_errors_instead_of_orphaning_labelled_mirror() {
-    // Construct a `moby` listing whose tail contains a native replacement
-    // for a labelled `k8s.io` tag past the byte limit: checked parsing must
-    // fail explicitly rather than returning a partial map that omits the
-    // tail entry and triggers orphan retirement.
     let mut listing = String::from("REF TYPE DIGEST SIZE PLATFORMS LABELS\n");
     for i in 0..20 {
         listing.push_str(&format!(
@@ -1472,8 +1375,6 @@ fn oversized_moby_listing_errors_instead_of_orphaning_labelled_mirror() {
     let err = check_listing_output(&truncated_out).unwrap_err();
     assert!(err.contains("exceeded"), "{err}");
 
-    // Within the limit, the full listing (including the final native entry)
-    // parses cleanly so `app:dev` is NOT treated as an orphan.
     let full_out = BoundedOutput {
         code: 0,
         wait_status: 0,
@@ -1530,8 +1431,6 @@ fn clear_k8s_images_with_handles_empty_batches_errors_and_shutdown() {
     };
     let lease_id = "katamaran-k8s-reset-gc-test";
 
-    // Empty namespace (e.g. retry after an earlier GC timeout): still verifies tasks/containers
-    // and runs the synchronous lease GC barrier without deleting any existing leases.
     let mut calls: Vec<Vec<String>> = Vec::new();
     let mut timeouts = Vec::new();
     let mut progress = Vec::new();
@@ -1585,7 +1484,6 @@ fn clear_k8s_images_with_handles_empty_batches_errors_and_shutdown() {
         "expected GC progress + heartbeat, got: {progress:?}"
     );
 
-    // Multiple images: deletes after `--` in batches, then runs synchronous lease GC barrier.
     calls.clear();
     timeouts.clear();
     clear_k8s_images_with(
@@ -1642,7 +1540,6 @@ fn clear_k8s_images_with_handles_empty_batches_errors_and_shutdown() {
         ]
     );
 
-    // Non-zero exit from `images ls` surfaces stderr detail and never runs `images rm`.
     let err = clear_k8s_images_with(
         || false,
         lease_id,
@@ -1667,8 +1564,6 @@ fn clear_k8s_images_with_handles_empty_batches_errors_and_shutdown() {
     .unwrap_err();
     assert!(err.contains("ctr images ls (k8s.io) failed: dial unix failed"));
 
-    // Non-zero exit from the first `images rm` batch stops immediately and never runs
-    // subsequent batches or the synchronous GC barrier.
     let many_refs: String = (0..(IMAGE_RM_BATCH_SIZE + 2))
         .map(|i| format!("img:{i}\n"))
         .collect();
@@ -1701,7 +1596,6 @@ fn clear_k8s_images_with_handles_empty_batches_errors_and_shutdown() {
     assert!(err.contains("ctr images rm (k8s.io) failed: permission denied"));
     assert_eq!(rm_calls.len(), 4);
 
-    // Shutdown flag aborts before running `ctr`.
     let err = clear_k8s_images_with(
         || true,
         lease_id,
@@ -1724,7 +1618,6 @@ fn clear_k8s_images_with_rejects_lingering_workloads_and_truncated_inventory() {
     };
     let lease_id = "katamaran-k8s-reset-gc-test";
 
-    // Lingering task stops cleanup before listing or deleting images.
     let err = clear_k8s_images_with(
         || false,
         lease_id,
@@ -1741,7 +1634,6 @@ fn clear_k8s_images_with_rejects_lingering_workloads_and_truncated_inventory() {
     assert!(err.contains("task(s) still remain"), "{err}");
     assert!(err.contains("task-stuck-1"), "{err}");
 
-    // Lingering container stops cleanup before listing or deleting images.
     let err = clear_k8s_images_with(
         || false,
         lease_id,
@@ -1760,7 +1652,6 @@ fn clear_k8s_images_with_rejects_lingering_workloads_and_truncated_inventory() {
     assert!(err.contains("2 container(s) still remain"), "{err}");
     assert!(err.contains("ctr-stuck-1"), "{err}");
 
-    // Failed container listing stops cleanup before listing or deleting images.
     let err = clear_k8s_images_with(
         || false,
         lease_id,
@@ -1788,7 +1679,6 @@ fn clear_k8s_images_with_rejects_lingering_workloads_and_truncated_inventory() {
         "{err}"
     );
 
-    // Truncated image inventory fails cleanly and never invokes `images rm` or GC lease.
     let err = clear_k8s_images_with(
         || false,
         lease_id,
@@ -1813,7 +1703,6 @@ fn clear_k8s_images_with_rejects_lingering_workloads_and_truncated_inventory() {
     .unwrap_err();
     assert!(err.contains("truncated inventory"), "{err}");
 
-    // Synchronous GC barrier failure surfaces error.
     let err = clear_k8s_images_with(
         || false,
         lease_id,
@@ -1875,8 +1764,6 @@ fn clear_k8s_images_against_live_containerd() {
     );
     fs::write(&config_path, config_toml).unwrap();
 
-    // Build a minimal self-contained OCI image archive so this test needs no
-    // external fixture files or network access.
     let sha256_hex = |data: &[u8]| -> String {
         Sha256::digest(data)
             .iter()
@@ -2083,9 +1970,6 @@ fn clear_k8s_images_against_live_containerd() {
         lines.count()
     };
 
-    // Populate both `moby` and `k8s.io` on our private containerd instance
-    // with real unpacked snapshots, adding enough tags in `k8s.io` to
-    // exercise multiple `images rm --` batches.
     let tar_str = image_tar.to_string_lossy().into_owned();
     let platform = format!("linux/{NATIVE_ARCH}");
     run_ctr(
@@ -2138,8 +2022,6 @@ fn clear_k8s_images_against_live_containerd() {
         "expected unpacked moby snapshots"
     );
 
-    // Verify containerd RPC readiness check succeeds against live containerd
-    // and fails cleanly against a listening-but-unresponsive socket.
     wait_containerd_rpc_with(
         || false,
         CONTAINERD_RPC_WAIT_TIMEOUT,
@@ -2209,7 +2091,6 @@ fn clear_k8s_images_against_live_containerd() {
     );
     assert_eq!(count_snapshots("moby"), moby_snapshots_before);
 
-    // Retry on an already-empty `k8s.io` namespace also runs the lease GC barrier cleanly.
     let lease2 = next_gc_lease_id();
     clear_k8s_images_with(
         || false,

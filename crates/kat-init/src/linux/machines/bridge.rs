@@ -1,10 +1,3 @@
-//! The machine network: bridge `katbr0` (198.19.249.1/24) in the VM's root
-//! namespace, NAT to eth0 (gvproxy) for internet access, dnsmasq handing
-//! each machine its fixed address over DHCP, and DNAT rules that make a
-//! machine's listening ports reachable on the Mac's localhost through the
-//! existing port forwarding. Set up on the first machine start, so a VM
-//! without machines pays nothing.
-
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
@@ -17,7 +10,7 @@ use super::store;
 
 pub const BRIDGE: &str = "katbr0";
 const RUN_DIR: &str = "/run/katamaran";
-/// dnsmasq watches this directory with inotify: no signal needed.
+// EXTERNAL: dnsmasq watches this directory with inotify: no signal needed.
 const HOSTS_DIR: &str = "/run/katamaran/dhcp-hosts";
 const HOSTS: &str = "/run/katamaran/dhcp-hosts/machines";
 const CONF: &str = "/run/katamaran/dnsmasq.conf";
@@ -29,7 +22,6 @@ pub struct Bridge {
     dnsmasq_exited: Receiver<i32>,
 }
 
-/// eth0's MTU, which the machines' veths copy (gvproxy's 65520 by default).
 fn uplink_mtu() -> u32 {
     fs::read_to_string("/sys/class/net/eth0/mtu")
         .ok()
@@ -47,7 +39,6 @@ fn sh(reaper: &Reaper, args: &[&str]) -> io::Result<String> {
     Ok(out.stdout_lossy())
 }
 
-/// Add an iptables rule unless it is there already.
 fn ensure_rule(
     reaper: &Reaper,
     table: &str,
@@ -103,7 +94,7 @@ impl Bridge {
             &["-s", &subnet, "!", "-o", BRIDGE, "-j", "MASQUERADE"],
             false,
         )?;
-        // dockerd sets the FORWARD policy to DROP.
+        // EXTERNAL: dockerd sets the FORWARD policy to DROP.
         ensure_rule(
             reaper,
             "filter",
@@ -130,12 +121,10 @@ impl Bridge {
         })
     }
 
-    /// Update the machine → address table (dnsmasq rereads it on change).
     pub fn set_hosts(&self, hosts: &[(String, Ipv4Addr)]) -> io::Result<()> {
         fs::write(HOSTS, dhcp_hosts(hosts))
     }
 
-    /// Restart dnsmasq if it has exited.
     pub fn ensure_dnsmasq(&mut self, reaper: &Reaper) -> io::Result<()> {
         match self.dnsmasq_exited.try_recv() {
             Err(TryRecvError::Empty) => Ok(()),
@@ -150,7 +139,7 @@ impl Bridge {
 
 fn spawn_dnsmasq(reaper: &Reaper) -> io::Result<Receiver<i32>> {
     let mut c = Command::new("dnsmasq");
-    // --conf-file takes an optional value, so only `=` attaches it.
+    // EXTERNAL: --conf-file takes an optional value, so only `=` attaches it.
     c.args(["--keep-in-foreground", &format!("--conf-file={CONF}")])
         .env("PATH", DEFAULT_PATH)
         .stdin(std::process::Stdio::null());
@@ -183,8 +172,6 @@ pub fn dhcp_hosts(hosts: &[(String, Ipv4Addr)]) -> String {
         .collect()
 }
 
-/// DNAT eth0:<port> to a machine, so the forward of the Mac's
-/// 127.0.0.1:<port> reaches it.
 pub fn dnat(reaper: &Reaper, port: u16, ip: Ipv4Addr, add: bool) -> io::Result<()> {
     let port = port.to_string();
     let to = format!("{ip}:{port}");

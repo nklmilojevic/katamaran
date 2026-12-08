@@ -1,17 +1,13 @@
 import AppKit
 
-/// What a row of the builds list shows.
 struct BuildRow: Equatable {
     var id: String
     var title: String
     var detail: String
     var status: BuildStatus
-    /// 0…1 while running, when the steps tell how far along it is.
     var progress: Double?
 }
 
-/// Builds: BuildKit's history, running builds on top with their progress, and
-/// the selection's steps, logs and details.
 @MainActor
 final class BuildsPane: SectionPane {
     let store: DockerStore
@@ -115,7 +111,6 @@ final class BuildsPane: SectionPane {
         NSPasteboard.general.setString(id, forType: .string)
     }
 
-    /// Compose projects' directories, for builds whose record has no context.
     var projectDirs: [String: String] {
         var out: [String: String] = [:]
         for c in store.containers {
@@ -124,7 +119,6 @@ final class BuildsPane: SectionPane {
         return out
     }
 
-    /// For snapshots: select a build by name or ID.
     func select(name: String) {
         let all = sections.flatMap(\.builds)
         if let r = all.first(where: { $0.id == name || $0.title == name || $0.name == name }) {
@@ -135,7 +129,6 @@ final class BuildsPane: SectionPane {
         }
     }
 
-    /// A snapshot's selection, waiting for the history to load.
     private var pendingSelection: String?
 }
 
@@ -158,8 +151,6 @@ extension BuildStatus {
         }
     }
 }
-
-// MARK: - List
 
 @MainActor
 final class BuildListViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
@@ -222,7 +213,6 @@ final class BuildListViewController: NSViewController, NSTableViewDataSource, NS
         }
         guard next != rows else { return }
         reloading = true
-        // Same rows in the same places: refresh them in place, keeping hover and selection.
         if next.count == rows.count, zip(next, rows).allSatisfy({ a, b in key(a) == key(b) }) {
             for (i, (n, o)) in zip(next, rows).enumerated() where n != o {
                 if case .item(let r) = n, let cell = table.view(atColumn: 0, row: i, makeIfNecessary: false) as? BuildCell {
@@ -320,8 +310,6 @@ final class BuildListViewController: NSViewController, NSTableViewDataSource, NS
     }
 }
 
-/// A build in the list: icon, name, a detail line, and a status pill that
-/// gives way to actions on hover. Running builds pulse and show their progress.
 @MainActor
 final class BuildCell: NSTableCellView {
     static let id = NSUserInterfaceItemIdentifier("build")
@@ -371,7 +359,6 @@ final class BuildCell: NSTableCellView {
             trailing.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             trailing.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
-        // The bar spans the text column, not just the longest label.
         let wide = text.widthAnchor.constraint(equalToConstant: 2000)
         wide.priority = .defaultLow
         wide.isActive = true
@@ -432,7 +419,6 @@ final class BuildCell: NSTableCellView {
     @objc private func doDelete() { onDelete() }
 }
 
-/// A thin rounded progress line in the accent color.
 final class ProgressLine: NSView {
     var value: Double = 0 { didSet { if value != oldValue { needsDisplay = true } } }
     var color: NSColor = .systemBlue { didSet { needsDisplay = true } }
@@ -456,8 +442,6 @@ final class ProgressLine: NSView {
 
     override func viewDidChangeEffectiveAppearance() { needsDisplay = true }
 }
-
-// MARK: - Detail
 
 @MainActor
 final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
@@ -622,7 +606,6 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
         revealButton.isHidden = dockerfile == nil
         deleteButton.isEnabled = !running
 
-        // Rebuilding the groups would reset the scroll position for nothing.
         let steps = log?.parser.steps ?? []
         let sig = [status.rawValue, info == nil ? "-" : "i", log?.finished == true ? "f" : "",
                    log?.truncated == true ? "t" : "",
@@ -635,8 +618,6 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
         liveCard?.update(record: record, log: log)
         if tab == 1 { reloadLogs() }
     }
-
-    // MARK: Info
 
     private func groups(_ r: BuildRecord, status: BuildStatus, info: BuildInfo?, log: BuildLog?) -> [NSView] {
         var out: [NSView] = []
@@ -736,8 +717,6 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
         return b
     }
 
-    // MARK: Logs
-
     private func showLogs(step: Int) {
         filter.stringValue = "#\(step) "
         logText.filter = filter.stringValue
@@ -778,8 +757,6 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
         if follow.state == .on { logText.scrollToEnd() }
     }
 
-    // MARK: Actions
-
     @objc private func doCopy() { if let id { pane.copyID(id) } }
     @objc private func doDelete() { if let id { pane.confirmDelete(id) } }
     @objc private func doReveal() {
@@ -787,7 +764,6 @@ final class BuildDetailViewController: NSViewController, NSSearchFieldDelegate {
     }
 }
 
-/// A running build's progress at the top of its details.
 @MainActor
 final class RunningCard: NSBox {
     private let heading = label(font: .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold), color: .labelColor)
@@ -856,8 +832,6 @@ final class RunningCard: NSBox {
     }
 }
 
-/// Why a build failed: the step, BuildKit's message, the step's last output
-/// and the Dockerfile lines around it.
 @MainActor
 final class ErrorCard: NSBox {
     init(_ error: BuildInfo.BuildError?, step: BuildStep?, status: BuildStatus) {
@@ -912,7 +886,6 @@ final class ErrorCard: NSBox {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Monospaced lines on the window's text background.
     private static func block(_ text: String, title: String) -> NSView {
         let t = NSTextField(wrappingLabelWithString: text)
         t.isSelectable = true
@@ -943,7 +916,6 @@ final class ErrorCard: NSBox {
     }
 }
 
-/// A copyable command line in a details group.
 @MainActor
 final class CommandRow: NSView {
     private let command: String
@@ -985,11 +957,6 @@ final class CommandRow: NSView {
     }
 }
 
-// MARK: - Steps
-
-/// The build's steps in order: state, instruction, stage, and a bar for how
-/// long each took relative to the slowest. BuildKit's own setup steps fold
-/// into one row.
 @MainActor
 final class StepTimeline: NSStackView {
     init(steps all: [BuildStep], running: Bool, onSelect: @escaping (Int) -> Void) {
@@ -1160,7 +1127,6 @@ private final class ShortRelativeFormatterCache: @unchecked Sendable {
     }
 }
 
-/// "5 min. ago", for list rows where the full form doesn't fit.
 func shortRelative(_ date: Date?) -> String {
     guard let date else { return "-" }
     return ShortRelativeFormatterCache.shared.string(for: date)

@@ -277,7 +277,6 @@ impl VmExecMsg {
         let r = &mut r;
         let count = |r: &mut Cursor, min: usize| -> Result<usize, ProtoError> {
             let n = r.u32()? as usize;
-            // A bogus count fails here instead of reserving memory for it.
             if n > r.buf.len() / min.max(1) {
                 return Err(ProtoError::Truncated);
             }
@@ -512,7 +511,6 @@ mod tests {
                 );
             }
         }
-        // Bogus env count.
         let mut bogus_env = Vec::new();
         put_str(&mut bogus_env, "");
         put_u32(&mut bogus_env, u32::MAX);
@@ -520,7 +518,6 @@ mod tests {
             VmExecMsg::decode(kind::EXEC, &bogus_env),
             Err(ProtoError::Truncated)
         );
-        // Bogus argv count.
         let mut bogus_argv = Vec::new();
         put_str(&mut bogus_argv, "");
         put_u32(&mut bogus_argv, 0);
@@ -529,7 +526,6 @@ mod tests {
             VmExecMsg::decode(kind::EXEC, &bogus_argv),
             Err(ProtoError::Truncated)
         );
-        // Invalid tty flag.
         let mut bad_tty = Vec::new();
         put_str(&mut bad_tty, "");
         put_u32(&mut bad_tty, 0);
@@ -561,7 +557,6 @@ mod tests {
             let err = read(&mut &bytes[..n]).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "len {n}");
         }
-        // Feed only the length header so EOF cannot be mistaken for size rejection.
         let header = ((MAX_FRAME + 1) as u32).to_le_bytes();
         let err = read(&mut header.as_slice()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);

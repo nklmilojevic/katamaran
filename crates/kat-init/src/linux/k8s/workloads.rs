@@ -42,12 +42,6 @@ pub(super) fn detach_strict_submounts(
     ))
 }
 
-/// Lazily detach any mounts left under the k3s data (strictly nested submounts,
-/// preserving `DATA_DIR` itself for `unmount_data`) and legacy kubelet
-/// directories and `k8s.io` task rootfs mounts (for example when cleanup was
-/// cut off by [`abandon_shutdown_stop`]) so the data disk can unmount cleanly.
-/// Called by the shutdown sequence after the process sweep; `MNT_DETACH`
-/// never blocks on busy mounts and no lock is taken.
 pub fn detach_mounts_for_shutdown() -> String {
     let text = match fs::read_to_string("/proc/self/mountinfo") {
         Ok(t) => t,
@@ -68,9 +62,6 @@ pub fn detach_mounts_for_shutdown() -> String {
     format!("{} detached, {failed} failed", mounts.len() - failed)
 }
 
-/// Stop and remove `k8s.io` tasks and containers one `ctr` call at a time.
-/// `abort` is checked before every call so a caller holding `op_lock` (reset
-/// preflight) stops issuing commands as soon as the VM starts shutting down.
 fn stop_k8s_containers_with_progress(
     reaper: &Reaper,
     abort: &dyn Fn() -> bool,
@@ -83,8 +74,6 @@ fn stop_k8s_containers_with_progress(
             last_beat = Instant::now();
         }
     };
-    // Every `ctr` call goes through here, so `abort` is checked immediately
-    // before each command is spawned and none starts once it is set.
     let ctr = |args: &[&str], timeout: Duration| -> Option<String> {
         if abort() {
             return None;
@@ -140,9 +129,6 @@ fn stop_k8s_containers_with_progress(
     }
 }
 
-/// Stop and remove Kubernetes tasks/containers in the shared containerd
-/// `k8s.io` namespace and tear down CNI interfaces, kube-proxy nftables rules,
-/// and kubelet/data-dir mounts without touching Docker's `moby` namespace.
 pub(super) fn stop_k8s_workloads(reaper: &Reaper) {
     stop_k8s_workloads_with_progress(reaper, &mut |_| {});
 }
@@ -178,7 +164,7 @@ pub(super) fn stop_k8s_workloads_with_progress(reaper: &Reaper, progress: &mut d
     if cut_off() {
         return;
     }
-    // Lazy detach: a plain umount can block forever on an unreachable pod
+    // EXTERNAL: Lazy detach: a plain umount can block forever on an unreachable pod
     // volume (e.g. NFS) while the caller holds `op_lock`.
     if let Err(e) = detach_strict_submounts(&[DATA_DIR], &[LEGACY_KUBELET_DIR]) {
         log(&format!("cleanup mounts: {e}"));
@@ -216,10 +202,6 @@ fn wait_containerd_with_progress(progress: &mut dyn FnMut(&str)) -> Result<(), S
     Err(format!("containerd socket {CONTAINERD_SOCKET} not ready"))
 }
 
-/// Wait until containerd answers gRPC RPCs (`ctr version`) within
-/// `total_timeout`. Retries fast non-zero exits (e.g. startup races right
-/// after the socket is bound), while returning immediately on VM shutdown or
-/// probe timeouts/spawn errors (e.g. a listening-but-hung daemon).
 pub(super) fn wait_containerd_rpc_with<S, R>(
     shutting_down: S,
     total_timeout: Duration,
@@ -342,12 +324,6 @@ where
     Ok(())
 }
 
-/// Verify containerd is not just listening on its socket but answering gRPC
-/// RPCs, stop any lingering `k8s.io` containers from an unclean shutdown, and
-/// confirm no tasks/containers remain — all before detaching active cluster data.
-/// Refuses (keeping cluster data) unless containerd answers and confirms no
-/// `k8s.io` workload survived the stop: with containerd down, pod shims may
-/// still be running and using the data that reset would delete.
 pub(super) fn preflight_containerd_for_reset(
     reaper: &Reaper,
     progress: &mut dyn FnMut(&str),

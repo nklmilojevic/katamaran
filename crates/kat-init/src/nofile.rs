@@ -1,16 +1,7 @@
-//! The open-files limit (RLIMIT_NOFILE) PID 1 sets for itself, so every
-//! service and container inherits it (applied in linux/mod.rs).
+pub const DEFAULT: u64 = kat_proto::DEFAULT_NOFILE as u64;
+pub const MIN: u64 = kat_proto::MIN_NOFILE as u64;
+pub const MAX: u64 = kat_proto::MAX_NOFILE as u64;
 
-/// What Docker Desktop, OrbStack and Colima give containerd
-/// (`LimitNOFILE=1048576`), and the kernel's default `fs.nr_open`.
-pub const DEFAULT: u64 = 1 << 20;
-/// Below this, dockerd and containerd themselves run short.
-pub const MIN: u64 = 1024;
-/// The daemon's maximum, within the kernel's ceiling for `fs.nr_open`.
-pub const MAX: u64 = 1 << 30;
-
-/// The limit the host asked for with `kat.nofile=<n>`, or [`DEFAULT`].
-/// Out-of-range or malformed values fall back to the nearest valid one.
 pub fn from_cmdline(cmdline: &str) -> u64 {
     cmdline
         .split_whitespace()

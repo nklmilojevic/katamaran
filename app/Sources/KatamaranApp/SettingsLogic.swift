@@ -1,9 +1,5 @@
 import Foundation
 
-/// What the Resources pane offers on this Mac. Mirrors the daemon's checks in
-/// `crates/kat-daemon/src/config.rs`: 1 to all CPUs, 1 GiB to the Mac's memory
-/// minus 2 GiB. Memory is a ceiling, not a reservation: what the VM does not
-/// use goes back to the Mac, so the default is half of it, up to 16 GiB.
 struct ResourceLimits: Equatable {
     let cpus: ClosedRange<Int>
     let memoryGiB: ClosedRange<Int>
@@ -26,24 +22,19 @@ struct ResourceLimits: Equatable {
 
     func clampDiskGiB(_ n: Int) -> Int { min(max(n, diskGiB.lowerBound), diskGiB.upperBound) }
 
-    /// The slider position for a saved size, in whole GiB.
     func memoryGiB(fromMiB mib: Int) -> Int {
         let gib = Int((Double(mib) / 1024).rounded())
         return min(max(gib, memoryGiB.lowerBound), memoryGiB.upperBound)
     }
 
-    /// One tick per GiB while they stay apart, none on Macs with more memory.
     var memoryTickMarks: Int { memoryGiB.count <= 16 ? memoryGiB.count : 0 }
 }
 
-/// Memory the way About This Mac writes it ("8 GB").
 func memoryLabel(gib: Int) -> String {
     ByteCountFormatter.string(fromByteCount: Int64(gib) << 30, countStyle: .memory)
 }
 
 extension Config {
-    /// The `config.set` values for the keys that differ from `old`, so an
-    /// untouched odd size (1536 MiB from the CLI) is never rounded and saved.
     func values(changedFrom old: Config) -> [String: Any] {
         var v: [String: Any] = [:]
         if cpus != old.cpus { v["cpus"] = cpus }
@@ -56,7 +47,6 @@ extension Config {
     }
 }
 
-/// The note Settings shows above its groups, if any.
 enum SettingsNotice: Equatable {
     case daemonNotRunning
     case saveFailed(String)
@@ -96,7 +86,6 @@ enum SettingsNotice: Equatable {
         }
     }
 
-    /// The button title, when the note offers an action.
     var action: String? {
         switch self {
         case .daemonNotRunning: "Start"
@@ -106,7 +95,6 @@ enum SettingsNotice: Equatable {
     }
 }
 
-/// The Settings panes, in toolbar order.
 enum SettingsPane: String, CaseIterable {
     case general, resources, kubernetes
 

@@ -1,6 +1,32 @@
 use super::status::{cpu_percent, ms, proc_usage};
 use super::*;
 
+struct StartupLocks<'a> {
+    inner: std::sync::MutexGuard<'a, Inner>,
+    _config_file_lock: File,
+    _config_lock: std::sync::MutexGuard<'a, ()>,
+    home: &'a std::path::Path,
+}
+
+impl<'a> StartupLocks<'a> {
+    fn acquire(daemon: &'a Daemon) -> Result<Self, String> {
+        let config_lock = daemon.config_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let config_file_lock =
+            crate::config::lock_config(&daemon.home).map_err(|e| format!("{e:#}"))?;
+        let inner = daemon.lock();
+        Ok(Self {
+            inner,
+            _config_file_lock: config_file_lock,
+            _config_lock: config_lock,
+            home: &daemon.home,
+        })
+    }
+
+    fn lock_disk(&self) -> Result<crate::config::DiskLock, String> {
+        crate::config::lock_disk(self.home).map_err(|e| format!("{e:#}"))
+    }
+}
+
 impl Daemon {
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         self.start_with(run_args, |d, generation, args, rx, disk_lock| {
@@ -23,28 +49,27 @@ impl Daemon {
     pub(super) fn start_with<B, S>(self: &Arc<Self>, build_args: B, spawn: S) -> Result<(), String>
     where
         B: FnOnce(&Config) -> anyhow::Result<RunArgs>,
-        S: FnOnce(Arc<Daemon>, u64, RunArgs, mpsc::Receiver<Control>, File) -> io::Result<()>,
+        S: FnOnce(
+            Arc<Daemon>,
+            u64,
+            RunArgs,
+            mpsc::Receiver<Control>,
+            crate::config::DiskLock,
+        ) -> io::Result<()>,
     {
-        // Serialize startup's config snapshot, `disk_preparing` flag, and
-        // cross-process `disk.lock` with both RPC and offline config edits so
-        // no concurrent disk edit can bypass the shrink check before `run.rs`
-        // finishes extending `data.img`.
-        // Lock order: `config_lock` -> `config.lock` -> `inner` -> `disk.lock`.
-        let _cfg_guard = self.config_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _cfg_file_lock =
-            crate::config::lock_config(&self.home).map_err(|e| format!("{e:#}"))?;
-        let mut g = self.lock();
-        if g.exiting {
+        let mut locks = StartupLocks::acquire(self)?;
+        if locks.inner.exiting {
             return Err("the daemon is shutting down".into());
         }
-        match g.state.on(Trigger::Start) {
+        match locks.inner.state.on(Trigger::Start) {
             Transition::Unchanged => return Ok(()),
             Transition::Invalid(m) => return Err(m),
             Transition::To(_) => {}
         }
         let cfg = Config::load(&self.home).map_err(|e| format!("{e:#}"))?;
         let args = build_args(&cfg).map_err(|e| format!("{e:#}"))?;
-        let disk_lock = crate::config::lock_disk(&self.home).map_err(|e| format!("{e:#}"))?;
+        let disk_lock = locks.lock_disk()?;
+        let g = &mut locks.inner;
         let mount_path = if args.no_mount {
             None
         } else {
@@ -68,7 +93,7 @@ impl Daemon {
         g.samples.clear();
         let (tx, rx) = mpsc::channel();
         g.control = Some(tx);
-        self.set_state(&mut g, VmState::Starting);
+        self.set_state(g, VmState::Starting);
         dlog!(
             "starting the VM ({} CPUs, {} MiB, {} GiB disk)",
             cfg.cpus,
@@ -79,13 +104,12 @@ impl Daemon {
             g.control = None;
             g.run = None;
             g.error = prev_error;
-            self.set_state(&mut g, prev_state);
+            self.set_state(g, prev_state);
             return Err(e.to_string());
         }
         Ok(())
     }
 
-    /// Ask the VM to stop; with `wait`, until it is gone.
     pub fn stop(&self, wait: bool) -> Result<(), String> {
         self.stop_with_progress(wait, &mut |_| {})
     }
@@ -140,7 +164,6 @@ impl Daemon {
         self.start()
     }
 
-    /// The running session's control channel, or why there is none.
     fn running_control(&self) -> Result<mpsc::Sender<Control>, String> {
         let g = self.lock();
         if g.state != VmState::Running {
@@ -151,9 +174,6 @@ impl Daemon {
             .ok_or_else(|| "the VM is not running".to_string())
     }
 
-    /// `kat pause`: have the guest give back memory, then freeze the vCPUs.
-    /// A reclaim that fails or takes too long only skips the memory step; the
-    /// pause still happens.
     pub fn pause(&self) -> Result<PauseResult, String> {
         self.pause_with_timeouts(RECLAIM_TIMEOUT, PAUSE_TIMEOUT)
     }
@@ -201,7 +221,6 @@ impl Daemon {
         })
     }
 
-    /// `kat resume`: thaw a `kat pause` and resync the guest clock.
     pub fn resume(&self) -> Result<(), String> {
         self.resume_with_timeout(PAUSE_TIMEOUT)
     }
@@ -222,8 +241,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// The Mac is going to sleep or woke up: tell the running VM and wait
-    /// until it handled it, so a pause happens before the Mac sleeps.
     pub(super) fn power(&self, event: PowerEvent) {
         let control = {
             let g = self.lock();
@@ -243,7 +260,6 @@ impl Daemon {
         }
     }
 
-    /// Stop the VM, remove the socket and exit the process.
     pub(super) fn exit(&self, sock: PathBuf) -> ! {
         self.lock().exiting = true;
         if let Err(e) = self.stop(true) {
@@ -315,7 +331,6 @@ impl Daemon {
                     }
                     if name == "docker" {
                         r.docker = DockerState::Failed;
-                        // The VM stays up; "running" with Docker failed.
                         if let Transition::To(to) = g.state.on(Trigger::Ready) {
                             self.set_state(&mut g, to);
                         }
@@ -446,8 +461,6 @@ impl Daemon {
         let _ = fs::remove_file(crate::k8s::kubeconfig_path(&self.home));
     }
 
-    /// Every [`STATS_INTERVAL`]: ask the guest for its usage and read the VM
-    /// process's usage on the Mac.
     pub(super) fn sample_loop(&self) {
         loop {
             thread::sleep(STATS_INTERVAL);
@@ -478,8 +491,6 @@ impl Daemon {
     }
 }
 
-/// The VM's settings from the saved config, with the guest images found
-/// next to this executable.
 fn run_args(cfg: &Config) -> anyhow::Result<RunArgs> {
     let guest = guest_dir()?;
     Ok(RunArgs {
@@ -490,9 +501,6 @@ fn run_args(cfg: &Config) -> anyhow::Result<RunArgs> {
             p if p.is_file() => p,
             _ => guest.join("data.img.sparse"),
         },
-        // `None` when omitted in config.toml so a normal daemon boot leaves an
-        // intentionally smaller foreground image untouched; `Some(gib)` passes
-        // every explicitly configured target (including `64G`) through.
         disk_gib: cfg.disk_gib,
         cpus: cfg.cpus,
         memory_mib: cfg.memory_mib,
@@ -512,7 +520,6 @@ fn run_args(cfg: &Config) -> anyhow::Result<RunArgs> {
     })
 }
 
-/// Kernel command-line options that carry `cfg` to the guest's init.
 pub(super) fn guest_cmdline(cfg: &Config) -> String {
     let mut c = format!("kat.nofile={}", cfg.nofile);
     if cfg.kubernetes {
@@ -528,8 +535,6 @@ pub(super) fn guest_cmdline(cfg: &Config) -> String {
     c
 }
 
-/// `$KATAMARAN_GUEST_DIR`, the app bundle's `Contents/Resources/guest`, or
-/// the `guest/out` of the source tree this binary was built in.
 pub fn guest_dir() -> anyhow::Result<PathBuf> {
     if let Some(d) = std::env::var_os("KATAMARAN_GUEST_DIR") {
         return Ok(PathBuf::from(d));

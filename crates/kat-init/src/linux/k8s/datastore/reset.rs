@@ -95,11 +95,7 @@ impl K8s {
                 .write_required(&K8sMsg::ResetQueued)
                 .map_err(|e| not_started(format!("send reset queued notice: {e}")))?;
         }
-        // Stream bounded heartbeats while queued behind an in-flight guest
-        // Kubernetes operation so callers with idle timeouts stay alive, and
-        // bound the wait without sending `ResetAccepted` (or mutating state)
-        // until this reset actually acquires `op_lock`.
-        let _guard = try_lock_with_deadline(
+        let op = try_lock_with_deadline(
             &self.op_lock,
             OP_LOCK_WAIT_TIMEOUT,
             PROGRESS_HEARTBEAT_INTERVAL,
@@ -128,9 +124,7 @@ impl K8s {
             || SHUTTING_DOWN.load(Ordering::SeqCst) || writer.failed(),
             &mut |msg| writer.write_progress(msg),
             |progress| {
-                self.stop_locked_with_progress(progress)?;
-                // stop_locked reports success even if k3s survived SIGKILL; never destroy
-                // the datastore underneath a live k3s.
+                self.stop_locked_with_progress(&op, progress)?;
                 ensure_no_unreaped_k3s()
             },
             |progress| preflight_containerd_for_reset(&self.reaper, progress),
@@ -222,8 +216,6 @@ pub(in super::super) fn execute_reset_sequence<T>(
     Ok(())
 }
 
-/// Reset steps share one abort check (`SHUTTING_DOWN || reply stream failed`)
-/// whose message names the shutdown; report a failed reply stream as such.
 fn describe_reset_abort(e: String, stream_failed: bool) -> String {
     if stream_failed && !SHUTTING_DOWN.load(Ordering::SeqCst) {
         e.replace(
@@ -427,7 +419,6 @@ fn destroy_k3s_subvolume(reaper: &Reaper, btrfs_root: &Path) -> Result<(), Strin
         return Ok(());
     }
 
-    // Fallback for btrfs-progs builds without `-R` or single-level subvolumes.
     let mut fallback = Command::new(BTRFS_BIN);
     fallback.args(["subvolume", "delete"]).arg(&subvol);
     let fb_out = reaper
@@ -437,7 +428,6 @@ fn destroy_k3s_subvolume(reaper: &Reaper, btrfs_root: &Path) -> Result<(), Strin
         return Ok(());
     }
 
-    // Also try in-process ioctl in case `btrfs` CLI could not run.
     if disk::btrfs_snap_destroy(btrfs_root, K3S_SUBVOL_NAME).is_ok() {
         return Ok(());
     }
@@ -555,7 +545,7 @@ fn copy_dir_preserve(reaper: &Reaper, src: &Path, dst: &Path) -> Result<(), Stri
         return Ok(());
     }
 
-    // BusyBox `cp` does not accept `--reflink=auto`; fall back to plain `cp -a`.
+    // EXTERNAL: BusyBox `cp` does not accept `--reflink=auto`; fall back to plain `cp -a`.
     let mut plain_cmd = Command::new("/bin/cp");
     plain_cmd.args(["-a", "--"]).arg(&src_dot).arg(dst);
     let fb = reaper
@@ -570,8 +560,6 @@ fn copy_dir_preserve(reaper: &Reaper, src: &Path, dst: &Path) -> Result<(), Stri
     Ok(())
 }
 
-/// Complete any boot-time plain-directory -> `k3s` btrfs subvolume migration
-/// staged by `linux::mount_system()` and clean up legacy reset trash dirs.
 pub fn finalize_boot_migration(reaper: &Reaper) -> Result<(), String> {
     finalize_boot_migration_at(
         Path::new(ROOT),
@@ -612,7 +600,6 @@ pub(crate) fn finalize_boot_migration_at(
     }
 
     log("finalizing k3s data migration onto k3s subvolume");
-    // Clear any partial contents in `data_dir` from an interrupted earlier copy.
     if path_exists_checked(data_dir)? {
         for entry in
             fs::read_dir(data_dir).map_err(|e| format!("read {}: {e}", data_dir.display()))?

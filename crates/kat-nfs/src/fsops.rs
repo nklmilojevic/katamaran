@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-/// Directories walked through only: no read access needed, no atime.
+// EXTERNAL: Linux open(2) O_PATH needs no read access on the directory and does not update atime.
 #[cfg(target_os = "linux")]
 const WALK: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 #[cfg(not(target_os = "linux"))]
@@ -102,8 +102,6 @@ pub fn cname(name: &[u8]) -> io::Result<CString> {
     CString::new(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
-/// A single directory entry name: non-empty, not `.` or `..`, and containing
-/// neither `/` nor NUL.
 fn component(name: &[u8]) -> io::Result<CString> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -205,7 +203,7 @@ fn verify_container_proc(pid: i32, host_ns: (u64, u64), container_id: &str) -> i
 
 #[cfg(target_os = "linux")]
 fn open_proc_root(pid: i32) -> io::Result<OwnedFd> {
-    // `/proc/<pid>/root` is a magic procfs symlink, so O_NOFOLLOW cannot be used here;
+    // EXTERNAL: `/proc/<pid>/root` is a magic procfs symlink, so O_NOFOLLOW cannot be used here;
     // `open_container_root` pins `pidfd` and verifies namespace + cgroup before and after.
     let p = cpath(Path::new(&format!("/proc/{pid}/root")))?;
     let flags = WALK & !libc::O_NOFOLLOW;
@@ -483,9 +481,7 @@ pub fn pread_append(fd: &OwnedFd, buf: &mut Vec<u8>, count: usize, off: u64) -> 
     let mut done = 0;
     while done < count {
         let cur_off = checked_off(off, done)?;
-        // SAFETY: the kernel writes at most `count - done` bytes into the
-        // reserved, unused tail of `buf`; only what it wrote becomes part of
-        // `buf` below.
+        // SAFETY: `buf.reserve(count)` guaranteed at least `count - done` spare bytes past `base + done`.
         let n = unsafe {
             libc::pread(
                 fd.as_raw_fd(),
@@ -506,7 +502,7 @@ pub fn pread_append(fd: &OwnedFd, buf: &mut Vec<u8>, count: usize, off: u64) -> 
         }
         done += n as usize;
     }
-    // SAFETY: `done` bytes past `base` were written by pread.
+    // SAFETY: `buf.reserve(count)` guaranteed capacity, and `done` bytes past `base` were initialized by `pread`.
     unsafe { buf.set_len(base + done) };
     Ok(done)
 }
@@ -551,7 +547,7 @@ pub fn list(dir: &OwnedFd) -> io::Result<Vec<Vec<u8>>> {
     }
     let mut names = Vec::new();
     loop {
-        // readdir signals errors only through errno.
+        // EXTERNAL: readdir signals errors only through errno.
         unsafe { *errno() = 0 };
         let ent = unsafe { libc::readdir(d) };
         if ent.is_null() {
@@ -599,22 +595,24 @@ pub fn fsstat(fd: &OwnedFd) -> io::Result<(u64, u64, u64, u64, u64)> {
 /// so the server lists them as empty.
 #[cfg(target_os = "linux")]
 pub fn is_pseudo_fs(fd: &OwnedFd) -> bool {
-    const PSEUDO: [i64; 9] = [
-        0x9fa0,      // proc
-        0x6265_6572, // sysfs
-        0x6367_7270, // cgroup2
-        0x0027_e0eb, // cgroup
-        0x1cd1,      // devpts
-        0x6462_6720, // debugfs
-        0x7472_6163, // tracefs
-        0x7363_6673, // securityfs
-        0xcafe_4a11, // bpf
+    #[allow(clippy::unnecessary_cast)]
+    const PSEUDO: [libc::c_ulong; 9] = [
+        libc::PROC_SUPER_MAGIC as libc::c_ulong,
+        libc::SYSFS_MAGIC as libc::c_ulong,
+        libc::CGROUP2_SUPER_MAGIC as libc::c_ulong,
+        libc::CGROUP_SUPER_MAGIC as libc::c_ulong,
+        libc::DEVPTS_SUPER_MAGIC as libc::c_ulong,
+        libc::DEBUGFS_MAGIC as libc::c_ulong,
+        libc::TRACEFS_MAGIC as libc::c_ulong,
+        libc::SECURITYFS_MAGIC as libc::c_ulong,
+        libc::BPF_FS_MAGIC as libc::c_ulong,
     ];
     let mut s = MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(fd.as_raw_fd(), s.as_mut_ptr()) } < 0 {
         return false;
     }
-    let t = unsafe { s.assume_init() }.f_type as i64;
+    #[allow(clippy::unnecessary_cast)]
+    let t = unsafe { s.assume_init() }.f_type as libc::c_ulong;
     PSEUDO.contains(&t)
 }
 
@@ -690,7 +688,6 @@ mod tests {
             &format!("12:pids:/docker/{id}/init.scope\n"),
             id
         ));
-        // Reject prefix/substring collisions, host root, empty, and non-hex IDs.
         assert!(!cgroup_matches_container(
             &format!("0::/docker/{id}dead\n"),
             id

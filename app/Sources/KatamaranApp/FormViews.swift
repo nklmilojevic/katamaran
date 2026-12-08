@@ -1,11 +1,7 @@
 import AppKit
 
-/// Grouped rows in the style of System Settings: a rounded group on a faint
-/// system fill, each row with its title on the left and its control on the
-/// right, an optional header above and footnote below.
 @MainActor
 enum FormLayout {
-    /// The pane's content width; the window adds `margin` on both sides.
     static let width: CGFloat = 480
     static let margin: CGFloat = 20
     static let rowInset: CGFloat = 12
@@ -18,7 +14,6 @@ final class FormRow: NSView {
     let titleLabel: NSTextField
     let subtitleLabel: NSTextField
 
-    /// `control` sits on the trailing edge; `icon` before the title.
     init(_ title: String, subtitle: String? = nil, icon: NSImageView? = nil, control: NSView) {
         titleLabel = NSTextField(labelWithString: title)
         subtitleLabel = NSTextField(wrappingLabelWithString: subtitle ?? "")
@@ -60,7 +55,6 @@ final class FormRow: NSView {
             control.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -6),
             heightAnchor.constraint(greaterThanOrEqualToConstant: FormLayout.rowHeight),
         ])
-        // Wrap long subtitles instead of widening the window.
         subtitleLabel.preferredMaxLayoutWidth = FormLayout.width - 2 * inset - 200
     }
 
@@ -75,7 +69,6 @@ final class FormRow: NSView {
     }
 }
 
-/// One rounded group of rows, with separators between them.
 @MainActor
 final class FormGroup: NSStackView {
     private let box = NSBox()
@@ -133,7 +126,6 @@ final class FormGroup: NSStackView {
         footerLabel.stringValue = footer ?? ""
         footerLabel.isHidden = footer == nil
         addArrangedSubview(footerLabel)
-        // Footnotes line up with the row titles, as in System Settings.
         footerLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: FormLayout.rowInset).isActive = true
     }
 
@@ -156,7 +148,6 @@ final class FormGroup: NSStackView {
     }
 }
 
-/// A SF Symbol at row size, in a system color.
 @MainActor
 func symbolView(_ name: String, color: NSColor, size: CGFloat = 20) -> NSImageView {
     let config = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)

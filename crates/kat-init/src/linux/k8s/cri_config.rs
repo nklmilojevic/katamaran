@@ -22,22 +22,12 @@ const CRI_PLUGINS: [&str; 3] = [
 const CONTAINERD_BASE_CONFIG: &str = "/etc/containerd/config.toml";
 const CONTAINERD_CRI_CONFIG: &str = "/run/katamaran/containerd-cri.toml";
 
-/// Outcome of preparing an ephemeral CRI-enabled runtime config for containerd.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerdCriConfig {
-    /// Path to pass via `containerd --config`.
     pub path: String,
-    /// True if the runtime config was created or its contents changed.
     pub updated: bool,
 }
 
-/// Prepare an ephemeral CRI-enabled containerd config under `/run/katamaran/`
-/// derived from `/etc/containerd/config.toml` without ever modifying the
-/// managed base config file.
-///
-/// The generated file is validated with `containerd --config <tmp> config dump`
-/// before it is committed. Returns `Ok(None)` when `/etc/containerd/config.toml`
-/// does not exist or does not disable CRI plugins.
 pub fn ensure_containerd_cri(reaper: &Reaper) -> Result<Option<ContainerdCriConfig>, String> {
     prepare_containerd_cri_config(
         Path::new(CONTAINERD_BASE_CONFIG),
@@ -129,7 +119,6 @@ pub(super) fn validate_containerd_config(reaper: &Reaper, path: &Path) -> Result
     Ok(())
 }
 
-/// Split a TOML line into `(code, comment)` at the first unquoted `#`.
 fn strip_toml_comment(line: &str) -> (&str, &str) {
     let bytes = line.as_bytes();
     let mut in_single = false;
@@ -159,7 +148,6 @@ fn strip_toml_comment(line: &str) -> (&str, &str) {
     (line, "")
 }
 
-/// Split comma-separated TOML array items, ignoring commas inside quoted strings.
 fn split_toml_array_items(s: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let bytes = s.as_bytes();
@@ -193,9 +181,6 @@ fn split_toml_array_items(s: &str) -> Vec<&str> {
     items
 }
 
-/// Remove only CRI plugin IDs from top-level `disabled_plugins = [...]`,
-/// preserving all other disabled plugins, nested `[table]` sections, inline
-/// comments, and multiline arrays. Returns `None` if no CRI plugin was disabled.
 pub(super) fn strip_cri_from_disabled_plugins(text: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut any_changed = false;
@@ -213,12 +198,10 @@ pub(super) fn strip_cri_from_disabled_plugins(text: &str) -> Option<String> {
             && let Some(rest) = trimmed.strip_prefix("disabled_plugins")
             && let Some(rhs) = rest.trim_start().strip_prefix('=')
         {
-            // Strip any trailing `# ...` comment before inspecting `[` / `]`.
             let (code, comment) = strip_toml_comment(rhs);
             let code_trimmed = code.trim();
             if let Some(after_open) = code_trimmed.strip_prefix('[') {
                 if let Some(inner) = after_open.strip_suffix(']') {
-                    // Single-line array.
                     let mut line_changed = false;
                     let mut kept = Vec::new();
                     for item in split_toml_array_items(inner) {
@@ -251,8 +234,6 @@ pub(super) fn strip_cri_from_disabled_plugins(text: &str) -> Option<String> {
                         continue;
                     }
                 } else {
-                    // Multiline array: `after_open` already has any `# comment`
-                    // stripped from the opening line; find the closing `]`.
                     let mut end = None;
                     for (j, l) in lines.iter().enumerate().skip(i + 1) {
                         let (lcode, _) = strip_toml_comment(l);

@@ -1,9 +1,3 @@
-//! Process reaping, PIDFD-pinned child spawning, and bounded command execution
-//! for PID 1.
-//!
-//! Because PID 1 inherits every orphan and `reap_loop` collects exits via
-//! `waitid(P_ALL)`, every child must be spawned through [`Reaper`].
-
 mod bounded;
 mod spawn_unlocked;
 #[cfg(test)]
@@ -21,7 +15,8 @@ use std::time::Duration;
 use super::sys;
 
 pub use bounded::{
-    BoundedOutput, DEFAULT_PATH, DEFAULT_POST_EXIT_DRAIN, RunBoundedOpts, drain_pipe_capped,
+    BoundedOutput, DEFAULT_OUTPUT_LIMIT, DEFAULT_PATH, DEFAULT_POST_EXIT_DRAIN, RunBoundedOpts,
+    drain_pipe_capped,
 };
 pub use spawn_unlocked::UnlockedSpawnSpec;
 
@@ -50,17 +45,13 @@ impl WatchTable {
     }
 }
 
-/// Reaps all children. PID 1 inherits every orphan, so something must wait
-/// for them; processes started through [`Reaper::spawn_pidfd`] also get their
-/// exit status delivered on a channel.
+// EXTERNAL: Linux `waitid(P_ALL)` sees unregistered children too. In guest PID 1,
+// spawn through `Reaper` and receive its exit status instead of waiting directly.
 #[derive(Clone)]
 pub struct Reaper {
     watched: Arc<Mutex<WatchTable>>,
 }
 
-/// Identity-pinned handle for a child spawned in its own process group.
-/// `token` uniquely identifies this spawn inside [`Reaper`], so once the
-/// leader is reaped a recycled PID can never match this handle.
 #[derive(Clone, Copy, Debug)]
 pub struct PgrpTarget {
     pid: i32,
@@ -68,23 +59,17 @@ pub struct PgrpTarget {
 }
 
 impl PgrpTarget {
-    /// Process-group (and, for PTY sessions, session) id. Only for comparing
-    /// against kernel-reported ids; signal through [`Reaper`], which pins the
-    /// token against PID reuse.
+    // EXTERNAL: Linux can recycle this numeric ID after the leader is reaped.
+    // Use `Reaper::signal_pgrp_target` to validate the spawn token before signaling.
     pub fn id(&self) -> i32 {
         self.pid
     }
 }
 
-/// How to signal a spawned child without racing PID reuse.
 #[derive(Debug)]
 pub enum ChildTarget {
-    /// Kernel pidfd: `pidfd_send_signal` returns `ESRCH` once reaped.
     PidFd(OwnedFd),
-    /// Fallback when `pidfd_open` is unavailable on the kernel.
-    /// `token` pins this specific spawn so a recycled PID can never match.
     Pid { pid: i32, token: u64 },
-    /// The child had already exited and been reaped before `pidfd_open` ran.
     Exited,
 }
 
@@ -153,10 +138,7 @@ impl Reaper {
         Ok(r)
     }
 
-    /// Process-wide shared [`Reaper`] for unit tests. Only reaps PIDs
-    /// registered in `watched` so parallel tests spawning unrelated children
-    /// (such as `Command::new("sqlite3").output()`) never lose their child
-    /// exit status to `waitid(P_ALL)`.
+    // EXTERNAL: waitid(P_ALL, WNOWAIT) can report any child; reaping that PID with waitpid consumes its status, even if another test spawned it.
     #[cfg(test)]
     pub fn shared_for_tests() -> Reaper {
         static TEST_REAPER: std::sync::LazyLock<Reaper> = std::sync::LazyLock::new(|| {

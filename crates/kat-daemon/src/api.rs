@@ -1,43 +1,3 @@
-//! The daemon's control API: JSON-RPC 2.0 over `<home>/run/daemon.sock`.
-//!
-//! Framing: one JSON object per line (`\n`-terminated UTF-8, at most
-//! [`MAX_LINE`] bytes) in each direction. A client may send any number of
-//! requests on one connection; each gets one response with the same `id`,
-//! in order. `logs` with `"follow": true` is the exception: after its
-//! response the connection carries only `logs.data` notifications (no `id`)
-//! until the client closes it.
-//!
-//! | method            | params                                                     | result         |
-//! |-------------------|------------------------------------------------------------|----------------|
-//! | `status`          | –                                                          | [`Status`]     |
-//! | `start`           | –                                                          | [`Status`]     |
-//! | `stop`            | `{"wait": bool}` (default false)                           | [`Status`]     |
-//! | `restart`         | –                                                          | [`Status`]     |
-//! | `logs`            | [`LogsParams`]                                             | [`LogChunk`]   |
-//! | `config.get`      | –                                                          | [`ConfigView`] |
-//! | `config.set`      | `{"values": {"cpus": 2, "mount": false, ...}}`             | [`ConfigView`] |
-//! | `stats`           | –                                                          | [`StatsResult`]|
-//! | `version`         | –                                                          | [`Versions`]   |
-//! | `daemon.shutdown` | –                                                          | `null`, then the daemon stops the VM and exits |
-//! | `machine.list`    | –                                                          | `[Machine]`    |
-//! | `machine.info`    | `{"name": "dev"}` (empty or absent: the default machine)   | `Machine`      |
-//! | `machine.create`  | [`MachineCreate`]                                          | `Machine`, after `machine.progress` notifications |
-//! | `machine.start`, `machine.stop`, `machine.delete`, `machine.default` | `{"name": "dev"}` | `null` |
-//!
-//! Machines need the VM running; `machine.create` sends `machine.progress`
-//! notifications (`{"message": "..."}`) on its connection before the
-//! response. A `Machine` is [`crate::machines::Machine`].
-//!
-//! `start` returns as soon as the VM is starting; poll `status` until
-//! `docker.state` is `ready`. `stop` with `wait` returns once the VM is gone.
-//! Errors use the JSON-RPC codes below; [`FAILED`] means the request was
-//! understood but cannot be carried out (for example `start` while stopping).
-//!
-//! ```text
-//! → {"jsonrpc":"2.0","id":1,"method":"status"}
-//! ← {"jsonrpc":"2.0","id":1,"result":{"state":"running",...}}
-//! ```
-
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -140,7 +100,6 @@ impl Request {
     }
 }
 
-/// A parsed request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     Status,
@@ -174,9 +133,7 @@ pub enum Call {
 #[serde(deny_unknown_fields)]
 pub struct MachineCreate {
     pub name: String,
-    /// ubuntu, debian, alpine, fedora, arch, … (images.linuxcontainers.org).
     pub distro: String,
-    /// The distro's release (`noble`, `3.24`); default: a current one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
 }
@@ -431,14 +388,10 @@ impl Call {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogSource {
-    /// The daemon's own log (`<home>/logs/daemon.log`).
     #[default]
     Daemon,
-    /// The guest's serial console (`<home>/logs/console.log`), new at every start.
     Console,
-    /// The VM process (`<home>/run/vm.log`).
     Vm,
-    /// The network stack (`<home>/logs/gvproxy.log`).
     Gvproxy,
 }
 
@@ -446,17 +399,13 @@ pub enum LogSource {
 #[serde(default, deny_unknown_fields)]
 pub struct LogsParams {
     pub source: LogSource,
-    /// Return the last `lines` lines (default 200). Ignored with `offset`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lines: Option<usize>,
-    /// Return everything from this byte offset (for polling: pass back the
-    /// `offset` of the previous chunk). A file that shrank starts over at 0.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
     pub follow: bool,
 }
 
-/// A piece of a log: `data` ends at byte `offset` of `path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogChunk {
     pub data: String,
@@ -467,34 +416,19 @@ pub struct LogChunk {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigView {
     pub config: WireConfig,
-    /// Saved data-disk ceiling in GiB (`64` when unset). Carried on the
-    /// enclosing response rather than inside `config` so older CLIs (whose
-    /// `Config` uses `deny_unknown_fields`) still decode `config.get` /
-    /// `config.set` replies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_gib: Option<u32>,
-    /// Explicitly configured `disk_gib` target from `config.toml`, when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_target_gib: Option<u32>,
-    /// Guest kernel sysctls configured in `config.toml`, when non-empty.
-    /// Carried on the enclosing response rather than inside `config` so older
-    /// CLIs (whose `Config` uses `deny_unknown_fields`) still decode
-    /// `config.get` / `config.set` replies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sysctls: BTreeMap<String, String>,
     pub path: PathBuf,
-    /// The running VM was started with different settings.
     pub restart_required: bool,
-    /// Whether this `config.set` call changed `kubernetes` (triggering an
-    /// immediate start or stop on a running VM).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub k8s_toggled: bool,
 }
 
 impl ConfigView {
-    /// Reconstruct the full [`Config`], combining `config` with `disk_target_gib`
-    /// (falling back to `disk_gib` for replies from daemons without `disk_target_gib`)
-    /// and `sysctls`.
     pub fn resolved_config(&self) -> Config {
         let explicit = self.disk_target_gib.or_else(|| {
             self.disk_gib
@@ -510,7 +444,6 @@ impl ConfigView {
 pub struct Versions {
     pub katamaran: String,
     pub protocol: u32,
-    /// The guest kernel, while a VM is up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
 }
@@ -518,35 +451,20 @@ pub struct Versions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub state: VmState,
-    /// Why the last run failed, or why Docker or the mount did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Unix time in ms when `state` was entered.
     pub since_ms: u64,
-    /// Seconds since the guest came up, while it is up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime_s: Option<f64>,
     pub daemon: DaemonInfo,
     pub versions: Versions,
-    /// The saved settings, used at the next start (legacy wire shape without `disk_gib`).
     pub config: WireConfig,
-    /// Saved data-disk ceiling in GiB (`64` when unset). Carried on the
-    /// enclosing response rather than inside `config` so older CLIs (whose
-    /// `Config` uses `deny_unknown_fields`) still decode `status` replies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_gib: Option<u32>,
-    /// Explicitly configured `disk_gib` target from `config.toml`, when set.
-    /// Distinguishes an explicit `disk_gib = 64` growth request from an
-    /// omitted default when the attached image is smaller than 64 GiB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_target_gib: Option<u32>,
-    /// Guest kernel sysctls configured in `config.toml`, when non-empty.
-    /// Carried on the enclosing response rather than inside `config` so older
-    /// CLIs (whose `Config` uses `deny_unknown_fields`) still decode `status`
-    /// replies.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sysctls: BTreeMap<String, String>,
-    /// The running VM's settings and timings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm: Option<VmInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -556,18 +474,15 @@ pub struct Status {
     pub k8s: K8sStatus,
     pub mount: MountInfo,
     pub ports: Vec<Port>,
-    /// Ports the guest tried to expose that could not be bound on macOS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub port_errors: Vec<PortError>,
 }
 
 impl Status {
-    /// Saved data-disk ceiling in GiB, falling back to the default for older daemons.
     pub fn saved_disk_gib(&self) -> u32 {
         self.disk_gib.unwrap_or(crate::config::DEFAULT_DISK_GIB)
     }
 
-    /// Explicitly configured growth target in GiB, if any.
     pub fn explicit_disk_target_gib(&self) -> Option<u32> {
         self.disk_target_gib.or_else(|| {
             self.disk_gib
@@ -576,13 +491,10 @@ impl Status {
     }
 }
 
-/// What `pause` did before freezing the VM.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PauseResult {
-    /// How much guest memory the reclaim freed, when it finished in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaimed_bytes: Option<u64>,
-    /// Why the reclaim was skipped; the pause happened anyway.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reclaim_error: Option<String>,
 }
@@ -592,7 +504,6 @@ pub struct DaemonInfo {
     pub pid: u32,
     pub home: PathBuf,
     pub started_ms: u64,
-    /// The LaunchAgent label when launchd runs the daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launchd_label: Option<String>,
 }
@@ -601,43 +512,25 @@ pub struct DaemonInfo {
 pub struct VmInfo {
     pub cpus: u8,
     pub memory_mib: u32,
-    /// Attached data-disk size in GiB (rounded up for display; may exceed the
-    /// saved target if `data.img` was already grown larger).
     #[serde(default = "crate::config::default_disk_gib")]
     pub disk_gib: u32,
-    /// Exact attached data-disk size in bytes, used for pending-growth checks
-    /// so fractional images (such as 63.5 GiB -> 64 GiB) are not masked by
-    /// GiB rounding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_bytes: Option<u64>,
-    /// Explicitly configured `disk_gib` target from config when this VM
-    /// started (`None` when the VM booted with no explicit disk target). Kept
-    /// separate from `disk_gib` so a retained larger image does not appear as
-    /// perpetual pending work while a newly set or increased target (even equal
-    /// to the backing image size) still flags a restart for guest Btrfs growth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_disk_gib: Option<u32>,
-    /// True when the guest reported a `data-disk` resize failure during boot,
-    /// meaning the host image may be larger than the guest Btrfs filesystem
-    /// and a VM restart is still needed to retry growing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_resize_failed: bool,
-    /// True while `kat pause` holds the vCPUs frozen.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
-    /// Start request until the guest's hello.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_ms: Option<f64>,
-    /// Start request until Docker answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_ready_ms: Option<f64>,
 }
 
 impl VmInfo {
-    /// Exact attached data-disk size in bytes, falling back to `disk_gib` for
-    /// older daemons that omit `disk_bytes`.
     pub fn attached_disk_bytes(&self) -> u64 {
         self.disk_bytes
             .unwrap_or_else(|| u64::from(self.disk_gib) << 30)
@@ -662,14 +555,12 @@ pub struct DockerInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct K8sStatus {
     pub enabled: bool,
-    /// `stopped`, `starting`, `running`, `stopping`, or `failed`.
     pub state: String,
     pub installed: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_port: Option<u16>,
-    /// Plain-HTTP Kubernetes API socket, while the cluster is running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_socket: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -722,7 +613,6 @@ pub struct MountInfo {
 pub struct Port {
     pub proto: String,
     pub port: u16,
-    /// The Mac IPv4 addresses this port is actively bound to.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<Ipv4Addr>,
 }
@@ -734,17 +624,13 @@ pub struct PortError {
     pub error: String,
 }
 
-/// One resource sample: the guest's own view plus the VM process on the Mac.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sample {
     pub t_ms: u64,
-    /// Busy share of all guest CPUs, 0–100.
     pub guest_cpu_percent: f64,
     pub guest_mem_used_mib: u64,
     pub guest_mem_total_mib: u64,
-    /// CPU time of the VM process, in percent of one Mac core.
     pub host_cpu_percent: f64,
-    /// The VM process's physical footprint (what Activity Monitor shows).
     pub host_footprint_mib: u64,
 }
 
@@ -1129,7 +1015,6 @@ mod tests {
         let back: Status = serde_json::from_value(v).unwrap();
         assert_eq!(back, with_err);
 
-        // Older daemons omit `dns_isolated`; serde must default it to false.
         let legacy: K8sStatus = serde_json::from_value(json!({
             "enabled": true,
             "state": "running",
@@ -1141,7 +1026,6 @@ mod tests {
         .unwrap();
         assert!(!legacy.dns_isolated);
 
-        // Older daemons omit disk_gib and disk_bytes on VmInfo; it defaults to 64 GiB.
         let legacy: VmInfo =
             serde_json::from_value(json!({"cpus": 4, "memory_mib": 4096})).unwrap();
         assert_eq!(legacy.disk_gib, crate::config::DEFAULT_DISK_GIB);

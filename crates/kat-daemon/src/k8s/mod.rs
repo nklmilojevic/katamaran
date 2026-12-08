@@ -1,12 +1,3 @@
-//! Host-side Kubernetes (k3s) manager:
-//! - downloads and SHA-256 verifies the `k3s-arm64` binary (the pinned build,
-//!   or the `k8s_version` config key) into `<home>/cache/k3s/<version>/k3s-arm64`,
-//! - streams requests to the guest's k8s service over `<home>/run/k8s.sock`,
-//! - relays `127.0.0.1:<api_port>` to `<home>/run/k8s-api.sock` (`K8S_API_PORT`),
-//! - merges/removes the `katamaran` context in `~/.kube/config`,
-//! - serves a local UDP DNS responder for `*.k8s.kat.local` -> `127.0.0.1`,
-//! - and dials arbitrary Pod/Service IPs inside the guest via `K8sMsg::Connect`.
-
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -67,7 +58,6 @@ pub const K3S_VERSION: &str = "v1.37.2+k3s1";
 pub const K3S_ARM64_SHA256: &str =
     "a779ccf1e5e2e33a62f5a29c2f1c0bbf99431e100579d4c10f0aa0742a6aa84b";
 const K3S_RELEASES: &str = "https://github.com/k3s-io/k3s/releases/download";
-/// Release asset listing the SHA-256 of every arm64 artifact.
 const K3S_ARM64_SUMS: &str = "sha256sum-arm64.txt";
 const K3S_ARM64: &str = "k3s-arm64";
 
@@ -82,10 +72,6 @@ pub const DEFAULT_API_PORT: u16 = 6443;
 pub const DNS_DOMAIN: &str = "k8s.kat.local";
 pub const DEFAULT_DNS_PORT: u16 = 15353;
 pub const RESOLVER_PATH: &str = "/etc/resolver/k8s.kat.local";
-/// When set to `1` in the daemon's environment, the `*.k8s.kat.local` DNS responder
-/// binds an ephemeral loopback port instead of the port named by an installed
-/// [`RESOLVER_PATH`]. Integration tests set it so their isolated daemons do not
-/// fail on the port held by the developer's real daemon.
 pub const ISOLATED_DNS_ENV: &str = "KATAMARAN_ISOLATED_DNS";
 
 pub fn socket_path(home: &Path) -> PathBuf {
@@ -96,7 +82,6 @@ pub fn api_socket_path(home: &Path) -> PathBuf {
     home.join("run").join(API_SOCKET_NAME)
 }
 
-/// Plain-HTTP Kubernetes API (the guest's `kubectl proxy`) for the app.
 pub fn proxy_socket_path(home: &Path) -> PathBuf {
     home.join("run").join(PROXY_SOCKET_NAME)
 }
@@ -109,7 +94,6 @@ pub fn k3s_config_path(home: &Path) -> PathBuf {
     home.join(K3S_CONFIG_NAME)
 }
 
-/// Read `<home>/k3s-config.yaml` if present.
 pub fn read_k3s_config(home: &Path) -> anyhow::Result<Option<String>> {
     let path = k3s_config_path(home);
     let f = match OpenOptions::new()
@@ -142,32 +126,21 @@ pub fn read_k3s_config(home: &Path) -> anyhow::Result<Option<String>> {
     Ok(Some(yaml))
 }
 
-/// Effective settings a running k3s instance was started with (used on the
-/// host to refuse silent no-op starts when any setting changed, while treating
-/// comment-only edits to `k3s-config.yaml` as unchanged).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct K8sStartSettings {
     pub version: String,
     pub extra_args: Vec<String>,
-    /// Canonical JSON output of `normalize_k3s_config_yaml`, or `None` when no
-    /// host `k3s-config.yaml` exists.
     pub config_json: Option<String>,
 }
 
-/// Validated guest `K8sMsg::Start` request together with its effective settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedStart {
     pub msg: K8sMsg,
     pub settings: K8sStartSettings,
 }
 
-/// Load and validate `config.toml` (`k8s_version`, `k8s_disable`, `k8s_args`)
-/// and optional `<home>/k3s-config.yaml` before downloading k3s or sending a
-/// `Start` request to the guest.
 pub fn prepare_start(home: &Path) -> anyhow::Result<PreparedStart> {
     let cfg = crate::config::Config::load(home)?;
-    // config.toml may have been edited by hand: report invalid k8s_disable /
-    // k8s_args here, before anything reaches the guest.
     cfg.validate_k8s_settings()?;
     let version = cfg.k3s_version().to_string();
     let extra_args = cfg.k8s_server_extra_args();
@@ -205,8 +178,6 @@ pub fn connect(home: &Path) -> anyhow::Result<UnixStream> {
     })
 }
 
-/// Connect to the guest k8s vsock relay and complete the `Hello` / `HelloAck`
-/// version + capability handshake, returning `(stream, negotiated_caps)`.
 pub fn connect_handshake(home: &Path) -> anyhow::Result<(UnixStream, u32)> {
     let mut s = connect(home)?;
     let caps = handshake_stream(&mut s)?;
@@ -289,15 +260,6 @@ pub fn read_answer(s: &mut UnixStream, progress: &mut dyn FnMut(&str)) -> anyhow
     }
 }
 
-/// Read the guest's typed reply sequence for `K8sMsg::Reset`.
-///
-/// Requires explicit `ResetAccepted` before marking `accepted = true` (so a
-/// queued reset closed or rejected via `ResetNotStarted` never triggers host
-/// teardown) and explicit `ResetDataCleared` before `Done`.
-///
-/// Invokes `on_data_deleted` once as soon as `data_deleted` becomes `true` so
-/// the host can durably disable Kubernetes auto-start before deferred image GC
-/// finishes.
 #[cfg(test)]
 pub fn read_reset_answer(
     s: &mut UnixStream,
@@ -317,8 +279,6 @@ pub fn read_reset_answer(
     )
 }
 
-/// Like [`read_reset_answer`], also setting `terminal` when the guest sent a
-/// final `Done` / `Error` / `ResetNotStarted` reply.
 pub fn read_reset_answer_terminal(
     s: &mut UnixStream,
     accepted: &mut bool,
@@ -397,14 +357,10 @@ pub fn guest_status(home: &Path) -> anyhow::Result<K8sInfo> {
     }
 }
 
-/// Query the guest Kubernetes service's negotiated capability bitmask via `Hello`/`HelloAck`.
 pub fn guest_capabilities(home: &Path) -> anyhow::Result<u32> {
     Ok(connect_handshake(home)?.1)
 }
 
-/// Check that the running guest supports extended `Start` payloads before
-/// sending non-empty `extra_args` or `config_yaml`. Empty `Start` frames stay
-/// compatible without probing.
 pub fn ensure_start_supported(home: &Path, msg: &K8sMsg) -> anyhow::Result<()> {
     if !msg.is_extended_start() {
         return Ok(());

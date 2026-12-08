@@ -10,8 +10,6 @@ use anyhow::{Context, bail};
 
 use crate::Sha256;
 
-/// Deterministic tree SHA-256 of upstream `vendor/libkrun` after reverse-applying
-/// `vendor/patches/00*.patch` (excluding `target/` and `.git/`).
 const LIBKRUN_BASE_SHA256: &str =
     "983efa2c114ea2098b6d255d1526170a98a7cf92c7a097d40fee214f24f8f4ab";
 
@@ -77,7 +75,6 @@ fn check_patches_in(
     let tree = scratch.path.join("tree");
     copy_tree(libkrun_dir, &tree)?;
 
-    // Isolate the scratch directory from the superproject's `.git` and `.gitignore`.
     let init = scratch_git_cmd(&tree)
         .arg("init")
         .arg("-q")

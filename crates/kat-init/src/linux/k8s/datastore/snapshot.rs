@@ -16,9 +16,7 @@ pub(in super::super) enum DatastoreEntryKind {
         hash_fnv: u64,
     },
     Dir,
-    /// A symlink whose resolved target stays strictly inside `data_dir/server`
-    /// (such as k3s's normal `server/agent-token -> token` link), so its target
-    /// is fingerprinted by the directory walk itself.
+    // EXTERNAL: k3s creates relative internal symlinks such as `server/agent-token -> token` inside `data_dir/server`.
     InternalSymlink(PathBuf),
     Other(u32),
 }
@@ -120,14 +118,6 @@ fn collect_datastore_entries(
     Ok(())
 }
 
-/// Fingerprint `data_dir/server` (structure, metadata, and regular-file contents)
-/// so a failed startup that exited before touching the datastore can safely roll
-/// back `.katamaran-version`, while any modification keeps the updated marker.
-///
-/// Permits internal symlinks whose resolved target stays inside `data_dir/server`
-/// (such as k3s's normal `agent-token -> token` link), but fails closed if
-/// `server` itself is a symlink or if any symlink inside it is dangling or
-/// resolves outside `data_dir/server`.
 pub(in super::super) fn snapshot_datastore(data_dir: &Path) -> io::Result<DatastoreSnapshot> {
     let server_dir = data_dir.join("server");
     match fs::symlink_metadata(&server_dir) {
@@ -139,8 +129,6 @@ pub(in super::super) fn snapshot_datastore(data_dir: &Path) -> io::Result<Datast
             let canonical_root = fs::canonicalize(&server_dir)?;
             let mut entries = Vec::new();
             collect_datastore_entries(&server_dir, &canonical_root, PathBuf::new(), &mut entries)?;
-            // Writing SERVER_VERSION_STAMP is katamaran's own bookkeeping, not a
-            // change by k3s: drop the stamp and the times it bumps on `server/db/`.
             let stamp_rel = Path::new("db").join(SERVER_VERSION_STAMP);
             entries.retain(|e| e.rel_path != stamp_rel);
             for e in &mut entries {
@@ -168,8 +156,6 @@ pub(in super::super) fn rollback_data_version_if_untouched(
     });
 }
 
-/// Run `restore` (which puts the version marker and stamp back to their prior
-/// states) only when `server/` is unchanged since `before` was taken.
 pub(in super::super) fn rollback_versions_if_untouched(
     data_dir: &Path,
     before: Option<&DatastoreSnapshot>,
@@ -190,8 +176,6 @@ pub(in super::super) fn rollback_versions_if_untouched(
     }
 }
 
-/// Remove a version file that did not exist before and fsync its directory, so
-/// a crash cannot bring back a newer recorded version after a rollback.
 fn remove_durably(path: &Path) {
     match fs::remove_file(path) {
         Ok(()) => {}
@@ -208,7 +192,6 @@ fn remove_durably(path: &Path) {
     }
 }
 
-/// Restore the `server/db/` stamp to `prev`, removing it if it did not exist.
 pub(in super::super) fn restore_server_version_stamp(data_dir: &Path, prev: Option<&str>) {
     match prev {
         Some(v) => {

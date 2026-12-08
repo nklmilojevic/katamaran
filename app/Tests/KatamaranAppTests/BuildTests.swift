@@ -2,8 +2,6 @@ import Foundation
 import Testing
 @testable import KatamaranApp
 
-/// Captured from `docker buildx history` (Buildx 0.37.2, Docker 29.10) against
-/// a Katamaran VM, with local paths shortened.
 private func fixture(_ name: String) throws -> Data {
     let url = try #require(Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Fixtures/buildx"))
     return try Data(contentsOf: url)
@@ -28,7 +26,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(ok.totalSteps == 9 && ok.completedSteps == 9 && ok.cachedSteps == 0)
         let d = try #require(ok.duration)
         #expect(abs(d - 7.828) < 0.01)
-        // `ls` reports a canceled build as an error; `inspect` knows better.
         #expect(canceled.status == .failed)
         #expect(list[2].status == .failed)
     }
@@ -99,7 +96,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         let i = try BuildInfo.parse(try fixture("inspect-ok.json"))
         #expect(i.dockerfileURL(exists: { $0 == "/Users/dev/src/b-ok/Dockerfile" })?.path == "/Users/dev/src/b-ok/Dockerfile")
         #expect(i.dockerfileURL(exists: { _ in false }) == nil)
-        // Compose builds without a context fall back to the project's directory.
         let compose = try BuildInfo.parse(Data(#"""
             {"Dockerfile":"docker/sso/Dockerfile","Labels":[{"Name":"com.docker.compose.project","Value":"shop"}]}
             """#.utf8))
@@ -143,7 +139,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(f.number == 6)
         #expect(f.error?.hasPrefix("process \"/bin/sh -c echo") == true)
         #expect(f.logs == ["about to fail", "ls: /nope: No such file or directory"])
-        // The "------" recap repeats the step's output; it isn't a second copy of anything.
         #expect(p.trailer.isEmpty)
     }
 
@@ -268,14 +263,12 @@ private func parse(_ log: String) -> BuildProgressParser {
         let cmd = try #require(BuildCommands.rebuild(i, tags: ["demo/ok:latest"], socket: "/Users/me/.katamaran/run/docker.sock"))
         #expect(cmd == "docker -H unix:///Users/me/.katamaran/run/docker.sock build --build-arg API_TOKEN --build-arg GREETING=hey -t demo/ok:latest /Users/dev/src/b-ok")
         #expect(!cmd.contains("supersecret"))
-        // No context in the record (Compose, Bake): nothing to rebuild from.
         let compose = try BuildInfo.parse(Data(#"{"Dockerfile":"Dockerfile"}"#.utf8))
         #expect(BuildCommands.rebuild(compose, tags: [], socket: "/s") == nil)
         #expect(BuildCommands.logs("abc", socket: "/s") == "docker -H unix:///s buildx history logs --builder default abc")
         #expect(BuildCommands.inspect("abc", socket: "/s") == "docker -H unix:///s buildx history inspect --builder default abc")
         #expect(BuildCommands.logs("a b'c", socket: "/s") == #"docker -H unix:///s buildx history logs --builder default 'a b'\''c'"#)
         #expect(BuildCommands.inspect("a b'c", socket: "/s") == #"docker -H unix:///s buildx history inspect --builder default 'a b'\''c'"#)
-        // Verify copied commands match BuildxCLI's own argument placement (`--builder default` after subcommand).
         let cli = BuildxCLI(docker: "/usr/local/bin/docker", socket: "/s")
         #expect(cli.process(["history", "logs", "abc"]).arguments == ["buildx", "history", "logs", "--builder", "default", "abc"])
         #expect(cli.process(["history", "inspect", "abc"]).arguments == ["buildx", "history", "inspect", "--builder", "default", "abc"])
@@ -284,7 +277,6 @@ private func parse(_ log: String) -> BuildProgressParser {
     @Test func buildxAcceptsBuilderFlagOnHistoryLogsAndInspectWhenInstalled() throws {
         guard let docker = BuildxCLI.find() else { return }
         let cli = BuildxCLI(docker: docker, socket: "/nonexistent")
-        // Only run when the local Docker CLI includes the buildx plugin with `history`.
         guard let help = try? cli.run(["history", "--help"], timeout: 10),
               String(decoding: help, as: UTF8.self).contains("logs") else { return }
         for sub in ["logs", "inspect"] {
@@ -304,7 +296,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         ]
         let runningInfo = try BuildInfo.parse(Data(#"{"Status":"running"}"#.utf8))
         let cooldown = ["fail1": now.addingTimeInterval(30)]
-        // Even if run1 is running and already has info, and fail1 is in cooldown, ok1 is selected next.
         let next = BuildStore.nextInfoToFetch(
             records: records,
             infos: ["run1": runningInfo],
@@ -313,7 +304,6 @@ private func parse(_ log: String) -> BuildProgressParser {
             now: now
         )
         #expect(next == "ok1")
-        // If ok1 is in-flight, ok2 is selected.
         let next2 = BuildStore.nextInfoToFetch(
             records: records,
             infos: ["run1": runningInfo],
@@ -322,7 +312,6 @@ private func parse(_ log: String) -> BuildProgressParser {
             now: now
         )
         #expect(next2 == "ok2")
-        // Once the retry cooldown expires, transient failures on finished builds become eligible again.
         let retry = BuildStore.nextInfoToFetch(
             records: records,
             infos: ["run1": runningInfo],
@@ -356,25 +345,21 @@ private func parse(_ log: String) -> BuildProgressParser {
     }
 
     @Test func streamCompletionCoordinatesEOFExitAndPostExitGrace() async throws {
-        // Case 1: EOF arrives before process exit -> exit returns code immediately.
         let c1 = StreamCompletion(eofGrace: 0.1)
         #expect(c1.markEOF() == nil)
         #expect(c1.markExited(0, onTimeout: { _ in Issue.record("unexpected timeout") }) == 0)
 
-        // Case 2: Process exits before EOF -> EOF completes immediately and suppresses timeout.
         let c2 = StreamCompletion(eofGrace: 0.15)
         #expect(c2.markExited(7, onTimeout: { _ in Issue.record("timeout should be cancelled on EOF") }) == nil)
         #expect(c2.markEOF() == 7)
         try await Task.sleep(for: .milliseconds(200))
 
-        // Case 3: Descendant holds pipe open after process exit (no EOF) -> completes after grace.
         let c3 = StreamCompletion(eofGrace: 0.1)
         let timedOutCode: Int32 = await withCheckedContinuation { cont in
             let immediate = c3.markExited(0) { code in cont.resume(returning: code) }
             #expect(immediate == nil)
         }
         #expect(timedOutCode == 0)
-        // Late EOF after grace timeout must not complete a second time.
         #expect(c3.markEOF() == nil)
     }
 
@@ -396,7 +381,6 @@ private func parse(_ log: String) -> BuildProgressParser {
     }
 
     @Test func processRunnerEscalatesToSIGKILLAndCapsOutputAndHandlesInheritedPipe() throws {
-        // 1. Process ignoring SIGTERM is terminated via SIGKILL within bounded time.
         let pTerm = Process()
         pTerm.executableURL = URL(fileURLWithPath: "/bin/sh")
         pTerm.arguments = ["-c", "trap '' TERM; while true; do sleep 1; done"]
@@ -407,7 +391,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         }
         #expect(Date().timeIntervalSince(t0) < 4.5)
 
-        // 2. Output cap bounds captured bytes without deadlocking the child pipe.
         let pCap = Process()
         pCap.executableURL = URL(fileURLWithPath: "/bin/sh")
         pCap.arguments = ["-c", "head -c 65536 /dev/zero | tr '\\0' 'a'"]
@@ -416,7 +399,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(out.status == 0)
         #expect(out.stdout.count == 1024)
 
-        // 3. Descendant holding stdout open does not hang past eofGrace.
         let pPipe = Process()
         pPipe.executableURL = URL(fileURLWithPath: "/bin/sh")
         pPipe.arguments = ["-c", "(sleep 5) & printf 'ok\\n'"]
@@ -428,7 +410,6 @@ private func parse(_ log: String) -> BuildProgressParser {
     }
 
     @Test func processRunnerOverflowPoliciesAndTruncationFlags() throws {
-        // 1. .keepHead sets stdoutTruncated and retains leading bytes.
         let pHead = Process()
         pHead.executableURL = URL(fileURLWithPath: "/bin/sh")
         pHead.arguments = ["-c", "printf 'HEAD-'; head -c 4096 /dev/zero | tr '\\0' 'x'; printf -- '-TAIL'"]
@@ -441,7 +422,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(headOut.stdout.count == 16)
         #expect(String(decoding: headOut.stdout, as: UTF8.self) == "HEAD-xxxxxxxxxxx")
 
-        // 2. .keepTail across multiple chunks keeps trailing bytes and sets stdoutTruncated.
         let pTail = Process()
         pTail.executableURL = URL(fileURLWithPath: "/bin/sh")
         pTail.arguments = ["-c", "i=0; while [ $i -lt 200 ]; do printf 'chunk-%03d\\n' $i; i=$((i+1)); done"]
@@ -453,7 +433,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(tailOut.stdout.count == 64)
         #expect(String(decoding: tailOut.stdout, as: UTF8.self).hasSuffix("chunk-199\n"))
 
-        // 3. Exact fit does not mark truncated.
         let pExact = Process()
         pExact.executableURL = URL(fileURLWithPath: "/bin/sh")
         pExact.arguments = ["-c", "printf 'exact'"]
@@ -464,7 +443,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(!exactOut.truncated)
         #expect(String(decoding: exactOut.stdout, as: UTF8.self) == "exact")
 
-        // 4. Zero byte cap safely discards output and marks truncated.
         let pZero = Process()
         pZero.executableURL = URL(fileURLWithPath: "/bin/sh")
         pZero.arguments = ["-c", "printf 'abc'"]
@@ -543,7 +521,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         _ = pane.listVC.view
         _ = pane.detailVC.view
 
-        // 1. Streaming past maxLines while already viewing Logs tab at shownLines == maxLines.
         let running = BuildRecord(ref: "default/default/run-1", name: "streaming", status: "Running", createdAt: Date())
         let log1 = BuildLog(maxLines: cap)
         for i in 0..<cap {
@@ -587,7 +564,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(batch2Lines.contains(String(format: "line-%05d", cap + 24)))
         #expect(batch2Lines.last == String(format: "line-%05d", cap + 49))
 
-        // 2. Mid-burst case: shownLines < maxLines, then a burst pushes lines past maxLines.
         let initialBurst = 20
         let running2 = BuildRecord(ref: "default/default/run-2", name: "burst", status: "Running", createdAt: Date())
         let log2 = BuildLog(maxLines: cap)
@@ -616,7 +592,6 @@ private func parse(_ log: String) -> BuildProgressParser {
         #expect(midAfter.dropFirst().first == "burst-00030")
         #expect(midAfter.last == String(format: "burst-%05d", cap + 29))
 
-        // 3. BuildLog.set(_:truncated:) with < maxLines and truncated == true advances trimGeneration and keeps notice at top.
         let done = BuildRecord(ref: "default/default/done-1", name: "done", status: "Completed", createdAt: Date())
         let log3 = BuildLog(maxLines: cap)
         log3.set("tail-a\ntail-b\n", truncated: true)

@@ -23,11 +23,7 @@ pub const RESUME_SIGNAL: i32 = libc::SIGUSR2;
 
 static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 static SIGNAL_READ_FD: AtomicI32 = AtomicI32::new(-1);
-/// Latest requested control signal (`0`, `PAUSE_SIGNAL`, or `RESUME_SIGNAL`).
-/// Updated atomically in the signal handler even if the self-pipe is full so a
-/// burst of signals can never discard the final resume/pause request.
 static DESIRED_SIGNAL: AtomicI32 = AtomicI32::new(0);
-/// Published only after both signal handlers and the self-pipe are initialized.
 static HANDLERS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
@@ -104,7 +100,6 @@ fn sys_sigaction(
     Ok(())
 }
 
-/// Unblock [`PAUSE_SIGNAL`] and [`RESUME_SIGNAL`] on the calling thread.
 fn unblock_control_signals() -> io::Result<()> {
     // SAFETY: the set is initialized by sigemptyset before use.
     unsafe {
@@ -171,12 +166,6 @@ fn init_signals_with(
         return Err(e);
     }
 
-    // The supervisor blocks the control signals in its own threads so its
-    // watcher can take them, and the spawned VM process inherits that mask:
-    // with both signals blocked in every thread the handlers above could never
-    // run, so pause and resume (and `pause_on_sleep`) silently did nothing.
-    // This runs on the main thread before any other thread starts, so every
-    // later thread inherits the unblocked mask.
     if let Err(e) = unblock() {
         let _ = set_action(PAUSE_SIGNAL, &old_pause, None);
         let _ = set_action(RESUME_SIGNAL, &old_resume, None);
@@ -184,11 +173,9 @@ fn init_signals_with(
         return Err(e);
     }
 
-    // Publish pipe descriptors and ready flag only after both handlers installed.
     read_slot.store(read_fd, Ordering::Release);
     write_slot.store(write_fd, Ordering::Release);
     installed.store(true, Ordering::Release);
-    // If a signal arrived while handlers were being installed, ensure the pipe has a wakeup byte.
     if DESIRED_SIGNAL.load(Ordering::SeqCst) != 0 {
         let byte = 1u8;
         // SAFETY: write_fd is valid and non-blocking.
@@ -198,9 +185,10 @@ fn init_signals_with(
 }
 
 /// Install the async-signal-safe self-pipe handlers for the control signals so
-/// no thread (including GCD worker threads) can ever terminate on `SIG_DFL`.
+/// no thread (including GCD worker threads) can ever terminate on `SIG_DFL`,
+/// and unblock supervisor-inherited pause/resume signals on the VM main thread.
 /// Must run before libkrun or FSEvents starts its threads.
-pub fn block_signals() -> io::Result<()> {
+pub fn install_signal_handlers() -> io::Result<()> {
     if HANDLERS_INSTALLED.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -232,7 +220,6 @@ fn serve_loop(read_fd: libc::c_int, mut apply: impl FnMut(i32)) {
             break;
         }
     }
-    // Reconcile any last signal recorded right before EOF/exit.
     while let Some(sig) = take_desired_signal() {
         apply(sig);
     }
@@ -242,7 +229,7 @@ fn serve_loop(read_fd: libc::c_int, mut apply: impl FnMut(i32)) {
 /// Take the control signals on a thread of their own for the life of the
 /// process.
 pub fn serve_signals(handle: VmmHandle) -> io::Result<()> {
-    block_signals()?;
+    install_signal_handlers()?;
     let read_fd = SIGNAL_READ_FD.swap(-1, Ordering::AcqRel);
     if read_fd < 0 {
         return Err(io::Error::other("control signal pipe already served"));
@@ -288,8 +275,6 @@ mod tests {
 
     #[test]
     fn init_unblocks_control_signals_inherited_from_the_supervisor() {
-        // A thread that starts like katamaran-vm's main thread: both control
-        // signals blocked by the supervisor's inherited mask.
         let t = thread::spawn(|| {
             // SAFETY: blocks two signals on this test thread only.
             unsafe {
@@ -331,7 +316,6 @@ mod tests {
             &read_slot,
             &write_slot,
             |sig, _act, old| {
-                // (signal, whether this call saved the previous action)
                 calls.lock().unwrap().push((sig, old.is_some()));
                 Ok(())
             },
@@ -342,7 +326,6 @@ mod tests {
         assert!(!installed.load(Ordering::Acquire));
         assert_eq!(read_slot.load(Ordering::Acquire), -1);
         assert_eq!(write_slot.load(Ordering::Acquire), -1);
-        // Install both (saving the old actions), then restore both.
         assert_eq!(
             *calls.lock().unwrap(),
             [
@@ -400,13 +383,11 @@ mod tests {
         assert!(!installed.load(Ordering::Acquire));
         assert_eq!(read_slot.load(Ordering::Acquire), -1);
         assert_eq!(write_slot.load(Ordering::Acquire), -1);
-        // Installed PAUSE_SIGNAL, failed on RESUME_SIGNAL, then rolled back PAUSE_SIGNAL.
         assert_eq!(
             *calls.lock().unwrap(),
             [PAUSE_SIGNAL, RESUME_SIGNAL, PAUSE_SIGNAL]
         );
 
-        // A subsequent call retries and succeeds once sigaction works.
         init_signals_with(
             &installed,
             &read_slot,
@@ -427,14 +408,12 @@ mod tests {
 
     #[test]
     fn signal_handler_writes_pipe_preserves_errno_and_survives_full_pipe() {
-        block_signals().unwrap();
+        install_signal_handlers().unwrap();
         let read_fd = SIGNAL_READ_FD.load(Ordering::Acquire);
         let write_fd = SIGNAL_WRITE_FD.load(Ordering::Acquire);
         assert!(read_fd >= 0 && write_fd >= 0);
 
         unsafe { *errno() = libc::EAGAIN };
-        // Raise both signals to verify the process stays alive, preserves errno,
-        // and records the latest desired signal.
         unsafe {
             libc::raise(PAUSE_SIGNAL);
             libc::raise(RESUME_SIGNAL);
@@ -442,9 +421,6 @@ mod tests {
         assert_eq!(unsafe { *errno() }, libc::EAGAIN);
         assert_eq!(take_desired_signal(), Some(RESUME_SIGNAL));
 
-        // Fill the non-blocking pipe completely with PAUSE bytes until EAGAIN,
-        // then deliver RESUME_SIGNAL: even though write() fails with EAGAIN,
-        // the latest desired state (RESUME_SIGNAL) must be preserved and errno intact.
         let chunk = [PAUSE_SIGNAL as u8; 4096];
         loop {
             let n = unsafe { libc::write(write_fd, chunk.as_ptr().cast(), chunk.len()) };
@@ -458,14 +434,10 @@ mod tests {
         assert_eq!(unsafe { *errno() }, libc::ENOENT);
         assert_eq!(take_desired_signal(), Some(RESUME_SIGNAL));
 
-        // Drain the pipe via serve_loop (using a dup so SIGNAL_READ_FD stays open
-        // for any other test) and verify stale PAUSE bytes never re-trigger PAUSE.
         let mut applied = Vec::new();
-        // Put a fresh pipe into serve_loop with full-pipe + EOF semantics.
         let mut fds = [0; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
         let [tr, tw] = fds;
-        // Write stale PAUSE bytes into test pipe and set DESIRED_SIGNAL to RESUME.
         let stale = [PAUSE_SIGNAL as u8; 8];
         assert_eq!(
             unsafe { libc::write(tw, stale.as_ptr().cast(), stale.len()) },
@@ -476,7 +448,6 @@ mod tests {
         serve_loop(tr, |sig| applied.push(sig));
         assert_eq!(applied, [RESUME_SIGNAL]);
 
-        // Drain the real pipe so nothing stays buffered in it.
         unsafe { libc::fcntl(read_fd, libc::F_SETFL, libc::O_NONBLOCK) };
         let mut drain = [0u8; 4096];
         while unsafe { libc::read(read_fd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
@@ -489,7 +460,7 @@ mod tests {
         assert_ne!(act.sa_flags & libc::SA_ONSTACK, 0);
         assert_ne!(act.sa_flags & libc::SA_RESTART, 0);
 
-        block_signals().unwrap();
+        install_signal_handlers().unwrap();
         for sig in [PAUSE_SIGNAL, RESUME_SIGNAL] {
             let mut cur: libc::sigaction = unsafe { std::mem::zeroed() };
             assert_eq!(

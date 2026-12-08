@@ -2,8 +2,6 @@ import Foundation
 import Testing
 @testable import KatamaranApp
 
-// MARK: - Helpers
-
 private func k8sRunningStatus(proxySocket: String) -> DaemonStatus {
     DaemonStatus(
         state: "running",
@@ -98,8 +96,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
     )
 }
 
-// MARK: - Watch URL, decoding, and bounded LineSplitter
-
 @Test func watchPathEncodesResourceVersionAndRejectsControlBytes() throws {
     #expect(
         try K8sClient.watchPath(resourcePath: "/api/v1/pods", resourceVersion: "912", timeoutSeconds: 300)
@@ -124,41 +120,34 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
     let decoder = JSONDecoder()
     var map: [String: K8sPod] = [:]
 
-    // ADDED inserts the pod and carries resourceVersion without affecting K8sPod equality.
     let addedLine = "{\"type\":\"ADDED\",\"object\":\(podJSON(name: "web", uid: "u1", phase: "Pending", ready: false, resourceVersion: "10"))}"
     let added = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(addedLine.utf8))
     #expect(applyK8sWatchEvent(added, to: &map) == .changed(resourceVersion: "10"))
     #expect(map["default/web"]?.status?.phase == "Pending")
 
-    // MODIFIED with only a newer resourceVersion (no UI-visible field changes) is `.unchanged`.
     let noopModLine = "{\"type\":\"MODIFIED\",\"object\":\(podJSON(name: "web", uid: "u1", phase: "Pending", ready: false, resourceVersion: "11"))}"
     let noopMod = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(noopModLine.utf8))
     #expect(applyK8sWatchEvent(noopMod, to: &map) == .unchanged(resourceVersion: "11"))
 
-    // MODIFIED with a real state change updates the entry.
     let modLine = "{\"type\":\"MODIFIED\",\"object\":\(podJSON(name: "web", uid: "u1", phase: "Running", ready: true, resourceVersion: "12"))}"
     let mod = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(modLine.utf8))
     #expect(applyK8sWatchEvent(mod, to: &map) == .changed(resourceVersion: "12"))
     #expect(map["default/web"]?.readyCount == 1)
 
-    // BOOKMARK has no `metadata.name`, `spec`, or `status`, yet decodes cleanly and yields its RV.
     let bookmarkLine = #"{"type":"BOOKMARK","object":{"kind":"Pod","apiVersion":"v1","metadata":{"resourceVersion":"15"}}}"#
     let bookmark = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(bookmarkLine.utf8))
     #expect(applyK8sWatchEvent(bookmark, to: &map) == .unchanged(resourceVersion: "15"))
 
-    // DELETED with a stale UID does not remove a newer pod of the same key.
     let staleDelLine = "{\"type\":\"DELETED\",\"object\":\(podJSON(name: "web", uid: "u-old", resourceVersion: "16"))}"
     let staleDel = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(staleDelLine.utf8))
     #expect(applyK8sWatchEvent(staleDel, to: &map) == .unchanged(resourceVersion: "16"))
     #expect(map["default/web"] != nil)
 
-    // DELETED with matching UID removes the pod.
     let delLine = "{\"type\":\"DELETED\",\"object\":\(podJSON(name: "web", uid: "u1", resourceVersion: "17"))}"
     let del = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(delLine.utf8))
     #expect(applyK8sWatchEvent(del, to: &map) == .changed(resourceVersion: "17"))
     #expect(map.isEmpty)
 
-    // ERROR 410 Expired decodes with `isExpired == true`.
     let err410Line = #"{"type":"ERROR","object":{"kind":"Status","status":"Failure","message":"too old","reason":"Expired","code":410}}"#
     let err410 = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(err410Line.utf8))
     if case .error(let st) = applyK8sWatchEvent(err410, to: &map) {
@@ -168,7 +157,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         Issue.record("expected expired error event")
     }
 
-    // Non-410 ERROR decodes with `isExpired == false`.
     let err500Line = #"{"type":"ERROR","object":{"kind":"Status","status":"Failure","message":"boom","code":500}}"#
     let err500 = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(err500Line.utf8))
     if case .error(let st) = applyK8sWatchEvent(err500, to: &map) {
@@ -178,7 +166,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         Issue.record("expected non-expired error event")
     }
 
-    // Unknown event type is ignored safely.
     let unknownLine = #"{"type":"FUTURE_TYPE","object":{}}"#
     let unknown = try decoder.decode(K8sWatchEvent<K8sPod>.self, from: Data(unknownLine.utf8))
     #expect(applyK8sWatchEvent(unknown, to: &map) == .unchanged(resourceVersion: nil))
@@ -186,19 +173,16 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
 
 @Test func lineSplitterFeedBoundedSplitsChunksAndRejectsOversizedLines() throws {
     var splitter = LineSplitter()
-    // Handles split CRLF across chunks cleanly.
     #expect(try splitter.feedBounded(Data("hello\r".utf8), maxLineBytes: 16).isEmpty)
     let lines = try splitter.feedBounded(Data("\nworld\npart".utf8), maxLineBytes: 16)
     #expect(lines.map { String(decoding: $0, as: UTF8.self) } == ["hello", "world"])
     #expect(splitter.flush().map { String(decoding: $0, as: UTF8.self) } == "part")
 
-    // Rejects an oversized unterminated chunk and clears pending state.
     #expect(throws: SocketError.self) {
         _ = try splitter.feedBounded(Data(repeating: UInt8(ascii: "a"), count: 17), maxLineBytes: 16)
     }
     #expect(splitter.flush() == nil)
 
-    // Rejects an oversized terminated line.
     #expect(throws: SocketError.self) {
         _ = try splitter.feedBounded(Data("0123456789abcdefX\n".utf8), maxLineBytes: 16)
     }
@@ -208,7 +192,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
 @Test func dockerStreamRecordsHTTPStatusAndEnforcesReadTimeout() async throws {
     let callbackQueue = DispatchQueue(label: "katamaran.test.k8s-stream-timeout")
 
-    // 1. Non-200 status (410 Gone) is recorded on `stream.httpStatus`.
     let (p410, fd410) = try TestSocket.bindUnix(prefix: "kat-k8s-410")
     Thread {
         let c = TestSocket.acceptClient(fd410, timeout: 5)
@@ -236,7 +219,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
     #expect(s410.httpStatus == 410)
     #expect(err410?.localizedDescription == "too old resource version")
 
-    // 2. Streaming readTimeout turns a silent chunked socket into ETIMEDOUT.
     let (pSilent, fdSilent) = try TestSocket.bindUnix(prefix: "kat-k8s-silent")
     let release = DispatchSemaphore(value: 0)
     Thread {
@@ -272,8 +254,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
     }
 }
 
-// MARK: - K8sStore list-then-watch lifecycle
-
 @Test @MainActor func storeListsOnceThenAppliesWatchEventsWithoutRelisting() async throws {
     let (path, fd) = try TestSocket.bindUnix(prefix: "kat-k8s-watch")
     let requests = LockedBox<[String]>([])
@@ -285,7 +265,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
             close(fd)
             unlink(path)
         }
-        // 1. Initial LIST
         let c1 = TestSocket.acceptClient(fd, timeout: 5)
         guard c1 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c1))) }
@@ -293,19 +272,16 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c1, httpJSON(body: listBody))
         close(c1)
 
-        // 2. Watch stream
         let c2 = TestSocket.acceptClient(fd, timeout: 5)
         guard c2 >= 0 else { return }
         defer { close(c2) }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c2))) }
         TestSocket.writeAll(c2, chunkedHead)
 
-        // ADDED a second pod
         let ev1 = "{\"type\":\"ADDED\",\"object\":\(podJSON(name: "worker", uid: "u2", phase: "Pending", ready: false, resourceVersion: "913"))}\n"
         TestSocket.writeAll(c2, httpChunk(ev1))
 
         guard sendNext.wait(timeout: .now() + 5) == .success else { return }
-        // BOOKMARK (should not trigger observer) + MODIFIED (makes worker Ready)
         let evBookmark = "{\"type\":\"BOOKMARK\",\"object\":{\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"914\"}}}\n"
         TestSocket.writeAll(c2, httpChunk(evBookmark))
 
@@ -327,21 +303,17 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
     store.follow(k8sRunningStatus(proxySocket: path))
     store.interest = [.pods]
 
-    // Wait for ADDED event (2 pods total).
     #expect(await waitForStore(store) { $0.pods.count == 2 })
     #expect(store.pod("default/worker")?.readyCount == 0)
 
-    // Send BOOKMARK and verify no extra UI notification fires.
     let countBeforeBookmark = notifications
     sendNext.signal()
     try? await Task.sleep(for: .milliseconds(80))
     #expect(notifications == countBeforeBookmark)
 
-    // Send MODIFIED -> worker becomes Ready.
     sendNext.signal()
     #expect(await waitForStore(store) { $0.pod("default/worker")?.readyCount == 1 })
 
-    // Send DELETED -> web disappears.
     sendNext.signal()
     #expect(await waitForStore(store) { $0.pods.count == 1 && $0.pod("default/web") == nil })
 
@@ -363,7 +335,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
             close(fd)
             unlink(path)
         }
-        // 1. Initial LIST (rv=100)
         let c1 = TestSocket.acceptClient(fd, timeout: 5)
         guard c1 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c1))) }
@@ -371,7 +342,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c1, httpJSON(body: listBody))
         close(c1)
 
-        // 2. Watch #1: sends BOOKMARK (rv=105) then clean chunked EOF (`0\r\n\r\n`)
         let c2 = TestSocket.acceptClient(fd, timeout: 5)
         guard c2 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c2))) }
@@ -379,7 +349,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c2, chunkedHead + httpChunk(bm) + "0\r\n\r\n")
         close(c2)
 
-        // 3. Watch #2 must resume at resourceVersion=105 without another LIST!
         let c3 = TestSocket.acceptClient(fd, timeout: 5)
         guard c3 >= 0 else { return }
         defer { close(c3) }
@@ -416,7 +385,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
             close(fd)
             unlink(path)
         }
-        // 1. LIST #1 -> rv=10
         let c1 = TestSocket.acceptClient(fd, timeout: 5)
         guard c1 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c1))) }
@@ -424,14 +392,12 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c1, httpJSON(body: list1))
         close(c1)
 
-        // 2. Watch #1 (rv=10) -> HTTP 410 Gone
         let c2 = TestSocket.acceptClient(fd, timeout: 5)
         guard c2 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c2))) }
         TestSocket.writeAll(c2, httpJSON("410 Gone", body: #"{"kind":"Status","code":410,"reason":"Expired","message":"too old"}"#))
         close(c2)
 
-        // 3. LIST #2 -> rv=20
         let c3 = TestSocket.acceptClient(fd, timeout: 5)
         guard c3 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c3))) }
@@ -439,17 +405,14 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c3, httpJSON(body: list2))
         close(c3)
 
-        // 4. Watch #2 (rv=20) -> HTTP 200 with in-stream ERROR 410 Expired
         let c4 = TestSocket.acceptClient(fd, timeout: 5)
         guard c4 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c4))) }
         let errEvent = "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"code\":410,\"reason\":\"Expired\",\"message\":\"too old\"}}\n"
         TestSocket.writeAll(c4, chunkedHead + httpChunk(errEvent))
-        // Keep c4 open briefly to confirm client cancels it on in-stream ERROR.
         _ = TestSocket.waitForPeerClose(c4, timeout: 3)
         close(c4)
 
-        // 5. LIST #3 -> rv=30
         let c5 = TestSocket.acceptClient(fd, timeout: 5)
         guard c5 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c5))) }
@@ -457,7 +420,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c5, httpJSON(body: list3))
         close(c5)
 
-        // 6. Watch #3 (rv=30) -> ADDED p3
         let c6 = TestSocket.acceptClient(fd, timeout: 5)
         guard c6 >= 0 else { return }
         defer { close(c6) }
@@ -498,7 +460,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
             close(fd)
             unlink(path)
         }
-        // 1. LIST #1 -> rv=50
         let c1 = TestSocket.acceptClient(fd, timeout: 5)
         guard c1 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c1))) }
@@ -506,14 +467,12 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c1, httpJSON(body: list1))
         close(c1)
 
-        // 2. Watch #1: abruptly closes without chunk terminator (dropped connection)
         let c2 = TestSocket.acceptClient(fd, timeout: 5)
         guard c2 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c2))) }
         TestSocket.writeAll(c2, chunkedHead)
         close(c2)
 
-        // 3. LIST #2 -> rv=55
         let c3 = TestSocket.acceptClient(fd, timeout: 5)
         guard c3 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c3))) }
@@ -521,7 +480,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c3, httpJSON(body: list2))
         close(c3)
 
-        // 4. Watch #2: stays silent until client readTimeout fires
         let c4 = TestSocket.acceptClient(fd, timeout: 5)
         guard c4 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c4))) }
@@ -529,7 +487,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         _ = TestSocket.waitForPeerClose(c4, timeout: 3)
         close(c4)
 
-        // 5. LIST #3 -> rv=60 with new pod "b"
         let c5 = TestSocket.acceptClient(fd, timeout: 5)
         guard c5 >= 0 else { return }
         requests.withLock { $0.append(requestTarget(TestSocket.readHTTPRequest(c5))) }
@@ -537,9 +494,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
         TestSocket.writeAll(c5, httpJSON(body: list3))
         close(c5)
 
-        // 6. Watch #3 stays open cleanly; emit whitespace keepalive chunks so
-        // the short readTimeout exercised by Watch #2 cannot fire on Watch #3
-        // while the test finishes its assertions under load.
         let c6 = TestSocket.acceptClient(fd, timeout: 5)
         guard c6 >= 0 else { return }
         defer { close(c6) }
@@ -563,7 +517,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
 
     #expect(await waitForStore(store) { $0.pod("default/b") != nil })
     #expect(store.loadError(for: .pods) == nil)
-    // Wait briefly so Watch #3 is recorded too.
     let deadline = Date().addingTimeInterval(2)
     while requests.current.count < 6 && Date() < deadline {
         try? await Task.sleep(for: .milliseconds(10))
@@ -595,7 +548,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
             close(fd)
             unlink(path)
         }
-        // Accept connections and handle pods/services concurrently on per-stream helper threads.
         for _ in 0..<4 {
             let c = TestSocket.acceptClient(fd, timeout: 5)
             guard c >= 0 else { break }
@@ -645,23 +597,19 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
     #expect(await waitForStore(store) { $0.loaded.contains(.pods) })
     #expect(await waitUntil { podWatchReady.current })
 
-    // Simulate `MainWindow.show` switching PodsPane -> ServicesPane in the same turn.
     store.interest.remove(.pods)
     store.interest.formUnion([.services, .pods])
 
     #expect(await waitForStore(store) { $0.loaded.contains(.services) })
 
-    // Sending a pod event on the ORIGINAL pods watch stream still arrives!
     sendPodEvent.signal()
     #expect(await waitForStore(store) { $0.pod("default/p2") != nil })
 
-    // Switching back ServicesPane -> PodsPane closes the services watch without touching pods.
     store.interest.subtract([.services, .pods])
     store.interest.insert(.pods)
 
     #expect(await waitUntil(timeout: 3) { svcWatchClosed.current })
 
-    // Pods was LISTed and watched only once across both tab switches.
     let recorded = requests.current
     #expect(recorded.filter { $0 == "/api/v1/pods" }.count == 1)
     #expect(recorded.filter { $0.hasPrefix("/api/v1/pods?watch=1") }.count == 1)
@@ -694,7 +642,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
             if raw.hasPrefix("DELETE ") {
                 TestSocket.writeAll(c, httpJSON(body: #"{"status":"Success"}"#))
                 close(c)
-                // Deliver DELETED over the active watch stream.
                 if watchFD >= 0 {
                     let ev = "{\"type\":\"DELETED\",\"object\":\(podJSON(name: "web", uid: "u1", resourceVersion: "5"))}\n"
                     TestSocket.writeAll(watchFD, httpChunk(ev))
@@ -727,7 +674,6 @@ private func fastWatchConfig() -> K8sStore.WatchConfig {
     #expect(await waitForStore(store) { $0.pods.isEmpty })
     try? await Task.sleep(for: .milliseconds(80))
 
-    // Only the initial LIST, the watch, and the DELETE — no post-delete re-LIST.
     let recorded = requests.current
     #expect(recorded.filter { $0 == "/api/v1/pods" }.count == 1)
     #expect(recorded.contains("/api/v1/namespaces/default/pods/web"))

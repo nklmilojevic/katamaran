@@ -41,8 +41,6 @@ pub(super) fn subscribe_if_running(tx: &watch::Sender<bool>) -> Option<watch::Re
     if *rx.borrow() { None } else { Some(rx) }
 }
 
-/// Relays `127.0.0.1:<port>` on macOS to `<home>/run/k8s-api.sock`, and
-/// `<home>/run/k8s-proxy.sock` to the guest's `kubectl proxy`.
 pub struct ApiProxy {
     pub port: u16,
     shutdown_tx: watch::Sender<bool>,
@@ -137,8 +135,6 @@ impl Drop for ApiProxy {
     }
 }
 
-/// Serves `<home>/run/k8s-proxy.sock`, each connection relayed to the
-/// guest's root-only `kubectl proxy` Unix socket via `K8sMsg::Proxy`.
 pub(super) struct RestProxy {
     pub(super) path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
@@ -253,7 +249,6 @@ impl Drop for RestProxy {
     }
 }
 
-/// Async-convertible stream accepted by [`relay_k8s_connect`].
 #[cfg(test)]
 pub enum TokioDuplex {
     Tcp(TokioTcpStream),
@@ -302,7 +297,6 @@ impl AsyncWrite for TokioDuplex {
     }
 }
 
-/// A byte stream the k8s relays can bridge asynchronously.
 #[cfg(test)]
 pub trait Duplex: Send + Sized + 'static {
     fn into_tokio(self) -> io::Result<TokioDuplex>;
@@ -341,8 +335,6 @@ async fn relay_tcp_to_unix_async(mut client: TokioTcpStream, sock: &Path) -> io:
     .map(|_| ())
 }
 
-/// Forward a local TCP port on macOS directly to `guest_addr:guest_port`
-/// (e.g. a Pod IP `10.42.x.x` or ClusterIP Service `10.43.x.x`) over vsock.
 pub fn forward_guest_tcp(
     home: &Path,
     guest_addr: String,

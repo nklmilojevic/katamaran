@@ -37,14 +37,10 @@ use service::{DockerStack, Notifier};
 const HOST_CID: u32 = 2;
 const DIAL_ATTEMPTS: u32 = 2000;
 
-/// The system image (read-only EROFS) and the data disk (btrfs).
 const SYSTEM_DISK: &str = "/dev/vda";
 pub(crate) const DATA_DISK: &str = "/dev/vdb";
 const NEW_ROOT: &str = "/mnt/root";
 const DATA_ROOT_MNT: &str = "/mnt/data-root";
-/// Data-disk subvolumes and where they are mounted in the system image.
-/// `"katamaran"` MUST precede `"k3s"` because `/var/lib/katamaran/k3s/data`
-/// is nested inside `/var/lib/katamaran`.
 pub(crate) const DATA_MOUNTS: [(&str, &str); 4] = [
     ("katamaran", "/var/lib/katamaran"),
     ("docker", "/var/lib/docker"),
@@ -78,9 +74,6 @@ pub fn run() -> ! {
     sys::power_off()
 }
 
-/// Mount the basics. With a system disk attached, also mount the system
-/// image and data disk and switch into the system image. Returns whether the
-/// system image is running and any nonfatal data-disk resize error.
 fn setup() -> io::Result<SetupOutcome> {
     let nosuid_nodev_noexec = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
     sys::mount("proc", "/proc", "proc", nosuid_nodev_noexec, None)?;
@@ -148,7 +141,6 @@ fn setup() -> io::Result<SetupOutcome> {
     Ok(SetupOutcome { system, disk_error })
 }
 
-/// Mount the virtio-fs shares the host lists as `kat.share=tag:path[:options]`.
 fn mount_shares(cmdline: &str) -> io::Result<()> {
     for (tag, path, opts) in parse_shares(cmdline) {
         sys::mount(tag, path, "virtiofs", libc::MS_NODEV, opts)?;
@@ -306,9 +298,6 @@ fn migrate_k3s_subvolume_in(
             std::fs::rename(&legacy, &dst)?;
         }
     } else {
-        // Stage plain legacy `data` into `DATA_MIGRATING_NAME` before creating
-        // the `k3s` subvolume so a crash between the two steps cannot leave an
-        // empty `k3s` subvolume shadowing unmigrated `katamaran/k3s/data`.
         let migrate_src = legacy_parent.join(k8s::DATA_MIGRATING_NAME);
         if matches!(
             std::fs::symlink_metadata(&migrate_src),
@@ -321,9 +310,6 @@ fn migrate_k3s_subvolume_in(
     Ok(())
 }
 
-/// System image as an overlay (read-only EROFS lower, tmpfs upper), data disk
-/// subvolumes inside it, then switch root. Returns a nonfatal data-disk resize
-/// error (if any) so `serve` can surface it to the host after `Hello`.
 fn mount_system(cmdline: &str) -> io::Result<Option<String>> {
     let ro = libc::MS_RDONLY | libc::MS_NODEV;
     sys::mount(SYSTEM_DISK, "/mnt/system", "erofs", ro, None)?;
@@ -382,12 +368,7 @@ fn mount_system(cmdline: &str) -> io::Result<Option<String>> {
     Ok(disk_error)
 }
 
-/// Set PID 1's RLIMIT_NOFILE, soft and hard, to `kat.nofile` (see
-/// `crate::nofile`). The kernel starts PID 1 at 1024/4096, too low for
-/// Elasticsearch and other databases. Both limits are set because Go
-/// programs (containerd, dockerd, runc) raise their own soft limit but hand
-/// the original one to the processes they start. `fs.nr_open` is raised
-/// first when the limit is above it, since no rlimit can exceed it.
+// EXTERNAL: Linux starts PID 1 at 1024/4096 RLIMIT_NOFILE, Go runtimes pass the original soft limit to child processes, and no rlimit may exceed fs.nr_open.
 fn raise_nofile(cmdline: &str) {
     const NR_OPEN: &str = "/proc/sys/fs/nr_open";
     let want = crate::nofile::from_cmdline(cmdline);
@@ -411,8 +392,6 @@ fn raise_nofile(cmdline: &str) {
     }
 }
 
-/// Apply built-in guest sysctl defaults (inotify limits, `vm.max_map_count`)
-/// and any host-configured `kat.sysctl=` entries before services start.
 fn apply_sysctls(cmdline: &str, notifier: &Notifier) {
     let outcome = crate::sysctl::apply_in(cmdline, Path::new("/proc/sys"));
     for warning in &outcome.default_warnings {
@@ -491,8 +470,6 @@ fn serve_inner(
     }));
     report_boot_errors(&notifier, setup_error, disk_error);
 
-    // Before any service starts, so containerd, dockerd, their shims and
-    // every container inherit it.
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     raise_nofile(&cmdline);
     start_network(&notifier);
@@ -552,14 +529,10 @@ fn serve_inner(
     control_loop(conn, &notifier, fsnotify.as_ref())
 }
 
-/// eth0 takes a few ioctls, so it is configured inline: dockerd must find
-/// resolv.conf in place when it starts.
 fn start_network(notifier: &Notifier) {
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     match net::setup(&cmdline) {
         Ok(Some(_)) => {
-            // Started even with auto-forwarding off: it also carries the
-            // ports Docker publishes on the VM's loopback (`-p 127.0.0.1:...`).
             let auto = autofwd::AutoForward::start(autofwd::enabled(&cmdline))
                 .inspect_err(|e| {
                     log(&format!(
@@ -612,9 +585,6 @@ fn control_loop(
     Ok(())
 }
 
-/// Connect to the host over vsock. The host registers its listener before
-/// starting the VM, so this normally succeeds on the first attempt; the retry
-/// covers the vsock device finishing its own setup.
 fn dial_host(port: u32) -> io::Result<File> {
     let mut last = io::Error::other("no attempt made");
     for _ in 0..DIAL_ATTEMPTS {
@@ -749,8 +719,6 @@ mod tests {
         fs::create_dir_all(legacy_data.join("server/db")).unwrap();
         fs::write(legacy_data.join("server/db/state.db"), b"cluster-state").unwrap();
 
-        // Simulate crash right inside `subvol_create`: legacy data must ALREADY
-        // be moved to `DATA_MIGRATING_NAME` and `k3s` subvolume must NOT exist.
         let err = migrate_k3s_subvolume_in(
             btrfs_root,
             |_| Ok(false),
@@ -775,7 +743,6 @@ mod tests {
         assert!(err.to_string().contains("simulated power loss"));
         assert!(!btrfs_root.join("k3s").exists());
 
-        // Retry on next boot: `legacy` is gone, so `subvol_create` creates `k3s`.
         migrate_k3s_subvolume_in(
             btrfs_root,
             |_| Ok(false),
@@ -788,9 +755,6 @@ mod tests {
         assert!(k3s_subvol.is_dir());
         assert!(legacy_parent.join(k8s::DATA_MIGRATING_NAME).is_dir());
 
-        // Post-switch_root: `finalize_boot_migration_at` finds the exact same
-        // `DATA_MIGRATING_NAME` staged by `migrate_k3s_subvolume_in` and copies
-        // the cluster data onto the mounted `k3s` subvolume.
         k8s::finalize_boot_migration_at(&legacy_parent, &k3s_subvol, &copy_tree, &remove_tree)
             .unwrap();
         assert_eq!(
@@ -810,9 +774,6 @@ mod tests {
         fs::create_dir_all(legacy_data.join("server")).unwrap();
         fs::write(legacy_data.join("server/token"), b"old-subvol").unwrap();
 
-        // Pre-existing `.data-migrated-cleanup` that fails to be removed (e.g.,
-        // an undeletable nested subvol from an interrupted boot): `legacy` must
-        // still be moved to a unique fallback so it is never shadowed under `k3s`.
         let stale_cleanup = legacy_parent.join(k8s::DATA_MIGRATED_CLEANUP_NAME);
         fs::create_dir_all(stale_cleanup.join("nested")).unwrap();
 
@@ -837,7 +798,6 @@ mod tests {
             b"old-subvol"
         );
 
-        // Post-switch_root cleanup sweeps both `.data-migrated-cleanup` and `.1`.
         k8s::finalize_boot_migration_at(
             &legacy_parent,
             &btrfs_root.join("k3s"),
@@ -847,5 +807,20 @@ mod tests {
         .unwrap();
         assert!(!stale_cleanup.exists());
         assert!(!fallback.exists());
+    }
+
+    #[test]
+    fn data_mounts_order_parents_before_children() {
+        for (i, (_, target)) in super::DATA_MOUNTS.iter().enumerate() {
+            let prefix = format!("{target}/");
+            for (j, (_, other)) in super::DATA_MOUNTS.iter().enumerate() {
+                if other.starts_with(&prefix) {
+                    assert!(
+                        i < j,
+                        "parent mount {target} must precede nested mount {other}"
+                    );
+                }
+            }
+        }
     }
 }

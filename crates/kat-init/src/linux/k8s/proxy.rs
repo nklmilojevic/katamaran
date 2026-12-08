@@ -174,10 +174,6 @@ pub(super) fn prepare_proxy_dir(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
-/// Keeps `kubectl proxy` running on a root-only Unix socket (`PROXY_SOCKET`)
-/// until `stop`, restarting it if it exits, and removes the socket when `stop`
-/// is set. Running on a private Unix socket keeps the credentialed proxy off
-/// the guest loopback shared with `hostNetwork: true` pods and containers.
 pub(super) fn spawn_api_proxy(
     reaper: Reaper,
     stop: Arc<AtomicBool>,
@@ -204,7 +200,6 @@ pub(super) fn spawn_api_proxy(
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-                // Restrict socket permissions from birth (no group/other bits).
                 unsafe {
                     cmd.pre_exec(|| {
                         libc::umask(0o077);
@@ -260,10 +255,7 @@ fn sleep_unless(stop: &AtomicBool, d: Duration) {
     }
 }
 
-/// Watch Kubernetes Services over `PROXY_SOCKET` for NodePort and LoadBalancer
-/// TCP ports so `ports::watch` forwards them on `127.0.0.1:<port>` on macOS
-/// (kube-proxy in nftables mode and ServiceLB use DNAT rules rather than
-/// listening sockets).
+// EXTERNAL: kube-proxy in nftables mode and k3s ServiceLB use DNAT rules rather than listening sockets.
 pub(super) fn spawn_service_port_watcher(svc: Arc<K8s>, my_gen: u64, stop: Arc<AtomicBool>) {
     let _ = thread::Builder::new()
         .name("k8s-ports".into())

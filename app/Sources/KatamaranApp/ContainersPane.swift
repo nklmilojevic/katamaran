@@ -1,6 +1,5 @@
 import AppKit
 
-/// Containers: the grouped list, and the selected container's tabs.
 @MainActor
 final class ContainersPane: SectionPane {
     private let store: DockerStore
@@ -45,14 +44,10 @@ final class ContainersPane: SectionPane {
     func search(_ text: String) { listVC.query = text }
     func setActive(_ active: Bool) { detailVC.setActive(active) }
 
-    /// For snapshots: select a container or project by name.
     func select(name: String) { listVC.select(name: name) }
     func select(tab: ContainerTab) { detailVC.select(tab) }
 }
 
-// MARK: - List
-
-/// A row of the outline: a section header, a project or a container.
 final class ContainerNode: NSObject {
     enum Kind {
         case section(ContainerSection.Kind)
@@ -78,7 +73,6 @@ final class ContainerListViewController: NSViewController, NSOutlineViewDataSour
     private let outline = NSOutlineView()
     private let empty = EmptyStateView()
     private var roots: [ContainerNode] = []
-    /// Nodes by key, reused so the outline keeps expansion and selection.
     private var nodes: [String: ContainerNode] = [:]
     private var collapsed: Set<String>
     private var reloading = false
@@ -138,8 +132,6 @@ final class ContainerListViewController: NSViewController, NSOutlineViewDataSour
         reload()
     }
 
-    // MARK: Data
-
     func reload() {
         guard isViewLoaded else { return }
         let sections = ContainerList.sections(store.containers, query: query)
@@ -190,7 +182,6 @@ final class ContainerListViewController: NSViewController, NSOutlineViewDataSour
         }
     }
 
-    /// Spinners only: the rows themselves haven't changed.
     private func refreshBusy() {
         let visible = outline.rows(in: outline.visibleRect)
         for row in visible.location..<(visible.location + visible.length) {
@@ -222,7 +213,6 @@ final class ContainerListViewController: NSViewController, NSOutlineViewDataSour
             }
             onSelect(key)
         } else if query.isEmpty {
-            // Deleted: nothing is selected any more.
             selectedKey = nil
             onSelect(nil)
         }
@@ -243,8 +233,6 @@ final class ContainerListViewController: NSViewController, NSOutlineViewDataSour
             outline.scrollRowToVisible(row)
         }
     }
-
-    // MARK: Outline
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         (item as? ContainerNode)?.children.count ?? roots.count
@@ -327,8 +315,6 @@ final class ContainerListViewController: NSViewController, NSOutlineViewDataSour
         if outline.isItemExpanded(node) { outline.animator().collapseItem(node) } else { outline.animator().expandItem(node) }
     }
 
-    // MARK: Actions
-
     private func perform(_ action: ContainerAction, on containers: [ContainerSummary], title: String, project: Bool) {
         guard action == .remove else {
             let targets = switch action {
@@ -390,7 +376,6 @@ final class ContainerListViewController: NSViewController, NSOutlineViewDataSour
     }
 }
 
-/// A menu item that runs a closure.
 final class ClosureMenuItem: NSMenuItem {
     private let run: () -> Void
 
@@ -411,7 +396,6 @@ func openForwardedPort(_ port: UInt16, status: DaemonStatus?) {
     if let url { NSWorkspace.shared.open(url) }
 }
 
-/// A project or container row: icon, name, a detail line and inline actions.
 @MainActor
 final class ContainerCell: NSTableCellView {
     static let id = NSUserInterfaceItemIdentifier("container")
@@ -537,7 +521,6 @@ final class ContainerCell: NSTableCellView {
             detail.stringValue = restDetail
             spinner.stopAnimation(nil)
             tile.layer?.removeAnimation(forKey: "busy")
-            // Settle into the new state instead of snapping.
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.25
                 pill.animator().alphaValue = 1
@@ -557,7 +540,6 @@ final class ContainerCell: NSTableCellView {
         tile.layer?.removeAnimation(forKey: "busy")
     }
 
-    /// Status pill at rest, actions on hover or selection, a spinner while busy.
     private func updateTrailing() {
         let busy = busyAction != nil
         let showActions = !busy && (hovering || backgroundStyle == .emphasized)
@@ -571,7 +553,6 @@ final class ContainerCell: NSTableCellView {
     @objc private func remove() { onAction(.remove) }
 }
 
-/// A small tinted capsule with a status word.
 @MainActor
 final class StatusPill: NSView {
     private let text = NSTextField(labelWithString: "")

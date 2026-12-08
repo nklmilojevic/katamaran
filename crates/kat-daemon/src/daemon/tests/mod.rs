@@ -80,7 +80,6 @@ fn reads_logs_by_lines_and_offset() {
     assert_eq!(more.data, "four\n");
     assert_eq!(more.offset, 19);
 
-    // Recreated and shorter: start over.
     fs::write(&path, "new\n").unwrap();
     let again = read_log(
         &path,
@@ -92,7 +91,6 @@ fn reads_logs_by_lines_and_offset() {
     .unwrap();
     assert_eq!((again.data.as_str(), again.offset), ("new\n", 4));
 
-    // Recreated file larger than MAX_CHUNK with offset > len is capped to MAX_CHUNK.
     let big_len = MAX_CHUNK as usize + 1024;
     fs::write(&path, vec![b'a'; big_len]).unwrap();
     let capped = read_log(
@@ -122,7 +120,6 @@ fn computes_guest_cpu() {
     };
     assert_eq!(cpu_percent(&a, &b), 25.0);
     assert_eq!(cpu_percent(&b, &b), 0.0);
-    // Counters never go backwards, but a reset must not underflow.
     assert_eq!(cpu_percent(&b, &a), 0.0);
 }
 
@@ -145,9 +142,6 @@ fn thread_cpu_ns() -> u64 {
 fn reads_own_usage() {
     let (cpu, footprint) = proc_usage(std::process::id()).unwrap();
     assert!(footprint > 0);
-    // Spin until this thread actually accumulates 30 ms of CPU time rather
-    // than wall-clock time so scheduler/VM preemption on CI cannot leave
-    // the process below the threshold.
     let start_thread = thread_cpu_ns();
     let deadline = Instant::now() + Duration::from_secs(5);
     while thread_cpu_ns().saturating_sub(start_thread) < 30_000_000 && Instant::now() < deadline {
@@ -161,7 +155,6 @@ fn reads_own_usage() {
         "timed out waiting for thread CPU time ({spun_ns} ns)"
     );
     let (cpu2, _) = proc_usage(std::process::id()).unwrap();
-    // ns, not Mach ticks: 30 ms of thread CPU work is at least ~20 ms.
     let delta = cpu2.saturating_sub(cpu);
     assert!(
         delta >= 20_000_000,

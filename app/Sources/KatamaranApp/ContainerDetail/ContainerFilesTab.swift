@@ -1,6 +1,5 @@
 import AppKit
 
-/// The container's root filesystem as the Mac sees it, under the VM's file share.
 @MainActor
 final class FilesTabView: NSView, ContainerTabView, NSOutlineViewDataSource, NSOutlineViewDelegate {
     private let model: AppModel
@@ -227,7 +226,6 @@ final class FilesTabView: NSView, ContainerTabView, NSOutlineViewDataSource, NSO
     }
 }
 
-/// A file or directory; a directory lists its entries asynchronously when loaded or expanded.
 final class FileNode: NSObject, @unchecked Sendable {
     let url: URL
     let isDirectory: Bool

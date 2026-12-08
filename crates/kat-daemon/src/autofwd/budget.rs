@@ -1,31 +1,15 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Maximum simultaneous connections across all auto-forwarded ports. Keeps
-/// idle or stuck clients from exhausting file descriptors.
 pub const MAX_CONNS: usize = 256;
-/// Maximum simultaneous relayed connections for one published port so a single
-/// busy service cannot starve unrelated published ports or health checks.
 pub const PUBLISHED_MAX_CONNS_PER_PORT: usize = 128;
-/// Maximum simultaneous relayed connections across all published ports.
 pub const PUBLISHED_MAX_CONNS_TOTAL: usize = 512;
-/// Hard ceiling on total concurrent relayed connections across all forwarders in
-/// this daemon process (512 * 2 fds = 1024 fds <= TARGET_PROCESS_NOFILE/2).
 pub(super) const PROCESS_MAX_RELAY_CONNS: usize = 512;
-/// Descriptors consumed per active relayed connection (client TCP + upstream Unix).
 const FDS_PER_RELAY: usize = 2;
-/// Minimum descriptors consumed by one listening forward (1 listener socket;
-/// Tokio watch channels consume zero FDs).
 pub(super) const MIN_LISTENER_FDS: usize = 1;
-/// Hard ceiling on total listener descriptors across all forwarders in this
-/// daemon process so idle listeners cannot crowd out active relays.
 pub(super) const PROCESS_MAX_LISTENER_FDS: usize = 1024;
-/// Hard ceiling on combined forwarding descriptors (listeners + relays) in one
-/// daemon process.
 const PROCESS_MAX_FORWARD_FDS: usize =
     PROCESS_MAX_LISTENER_FDS + PROCESS_MAX_RELAY_CONNS * FDS_PER_RELAY;
-/// Soft `RLIMIT_NOFILE` floor raised once at daemon startup (macOS `launchd`
-/// defaults to 256, matching libkrun's `pins.rs`).
 pub(super) const TARGET_PROCESS_NOFILE: libc::rlim_t = 10_240;
 
 type ReleaseCb = Arc<dyn Fn() + Send + Sync>;
@@ -51,11 +35,6 @@ impl Drop for CapacitySubscription {
     }
 }
 
-/// Process-wide descriptor budget shared across all [`super::AutoForwards`]
-/// instances in the daemon process. Listener descriptors (`max_listener_fds`)
-/// and live client relays (`max_relays`) use disjoint pools so idle forwarded
-/// ports never consume capacity reserved for active client connections, and
-/// active clients never block binding or re-binding forwarded ports.
 #[derive(Clone)]
 pub struct RelayBudget {
     max_listener_fds: usize,
@@ -84,8 +63,6 @@ impl Default for RelayBudget {
 }
 
 impl RelayBudget {
-    /// Derive the shared process-wide listener and relay descriptor ceilings
-    /// after lifting `RLIMIT_NOFILE` past `launchd`'s default 256.
     pub fn from_process_limits() -> Self {
         let (max_listener_fds, max_relays) = process_fd_budget(raise_nofile_limit());
         Self::with_limits(max_listener_fds, max_relays)
@@ -102,9 +79,6 @@ impl RelayBudget {
         }
     }
 
-    /// Construct a budget with `max_relays` active client relay slots and the
-    /// listener descriptor ceiling scaled alongside it (one minimum-sized
-    /// listener per relay slot, capped at [`PROCESS_MAX_LISTENER_FDS`]).
     #[cfg(test)]
     pub fn new(max_relays: usize) -> Self {
         let max_listener_fds = PROCESS_MAX_LISTENER_FDS
@@ -218,27 +192,18 @@ impl RelayBudget {
     }
 }
 
-/// Concurrency cap strategy for an [`super::AutoForwards`] instance (within the
-/// shared [`RelayBudget`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnLimit {
-    /// One shared cap across all forwarded ports in this forwarder (used for
-    /// automatic container forwards).
     Shared(usize),
-    /// Both an independent per-port cap (so one busy service cannot starve
-    /// unrelated ports) and a class aggregate cap across all published ports.
     PerPort { per_port: usize, total: usize },
 }
 
-/// Default connection policy for published ports given a process relay budget.
 pub fn published_conn_limit_for_budget(budget: &RelayBudget) -> ConnLimit {
     let total = PUBLISHED_MAX_CONNS_TOTAL.min(budget.max().max(1));
     let per_port = PUBLISHED_MAX_CONNS_PER_PORT.min((total / 2).max(1));
     ConnLimit::PerPort { per_port, total }
 }
 
-/// Default connection policy for automatic container forwards given a process
-/// relay budget.
 pub fn auto_conn_limit_for_budget(budget: &RelayBudget, uses_published_relays: bool) -> ConnLimit {
     let cap = if uses_published_relays {
         MAX_CONNS.min((budget.max() / 2).max(1))
@@ -248,9 +213,6 @@ pub fn auto_conn_limit_for_budget(budget: &RelayBudget, uses_published_relays: b
     ConnLimit::Shared(cap)
 }
 
-/// Class listener-descriptor ceiling for automatic forwards when published TCP
-/// ports also use daemon listeners (reserves at least half the listener
-/// descriptor budget for published Docker and Kubernetes services).
 pub fn auto_listener_fd_limit_for_budget(
     budget: &RelayBudget,
     uses_published_relays: bool,
@@ -303,8 +265,7 @@ pub(super) fn target_nofile_for_limits(
     (want > rlim_cur).then_some(want)
 }
 
-/// Raise `RLIMIT_NOFILE` soft limit once at daemon startup so forwarding has
-/// enough descriptors beyond macOS `launchd`'s default 256.
+// EXTERNAL: macOS launchd defaults to a 256 soft RLIMIT_NOFILE when unset.
 pub fn raise_nofile_limit() -> Option<u64> {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
@@ -340,9 +301,6 @@ pub(super) fn current_nofile_limit() -> Option<u64> {
     effective_nofile_limit(soft, kernel_maxfiles_per_proc())
 }
 
-/// Reserve half of the process descriptor budget for daemon control, logs, VM
-/// child pipes, and k8s sockets, and split the forwarding half between
-/// disjoint listener and relay pools (1/3 listeners, 2/3 relays).
 pub(super) fn process_fd_budget(nofile: Option<u64>) -> (usize, usize) {
     let usable_fds = match nofile {
         Some(limit) => usize::try_from(limit / 2).unwrap_or(PROCESS_MAX_FORWARD_FDS),

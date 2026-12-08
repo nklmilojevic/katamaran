@@ -1,9 +1,3 @@
-//! gvproxy in the VM process: `libgvproxy.dylib` (gvproxy built with
-//! `-buildmode=c-shared`, see xtask) is loaded and started with gvproxy's
-//! command line. Frames then pass by function call between the virtio-net
-//! device and gVisor, instead of through a datagram socket and the threads
-//! that wait on it at both ends.
-
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -21,8 +15,6 @@ type StartFn = unsafe extern "C" fn(
     ctx: *mut c_void,
 ) -> c_int;
 
-/// gvproxy starting on its own thread, which overlaps the rest of the VM's
-/// setup (about 2 ms); the VM must not run before [`Starting::wait`].
 pub struct Starting(thread::JoinHandle<anyhow::Result<()>>);
 
 impl Starting {
@@ -33,9 +25,6 @@ impl Starting {
     }
 }
 
-/// Load gvproxy from `library` and start it with `args`. The device can be
-/// attached to the returned stack at once; the guest only reaches it once
-/// the VM runs, after [`Starting::wait`].
 pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>, Starting)> {
     let path = CString::new(library.as_os_str().as_bytes())?;
     // SAFETY: a valid C string; the library stays loaded for the life of
@@ -53,7 +42,7 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
         )
     };
     let net = Arc::new(InprocNet::new(tx));
-    // gvproxy holds this for the life of the process.
+    // SAFETY: Transfers one owned Arc refcount to the in-process gvproxy RX callback for the VM process lifetime.
     let ctx = Arc::into_raw(net.clone()) as *mut c_void;
     let args: Vec<CString> = args
         .iter()
@@ -85,8 +74,7 @@ pub fn start(library: &Path, args: &[String]) -> anyhow::Result<(Arc<InprocNet>,
     Ok((net, Starting(starting)))
 }
 
-/// # Safety
-/// `T` must be the function pointer type of the symbol `name`.
+// SAFETY: `handle` must be a live dlopen handle and `T` must match the resolved symbol's exact C ABI and signature.
 unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &CStr) -> anyhow::Result<T> {
     // SAFETY: handle is a live dlopen handle and name a C string.
     let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
@@ -114,12 +102,6 @@ mod tests {
 
     use super::*;
 
-    /// Loads the real library if `cargo xtask gvproxy` built it, starts it,
-    /// verifies its `-services` API accepts `protocol: "unix"` exposes/unexposes
-    /// (the path `kat-daemon`'s `AddressesApi` uses for custom `forward_addresses`),
-    /// and asks gVisor for the gateway's MAC: the reply comes back through
-    /// the receive function and, with no guest attached, is counted as a
-    /// drop. One start per process, so one test.
     #[test]
     fn starts_gvproxy_and_exchanges_frames_with_it() {
         use std::io::{Read, Write};
@@ -172,8 +154,6 @@ mod tests {
             resp
         };
 
-        // Verify the in-process services API accepts `protocol: "unix"`
-        // expose/unexpose (used by custom forward_addresses).
         let fwd_sock = dir.join("fwd-8080.sock");
         let expose_body = serde_json::json!({
             "local": fwd_sock.to_str().unwrap(),

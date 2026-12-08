@@ -30,12 +30,12 @@ When running the VM directly with `katamaran run`, you can override `--permissio
 
 ### Host changes and inotify
 
-katamaran caches entries, attributes, negative lookups, file pages, and unchanged directory listings inside the Linux guest for up to 3,600 seconds. A macOS FSEvents watcher in `katamaran-vm` tracks changes on the Mac and performs two actions:
+katamaran caches entries, attributes, negative lookups, file pages, and unchanged directory listings inside the Linux guest for up to 3,600 seconds. Two macOS FSEvents watchers keep the guest in sync:
 
-1. Drops stale entries, attributes, page caches, and directory listings in the guest by FUSE node ID so containers see host edits immediately.
-2. Delivers Linux inotify events (`IN_CREATE`, `IN_DELETE`, `IN_MODIFY`, `IN_MOVED_FROM`, `IN_MOVED_TO`) to watchers inside containers (such as Vite, Webpack, Jest, and `cargo watch`).
+1. `katamaran-vm` (`fscache`) drops stale entries, attributes, page caches, and directory listings in the guest by FUSE node ID so containers see host edits immediately.
+2. `katamaran daemon` (`fswatch`) delivers Linux inotify events (`IN_CREATE`, `IN_DELETE`, `IN_MODIFY`, `IN_MOVED_FROM`, `IN_MOVED_TO`) to watchers inside containers (such as Vite, Webpack, Jest, and `cargo watch`).
 
-You do not need polling watchers (`CHOKIDAR_USEPOLLING`) for projects mounted under `/Users`.
+You do not need polling watchers (`CHOKIDAR_USEPOLLING`) for projects mounted under `/Users`. Because `katamaran daemon`'s FSEvents streams start at the current event position (`SINCE_NOW`) rather than replaying history, whenever a new file or directory path begins being tracked (or an existing file watch expands to a directory), `katamaran daemon` schedules a short catch-up check that compares the path itself — and its entries when watched as a directory — against its initial snapshot so additions, removals, or metadata changes still present at scan time (that landed while FSEvents was starting) are reported.
 
 ### Case sensitivity note
 

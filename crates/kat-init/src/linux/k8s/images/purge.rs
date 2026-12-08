@@ -20,15 +20,10 @@ pub(in super::super) fn clear_k8s_images<T>(
     if abort() {
         return Err("aborted: VM is shutting down or the client disconnected".into());
     }
-    // `preflight_containerd_for_image_reset` already stopped lingering `k8s.io`
-    // containers before cluster data was detached; `clear_k8s_images_with`
-    // still re-verifies no workloads remain before deleting image refs.
     let lease_id = next_gc_lease_id();
     clear_k8s_images_with(
         abort,
         &lease_id,
-        // Checked immediately before every `ctr` launch (after any progress
-        // write that may just have failed), not only between steps.
         |args, timeout, on_wait| {
             if abort() {
                 return Err("aborted: VM is shutting down or the client disconnected".into());
@@ -77,13 +72,6 @@ pub(in super::super) fn plan_image_rm_batches(
     refs.chunks(batch_size).collect()
 }
 
-/// Remove all images in containerd's `k8s.io` namespace without touching
-/// Docker's `moby` namespace. Verifies no `k8s.io` tasks or containers remain
-/// to pin snapshots, deletes image refs in batches, and unconditionally waits
-/// on a synchronous containerd GC barrier (deleting a short-lived reset-owned
-/// lease with `--sync`) so unreferenced `k8s.io` content blobs and snapshots
-/// are reclaimed before returning — even on a retry that finds no image refs.
-/// `shutting_down` is checked before every destructive `ctr` call.
 pub(in super::super) fn clear_k8s_images_with<S, R, P>(
     shutting_down: S,
     lease_id: &str,
@@ -144,10 +132,7 @@ where
         }
     }
 
-    // Always run a synchronous GC barrier — even when `refs` is empty (such as
-    // a retry after an earlier purge deleted the last ref and timed out waiting
-    // for GC) — using a short-lived reset-owned lease so existing leases are
-    // never touched.
+    // EXTERNAL: containerd triggers synchronous content GC when a lease is deleted with `--sync`.
     if shutting_down() {
         return Err("aborted: VM is shutting down".into());
     }

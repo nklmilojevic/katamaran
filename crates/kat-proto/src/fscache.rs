@@ -1,14 +1,16 @@
 //! Cache invalidations for the virtio-fs shares, from the VM process to the
 //! guest agent on [`crate::FSCACHE_PORT`], which writes each frame to
-//! `/dev/kat_fsnotify` (guest/kernel/patches/0004). A frame is a `u32`
+//! `/dev/kat_fsnotify` (guest/kernel/patches/0003-fsnotify-host-file-changes.patch). A frame is a `u32`
 //! little-endian length and that many bytes of `struct kat_fsn_event`
 //! records, each padded to 8 bytes.
 
 use std::io::{self, Read, Write};
 
-/// The most the guest kernel takes in one write.
+/// The most the guest kernel takes in one write (`KAT_MAX_WRITE` in
+/// `guest/kernel/patches/0003-fsnotify-host-file-changes.patch`).
 pub const FRAME_MAX: usize = 1 << 20;
-/// `struct kat_fsn_event` without its name.
+/// `struct kat_fsn_event` without its name (defined in
+/// `guest/kernel/patches/0003-fsnotify-host-file-changes.patch`).
 pub const RECORD_HEADER: usize = 24;
 /// Magic bytes sent by the guest agent at the start of an fscache connection.
 pub const HANDSHAKE_MAGIC: [u8; 4] = *b"KATF";
@@ -287,19 +289,16 @@ mod tests {
         assert_eq!(wire.len(), 8);
         read_ready(&mut wire.as_slice()).unwrap();
 
-        // Truncated EOF
         for n in 0..8 {
             let err = read_ready(&mut &wire[..n]).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "len {n}");
         }
 
-        // Wrong magic
         let mut bad_magic = wire.clone();
         bad_magic[0] = b'X';
         let err = read_ready(&mut bad_magic.as_slice()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-        // Wrong version
         let mut bad_ver = wire;
         bad_ver[4..8].copy_from_slice(&2u32.to_le_bytes());
         let err = read_ready(&mut bad_ver.as_slice()).unwrap_err();

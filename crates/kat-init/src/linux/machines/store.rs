@@ -1,13 +1,3 @@
-//! What the guest keeps about each machine, next to its LXC config:
-//!
-//! ```text
-//! /var/lib/katamaran/machines/            lxc.lxcpath, on the data disk
-//!   .default                              name of the default machine
-//!   <name>/config                         LXC config (written by lxc::config)
-//!   <name>/katamaran.meta                 key=value, see [`Meta`]
-//!   <name>/rootfs/                        btrfs subvolume, the machine's /
-//! ```
-
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
@@ -19,7 +9,6 @@ const META: &str = "katamaran.meta";
 const DEFAULT: &str = ".default";
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The machine bridge's network: the bridge is .1, machines get .2–.254.
 pub const SUBNET: [u8; 3] = [198, 19, 249];
 pub const PREFIX: u8 = 24;
 
@@ -36,7 +25,6 @@ pub struct Meta {
     pub uid: u32,
     pub ip: Option<Ipv4Addr>,
     pub created_unix: u64,
-    /// Started with the VM: set by `start`, cleared by a requested `stop`.
     pub autostart: bool,
 }
 
@@ -106,7 +94,6 @@ pub fn exists(name: &str) -> bool {
     dir(name).join(META).is_file()
 }
 
-/// Every machine, sorted by name.
 pub fn names() -> Vec<String> {
     let mut out: Vec<String> = fs::read_dir(DIR)
         .into_iter()
@@ -140,15 +127,12 @@ pub fn set_default(name: Option<&str>) -> io::Result<()> {
     }
 }
 
-/// The lowest free machine address.
 pub fn free_ip(used: &[Ipv4Addr]) -> Option<Ipv4Addr> {
     (2..=254u8)
         .map(|h| Ipv4Addr::new(SUBNET[0], SUBNET[1], SUBNET[2], h))
         .find(|ip| !used.contains(ip))
 }
 
-/// A locally administered MAC derived from the address, so a machine keeps
-/// its DHCP lease across restarts.
 pub fn mac(ip: Ipv4Addr) -> String {
     let o = ip.octets();
     format!("02:6b:61:{:02x}:{:02x}:{:02x}", o[1], o[2], o[3])

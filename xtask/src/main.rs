@@ -1,4 +1,5 @@
 mod app;
+mod comments;
 mod cpio;
 mod gvproxy;
 mod patches;
@@ -32,6 +33,8 @@ enum Task {
     Gvproxy,
     /// Verify vendor/patches apply cleanly against vendor/libkrun with zero drift.
     CheckPatches,
+    /// Enforce the no-comments policy across first-party Rust, Swift, and C files.
+    CheckComments,
     /// Build the host binaries and sign katamaran-vm with the hypervisor entitlement.
     Host,
     /// Initramfs + host binaries.
@@ -78,6 +81,7 @@ fn main() -> anyhow::Result<()> {
         }
         Task::Gvproxy => gvproxy::build(&root),
         Task::CheckPatches => patches::check(&root),
+        Task::CheckComments => comments::check(&root),
         Task::App => {
             require_current_kernel(&root)?;
             initramfs(&root)?;
@@ -118,8 +122,6 @@ fn main() -> anyhow::Result<()> {
         Task::TestVm => {
             require_tool("kubectl", "running `cargo xtask test-vm`")?;
             require_tool("docker", "running `cargo xtask test-vm`")?;
-            // Fail before building anything if guest/out/Image predates the current kernel
-            // patches (e.g. the quickack suite needs kat.quickack from patch 0012).
             require_current_kernel(&root)?;
             initramfs(&root)?;
             host(&root)?;
@@ -220,9 +222,6 @@ fn require_kernel(root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fails unless `guest/out/Image.stamp` (written by `guest/kernel/build.sh` next to the Image)
-/// matches both the current kernel inputs (`input=<sha256>`) and the installed `guest/out/Image`
-/// bytes (`image=<sha256>`).
 fn require_current_kernel(root: &Path) -> anyhow::Result<()> {
     require_kernel(root)?;
     let out = Command::new("bash")
@@ -320,7 +319,6 @@ fn check_kernel_stamp(
     Ok(())
 }
 
-/// FIPS 180-4 SHA-256 of a file, returned as 64 lowercase hex characters.
 fn sha256_file(path: &Path) -> anyhow::Result<String> {
     use std::io::Read;
 
@@ -482,8 +480,6 @@ fn require_tool_in(bin: &str, why: &str, path: &std::ffi::OsStr) -> anyhow::Resu
     Ok(())
 }
 
-/// A regular file the current effective user may execute (`faccessat(X_OK, AT_EACCESS)`),
-/// not merely one with some execute bit set.
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
@@ -578,7 +574,7 @@ mod tests {
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let allowed = require_tool_in("kat-fake-tool", "testing", dir.as_os_str());
         let _ = std::fs::remove_dir_all(&dir);
-        // Root on Linux (CAP_DAC_OVERRIDE) can bypass non-executable modes
+        // EXTERNAL: Root on Linux (CAP_DAC_OVERRIDE) can bypass non-executable modes
         // depending on kernel/filesystem checks, so only assert denial as non-root.
         if unsafe { libc::geteuid() } != 0 {
             assert!(denied.is_err());
@@ -611,35 +607,30 @@ mod tests {
 
         check_kernel_stamp(Some(&valid), &format!("{input}\n"), &image).unwrap();
 
-        // Legacy single-line stamp format is rejected.
         let legacy = check_kernel_stamp(Some(&format!("{input}\n")), &input, &image).unwrap_err();
         assert!(
             legacy.to_string().contains("cargo xtask kernel"),
             "{legacy}"
         );
 
-        // Mismatched input digest is rejected.
         let stale_input = check_kernel_stamp(Some(&valid), &other_input, &image).unwrap_err();
         assert!(
             stale_input.to_string().contains("cargo xtask kernel"),
             "{stale_input}"
         );
 
-        // Mismatched image digest is rejected.
         let stale_image = check_kernel_stamp(Some(&valid), &input, &other_image).unwrap_err();
         assert!(
             stale_image.to_string().contains("cargo xtask kernel"),
             "{stale_image}"
         );
 
-        // Missing stamp is rejected.
         let missing = check_kernel_stamp(None, &input, &image).unwrap_err();
         assert!(
             missing.to_string().contains("cargo xtask kernel"),
             "{missing}"
         );
 
-        // Invalid expected stamp is rejected.
         assert!(check_kernel_stamp(Some(&valid), "", &image).is_err());
     }
 
@@ -656,7 +647,6 @@ mod tests {
         std::fs::write(&stamp, format!("input={input}\nimage={orig_sha}\n")).unwrap();
         verify_kernel_artifacts(&image, &stamp, &input).unwrap();
 
-        // Replace Image without updating Image.stamp.
         std::fs::write(&image, b"replaced release kernel bytes").unwrap();
         let err = verify_kernel_artifacts(&image, &stamp, &input).unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
@@ -730,10 +720,8 @@ mod tests {
         std::fs::write(&image_path, b"dummy kernel image").unwrap();
         let image_sha = sha256_file(&image_path).unwrap();
 
-        // Missing stamp fails
         assert!(super::require_current_kernel(&dir).is_err());
 
-        // Matching stamp succeeds
         std::fs::write(
             &stamp_path,
             format!("input={input_sha}\nimage={image_sha}\n"),
@@ -741,7 +729,6 @@ mod tests {
         .unwrap();
         super::require_current_kernel(&dir).unwrap();
 
-        // Mutating katamaran.config invalidates the stamp
         std::fs::write(kdir.join("katamaran.config"), "# changed\n").unwrap();
         let err = super::require_current_kernel(&dir).unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);

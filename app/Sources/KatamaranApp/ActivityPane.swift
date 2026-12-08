@@ -1,6 +1,5 @@
 import AppKit
 
-/// The VM's CPU and memory over time, and what each running container uses.
 @MainActor
 final class ActivityPane: SectionPane {
     private let vc: ActivityViewController
@@ -18,7 +17,6 @@ final class ActivityPane: SectionPane {
     func setActive(_ active: Bool) { vc.setActive(active) }
 }
 
-/// One container's usage in the table.
 struct ContainerUsage: Equatable {
     var id: String
     var name: String
@@ -29,8 +27,6 @@ struct ContainerUsage: Equatable {
     var diskRate: Double
     var pids: UInt64
 
-    /// Strict weak ordering comparator for the Activity table.
-    /// Finite floats sort before non-finite (`NaN`/`±Inf`), and equal values tie-break on `id`.
     static func comesBefore(_ a: ContainerUsage, _ b: ContainerUsage, key: String, ascending: Bool) -> Bool {
         func compare<T: Comparable>(_ lhs: T, _ rhs: T) -> Bool {
             if lhs != rhs { return ascending ? lhs < rhs : lhs > rhs }
@@ -194,7 +190,6 @@ final class ActivityViewController: NSViewController, NSTableViewDataSource, NST
         mac.spark.values = samples.map(\.host_cpu_percent)
     }
 
-    /// Collects stats concurrently on a bounded `OperationQueue` without blocking GCD threads.
     nonisolated static func collectStats(
         for ids: [String],
         queue: OperationQueue,
@@ -219,8 +214,6 @@ final class ActivityViewController: NSViewController, NSTableViewDataSource, NST
         }
     }
 
-    /// One reading of every running container, eight at a time. CPU needs two
-    /// readings, so the first round shows 0%.
     private func poll() {
         guard !polling, let client = store.client else { return }
         let running = store.containers.filter(\.running)
