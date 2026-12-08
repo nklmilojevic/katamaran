@@ -41,8 +41,6 @@ pub struct Effects {
 /// A libghostty-vt terminal.
 pub struct Vt {
     raw: ffi::Terminal,
-    // SAFETY: Heap-allocated raw pointer so libghostty-vt's userdata pointer does not alias a Rust `Box`
-    // while C callbacks execute.
     effects: *mut Effects,
     gesture: ffi::SelectionGesture,
     press: ffi::SelectionGestureEvent,
@@ -50,8 +48,9 @@ pub struct Vt {
     release: ffi::SelectionGestureEvent,
 }
 
-// SAFETY: Vt exclusively owns its raw terminal and Effects allocation; callers synchronize access
-// (via KatTerm's mutex), and Drop frees raw before reclaiming Effects.
+// SAFETY: Vt exclusively owns its raw terminal and heap-allocated `*mut Effects` (raw pointer so
+// libghostty-vt's userdata pointer does not alias a Rust `Box` during C callbacks); callers
+// synchronize access (via KatTerm's mutex), and Drop frees raw before reclaiming Effects.
 // EXTERNAL: Ghostty's API Conventions (dist/doxygen/pages/conventions.md, Threads)
 // require serialized access to each handle and run callbacks on the calling thread.
 unsafe impl Send for Vt {}

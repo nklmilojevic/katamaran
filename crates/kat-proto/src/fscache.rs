@@ -1,6 +1,6 @@
 //! Cache invalidations for the virtio-fs shares, from the VM process to the
 //! guest agent on [`crate::FSCACHE_PORT`], which writes each frame to
-//! `/dev/kat_fsnotify` (guest/kernel/patches/0004). A frame is a `u32`
+//! `/dev/kat_fsnotify` (guest/kernel/patches/0003-fsnotify-host-file-changes.patch). A frame is a `u32`
 //! little-endian length and that many bytes of `struct kat_fsn_event`
 //! records, each padded to 8 bytes.
 

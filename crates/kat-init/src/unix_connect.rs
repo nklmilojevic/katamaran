@@ -110,7 +110,6 @@ pub fn connect_unix_until(path: &Path, deadline: Instant) -> io::Result<UnixStre
         }
     }
 
-    // EXTERNAL: Clear O_NONBLOCK so subsequent write/read calls honor SO_SNDTIMEO/SO_RCVTIMEO.
     let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
     if flags < 0
         || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0
