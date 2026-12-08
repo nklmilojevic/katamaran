@@ -1,6 +1,6 @@
-pub const DEFAULT: u64 = 1 << 20;
-pub const MIN: u64 = 1024;
-pub const MAX: u64 = 1 << 30;
+pub const DEFAULT: u64 = kat_proto::DEFAULT_NOFILE as u64;
+pub const MIN: u64 = kat_proto::MIN_NOFILE as u64;
+pub const MAX: u64 = kat_proto::MAX_NOFILE as u64;
 
 pub fn from_cmdline(cmdline: &str) -> u64 {
     cmdline

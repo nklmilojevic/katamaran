@@ -202,6 +202,8 @@ impl K8sMsg {
             }
             K8sMsg::Stop => kind::STOP,
             K8sMsg::Reset { images } => {
+                // EXTERNAL: Older guest decoders only accept an empty RESET payload.
+                // Send a byte for --images so they reject it rather than silently keep images.
                 if *images {
                     b.push(1);
                 }

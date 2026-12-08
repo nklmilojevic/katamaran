@@ -168,8 +168,7 @@ impl Watch {
     fn start(vm: &Vm, dir: &Path) -> Watch {
         let mut child = vm
             .docker()
-            // EXTERNAL: A terminal, so inotifywait writes each line as it happens.
-            .args(["run", "--rm", "-t", "--name", "fsnotify-watch"])
+            .args(["run", "--rm", "--name", "fsnotify-watch"])
             .arg("-v")
             .arg(format!("{0}:{0}", dir.display()))
             .args([IMAGE, "inotifywait", "-m", "--format", "%e %f"])
@@ -289,8 +288,6 @@ fn mac_changes_reach_inotify_and_drop_cached_attributes() {
         &|| std::fs::rename(dir.join("a"), dir.join("b")).unwrap(),
         &["MOVED_FROM a", "MOVED_TO b"],
     );
-    // EXTERNAL: A rename right after another change: FSEvents' event for that change
-    // can name the path once it is already renamed.
     for i in 0..30 {
         let (from, to) = if i % 2 == 0 { ("b", "a") } else { ("a", "b") };
         step(

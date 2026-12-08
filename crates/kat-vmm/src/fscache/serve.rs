@@ -352,6 +352,7 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                 for i in 0..n_shares {
                     hooks.arm_activity(i);
                 }
+                // EXTERNAL: libkrun's one-shot activity notifier does not replay updates before arming; recheck the counter after arming.
                 for (i, view) in views.iter().enumerate() {
                     if let Some(v) = view
                         && (v.len() > 1 || v.activity() != last_activity[i])
@@ -477,6 +478,7 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                         for i in 0..n_shares {
                             hooks.arm_activity(i);
                         }
+                        // EXTERNAL: libkrun does not replay cache activity that occurred before the one-shot notifier was armed.
                         let raced = views.iter().enumerate().any(|(i, view)| {
                             view.as_ref()
                                 .is_some_and(|v| v.len() > 1 || v.activity() != last_activity[i])
@@ -537,6 +539,7 @@ pub(super) fn serve_with_disconnect<N: Nodes, S>(
                         for i in 0..n_shares {
                             hooks.arm_dir_change(i);
                         }
+                        // EXTERNAL: libkrun's one-shot directory notifier does not replay changes before arming; recheck the sequence before waiting.
                         if views.iter().enumerate().any(|(i, view)| {
                             view.as_ref()
                                 .is_some_and(|v| v.dir_seq() != last_dir_seq[i])

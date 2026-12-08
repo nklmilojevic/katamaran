@@ -59,6 +59,12 @@ Build `target/Katamaran.app` (Swift AppKit binary, generated `.icns` icon, `kata
 cargo xtask app
 ```
 
+`cargo xtask app` builds `kat-term` first for `aarch64-apple-darwin` in release mode, because `app/Package.swift` looks for the Rust static library in `target/aarch64-apple-darwin/release` relative to the repository root by default. To invoke SwiftPM directly (for example, running tests against a debug Rust build), build `kat-term` first and override the search path with `KAT_TERM_LIB_DIR`:
+
+```sh
+cargo build --locked -p kat-term && KAT_TERM_LIB_DIR="$PWD/target/debug" swift test --package-path app
+```
+
 Build a distributable disk image at `target/dist/Katamaran-<version>.dmg`:
 
 ```sh
@@ -78,6 +84,8 @@ To boot your local build without touching `~/.katamaran` or `~/Katamaran`, set `
 ```sh
 KATAMARAN_HOME=~/.katamaran-dev ./target/release/katamaran run --cpus 4 --memory-mib 4096 --mount ~/Katamaran-dev
 ```
+
+If you launch an isolated development daemon with Kubernetes enabled alongside an installed Katamaran instance, also set `KATAMARAN_ISOLATED_DNS=1` in the test daemon process's environment. Without it, the Kubernetes DNS responder reads `/etc/resolver/k8s.kat.local` and attempts to bind the installed resolver port; with `KATAMARAN_ISOLATED_DNS=1`, it ignores `/etc/resolver/k8s.kat.local` and binds an ephemeral loopback port (`127.0.0.1:0`) instead.
 
 ## Format and test
 
@@ -108,6 +116,18 @@ Run the full VM integration test suite (boots real VMs; requires `docker` and `k
 ```sh
 cargo xtask test-vm
 ```
+
+VM integration test requirements and environment overrides:
+
+- **Case-insensitive checkout volume (`fscache`)**: the `fscache` mixed-case invalidation probe requires the host checkout volume (under `target/`) to be case-insensitive, because the guest must first find `README` under the spelling `readme` before the test deletes `README`.
+- **Filesystem test overrides (`fscore`)**: `KAT_TEST_IMAGE` selects the container image (default `debian:trixie`; requires GNU coreutils), `KAT_TEST_IMAGE_CONTEXT` selects the Docker context used to source test images (default: the current Docker context; also read by `fscache` and `nfs`), and `KAT_TEST_VM_BIN` passes an alternate `katamaran-vm` binary via `--vm-bin`.
+- **Network throughput test size (`netperf`)**: `KAT_NETPERF_GIB` sets the checksum-verified download size in GiB (default `10`). The concurrent background transfers and other transfers remain unchanged:
+
+  ```sh
+  KAT_NETPERF_GIB=1 cargo xtask test-vm
+  ```
+
+- **NFS mount path (`nfs`)**: the NFS integration tests mount at `~/Katamaran-nfs-dev` by default. Set `KATAMARAN_TEST_MOUNT` to override the mount path, and always point it at a dedicated test directory rather than your normal `~/Katamaran` mount because the tests create and delete files through the mount.
 
 To verify `kat-init`'s SQLite version detector against a real `k3s` data directory (including one whose node record lives only in an uncheckpointed `state.db-wal`), point `KAT_REAL_K3S_DATA` at a stopped, stable copy of the data directory (keeping `state.db-wal` alongside `state.db`, since the test asserts the directory snapshot is unchanged) and run the ignored test on Linux with `/usr/bin/sqlite3` installed:
 

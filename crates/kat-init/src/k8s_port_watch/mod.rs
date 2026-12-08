@@ -22,7 +22,7 @@ const READ_BUF_BYTES: usize = 16 << 10;
 pub struct WatchConfig {
     pub connect_timeout: Duration,
     pub list_timeout: Duration,
-    pub stop_check_interval: Duration,
+    pub socket_read_timeout_slice: Duration,
     pub watch_timeout_secs: u64,
     pub watch_read_timeout: Duration,
     pub min_clean_watch_duration: Duration,
@@ -36,7 +36,7 @@ impl Default for WatchConfig {
         Self {
             connect_timeout: Duration::from_secs(5),
             list_timeout: Duration::from_secs(15),
-            stop_check_interval: Duration::from_millis(250),
+            socket_read_timeout_slice: Duration::from_millis(250),
             watch_timeout_secs: 300,
             watch_read_timeout: Duration::from_secs(330),
             min_clean_watch_duration: Duration::from_secs(1),
@@ -430,7 +430,7 @@ fn open_request(
     let deadline = Instant::now() + config.connect_timeout;
     let mut stream = connect_unix_until(socket_path, deadline)?;
     stream.set_write_timeout(Some(config.connect_timeout))?;
-    stream.set_read_timeout(Some(config.stop_check_interval))?;
+    stream.set_read_timeout(Some(config.socket_read_timeout_slice))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes())?;
     stream.flush()?;

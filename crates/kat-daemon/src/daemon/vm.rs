@@ -22,7 +22,7 @@ impl<'a> StartupLocks<'a> {
         })
     }
 
-    fn lock_disk(&self) -> Result<File, String> {
+    fn lock_disk(&self) -> Result<crate::config::DiskLock, String> {
         crate::config::lock_disk(self.home).map_err(|e| format!("{e:#}"))
     }
 }
@@ -49,7 +49,13 @@ impl Daemon {
     pub(super) fn start_with<B, S>(self: &Arc<Self>, build_args: B, spawn: S) -> Result<(), String>
     where
         B: FnOnce(&Config) -> anyhow::Result<RunArgs>,
-        S: FnOnce(Arc<Daemon>, u64, RunArgs, mpsc::Receiver<Control>, File) -> io::Result<()>,
+        S: FnOnce(
+            Arc<Daemon>,
+            u64,
+            RunArgs,
+            mpsc::Receiver<Control>,
+            crate::config::DiskLock,
+        ) -> io::Result<()>,
     {
         let mut locks = StartupLocks::acquire(self)?;
         if locks.inner.exiting {

@@ -27,7 +27,7 @@ pub enum Event {
     CapacityWait(PortProto, u16, String),
     Removed(PortProto, u16),
     RemoveFailed(PortProto, u16, String),
-    RemoveDone(PortProto, u16, u64),
+    RemoveAttemptFinished(PortProto, u16, u64),
 }
 
 impl<A: ForwardApi> Forwards<A> {
@@ -316,7 +316,7 @@ pub(super) fn spawn_forwarder_with<A: ForwardApi + Send + 'static>(
                             }
                             None => on_event(Event::RefusedCleared(proto, port)),
                         }
-                        on_event(Event::RemoveDone(proto, port, seq));
+                        on_event(Event::RemoveAttemptFinished(proto, port, seq));
                     }
                     Ok(WorkerMsg::CapacityAvailable) => {
                         let queued = std::mem::take(&mut capacity_wait);
@@ -474,7 +474,7 @@ fn report(e: &Event, addrs: &str) {
             "katamaran: cannot forward {addrs}:{port}/{} ({why}); skipped",
             proto.as_str()
         ),
-        Event::RefusedCleared(..) | Event::RemoveDone(..) => {}
+        Event::RefusedCleared(..) | Event::RemoveAttemptFinished(..) => {}
         Event::Transient(proto, port, why) => eprintln!(
             "katamaran: transient error forwarding {addrs}:{port}/{} ({why})",
             proto.as_str()

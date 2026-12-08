@@ -186,10 +186,7 @@ pub const KEYS: [&str; 16] = [
     "sysctls",
 ];
 
-pub const DEFAULT_NOFILE: u32 = 1 << 20;
-pub const MIN_NOFILE: u32 = 1024;
-// EXTERNAL: Within the kernel's ceiling for `fs.nr_open`.
-pub const MAX_NOFILE: u32 = 1 << 30;
+pub use kat_proto::{DEFAULT_NOFILE, MAX_NOFILE, MIN_NOFILE};
 
 fn is_default_nofile(n: &u32) -> bool {
     *n == DEFAULT_NOFILE
@@ -235,9 +232,8 @@ pub fn validate_forward_addresses(addrs: &[Ipv4Addr]) -> anyhow::Result<()> {
 
 pub const MIN_MEMORY_MIB: u32 = 1024;
 
-pub const DEFAULT_DISK_GIB: u32 = 64;
-pub const MIN_DISK_GIB: u32 = DEFAULT_DISK_GIB;
-pub const MAX_DISK_GIB: u32 = 16 * 1024;
+pub use kat_proto::{MAX_DISK_GIB, MIN_DISK_GIB};
+pub const DEFAULT_DISK_GIB: u32 = MIN_DISK_GIB;
 
 pub const fn default_disk_gib() -> u32 {
     DEFAULT_DISK_GIB
@@ -920,12 +916,17 @@ pub fn lock_config(home: &Path) -> anyhow::Result<File> {
     lock_blocking(home, CONFIG_LOCK_NAME)
 }
 
-pub fn lock_disk(home: &Path) -> anyhow::Result<File> {
-    lock_blocking(home, DISK_LOCK_NAME)
+#[derive(Debug)]
+pub struct DiskLock {
+    _file: File,
 }
 
-pub fn try_lock_disk(home: &Path) -> anyhow::Result<Option<File>> {
-    try_lock_nonblocking(home, DISK_LOCK_NAME)
+pub fn lock_disk(home: &Path) -> anyhow::Result<DiskLock> {
+    lock_blocking(home, DISK_LOCK_NAME).map(|file| DiskLock { _file: file })
+}
+
+pub fn try_lock_disk(home: &Path) -> anyhow::Result<Option<DiskLock>> {
+    Ok(try_lock_nonblocking(home, DISK_LOCK_NAME)?.map(|file| DiskLock { _file: file }))
 }
 
 pub fn data_disk_bytes(home: &Path) -> std::io::Result<Option<u64>> {

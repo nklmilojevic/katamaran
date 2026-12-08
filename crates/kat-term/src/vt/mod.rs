@@ -52,7 +52,8 @@ pub struct Vt {
 
 // SAFETY: Vt exclusively owns its raw terminal and Effects allocation; callers synchronize access
 // (via KatTerm's mutex), and Drop frees raw before reclaiming Effects.
-// EXTERNAL: Ghostty's public C API (`include/ghostty/vt/terminal.h`) permits cross-thread use when externally synchronized.
+// EXTERNAL: Ghostty's API Conventions (dist/doxygen/pages/conventions.md, Threads)
+// require serialized access to each handle and run callbacks on the calling thread.
 unsafe impl Send for Vt {}
 
 /// A selection: both ends as (column, row from the top of the scrollback), in the order the
@@ -196,6 +197,8 @@ unsafe extern "C" fn on_xtversion(_: ffi::Terminal, _: *mut c_void) -> ffi::Stri
     )
 }
 
+// SAFETY: The producing Ghostty API must guarantee that the bytes remain valid
+// and immutable for the returned borrow; TITLE expires on the next terminal mutation.
 unsafe fn ghostty_str(s: &ffi::String) -> &[u8] {
     if s.ptr.is_null() || s.len == 0 || s.len > isize::MAX as usize {
         &[]

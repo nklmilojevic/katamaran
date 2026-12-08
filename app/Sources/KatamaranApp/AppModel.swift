@@ -176,7 +176,7 @@ final class AppModel {
     func saveConfig(_ values: [String: Any], done: ((Bool) -> Void)? = nil) {
         let d = daemon
         let box = SendableDict(value: values)
-        perform("settings", queue: BlockingIO.config, done: done) {
+        perform("settings", queue: BlockingIO.serialConfigWrites, done: done) {
             _ = try d.call("config.set", ["values": box.value])
         }
     }

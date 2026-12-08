@@ -35,7 +35,7 @@ katamaran caches entries, attributes, negative lookups, file pages, and unchange
 1. `katamaran-vm` (`fscache`) drops stale entries, attributes, page caches, and directory listings in the guest by FUSE node ID so containers see host edits immediately.
 2. `katamaran daemon` (`fswatch`) delivers Linux inotify events (`IN_CREATE`, `IN_DELETE`, `IN_MODIFY`, `IN_MOVED_FROM`, `IN_MOVED_TO`) to watchers inside containers (such as Vite, Webpack, Jest, and `cargo watch`).
 
-You do not need polling watchers (`CHOKIDAR_USEPOLLING`) for projects mounted under `/Users`. Whenever a new file or directory path begins being tracked (or an existing file watch expands to a directory), `katamaran daemon` schedules a short catch-up check that verifies file metadata or rescans directory entries against its initial snapshot so additions, removals, or metadata changes still present at scan time (that landed while FSEvents was starting) are reported.
+You do not need polling watchers (`CHOKIDAR_USEPOLLING`) for projects mounted under `/Users`. Because `katamaran daemon`'s FSEvents streams start at the current event position (`SINCE_NOW`) rather than replaying history, whenever a new file or directory path begins being tracked (or an existing file watch expands to a directory), `katamaran daemon` schedules a short catch-up check that compares the path itself — and its entries when watched as a directory — against its initial snapshot so additions, removals, or metadata changes still present at scan time (that landed while FSEvents was starting) are reported.
 
 ### Case sensitivity note
 

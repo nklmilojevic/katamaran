@@ -327,11 +327,9 @@ impl DockerStack {
         }
     }
 
-    pub const STOP_BUDGET: Duration = Duration::from_secs(
-        STOP_TIMEOUT[DOCKERD].as_secs()
-            + STOP_TIMEOUT[CONTAINERD].as_secs()
-            + 2 * KILL_WAIT_TIMEOUT.as_secs(),
-    );
+    pub const STOP_BUDGET: Duration = STOP_TIMEOUT[DOCKERD]
+        .saturating_add(STOP_TIMEOUT[CONTAINERD])
+        .saturating_add(KILL_WAIT_TIMEOUT.saturating_mul(2));
 
     pub fn stop(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);

@@ -315,8 +315,8 @@ fn run_stdin_relay_fds(in_fd: RawFd, out_fd: RawFd, death_fd: RawFd) -> i32 {
         if pfds[1].revents == 0 {
             continue;
         }
-        // EXTERNAL: FIONREAD reports bytes buffered at that instant; capping the read length to
-        // avail.max(1) avoids requesting more than is buffered (and still reads 1 byte on EOF/^D).
+        // EXTERNAL: FIONREAD is a snapshot, not a guarantee: another reader can drain
+        // stdin before this blocking read. A one-byte read still detects EOF or ^D.
         let mut avail: libc::c_int = 0;
         let want = if unsafe { libc::ioctl(in_fd, libc::FIONREAD, &mut avail) } == 0 {
             (avail.max(1) as usize).min(buf.len())
@@ -3566,7 +3566,7 @@ mod tests {
 
     static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    // EXTERNAL: POSIX non-interactive background shells set SIGINT to SIG_IGN.
+    // EXTERNAL: With job control disabled, shell background jobs inherit SIGINT ignored.
     struct SignalTestGuard {
         saved: Vec<(libc::c_int, libc::sigaction)>,
         prev_mask: libc::sigset_t,

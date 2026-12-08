@@ -6,9 +6,11 @@
 
 use std::io::{self, Read, Write};
 
-/// The most the guest kernel takes in one write.
+/// The most the guest kernel takes in one write (`KAT_MAX_WRITE` in
+/// `guest/kernel/patches/0003-fsnotify-host-file-changes.patch`).
 pub const FRAME_MAX: usize = 1 << 20;
-/// `struct kat_fsn_event` without its name.
+/// `struct kat_fsn_event` without its name (defined in
+/// `guest/kernel/patches/0003-fsnotify-host-file-changes.patch`).
 pub const RECORD_HEADER: usize = 24;
 /// Magic bytes sent by the guest agent at the start of an fscache connection.
 pub const HANDSHAKE_MAGIC: [u8; 4] = *b"KATF";

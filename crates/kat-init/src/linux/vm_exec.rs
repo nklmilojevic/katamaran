@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 #[cfg(test)]
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2071,7 +2071,7 @@ fn exec_with_timeouts(
                 cwd: built.cwd,
                 cgroup_procs_fd: procs_fd,
                 pty: true,
-                cancel_fd: Some(conn.as_raw_fd()),
+                cancel_fd: Some(conn.as_fd()),
             };
             let (target, pgrp, exited) = match reaper.spawn_unlocked(spawn_spec) {
                 Ok(t) => t,
@@ -2122,7 +2122,7 @@ fn exec_with_timeouts(
                 cwd: built.cwd,
                 cgroup_procs_fd: procs_fd,
                 pty: false,
-                cancel_fd: Some(conn.as_raw_fd()),
+                cancel_fd: Some(conn.as_fd()),
             };
             let (_, pgrp, exited) = match reaper.spawn_unlocked(spawn_spec) {
                 Ok(t) => t,

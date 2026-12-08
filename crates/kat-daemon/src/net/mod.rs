@@ -7,8 +7,9 @@ const GUEST: Ipv4Addr = Ipv4Addr::new(192, 168, 127, 2);
 const HOST: Ipv4Addr = Ipv4Addr::new(192, 168, 127, 254);
 // EXTERNAL: The MAC gvproxy's default DHCP lease is bound to.
 const GUEST_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
-// EXTERNAL: Largest MTU whose frame fits a macOS unixgram datagram as libkrun sizes
-// it (65562 bytes minus the virtio-net header); gvproxy reads 128 KiB.
+// EXTERNAL: libkrun sizes the macOS unixgram send buffer to 65562 bytes minus the
+// virtio-net header; patched gvproxy reads each datagram into a 64 KiB buffer
+// that must fit both the MTU and the Ethernet header.
 pub const DEFAULT_MTU: u16 = 65520;
 const SUN_PATH_MAX: usize = 104;
 

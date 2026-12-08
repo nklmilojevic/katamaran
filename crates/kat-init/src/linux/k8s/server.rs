@@ -509,19 +509,20 @@ impl K8s {
 
     fn stop_locked(
         &self,
-        _op: &std::sync::MutexGuard<'_, ()>,
+        op: &std::sync::MutexGuard<'_, ()>,
         conn: Option<&mut UnixStream>,
     ) -> Result<(), String> {
         match conn {
-            Some(c) => self.stop_locked_with_progress(&mut |m| {
+            Some(c) => self.stop_locked_with_progress(op, &mut |m| {
                 let _ = k8s::write(&mut *c, &K8sMsg::Progress(m.into()));
             }),
-            None => self.stop_locked_with_progress(&mut |_| {}),
+            None => self.stop_locked_with_progress(op, &mut |_| {}),
         }
     }
 
     pub(super) fn stop_locked_with_progress(
         &self,
+        _op: &std::sync::MutexGuard<'_, ()>,
         progress: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
         let (running, needs_cleanup) = {

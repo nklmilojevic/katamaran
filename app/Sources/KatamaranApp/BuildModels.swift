@@ -102,7 +102,7 @@ struct BuildInfo: Equatable, Decodable {
     var Platform: [String]?
     var StartedAt: String?
     var CompletedAt: String?
-    var Duration: Int64?
+    var durationNanoseconds: Int64?
     var Status: String?
     var Error: BuildError?
     var NumCompletedSteps: Int?
@@ -145,7 +145,8 @@ struct BuildInfo: Equatable, Decodable {
 
     enum CodingKeys: String, CodingKey {
         case Name, Ref, Context, Dockerfile, VCSRepository, VCSRevision, Target, Platform, StartedAt, CompletedAt
-        case Duration, Status, Error, NumCompletedSteps, NumTotalSteps, NumCachedSteps, BuildArgs, Labels
+        case durationNanoseconds = "Duration"
+        case Status, Error, NumCompletedSteps, NumTotalSteps, NumCachedSteps, BuildArgs, Labels
         case Materials, Attachments
     }
 
@@ -163,7 +164,7 @@ struct BuildInfo: Equatable, Decodable {
             ?? (try? c.decodeIfPresent(String.self, forKey: .Platform)).flatMap { $0.map { [$0] } }
         StartedAt = try? c.decodeIfPresent(String.self, forKey: .StartedAt)
         CompletedAt = try? c.decodeIfPresent(String.self, forKey: .CompletedAt)
-        Duration = try? c.decodeIfPresent(Int64.self, forKey: .Duration)
+        durationNanoseconds = try? c.decodeIfPresent(Int64.self, forKey: .durationNanoseconds)
         Status = try? c.decodeIfPresent(String.self, forKey: .Status)
         Error = try? c.decodeIfPresent(BuildError.self, forKey: .Error)
         NumCompletedSteps = try? c.decodeIfPresent(Int.self, forKey: .NumCompletedSteps)
@@ -180,7 +181,7 @@ struct BuildInfo: Equatable, Decodable {
     var status: BuildStatus? { Status.map(BuildStatus.init) }
     var startedAt: Date? { StartedAt.flatMap(parseDockerDate) }
     var completedAt: Date? { CompletedAt.flatMap(parseDockerDate) }
-    var seconds: Double? { Duration.map { Double($0) / 1e9 } }
+    var seconds: Double? { durationNanoseconds.map { Double($0) / 1e9 } }
 
     var platforms: [String] {
         if let p = Platform, !p.isEmpty { return p }

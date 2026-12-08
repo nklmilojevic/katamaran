@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::PoisonError;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use super::{
 };
 use crate::linux::sys;
 
-pub struct UnlockedSpawnSpec {
+pub struct UnlockedSpawnSpec<'a> {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -20,7 +20,7 @@ pub struct UnlockedSpawnSpec {
     pub cwd: CString,
     pub cgroup_procs_fd: Option<OwnedFd>,
     pub pty: bool,
-    pub cancel_fd: Option<RawFd>,
+    pub cancel_fd: Option<BorrowedFd<'a>>,
 }
 
 fn cancel_fd_closed(fd: Option<RawFd>) -> bool {
@@ -230,17 +230,17 @@ pub(super) fn drain_err_pipe_nonblocking(err_r: &OwnedFd) -> ([u8; 4], usize) {
 impl Reaper {
     pub fn spawn_unlocked(
         &self,
-        spec: UnlockedSpawnSpec,
+        spec: UnlockedSpawnSpec<'_>,
     ) -> io::Result<(ChildTarget, PgrpTarget, Receiver<i32>)> {
         self.spawn_unlocked_inner(spec, None)
     }
 
     pub(super) fn spawn_unlocked_inner(
         &self,
-        spec: UnlockedSpawnSpec,
+        spec: UnlockedSpawnSpec<'_>,
         before_reg: Option<Box<dyn FnOnce(libc::pid_t)>>,
     ) -> io::Result<(ChildTarget, PgrpTarget, Receiver<i32>)> {
-        let cancel_fd = spec.cancel_fd;
+        let cancel_fd = spec.cancel_fd.map(|fd| fd.as_raw_fd());
         if cancel_fd_closed(cancel_fd) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,

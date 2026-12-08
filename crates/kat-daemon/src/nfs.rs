@@ -18,6 +18,13 @@ pub const SERVER: &str = "Katamaran";
 const ADDRESS: &str = "127.0.0.1";
 const ATTRCACHE_SECS: u32 = 1;
 const REQUEST_TIMEOUT_SECS: u32 = 1;
+const NFS_VERS: u32 = 3;
+const RSIZE: u32 = 1 << 20;
+const WSIZE: u32 = 1 << 20;
+const READDIR_SIZE: u32 = 64 << 10;
+const READAHEAD: u32 = 16;
+const SOFT_RETRY_COUNT: u32 = 3;
+const DEAD_TIMEOUT_SECS: u32 = 30;
 
 pub fn source() -> String {
     format!("{SERVER}:/")
@@ -26,9 +33,9 @@ pub fn source() -> String {
 pub fn options(port: u16) -> String {
     let timeo_tenths = REQUEST_TIMEOUT_SECS * 10;
     format!(
-        "vers=3,proto=tcp,port={port},mountport={port},soft,intr,timeo={timeo_tenths},retrans=3,\
-         deadtimeout=30,locallocks,nfc,actimeo={ATTRCACHE_SECS},rsize=1048576,wsize=1048576,readahead=16,\
-         dsize=65536,noatime"
+        "vers={NFS_VERS},proto=tcp,port={port},mountport={port},soft,intr,timeo={timeo_tenths},retrans={SOFT_RETRY_COUNT},\
+         deadtimeout={DEAD_TIMEOUT_SECS},locallocks,nfc,actimeo={ATTRCACHE_SECS},rsize={RSIZE},wsize={WSIZE},readahead={READAHEAD},\
+         dsize={READDIR_SIZE},noatime"
     )
 }
 
@@ -101,6 +108,7 @@ fn bits<const N: usize>(set: &[u32]) -> [u32; N] {
 }
 
 // EXTERNAL: Apple kernel NFS client decodes XDR mount attributes in ascending bit order (`<nfs/nfs.h>`).
+// The direct mount sets the source to `Katamaran:/` for Finder; the `mount_nfs` fallback uses `127.0.0.1:/`.
 pub fn mount_args(port: u16) -> Vec<u8> {
     let attrs = [
         NFS_MATTR_FLAGS,
@@ -126,14 +134,7 @@ pub fn mount_args(port: u16) -> Vec<u8> {
         NFS_MATTR_ATTRCACHE_ROOTDIR_MIN,
         NFS_MATTR_ATTRCACHE_ROOTDIR_MAX,
     ];
-    const NFS_VERS: u32 = 3;
-    const RSIZE: u32 = 1 << 20;
-    const WSIZE: u32 = 1 << 20;
-    const READDIR_SIZE: u32 = 64 << 10;
-    const READAHEAD: u32 = 16;
     const ATTRCACHE_COUNT: usize = 4;
-    const SOFT_RETRY_COUNT: u32 = 3;
-    const DEAD_TIMEOUT_SECS: u32 = 30;
     const FS_LOCATIONS_COUNT: u32 = 1;
     const FS_SERVERS_COUNT: u32 = 1;
     const FS_ADDRESSES_COUNT: u32 = 1;

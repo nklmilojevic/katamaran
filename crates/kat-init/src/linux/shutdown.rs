@@ -22,19 +22,22 @@ const MAX_STOP_WORKERS: usize = 16;
 const MAX_DOCKER_LIST_BYTES: usize = 8 << 20;
 
 const _: () = {
-    let mut parallel_secs = super::k8s::SHUTDOWN_K8S_BUDGET.as_secs();
-    if MACHINES_BUDGET.as_secs() > parallel_secs {
-        parallel_secs = MACHINES_BUDGET.as_secs();
+    let mut parallel = super::k8s::SHUTDOWN_K8S_BUDGET;
+    if MACHINES_BUDGET.as_nanos() > parallel.as_nanos() {
+        parallel = MACHINES_BUDGET;
     }
-    if CONTAINERS_TIMEOUT.as_secs() > parallel_secs {
-        parallel_secs = CONTAINERS_TIMEOUT.as_secs();
+    if CONTAINERS_TIMEOUT.as_nanos() > parallel.as_nanos() {
+        parallel = CONTAINERS_TIMEOUT;
     }
-    let worst_case_secs = parallel_secs
-        + DockerStack::STOP_BUDGET.as_secs()
-        + TRIM_IDLE_TIMEOUT.as_secs()
-        + PROCESSES_TIMEOUT.as_secs()
-        + PROCESSES_KILL_WAIT.as_secs();
-    assert!(worst_case_secs < kat_proto::HOST_SHUTDOWN_DEADLINE_SECS);
+    let timed_waits = parallel
+        .saturating_add(DockerStack::STOP_BUDGET)
+        .saturating_add(TRIM_IDLE_TIMEOUT)
+        .saturating_add(PROCESSES_TIMEOUT)
+        .saturating_add(PROCESSES_KILL_WAIT);
+    assert!(
+        timed_waits.as_nanos()
+            < Duration::from_secs(kat_proto::HOST_SHUTDOWN_DEADLINE_SECS).as_nanos()
+    );
 };
 
 pub fn run(stack: Option<&DockerStack>, nfs: Option<&Nfsd>, system: bool) {

@@ -635,6 +635,9 @@ fn inspect_config_platform(raw: &[u8]) -> Option<(String, String, Option<String>
 pub fn parse_config_platform_reader(r: impl Read) -> Result<Option<ConfigPlatform>, String> {
     let mut scanner = JsonStreamScanner::new(r);
     let result = scanner.parse_config_platform()?;
+    // EXTERNAL: Drain `ctr content get` stdout to EOF so trailing bytes past the
+    // closing brace do not leave the subprocess writing to a closed pipe before
+    // `linux/k8s/images/ctr.rs::inspect_ctr_config_platform` checks for a zero exit status.
     scanner.drain_to_eof()?;
     Ok(result)
 }
@@ -1234,7 +1237,7 @@ fn walk_native_manifest<S: BlobStore>(
                 return Ok(false);
             }
             // EXTERNAL: For a featureless `linux/<arch>` target, containerd v2.4.2's
-            // `images.Manifest` (`LimitManifests` + `OnlyStrict(target)`) keeps omitted-platform
+            // `images.Manifest` (`core/images/image.go`, with `OnlyStrict(target)`) keeps omitted-platform
             // and strict-match descriptors, places explicit matches ahead of omitted-platform
             // entries while preserving index order on ties (`onlyStrict.Less` is false between
             // equal matches), and selects only the first entry (`limit = 1`).
@@ -1313,9 +1316,8 @@ fn resolve_native_leaf_manifest<S: BlobStore>(
         }
     }
 
-    // HOLD: When the leaf descriptor itself explicitly declared a strictly matching
-    // native platform (e.g. `linux/arm64`), containerd's `images.Manifest`
-    // trusts that descriptor platform without opening the config body.
+    // EXTERNAL: containerd v2.4.2's `images.Manifest` uses an explicit matching
+    // platform on the selected leaf descriptor without opening the config body.
     if explicit_platform_matched {
         return Ok(true);
     }

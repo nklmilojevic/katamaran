@@ -450,7 +450,7 @@ pub fn run(args: RunArgs) -> anyhow::Result<()> {
     let run_dir = state.join("run");
     crate::ensure_private_dir(&run_dir)?;
     let _lock = lock(&run_dir.join("katamaran.lock"))?;
-    // EXTERNAL: POSIX pthread_sigmask applies only to the calling thread and threads spawned later.
+    // EXTERNAL: Call before spawning any threads: pthread_sigmask changes only this thread's mask, and new threads inherit their creator's mask.
     let signals = block_and_watch_signals()?;
     crate::autofwd::raise_nofile_limit();
     let (tx, rx) = mpsc::channel();
@@ -491,7 +491,7 @@ pub fn run_vm_with_disk_lock(
     args: &RunArgs,
     relay_budget: crate::autofwd::RelayBudget,
     control: Receiver<Control>,
-    mut startup_disk_lock: Option<File>,
+    mut startup_disk_lock: Option<crate::config::DiskLock>,
     on_event: &mut dyn FnMut(Event),
 ) -> anyhow::Result<()> {
     crate::config::validate_forward_addresses(&args.forward_addresses)?;
@@ -554,7 +554,7 @@ fn session(
     tx: &Sender<Input>,
     rx: &Receiver<Input>,
     id: u64,
-    startup_disk_lock: Option<File>,
+    startup_disk_lock: Option<crate::config::DiskLock>,
     on_event: &mut dyn FnMut(Event),
 ) -> anyhow::Result<End> {
     let state = crate::state_dir()?;
@@ -989,7 +989,7 @@ fn serve_session_with(
                 on_event(Event::PortErrorClear(PortOrigin::Published, proto, port));
                 auto_forwards.retry_unbound(on_event);
             }
-            Ok(Input::Forward(_, net::Event::RemoveDone(proto, port, seq))) => {
+            Ok(Input::Forward(_, net::Event::RemoveAttemptFinished(proto, port, seq))) => {
                 auto_forwards.published_remove_done(proto, port, seq, on_event);
             }
             Ok(Input::Forward(_, net::Event::RemoveFailed(proto, port, why))) => {
@@ -1287,7 +1287,7 @@ fn clone_template(template: &Path, dest: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cleanup_stale_disk_staging(data_dir: &Path, _disk_lock: &fs::File) {
+fn cleanup_stale_disk_staging(data_dir: &Path, _disk_lock: &crate::config::DiskLock) {
     let Ok(entries) = fs::read_dir(data_dir) else {
         return;
     };

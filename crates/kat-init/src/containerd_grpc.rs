@@ -148,10 +148,9 @@ pub fn list_images(
     decode_list_images_response(body)
 }
 
-// HOLD: Reusable containerd gRPC client for direct digest-keyed `Content.Info`
-// metadata lookups over a single deadline-bounded Unix-socket HTTP/2
-// connection (never calling `Content.List`, which scans the entire namespace
-// in containerd v2.4.2).
+// EXTERNAL: In containerd v2.4.2, `Content.List` calls `contentStore.Walk`
+// (`core/metadata/content.go`), which reads every blob's metadata before filtering.
+// Use digest-keyed `Content.Info` lookups to avoid that namespace scan.
 pub struct ContentInfoClient {
     conn: GrpcConn,
 }
@@ -220,12 +219,20 @@ fn delete_image_if_target_matches(
     conn.delete_image_if_target_matches(namespace, name, target_digest)
 }
 
+// EXTERNAL: containerd's `Images.Delete` checks only `target.digest` and does not
+// inspect manifest annotations. Construct `ExpectedK8sTarget` only after verifying
+// both the source-digest label and `PUBLICATION_ANNOTATION` on the manifest at that
+// exact `digest` (see `linux/k8s/images/sync.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpectedK8sTarget<'a> {
     pub digest: &'a str,
     pub is_cri_managed: bool,
 }
 
+// EXTERNAL: containerd's `Images.Delete` is conditional on `target.digest`, not
+// on a lease. Stamping each publication's manifest with the fresh server-generated
+// lease ID ensures even byte-identical retries get a new digest so a delayed
+// `Images.Delete` after `ReplacementUncertain` cannot delete the new publication.
 pub const PUBLICATION_ANNOTATION: &str = "io.katamaran.k8s.publication";
 
 pub fn publish_rewritten_image(
@@ -711,8 +718,8 @@ impl GrpcConn {
 
     fn apply_read_timeout(&self, op: &str) -> Result<Duration, String> {
         let left = remaining_or_timeout(self.deadline, op)?;
-        // EXTERNAL: On macOS/BSD, setsockopt(SO_RCVTIMEO) returns EINVAL once the peer
-        // disconnects a Unix socket even while response frames remain buffered in the receive queue.
+        // EXTERNAL: On macOS, XNU's `sosetoptlock` can reject `SO_RCVTIMEO` with `EINVAL`
+        // once both socket directions are shut down, even if response bytes remain buffered.
         let _ = self.stream.set_read_timeout(Some(left));
         Ok(left)
     }
@@ -980,6 +987,8 @@ impl GrpcConn {
                             _ => {}
                         }
                     }
+                    // EXTERNAL: A Unix peer can close after queuing the reply, so an
+                    // ACK can fail with EPIPE while response frames remain readable.
                     self.send_control_frame(FRAME_SETTINGS, FLAG_ACK, 0, &[], op, true)?;
                 }
             }
@@ -1401,7 +1410,7 @@ impl GrpcConn {
     // passing `expected = digest` and `total = size` opens a shared `namespacedWriter`
     // (`nw.w == nil`, `ws.Offset == size`) without creating an ingest file; sending
     // `action = COMMIT`, `offset = size`, `data = &[]` skips blob payload writes
-    // (`Truncate`/`createAndCopy`) and commits only the BoltDB namespace reference.
+    // (`Truncate`/`createAndCopy`); the commit still updates the namespace and lease metadata.
     fn link_shared_content(
         &mut self,
         namespace: &str,
@@ -1512,6 +1521,8 @@ impl GrpcConn {
                     .map_err(|e| format!("flush h2 Content.Write chunk: {e}"))?;
 
                 if !is_last {
+                    // EXTERNAL: containerd's `Content.Write` sends a `WriteContentResponse`
+                    // before receiving the next request; drain it to keep both streams moving.
                     let target_msgs = state.messages.len() + 1;
                     while state.messages.len() < target_msgs && !state.ended {
                         self.read_one_frame(&mut state, op)?;
@@ -1668,6 +1679,8 @@ fn format_rfc3339_utc(unix_secs: u64) -> String {
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
 
+    // EXTERNAL: Howard Hinnant's public-domain `civil_from_days` algorithm:
+    // https://howardhinnant.github.io/date_algorithms.html#civil_from_days
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
@@ -1698,6 +1711,9 @@ fn is_valid_oci_digest(digest: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'_' | b'-'))
 }
 
+// EXTERNAL: In containerd's `api/services/images/v1/images.proto`,
+// `DeleteImageRequest.target` (field 3) makes the delete digest-conditional.
+// The nested `containerd.types.Descriptor.digest` is field 2 in `api/types/descriptor.proto`.
 fn encode_delete_image_request(name: &str, target_digest: &str) -> Vec<u8> {
     let mut target = Vec::with_capacity(target_digest.len() + 4);
     encode_proto_bytes(&mut target, 2, target_digest.as_bytes());
@@ -1782,6 +1798,10 @@ fn encode_create_lease_request(labels: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
+// EXTERNAL: In containerd's `api/services/content/v1/content.proto`,
+// `UpdateContentRequest` uses `info = 1` (`Info.digest = 1`, `Info.labels = 5`) and
+// `update_mask = 2` (`FieldMask.paths = 1`). `contentStore.Update` merges `labels.<key>`
+// paths; `labels` or an empty mask replaces the entire label map.
 fn encode_update_content_labels_request(digest: &str, labels: &[(String, String)]) -> Vec<u8> {
     let mut info = Vec::new();
     encode_proto_bytes(&mut info, 1, digest.as_bytes());
@@ -2446,6 +2466,7 @@ fn huffman_decode(src: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+// EXTERNAL: RFC 7541 Appendix A (HPACK Static Table Definition).
 const STATIC_TABLE: [(&str, &str); 61] = [
     (":authority", ""),
     (":method", "GET"),
@@ -2510,6 +2531,7 @@ const STATIC_TABLE: [(&str, &str); 61] = [
     ("www-authenticate", ""),
 ];
 
+// EXTERNAL: RFC 7541 Appendix B (HPACK Huffman Code Table: `HUFFMAN_CODES` and `HUFFMAN_CODE_LEN`).
 #[rustfmt::skip]
 const HUFFMAN_CODES: [u32; 256] = [
     0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,

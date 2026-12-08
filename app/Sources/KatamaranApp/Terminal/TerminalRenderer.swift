@@ -21,7 +21,7 @@ enum CellFlag {
     static let dim: UInt16 = 1 << 14
 }
 
-let kNoColor: UInt32 = 0xFF00_0000
+let kNoColor = UInt32(KAT_NO_COLOR)
 
 enum TermMode {
     static let showCursor: UInt32 = 1 << 0
@@ -42,6 +42,7 @@ enum CursorShapeCode {
     static let hidden: UInt8 = 4
 }
 
+// EXTERNAL: Metal reads this buffer as the shader's Quad; field order, offsets, and the 64-byte stride must match.
 struct QuadInstance {
     var rect: SIMD4<Float>
     var uv: SIMD4<Float>
@@ -309,7 +310,7 @@ final class TerminalRenderer {
     private var allQuads: [QuadInstance] = []
     private var segments: [DrawSegment] = []
 
-    private func buildQuadsAgainstCurrentAtlasEpoch(_ p: RenderParams) {
+    private func buildQuadsRetryingOnceAfterAtlasWipe(_ p: RenderParams) {
         let epochs = (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color.epoch)
         buildQuads(p)
         if epochs != (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color.epoch) {
@@ -321,7 +322,7 @@ final class TerminalRenderer {
     func draw(layer: CAMetalLayer, params p: RenderParams, presented: ((CFTimeInterval) -> Void)? = nil) -> Bool {
         guard let ctx = MetalContext.shared else { return false }
         guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
-        buildQuadsAgainstCurrentAtlasEpoch(p)
+        buildQuadsRetryingOnceAfterAtlasWipe(p)
 
         guard let drawable = layer.nextDrawable() else { return false }
         let clear = rgba(snapshot.valid ? snapshot.info.background : p.themeBackground)

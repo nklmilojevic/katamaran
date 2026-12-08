@@ -603,6 +603,8 @@ mss = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
 opts = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
 assert opts[5] & 1, "TCP timestamps not negotiated"
 assert mss >= 65000, f"sender MSS {mss} did not reach the 64 KiB link MSS"
+# Linux already deducts the timestamp option from advmss on an established socket.
+# The 8-byte gap makes this write short unless the timestamp option is deducted twice.
 first = mss - 8
 phase(first, 1024, 30)
 t_all = time.monotonic()
@@ -1032,9 +1034,8 @@ fn docker(docker_host: &str, args: &[&str]) -> Output {
 fn build_test_image(docker_host: &str) {
     let mut build = Command::new("docker")
         .env("DOCKER_HOST", docker_host)
-        // EXTERNAL: Keep the build (and its result) on the test VM's engine: a selected
-        // context or Buildx builder could build elsewhere and never load the
-        // image that `kat k8s sync-images` mirrors into k3s.
+        // EXTERNAL: Docker uses DOCKER_CONTEXT to select a context, and Buildx uses
+        // BUILDX_BUILDER to override the configured builder.
         .env_remove("DOCKER_CONTEXT")
         .env_remove("BUILDX_BUILDER")
         .args(["build", "-q", "-t", TEST_IMAGE, "-"])
@@ -2423,7 +2424,9 @@ fn cmdline_opt_out_disables_quickack() {
         fn drop(&mut self) {
             if let Ok(None) = self.0.try_wait() {
                 unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
-                for _ in 0..1300 {
+                let deadline = Instant::now()
+                    + Duration::from_secs(kat_proto::HOST_SHUTDOWN_DEADLINE_SECS + 20);
+                while Instant::now() < deadline {
                     if let Ok(Some(_)) = self.0.try_wait() {
                         break;
                     }

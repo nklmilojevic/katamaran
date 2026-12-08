@@ -288,7 +288,8 @@ pub(in super::super) fn plan_sync_action(
     }
 }
 
-// EXTERNAL: containerd v2.4.2 `images.Manifest` with `platforms.DefaultStrict()` requires a locally complete `linux/<native_arch>` manifest and rejects 32-bit or non-baseline variants.
+// EXTERNAL: containerd's `images.Manifest` selects a manifest without verifying that all of its config and layer blobs are available.
+// This probe separately requires complete local content for the baseline native platform.
 pub(super) fn probe_native_complete(
     reaper: &Reaper,
     namespace: &str,

@@ -102,7 +102,8 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
         default_hook(info);
         std::process::abort();
     }));
-    // EXTERNAL: POSIX pthread_sigmask must block signals before spawning any thread so all threads inherit the mask and sigwait receives them.
+    // EXTERNAL: Threads inherit their creator's signal mask. Block the watched
+    // signals before starting daemon workers so sigwait can handle them.
     let signals = run::block_and_watch_signals()?;
     crate::autofwd::raise_nofile_limit();
 
@@ -158,7 +159,7 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
         .set_nonblocking(true)
         .with_context(|| format!("set_nonblocking {}", sock_path.display()))?;
     let active_clients = Arc::new(AtomicUsize::new(0));
-    let res: anyhow::Result<std::convert::Infallible> = crate::runtime::block_on(async move {
+    crate::runtime::block_on(async move {
         let tokio_listener = tokio::net::UnixListener::from_std(listener)
             .with_context(|| format!("tokio UnixListener {}", sock_path.display()))?;
         loop {
@@ -195,11 +196,7 @@ pub fn daemon(args: DaemonArgs) -> anyhow::Result<()> {
                 }
             }
         }
-    });
-    match res {
-        Ok(never) => match never {},
-        Err(e) => Err(e),
-    }
+    })
 }
 
 pub struct Daemon {

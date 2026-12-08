@@ -1,7 +1,8 @@
 import AppKit
 import CKatTerm
 
-// SAFETY: Every C API function on KatTerm acquires its internal Rust Mutex before touching terminal state.
+// SAFETY: The Rust terminal serializes FFI access through a per-handle mutex, including feed and
+// snapshot; deinit calls kat_term_free only after ARC guarantees no live references remain.
 final class KatTerminal: @unchecked Sendable {
     let handle: OpaquePointer
 

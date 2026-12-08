@@ -9,9 +9,10 @@ use kat_proto::{FsEvent, Msg};
 use super::service::Notifier;
 
 const DEVICE: &str = "/dev/kat_fsnotify";
+// EXTERNAL: Fixed header of `struct kat_fsn_report` in guest/kernel/patches/0003-fsnotify-host-file-changes.patch.
 const REPORT_HEADER: usize = 32;
-const EVENT_HEADER: usize = 24;
-const WRITE_MAX: usize = 1 << 20;
+const EVENT_HEADER: usize = kat_proto::fscache::RECORD_HEADER;
+const WRITE_MAX: usize = kat_proto::fscache::FRAME_MAX;
 const READ_BUF: usize = 64 << 10;
 
 const REPORT_WATCH: u16 = 1;
@@ -61,6 +62,8 @@ pub fn share_mounts<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<(u64, Strin
 
 fn relay_watches(dev: &File, mounts: &[(u64, String)], notifier: &Notifier) -> io::Result<()> {
     let mut buf = vec![0u8; READ_BUF];
+    // EXTERNAL: Opening /dev/kat_fsnotify queues a RESET; only this initial reset
+    // is redundant because the host watch table starts empty.
     let mut first = true;
     loop {
         let n = match (&*dev).read(&mut buf) {

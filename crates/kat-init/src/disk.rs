@@ -1,8 +1,7 @@
 use std::io;
 use std::path::Path;
 
-pub const MIN_DISK_GIB: u32 = 64;
-pub const MAX_DISK_GIB: u32 = 16384;
+pub use kat_proto::{MAX_DISK_GIB, MIN_DISK_GIB};
 pub const MAX_FALLBACK_SCAN_DEVID: u64 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,8 +137,9 @@ pub fn find_target_device(
 ) -> io::Result<DevInfo> {
     let matches =
         |info: &DevInfo| fs_info.num_devices <= 1 || info.path.as_deref() == Some(dev_path);
-    // EXTERNAL: `BTRFS_IOC_FS_INFO.max_id` is the highest assigned devid (which may
-    // belong to a missing or removed device), so probing it first is a fast path before scanning live devids.
+    // EXTERNAL: `BTRFS_IOC_FS_INFO.max_id` (`fs/btrfs/ioctl.c::btrfs_ioctl_fs_info`) is
+    // the highest devid in the current device list. It can name a missing member, but not
+    // one already unlinked by `btrfs_rm_device`.
     let mut seen = 0u64;
     if fs_info.max_id > 0
         && let Some(info) = read_dev_info(fs_info.max_id)?

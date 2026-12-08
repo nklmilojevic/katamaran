@@ -230,6 +230,8 @@ impl AddressesApi {
         if self.upstream.get(&port) == Some(&UpstreamState::Exposed) && sock.exists() {
             return Ok(());
         }
+        // EXTERNAL: gvproxy can bind the Unix socket before its HTTP reply is lost;
+        // unlinking it on retry would prevent new relay connections.
         if !self.upstream.contains_key(&port) {
             let _ = fs::remove_file(sock);
         }

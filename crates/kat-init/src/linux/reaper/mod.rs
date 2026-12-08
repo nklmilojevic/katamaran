@@ -45,6 +45,8 @@ impl WatchTable {
     }
 }
 
+// EXTERNAL: Linux `waitid(P_ALL)` sees unregistered children too. In guest PID 1,
+// spawn through `Reaper` and receive its exit status instead of waiting directly.
 #[derive(Clone)]
 pub struct Reaper {
     watched: Arc<Mutex<WatchTable>>,
@@ -57,6 +59,8 @@ pub struct PgrpTarget {
 }
 
 impl PgrpTarget {
+    // EXTERNAL: Linux can recycle this numeric ID after the leader is reaped.
+    // Use `Reaper::signal_pgrp_target` to validate the spawn token before signaling.
     pub fn id(&self) -> i32 {
         self.pid
     }

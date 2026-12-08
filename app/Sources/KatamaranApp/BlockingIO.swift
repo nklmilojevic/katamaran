@@ -2,7 +2,7 @@ import Foundation
 
 enum BlockingIO {
     static let daemon = DispatchQueue(label: "katamaran.io.daemon", qos: .userInitiated, attributes: .concurrent)
-    static let config = DispatchQueue(label: "katamaran.io.config", qos: .userInitiated, attributes: [])
+    static let serialConfigWrites = DispatchQueue(label: "katamaran.io.config", qos: .userInitiated, attributes: [])
     static let docker = DispatchQueue(label: "katamaran.io.docker", qos: .userInitiated, attributes: .concurrent)
     static let buildx = DispatchQueue(label: "katamaran.io.buildx", qos: .utility, attributes: .concurrent)
     static let logs = DispatchQueue(label: "katamaran.io.logs", qos: .utility, attributes: .concurrent)

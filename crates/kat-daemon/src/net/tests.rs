@@ -221,7 +221,7 @@ fn forwarder_retries_transient_errors_and_cancels_on_remove() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, 8081, 1)
+        Event::RemoveAttemptFinished(TCP, 8081, 1)
     );
     assert!(ev_rx.recv_timeout(Duration::from_millis(150)).is_err());
     drop(tx);
@@ -277,7 +277,7 @@ fn forwarder_retries_failed_unexpose_and_cancels_on_re_add() {
     ));
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, 9100, 1)
+        Event::RemoveAttemptFinished(TCP, 9100, 1)
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -312,7 +312,7 @@ fn forwarder_retries_failed_unexpose_and_cancels_on_re_add() {
     ));
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, 9101, 1)
+        Event::RemoveAttemptFinished(TCP, 9101, 1)
     );
     tx.send(PortChange::Add(TCP, 9101)).unwrap();
     assert_eq!(
@@ -1587,7 +1587,7 @@ fn addresses_api_reconciles_lost_expose_response_and_failed_rollback() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, busy2_port, 1)
+        Event::RemoveAttemptFinished(TCP, busy2_port, 1)
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -1689,7 +1689,7 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, p1, 1)
+        Event::RemoveAttemptFinished(TCP, p1, 1)
     );
     assert_port_rebindable(p1);
     assert_eq!(
@@ -1733,7 +1733,7 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, p2, 1)
+        Event::RemoveAttemptFinished(TCP, p2, 1)
     );
     assert!(sock2.exists());
 
@@ -1753,7 +1753,7 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, p2, 2)
+        Event::RemoveAttemptFinished(TCP, p2, 2)
     );
     assert!(!sock2.exists());
     drop(worker);
@@ -1804,7 +1804,7 @@ fn addresses_api_active_remove_retries_gvproxy_cleanup_and_cancels_on_readd() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, 9300, 1)
+        Event::RemoveAttemptFinished(TCP, 9300, 1)
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -2163,7 +2163,7 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, p4, 1)
+        Event::RemoveAttemptFinished(TCP, p4, 1)
     );
 
     worker.send(PortChange::Remove(TCP, p1, 2)).unwrap();
@@ -2173,7 +2173,7 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, p1, 2)
+        Event::RemoveAttemptFinished(TCP, p1, 2)
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -2189,7 +2189,7 @@ fn forwarder_retries_published_port_when_listener_capacity_returns() {
     );
     assert_eq!(
         ev_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-        Event::RemoveDone(TCP, p2, 3)
+        Event::RemoveAttemptFinished(TCP, p2, 3)
     );
     let mut auto = crate::autofwd::AutoForwards::with_limits_and_budget(
         crate::autofwd::Upstream::PerPort(dir.clone()),

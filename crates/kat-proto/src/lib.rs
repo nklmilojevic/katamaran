@@ -19,6 +19,17 @@ pub mod vm_exec;
 pub const PROTOCOL_VERSION: u32 = 5;
 /// Deadline in seconds the host daemon waits for guest shutdown before killing the VM.
 pub const HOST_SHUTDOWN_DEADLINE_SECS: u64 = 45;
+/// Minimum explicit data-disk size in GiB accepted by the host daemon and guest `kat.disk_gib`.
+pub const MIN_DISK_GIB: u32 = 64;
+/// Maximum explicit data-disk size in GiB accepted by the host daemon and guest `kat.disk_gib`.
+pub const MAX_DISK_GIB: u32 = 16 * 1024;
+/// Default `RLIMIT_NOFILE` applied to guest processes and containers.
+pub const DEFAULT_NOFILE: u32 = 1 << 20;
+/// Minimum `RLIMIT_NOFILE` accepted by the host daemon and guest `kat.nofile`.
+pub const MIN_NOFILE: u32 = 1024;
+/// Maximum `RLIMIT_NOFILE` accepted by the host daemon and guest `kat.nofile`
+/// (within the Linux kernel's ceiling for `fs.nr_open`).
+pub const MAX_NOFILE: u32 = 1 << 30;
 /// vsock port the guest dials on the host (CID 2) for the control channel.
 pub const CONTROL_PORT: u32 = 1024;
 /// Guest vsock port where the agent serves the Docker API (relayed to

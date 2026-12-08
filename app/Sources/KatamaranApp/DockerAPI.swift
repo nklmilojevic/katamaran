@@ -298,7 +298,7 @@ struct StatsSample: Equatable {
         return (r(netRx, prev.netRx), r(netTx, prev.netTx), r(blockRead, prev.blockRead), r(blockWrite, prev.blockWrite))
     }
 
-    static func parse(_ data: Data) throws -> (current: StatsSample, previous: StatsSample?) {
+    static func parse(_ data: Data) throws -> (current: StatsSample, previousCPUReading: StatsSample?) {
         let raw = try JSONDecoder().decode(RawStats.self, from: data)
         let mem = raw.memory_stats
         // EXTERNAL: Page cache doesn't count, as in `docker stats` (cgroup v2, then v1).
@@ -326,13 +326,13 @@ struct StatsSample: Equatable {
         }
         let now = raw.read.flatMap(parseDockerDate) ?? Date()
         let current = sample(raw.cpu_stats, read: now)
-        let previous: StatsSample?
+        let previousCPUReading: StatsSample?
         if let pre = raw.precpu_stats, (pre.system_cpu_usage ?? 0) > 0 {
-            previous = sample(pre, read: raw.preread.flatMap(parseDockerDate) ?? now.addingTimeInterval(-1))
+            previousCPUReading = sample(pre, read: raw.preread.flatMap(parseDockerDate) ?? now.addingTimeInterval(-1))
         } else {
-            previous = nil
+            previousCPUReading = nil
         }
-        return (current, previous)
+        return (current, previousCPUReading)
     }
 
     private struct RawStats: Decodable {

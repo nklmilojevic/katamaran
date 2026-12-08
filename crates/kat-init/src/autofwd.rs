@@ -75,10 +75,13 @@ pub(crate) fn is_local_or_unspecified(a: &IpAddr) -> bool {
         )
 }
 
+// EXTERNAL: Linux `/proc/<pid>/comm` and `cmdline` are spoofable; callers must
+// populate `verified_docker_proxy_sockets` from verified root-namespace
+// `docker-proxy` process identity and held socket inodes (see `linux/autofwd.rs::docker_proxies_in`).
 pub fn published_loopback(
     root: &BTreeSet<u16>,
     listeners: &[Listener],
-    held: &BTreeMap<(IpAddr, u16, u32), SocketAddr>,
+    verified_docker_proxy_sockets: &BTreeMap<(IpAddr, u16, u32), SocketAddr>,
 ) -> BTreeMap<u16, Route> {
     let mut sorted: Vec<(&Listener, SocketAddr)> = listeners
         .iter()
@@ -90,7 +93,7 @@ pub fn published_loopback(
         })
         .filter_map(|l| {
             let key = (normalize_ip(l.addr), l.port, l.inode);
-            let target = *held.get(&key)?;
+            let target = *verified_docker_proxy_sockets.get(&key)?;
             if target.port() == 0 || is_local_or_unspecified(&target.ip()) {
                 return None;
             }

@@ -12,7 +12,7 @@ fn fast_config() -> WatchConfig {
     WatchConfig {
         connect_timeout: Duration::from_secs(2),
         list_timeout: Duration::from_secs(2),
-        stop_check_interval: Duration::from_millis(25),
+        socket_read_timeout_slice: Duration::from_millis(25),
         watch_timeout_secs: 30,
         watch_read_timeout: Duration::from_secs(2),
         min_clean_watch_duration: Duration::from_millis(50),

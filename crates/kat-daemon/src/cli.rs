@@ -475,7 +475,7 @@ enum ConfigTarget {
     Daemon(Client),
     Offline {
         _config_lock: std::fs::File,
-        _disk_lock: Option<std::fs::File>,
+        _disk_lock: Option<config::DiskLock>,
     },
 }
 

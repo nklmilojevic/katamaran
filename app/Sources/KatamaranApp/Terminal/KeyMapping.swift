@@ -172,11 +172,11 @@ enum KeyMapping {
 }
 
 enum KeyMods {
-    static let shift: UInt8 = 1
-    static let alt: UInt8 = 2
-    static let ctrl: UInt8 = 4
-    static let superKey: UInt8 = 8
-    static let capsLock: UInt8 = 64
+    static let shift = UInt8(KAT_MOD_SHIFT)
+    static let alt = UInt8(KAT_MOD_ALT)
+    static let ctrl = UInt8(KAT_MOD_CTRL)
+    static let superKey = UInt8(KAT_MOD_SUPER)
+    static let capsLock = UInt8(KAT_MOD_CAPS_LOCK)
 }
 
 enum KeyActionCode {
@@ -206,8 +206,8 @@ enum MouseButtonCode {
 }
 
 enum MouseOutcome {
-    static let none: UInt8 = 0
-    static let reported: UInt8 = 1
-    static let selectionChanged: UInt8 = 2
-    static let selectionDone: UInt8 = 3
+    static let none = UInt8(KAT_MOUSE_NONE)
+    static let reported = UInt8(KAT_MOUSE_REPORTED)
+    static let selectionChanged = UInt8(KAT_MOUSE_SELECTION_CHANGED)
+    static let selectionDone = UInt8(KAT_MOUSE_SELECTION_DONE)
 }

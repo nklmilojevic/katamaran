@@ -95,7 +95,7 @@ impl K8s {
                 .write_required(&K8sMsg::ResetQueued)
                 .map_err(|e| not_started(format!("send reset queued notice: {e}")))?;
         }
-        let _guard = try_lock_with_deadline(
+        let op = try_lock_with_deadline(
             &self.op_lock,
             OP_LOCK_WAIT_TIMEOUT,
             PROGRESS_HEARTBEAT_INTERVAL,
@@ -124,7 +124,7 @@ impl K8s {
             || SHUTTING_DOWN.load(Ordering::SeqCst) || writer.failed(),
             &mut |msg| writer.write_progress(msg),
             |progress| {
-                self.stop_locked_with_progress(progress)?;
+                self.stop_locked_with_progress(&op, progress)?;
                 ensure_no_unreaped_k3s()
             },
             |progress| preflight_containerd_for_reset(&self.reaper, progress),
