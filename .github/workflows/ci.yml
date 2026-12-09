@@ -66,11 +66,14 @@ jobs:
           KATAMARAN_TEST_LO0_ALIAS: 172.16.254.200
           KATAMARAN_REQUIRE_LO0_ALIAS: '1'
           KATAMARAN_REQUIRE_GVPROXY: '1'
-        run: cargo nextest run --locked --profile ci
+        run: |
+          cargo nextest run --locked --profile ci
+          cargo test --doc --locked
       - name: Vendor libkrun & fuzz smoke tests
         run: |
           cargo check --manifest-path vendor/libkrun/Cargo.toml -p krun-devices --features fuzz --locked
           cargo nextest run --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked --config-file .config/nextest.toml --profile ci
+          cargo test --doc --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked
           cargo nextest run --locked --profile ci -p kat-proto -p kat-nfs --test fuzz_smoke
           cargo check --manifest-path fuzz/Cargo.toml --bins --locked
       - name: Swift app tests
@@ -105,7 +108,9 @@ jobs:
           cargo clippy --locked -p kat-init -p kat-proto \
             --all-targets -- -D warnings
       - name: Rust unit tests (kat-init, kat-proto)
-        run: cargo nextest run --locked --profile ci -p kat-init -p kat-proto
+        run: |
+          cargo nextest run --locked --profile ci -p kat-init -p kat-proto
+          cargo test --doc --locked -p kat-init -p kat-proto
       - name: Go tests (scripts/netperf)
         run: go -C scripts/netperf test ./...
 
