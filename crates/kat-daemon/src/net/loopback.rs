@@ -432,11 +432,14 @@ pub(super) fn bind_darwin_lo0(ip: Ipv4Addr, port: u16) -> io::Result<TcpListener
 pub(crate) fn try_test_low_port<T, E: std::fmt::Debug>(
     mut f: impl FnMut(u16) -> Result<T, E>,
 ) -> (u16, T) {
-    static NEXT: Mutex<u16> = Mutex::new(1023);
+    static NEXT: Mutex<u16> = Mutex::new(0);
     let mut last_err = None;
     for _ in 0..512 {
         let port = {
             let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+            if *next == 0 {
+                *next = 1023 - ((std::process::id() % 128) as u16) * 4;
+            }
             let p = *next;
             *next = if p <= 512 { 1023 } else { p - 1 };
             p

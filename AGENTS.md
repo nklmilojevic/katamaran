@@ -137,10 +137,10 @@ If a mechanism requires **more than 3 consecutive bugfix commits** to plug edge 
 ## 5. Build, Format & Verification Quick Reference
 
 - Format Rust workspace (never touches `vendor/libkrun`): `cargo --locked xtask fmt`
-- Run Rust unit tests: `cargo test --workspace --locked`
+- Run Rust unit tests: `cargo nextest run --locked` (falls back to `cargo test --locked` if `cargo-nextest` is not installed)
 - Run Rust lint checks: `cargo clippy --locked --all-targets -- -D warnings`
 - Verify vendor patches, comments & build `gvproxy`: `cargo --locked xtask check-patches`, `cargo --locked xtask check-comments`, `cargo --locked xtask gvproxy`
-- Run `vendor/libkrun` & fuzz smoke tests: `cargo test --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked`, `cargo test --manifest-path vendor/libkrun/Cargo.toml -p krun-devices --features fuzz --locked fuzz_smoke`, `cargo test --locked -p kat-proto -p kat-nfs --test fuzz_smoke`
+- Run `vendor/libkrun` & fuzz smoke tests: `cargo nextest run --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked --config-file .config/nextest.toml`, `cargo nextest run --manifest-path vendor/libkrun/Cargo.toml -p krun-devices --features fuzz --locked --config-file .config/nextest.toml fuzz_smoke`, `cargo nextest run --locked -p kat-proto -p kat-nfs --test fuzz_smoke`
 - Check guest `kat-init` Linux cross-build: `cargo check --locked -p kat-init --target aarch64-unknown-linux-musl`
 - Run Swift app tests: `cargo build --locked -p kat-term && KAT_TERM_LIB_DIR="$PWD/target/debug" swift test --package-path app`
 - Build host + guest binaries: `cargo --locked xtask build`

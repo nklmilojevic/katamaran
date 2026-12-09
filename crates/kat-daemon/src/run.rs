@@ -1466,7 +1466,7 @@ mod tests {
         use std::net::{Ipv4Addr, TcpListener};
         let _port_guard = SPAWN_PORT_LOCK.read().unwrap_or_else(|e| e.into_inner());
 
-        let mut next = 41_000 + ((std::process::id() % 1000) as u16) * 16;
+        let mut next = 20_000 + ((std::process::id() % 125) as u16) * 16;
         let mut bind_fresh = || loop {
             let port = next;
             next += 1;
@@ -1657,7 +1657,7 @@ mod tests {
         });
 
         // EXTERNAL: macOS lacks `SOCK_CLOEXEC`, so avoiding throwaway probe sockets prevents parallel test subprocesses from inheriting them.
-        let mut next_port = 38_000 + ((std::process::id() % 1000) as u16) * 16;
+        let mut next_port = 22_000 + ((std::process::id() % 125) as u16) * 16;
         let mut free_port = || {
             loop {
                 let candidate = next_port;
@@ -1827,7 +1827,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let mut next_port = 22_000 + ((std::process::id() % 1000) as u16) * 8;
+        let mut next_port = 24_000 + ((std::process::id() % 250) as u16) * 8;
         let mut free_port = || loop {
             let candidate = next_port;
             next_port += 1;
@@ -1909,7 +1909,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let mut next_port = 26_000 + ((std::process::id() % 1000) as u16) * 16;
+        let mut next_port = 26_000 + ((std::process::id() % 250) as u16) * 16;
         let mut free_port = || loop {
             let candidate = next_port;
             next_port += 1;
