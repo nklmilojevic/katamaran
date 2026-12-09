@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.13.1 - 2026-12-09
+
+This release updates the YAML parser and improves the documentation. It has no changes that need action from you.
+
+### Other changes
+
+- Update the YAML parser `serde-saphyr` to 3.0.0. Error messages for aliases and `!include` files now show the source locations more clearly.
+- Correct the documentation for architecture, build from source, configuration, file sharing, machines, and Kubernetes. The standalone NFS example now uses a private socket directory.
+- Remove dead code and replace fixed numbers with named constants in the code base. Behavior does not change.
+
 ## v0.13.0 - 2026-12-06
 
 This release raises the default guest limits for inotify and memory maps. It also adds a `sysctls` setting, so you can set your own guest kernel parameters.
