@@ -772,9 +772,7 @@ fn gvproxy_forwarder_api_round_trip() {
     let gv_dir = gv.api_socket.parent().unwrap().to_path_buf();
     let _guest = SyntheticGuest::start(&gv_dir, &gv.network().socket);
 
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
+    let port = free_high_port();
 
     let mut api = GvproxyApi::new(gv.api_socket.clone(), GUEST);
     api.expose(TCP, port).unwrap();
@@ -1237,6 +1235,32 @@ fn accept_unix_until_stop(
     }
 }
 
+// EXTERNAL: macOS XNU `AF_UNIX` blocking `read()` can miss the wakeup from a concurrent peer `shutdown(SHUT_WR)` while `SS_CANTRCVMORE` is already set; non-blocking reads with a bounded `poll()` avoid hanging until close.
+fn read_unix_to_end(conn: &mut UnixStream, stop: &AtomicBool) -> Vec<u8> {
+    let _ = conn.set_nonblocking(true);
+    let mut data = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        match conn.read(&mut tmp) {
+            Ok(0) => return data,
+            Ok(n) => data.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if stop.load(Ordering::SeqCst) {
+                    return data;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: conn.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let _ = unsafe { libc::poll(&mut pfd, 1, 20) };
+            }
+            Err(_) => return data,
+        }
+    }
+}
+
 fn read_http_request(conn: &mut UnixStream) -> Option<(String, String)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
@@ -1341,8 +1365,8 @@ impl FakeGvproxy {
                                 let p_stop2 = p_stop.clone();
                                 let t = thread::spawn(move || {
                                     while let Some(mut c) = accept_unix_until_stop(&ul, &p_stop2) {
-                                        let mut data = Vec::new();
-                                        let _ = c.read_to_end(&mut data);
+                                        let data = read_unix_to_end(&mut c, &p_stop2);
+                                        let _ = c.set_nonblocking(false);
                                         let _ = c.write_all(b"gv:");
                                         let _ = c.write_all(&data);
                                         let _ = c.shutdown(std::net::Shutdown::Write);
@@ -1423,7 +1447,7 @@ fn tcp_echo(addr: Ipv4Addr, port: u16, msg: &str) -> String {
     out
 }
 
-// EXTERNAL: macOS default ephemeral port range is `49152..=65535`.
+// EXTERNAL: macOS default ephemeral port range is `49152..=65535` and `socket()` + `FIOCLEX` is non-atomic across parallel test spawns.
 fn free_high_port() -> u16 {
     static NEXT: Mutex<u16> = Mutex::new(0);
     let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1437,7 +1461,12 @@ fn free_high_port() -> u16 {
         } else {
             candidate + 1
         };
-        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, candidate)).is_ok() {
+        if TcpStream::connect_timeout(
+            &std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, candidate)),
+            Duration::from_millis(20),
+        )
+        .is_err()
+        {
             return candidate;
         }
     }

@@ -119,7 +119,7 @@ fn fake_per_port_server(dir: &Path, port: u16) -> MockUnixServer {
 fn add_free_port(fwd: &mut AutoForwards) -> u16 {
     use std::sync::atomic::AtomicU16;
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = (std::process::id() % 8_000) as u16;
+    let base = ((std::process::id() % 625) as u16) * 16;
     for _ in 0..256 {
         let off = NEXT.fetch_add(1, Ordering::Relaxed);
         let port = 36_000u16 + (base.wrapping_add(off) % 10_000);
