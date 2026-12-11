@@ -22,7 +22,7 @@ kat-proto = { path = "crates/kat-proto" }
 kat-vmm = { path = "crates/kat-vmm" }
 kat-nfs = { path = "crates/kat-nfs" }
 # libghostty-vt (Ghostty's terminal engine), prebuilt: no Zig needed.
-ghostty-vt-rs-sys = "0.3.0"
+ghostty-vt-rs-sys = "0.4.0"
 
 [profile.release]
 lto = true
