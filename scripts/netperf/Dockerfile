@@ -1,5 +1,5 @@
 # The container side of scripts/netperf.sh: curl, and the netperf tool as
 # upload and latency client and as the server behind a published port.
-FROM alpine:3.25.0
+FROM alpine:3.25.1
 RUN apk add --no-cache curl iproute2-ss
 COPY netperf-linux /usr/local/bin/netperf
