@@ -4,16 +4,19 @@
 //! PCI root and virtio-pci registration for the x86_64 KVM backend.
 
 use std::fmt::{Display, Formatter};
+use std::io;
 use std::sync::{Arc, Mutex};
 
 use devices::Bus;
 use devices::pci::{
-    BarWindow, ConfigMechanism1, Ecam, PciAddress, PciFunction, PciIntxLine, PciRootError,
+    BarWindow, ConfigMechanism1, Ecam, PciAddress, PciFunction, PciIntxLine, PciQueueNotifications,
+    PciRootError,
 };
 use devices::virtio::{
     CreatePciTransportError, VIRTIO_PCI_BAR0_SIZE, VirtioDevice, VirtioPciTransport,
 };
-use kvm_ioctls::VmFd;
+use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
+use utils::eventfd::EventFd;
 use vm_memory::GuestMemoryMmap;
 
 use crate::vmm::device_manager::irq::IrqAllocator;
@@ -59,6 +62,33 @@ impl PciIntxLine for KvmPciIntxLine {
         self.vm
             .set_irq_line(self.gsi, asserted)
             .map_err(|err| std::io::Error::from_raw_os_error(err.errno()))
+    }
+}
+
+/// Registers a function's queue notify addresses as KVM ioeventfds.
+struct KvmQueueNotifications {
+    vm: Arc<VmFd>,
+    events: Vec<(u64, Arc<EventFd>)>,
+}
+
+impl PciQueueNotifications for KvmQueueNotifications {
+    fn relocate(&self, from: Option<u64>, to: Option<u64>) -> io::Result<()> {
+        let errno = |err: kvm_ioctls::Error| io::Error::from_raw_os_error(err.errno());
+        if let Some(base) = from {
+            for (offset, event) in &self.events {
+                self.vm
+                    .unregister_ioevent(event, &IoEventAddress::Mmio(base + offset), NoDatamatch)
+                    .map_err(errno)?;
+            }
+        }
+        if let Some(base) = to {
+            for (offset, event) in &self.events {
+                self.vm
+                    .register_ioevent(event, &IoEventAddress::Mmio(base + offset), NoDatamatch)
+                    .map_err(errno)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -116,8 +146,11 @@ impl PciHostManager {
             return Err(Error::IrqsExhausted);
         }
         let irq = self.irqs.alloc().map_err(|_| Error::IrqsExhausted)?;
-        let intx_line = Arc::new(KvmPciIntxLine { vm, gsi: irq });
-        let transport = VirtioPciTransport::new(
+        let intx_line = Arc::new(KvmPciIntxLine {
+            vm: vm.clone(),
+            gsi: irq,
+        });
+        let mut transport = VirtioPciTransport::new(
             guest_memory,
             device,
             irq as u8,
@@ -126,6 +159,8 @@ impl PciHostManager {
             bar_base as u32,
         )
         .map_err(Error::CreateTransport)?;
+        let events = transport.queue_notify_events();
+        transport.set_queue_notifications(Arc::new(KvmQueueNotifications { vm, events }));
 
         let function: Arc<Mutex<dyn PciFunction>> = Arc::new(Mutex::new(transport));
         self.root
@@ -231,7 +266,7 @@ mod tests {
         let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
         let _kvmioapic = KvmIoapic::new(vm.fd()).unwrap();
 
-        let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX);
+        let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
         let mut mmio = MMIODeviceManager::new(&mut 0xd000_0000, irqs.clone());
         let mut pci = PciHostManager::new(irqs);
 
@@ -243,19 +278,27 @@ mod tests {
             dummy_device(),
         )
         .unwrap();
-        let (_, mmio_irq) = mmio
-            .register_mmio_device(vm.fd(), transport, 0, "rtc".to_string())
-            .unwrap();
+        let (_, mmio_irq) = mmio.register_mmio_device(vm.fd(), transport, 0).unwrap();
         let first = pci
             .register_virtio_device(vm.fd_shared(), guest_mem.clone(), dummy_device())
             .unwrap();
         let second = pci
+            .register_virtio_device(vm.fd_shared(), guest_mem.clone(), dummy_device())
+            .unwrap();
+        // The third PCI device would land on IRQ_RTC_CMOS and is pushed past
+        // it; allocation continues normally afterwards.
+        let third = pci
+            .register_virtio_device(vm.fd_shared(), guest_mem.clone(), dummy_device())
+            .unwrap();
+        let fourth = pci
             .register_virtio_device(vm.fd_shared(), guest_mem, dummy_device())
             .unwrap();
 
         assert_eq!(mmio_irq, arch::IRQ_BASE);
         assert_eq!(first.gsi, arch::IRQ_BASE + 1);
         assert_eq!(second.gsi, arch::IRQ_BASE + 2);
+        assert_eq!(third.gsi, arch::IRQ_RTC_CMOS + 1);
+        assert_eq!(fourth.gsi, arch::IRQ_RTC_CMOS + 2);
     }
 
     #[test]
@@ -264,7 +307,7 @@ mod tests {
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
         let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
 
-        let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_BASE);
+        let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_BASE, &[]);
         // Another manager already took the only IRQ.
         irqs.alloc().unwrap();
         let mut pci = PciHostManager::new(irqs);

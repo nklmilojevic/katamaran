@@ -5,11 +5,11 @@
 //! These are used by [`Builder::from_oci_json`](super::Builder::from_oci_json)
 //! to accept external OCI configs. Unknown fields are silently ignored.
 //! krun-specific extensions will go here rather than polluting
-//! [`ConfigSchema`](super::init_schema::ConfigSchema).
+//! [`ConfigSchema`](krun_init_common::init_schema::ConfigSchema).
 
 use serde::Deserialize;
 
-use crate::init_schema::{ConfigSchema, Mount, ProcessConfig};
+use krun_init_common::init_schema::{ConfigSchema, Mount, ProcessConfig, Resource, Rlimit, User};
 
 /// OCI runtime-spec "process" object.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -18,6 +18,17 @@ pub(crate) struct OciProcess {
     pub args: Vec<String>,
     pub env: Vec<String>,
     pub cwd: Option<String>,
+    pub user: Option<User>,
+    pub rlimits: Vec<OciRlimit>,
+}
+
+/// OCI runtime-spec "rlimit" object.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct OciRlimit {
+    #[serde(rename = "type")]
+    pub resource: Resource,
+    pub soft: u64,
+    pub hard: u64,
 }
 
 /// OCI runtime-spec "mount" object.
@@ -35,6 +46,7 @@ pub(crate) struct OciMount {
 #[serde(default)]
 pub(crate) struct OciSchema {
     pub process: OciProcess,
+    pub hostname: Option<String>,
     pub mounts: Vec<OciMount>,
 }
 
@@ -44,17 +56,29 @@ impl From<OciSchema> for ConfigSchema {
             process: ProcessConfig {
                 args: oci.process.args,
                 env: oci.process.env,
-                cwd: oci.process.cwd,
+                cwd: oci.process.cwd.map(String::into_bytes),
+                user: oci.process.user,
             },
+            hostname: oci.hostname,
             mounts: oci
                 .mounts
                 .into_iter()
                 .filter_map(|m| {
                     Some(Mount {
-                        destination: m.destination,
+                        destination: m.destination.into_bytes(),
                         fs_type: m.fs_type?,
-                        source: m.source.unwrap_or_default(),
+                        source: m.source.unwrap_or_default().into_bytes(),
                     })
+                })
+                .collect(),
+            rlimits: oci
+                .process
+                .rlimits
+                .into_iter()
+                .map(|r| Rlimit {
+                    resource: r.resource,
+                    soft: r.soft,
+                    hard: r.hard,
                 })
                 .collect(),
             ..Default::default()

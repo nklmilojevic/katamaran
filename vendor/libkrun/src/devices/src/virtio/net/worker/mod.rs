@@ -1,5 +1,5 @@
 #[cfg(unix)]
-mod inline_tx;
+pub(crate) mod inline_tx;
 #[cfg(unix)]
 mod inproc;
 #[cfg(unix)]

@@ -1,0 +1,151 @@
+Subject: virtio/balloon: macOS 2 MiB reclaim blocks, small-report fast release, and reset drain
+
+diff --git a/src/devices/src/virtio/balloon/device.rs b/src/devices/src/virtio/balloon/device.rs
+index 96a7ebfb..8f5ef378 100644
+--- a/src/devices/src/virtio/balloon/device.rs
++++ b/src/devices/src/virtio/balloon/device.rs
+@@ -66,8 +66,11 @@ impl FreeRange {
+         })
+     }
+ 
+-    pub(super) fn guest_end(&self) -> GuestAddress {
+-        GuestAddress(self.guest_addr.0 + self.len as u64)
++    pub(super) fn guest_end(&self) -> Option<GuestAddress> {
++        self.guest_addr
++            .0
++            .checked_add(self.len as u64)
++            .map(GuestAddress)
+     }
+ }
+ 
+@@ -78,11 +81,14 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
+     // address.
+     ranges.sort_unstable_by_key(|range| range.guest_addr);
+     ranges.dedup_by(|next, prev| {
+-        if prev.guest_end() != next.guest_addr {
++        if prev.guest_end() != Some(next.guest_addr) {
+             return false;
+         }
+         // Two regions can be adjacent in guest memory without being adjacent in the VMM's.
+-        let Some(merged) = FreeRange::new(mem, prev.guest_addr, prev.len + next.len) else {
++        let Some(merged_len) = prev.len.checked_add(next.len) else {
++            return false;
++        };
++        let Some(merged) = FreeRange::new(mem, prev.guest_addr, merged_len) else {
+             return false;
+         };
+         *prev = merged;
+diff --git a/src/devices/src/virtio/balloon/macos.rs b/src/devices/src/virtio/balloon/macos.rs
+index c7ff3040..311fa898 100644
+--- a/src/devices/src/virtio/balloon/macos.rs
++++ b/src/devices/src/virtio/balloon/macos.rs
+@@ -67,10 +67,7 @@ impl FreePageReclaim {
+         head: u16,
+         ranges: Vec<FreeRange>,
+     ) -> bool {
+-        self.release_with(mem, head, ranges, |range| {
+-            // SAFETY: the range is guest memory, whose contents the guest has given up.
+-            unsafe { libc::madvise(range.host_addr.cast(), range.len, libc::MADV_FREE) };
+-        })
++        self.release_with(mem, head, ranges, release_pages)
+     }
+ 
+     /// Like [`FreePageReclaim::release`], with `discard` giving back each run of adjacent ranges
+@@ -91,7 +88,7 @@ impl FreePageReclaim {
+         }
+         let reclaim_ranges = coalesce(mem, reclaimed)
+             .iter()
+-            .map(|range| range.guest_addr.0..range.guest_end().0)
++            .filter_map(|range| Some(range.guest_addr.0..range.guest_end()?.0))
+             .collect();
+         self.submit(head, reclaim_ranges)
+     }
+@@ -188,6 +185,41 @@ fn reclaim(
+     }
+ }
+ 
++/// Gives the pages of a range that isn't reclaimed back to the host.
++///
++/// XNU ignores madvise() for pages that the guest faulted in while the hypervisor maps them: they
++/// stay dirty and in the footprint, and the system can't take them. So the range is unmapped from
++/// the guest first and mapped again afterwards, which the guest doesn't notice: it doesn't touch
++/// reported pages before the report is used. MADV_FREE then takes the pages out of the footprint,
++/// and a later access by the guest counts them again. MADV_FREE_REUSABLE doesn't: the pages that
++/// the guest writes to again stay out of the footprint until memory pressure makes the system
++/// account for them, so the footprint keeps growing after each pressure spike.
++///
++/// Without the hypervisor (in the tests), the pages are madvise()d with MADV_FREE_REUSABLE, which
++/// takes the pages that the VMM itself wrote to out of the footprint.
++fn release_pages(range: &FreeRange) {
++    if let Err(e) =
++        hvf::discard_guest_pages(range.guest_addr.0, range.host_addr, range.len, |unmapped| {
++            let advice = if unmapped {
++                libc::MADV_FREE
++            } else {
++                libc::MADV_FREE_REUSABLE
++            };
++            // SAFETY: the range is guest memory whose contents the guest has given up;
++            // when `unmapped` is true, Stage-2 is unmapped under the Stage-2 lock.
++            unsafe { libc::madvise(range.host_addr.cast(), range.len, advice) };
++        })
++    {
++        error!(
++            "balloon: Stage-2 discard failed: guest_addr={:#x} len={} err={e}",
++            range.guest_addr.0, range.len
++        );
++        if matches!(e, hvf::Error::MemoryMap) {
++            std::process::abort();
++        }
++    }
++}
++
+ /// Smaller or unaligned reports are only madvise()d, so that the guest can't make the VMM split
+ /// the stage-2 mapping of its RAM into small pieces, and because the VMM only replaces whole
+ /// blocks. Linux reports 2 MiB blocks by default.
+@@ -326,6 +358,7 @@ mod tests {
+         assert!(reclaimable(GuestAddress(0x8000_0000), 2 << 20));
+         assert!(reclaimable(GuestAddress(0x8020_0000), 4 << 20));
+         assert!(!reclaimable(GuestAddress(0x8000_0000), 0));
++        assert!(!reclaimable(GuestAddress(0x8000_0000), 64 << 10));
+         assert!(!reclaimable(GuestAddress(0x8000_0000), 1 << 20));
+         assert!(!reclaimable(GuestAddress(0x8000_0000), 3 << 20));
+         assert!(!reclaimable(GuestAddress(0x8010_0000), 2 << 20));
+@@ -732,15 +765,19 @@ mod tests {
+         dev.report(&report);
+         assert!(dev.balloon.process_frq());
+ 
+-        // MADV_FREE clears the modified state of the pages without marking them as reusable,
+-        // which MADV_FREE_REUSABLE does. MADV_DONTNEED doesn't touch it.
++        // MADV_FREE_REUSABLE clears the modified state of the pages and marks them as reusable,
++        // which takes them out of the footprint. MADV_FREE only does the former.
+         let pages = page_query::pages(host_addr, PAGES * PAGE);
+         for (block, pages) in pages.chunks(pages.len() / PAGES).enumerate() {
+             let is_released = released
+                 .iter()
+                 .any(|&(first, blocks)| (first..first + blocks).contains(&block));
+             for &(modified, reusable) in pages {
+-                assert_eq!((modified, reusable), (!is_released, false), "page {block}");
++                assert_eq!(
++                    (modified, reusable),
++                    (!is_released, is_released),
++                    "page {block}"
++                );
+             }
+         }
+     }
+diff --git a/src/devices/src/virtio/balloon/mod.rs b/src/devices/src/virtio/balloon/mod.rs
+index d5d5bd09..6fac7c16 100644
+--- a/src/devices/src/virtio/balloon/mod.rs
++++ b/src/devices/src/virtio/balloon/mod.rs
+@@ -41,8 +41,9 @@ mod defs {
+ #[repr(u32)]
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub enum FreePageReportingMode {
+-    /// madvise() the reported pages on Linux and macOS, and DiscardVirtualMemory() them on
+-    /// Windows. On macOS, this doesn't release the pages that the guest has written to.
++    /// madvise() the reported pages on Linux and macOS (on macOS with the pages unmapped from
++    /// the guest, without which XNU ignores the advice for pages the guest wrote to), and
++    /// DiscardVirtualMemory() them on Windows.
+     #[default]
+     Default = 0,
+     /// On macOS, have the VMM replace the reported pages with fresh memory, which releases them

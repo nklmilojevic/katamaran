@@ -1,0 +1,817 @@
+Subject: virtio/vsock: kernel-only Unix/TCP listeners, batched recvmsg RX, credit requests, and socket tuning
+
+diff --git a/src/devices/src/virtio/vsock/kernel_peer.rs b/src/devices/src/virtio/vsock/kernel_peer.rs
+new file mode 100644
+index 00000000..d00bf1f3
+--- /dev/null
++++ b/src/devices/src/virtio/vsock/kernel_peer.rs
+@@ -0,0 +1,187 @@
++//! Host listeners that only the host kernel may connect to.
++//!
++//! Some host listeners serve a client inside the host kernel, such as the
++//! macOS NFS client. A socket the kernel connects by itself has no owning
++//! process: macOS reports peer pid 0 (`kernel_task`), and so does Linux. Any
++//! user process has a pid of its own, root's included, so a pid of 0 admits
++//! the kernel and nobody else.
++//!
++//! Such a listener is a Unix socket, or a TCP port on 127.0.0.1 whose number
++//! is written to the listener's path. A TCP peer has no peer credentials,
++//! but over loopback macOS reports the pid owning the other end with the
++//! private `TCP_PEER_PID` option.
++
++#[cfg(target_os = "macos")]
++use std::net::Ipv4Addr;
++use std::os::unix::io::RawFd;
++use std::path::{Path, PathBuf};
++use std::sync::Mutex;
++
++static KERNEL_ONLY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
++static LOOPBACK_TCP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
++
++/// Admit only the kernel on the listener bound at `path`.
++pub fn restrict_to_kernel(path: &Path) {
++    let mut paths = KERNEL_ONLY.lock().unwrap();
++    if !paths.iter().any(|p| p == path) {
++        paths.push(path.to_path_buf());
++    }
++}
++
++/// Listen on a TCP port of 127.0.0.1 instead of a Unix socket at `path`,
++/// and write the port's number to `path`.
++pub fn listen_on_loopback_tcp(path: &Path) {
++    let mut paths = LOOPBACK_TCP.lock().unwrap();
++    if !paths.iter().any(|p| p == path) {
++        paths.push(path.to_path_buf());
++    }
++}
++
++pub fn is_loopback_tcp(path: &Path) -> bool {
++    LOOPBACK_TCP.lock().unwrap().iter().any(|p| p == path)
++}
++
++/// Whether a connection accepted on the listener at `path` may proceed.
++pub fn admits(path: &Path, fd: RawFd) -> bool {
++    let restricted = KERNEL_ONLY.lock().unwrap().iter().any(|p| p == path);
++    if !restricted {
++        return true;
++    }
++    if is_loopback_tcp(path) {
++        tcp_peer_pid(fd) == Some(0)
++    } else {
++        peer_pid(fd) == Some(0)
++    }
++}
++
++/// `TCP_PEER_PID` in xnu's `tcp_private.h`.
++#[cfg(target_os = "macos")]
++const TCP_PEER_PID: libc::c_int = 0x204;
++
++#[cfg(target_os = "macos")]
++fn is_loopback(fd: RawFd, peer: bool) -> bool {
++    let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
++    let mut len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
++    let sap = &mut sa as *mut libc::sockaddr_in as *mut libc::sockaddr;
++    // SAFETY: the call writes at most `len` bytes into `sa`.
++    let rc = unsafe {
++        if peer {
++            libc::getpeername(fd, sap, &mut len)
++        } else {
++            libc::getsockname(fd, sap, &mut len)
++        }
++    };
++    rc == 0
++        && sa.sin_family as i32 == libc::AF_INET
++        && u32::from_be(sa.sin_addr.s_addr) == u32::from(Ipv4Addr::LOCALHOST)
++}
++
++/// The pid owning the other end of a TCP connection over 127.0.0.1.
++#[cfg(target_os = "macos")]
++fn tcp_peer_pid(fd: RawFd) -> Option<libc::pid_t> {
++    if !is_loopback(fd, false) || !is_loopback(fd, true) {
++        return None;
++    }
++    let mut pid: libc::pid_t = -1;
++    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
++    // SAFETY: getsockopt writes at most `len` bytes into `pid`.
++    let rc = unsafe {
++        libc::getsockopt(
++            fd,
++            libc::IPPROTO_TCP,
++            TCP_PEER_PID,
++            &mut pid as *mut libc::pid_t as *mut libc::c_void,
++            &mut len,
++        )
++    };
++    (rc == 0).then_some(pid)
++}
++
++#[cfg(not(target_os = "macos"))]
++fn tcp_peer_pid(_fd: RawFd) -> Option<libc::pid_t> {
++    None
++}
++
++#[cfg(target_os = "macos")]
++fn peer_pid(fd: RawFd) -> Option<libc::pid_t> {
++    let mut pid: libc::pid_t = -1;
++    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
++    // SAFETY: getsockopt writes at most `len` bytes into `pid`.
++    let rc = unsafe {
++        libc::getsockopt(
++            fd,
++            libc::SOL_LOCAL,
++            libc::LOCAL_PEERPID,
++            &mut pid as *mut libc::pid_t as *mut libc::c_void,
++            &mut len,
++        )
++    };
++    (rc == 0).then_some(pid)
++}
++
++#[cfg(target_os = "linux")]
++fn peer_pid(fd: RawFd) -> Option<libc::pid_t> {
++    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
++    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
++    // SAFETY: getsockopt writes at most `len` bytes into `cred`.
++    let rc = unsafe {
++        libc::getsockopt(
++            fd,
++            libc::SOL_SOCKET,
++            libc::SO_PEERCRED,
++            &mut cred as *mut libc::ucred as *mut libc::c_void,
++            &mut len,
++        )
++    };
++    (rc == 0).then_some(cred.pid)
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "linux")))]
++fn peer_pid(_fd: RawFd) -> Option<libc::pid_t> {
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[cfg(target_os = "macos")]
++    use std::net::{TcpListener, TcpStream};
++    use std::os::unix::io::AsRawFd;
++    use std::os::unix::net::{UnixListener, UnixStream};
++
++    #[test]
++    fn user_processes_are_refused_on_restricted_listeners_only() {
++        let dir = std::env::temp_dir().join(format!("krun-kpeer-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("s");
++        let _ = std::fs::remove_file(&path);
++        let listener = UnixListener::bind(&path).unwrap();
++        let _client = UnixStream::connect(&path).unwrap();
++        let (conn, _) = listener.accept().unwrap();
++        assert_eq!(
++            peer_pid(conn.as_raw_fd()),
++            Some(std::process::id() as libc::pid_t)
++        );
++        assert!(admits(&path, conn.as_raw_fd()));
++        restrict_to_kernel(&path);
++        assert!(!admits(&path, conn.as_raw_fd()));
++        assert!(admits(&dir.join("other"), conn.as_raw_fd()));
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[cfg(target_os = "macos")]
++    #[test]
++    fn a_loopback_tcp_peer_is_a_user_process() {
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++        let (conn, _) = listener.accept().unwrap();
++        assert_eq!(
++            tcp_peer_pid(conn.as_raw_fd()),
++            Some(std::process::id() as libc::pid_t)
++        );
++        let path = std::env::temp_dir().join(format!("krun-kpeer-tcp-{}", std::process::id()));
++        listen_on_loopback_tcp(&path);
++        restrict_to_kernel(&path);
++        assert!(!admits(&path, conn.as_raw_fd()));
++    }
++}
+diff --git a/src/devices/src/virtio/vsock/mod.rs b/src/devices/src/virtio/vsock/mod.rs
+index 70cf1759..8aade322 100644
+--- a/src/devices/src/virtio/vsock/mod.rs
++++ b/src/devices/src/virtio/vsock/mod.rs
+@@ -7,6 +7,7 @@
+ 
+ mod device;
+ mod event_handler;
++pub mod kernel_peer;
+ mod muxer;
+ mod muxer_rxq;
+ mod muxer_thread;
+diff --git a/src/devices/src/virtio/vsock/muxer.rs b/src/devices/src/virtio/vsock/muxer.rs
+index ae619e10..4b29cc27 100644
+--- a/src/devices/src/virtio/vsock/muxer.rs
++++ b/src/devices/src/virtio/vsock/muxer.rs
+@@ -1166,6 +1166,19 @@ impl VsockMuxer {
+         }
+     }
+ 
++    fn process_op_credit_request(&self, pkt: &VsockPacket) {
++        debug!("OP_CREDIT_REQUEST");
++        let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
++        let update = self.proxy_map.read().unwrap().get(&id).map(|entry| {
++            let mut proxy = entry.lock().unwrap();
++            let update = proxy.send_credit_update();
++            self.prepare_proxy_update(entry.key, update)
++        });
++        if let Some(update) = update {
++            self.process_proxy_update(update);
++        }
++    }
++
+     fn process_op_credit_update(&self, pkt: &VsockPacket) {
+         debug!("OP_CREDIT_UPDATE");
+         let id: u64 = ((pkt.src_port() as u64) << 32) | (pkt.dst_port() as u64);
+@@ -1287,6 +1300,7 @@ impl VsockMuxer {
+             uapi::VSOCK_OP_REQUEST => self.process_op_request(pkt),
+             uapi::VSOCK_OP_RESPONSE => self.process_op_response(pkt),
+             uapi::VSOCK_OP_SHUTDOWN => self.process_op_shutdown(pkt),
++            uapi::VSOCK_OP_CREDIT_REQUEST => self.process_op_credit_request(pkt),
+             uapi::VSOCK_OP_CREDIT_UPDATE => self.process_op_credit_update(pkt),
+             uapi::VSOCK_OP_RW => self.process_stream_rw(pkt),
+             uapi::VSOCK_OP_RST => self.process_stream_rst(pkt),
+diff --git a/src/devices/src/virtio/vsock/proxy.rs b/src/devices/src/virtio/vsock/proxy.rs
+index 455d8fc5..41c1cfc8 100644
+--- a/src/devices/src/virtio/vsock/proxy.rs
++++ b/src/devices/src/virtio/vsock/proxy.rs
+@@ -177,6 +177,9 @@ pub trait Proxy: Send + AsRawFd {
+     }
+     fn accept(&mut self, req: TsiAcceptReq) -> ProxyUpdate;
+     fn update_peer_credit(&mut self, pkt: &VsockPacket) -> ProxyUpdate;
++    fn send_credit_update(&mut self) -> ProxyUpdate {
++        ProxyUpdate::default()
++    }
+     /// Announce a reverse connection to the guest. Returns whether the
+     /// announcement was delivered or queued; a proxy whose announcement
+     /// was dropped cannot be released by the guest.
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/batch.rs b/src/devices/src/virtio/vsock/unix_proxy/batch.rs
+new file mode 100644
+index 00000000..d660f4b0
+--- /dev/null
++++ b/src/devices/src/virtio/vsock/unix_proxy/batch.rs
+@@ -0,0 +1,225 @@
++//! Host-to-guest data for a Unix proxy: one `recvmsg` fills many guest
++//! receive buffers.
++//!
++//! Linux posts receive buffers of about 3.7 KiB, so receiving into one at a
++//! time costs a system call per 3.7 KiB, and that call is most of what the
++//! muxer thread does while the host streams data in. Here a batch of
++//! buffers is popped first, the socket is read once straight into all of
++//! them (bounded by the guest's credit), and the buffers that stayed empty
++//! go back to the queue.
++
++use std::io;
++use std::num::Wrapping;
++
++use super::super::defs::uapi;
++use super::super::packet::VsockPacket;
++use super::{AsRawFd, ProxyStatus, RecvPkt, UnixProxy};
++
++/// Guest buffers per `recvmsg`: about 230 KiB with Linux's buffer size.
++const BATCH: usize = 64;
++
++fn recv_into(fd: libc::c_int, iov: &mut [libc::iovec]) -> io::Result<RecvPkt> {
++    // SAFETY: a zeroed msghdr is valid; it points at `iov`, which lives
++    // across the call, and every iovec points at writable guest memory.
++    let n = unsafe {
++        let mut msg: libc::msghdr = std::mem::zeroed();
++        msg.msg_iov = iov.as_mut_ptr();
++        msg.msg_iovlen = iov.len() as _;
++        libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT)
++    };
++    match n {
++        n if n > 0 => Ok(RecvPkt::Read(n as usize)),
++        0 => Ok(RecvPkt::Close),
++        _ => {
++            let err = io::Error::last_os_error();
++            match err.raw_os_error() {
++                Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(RecvPkt::Error),
++                _ => Err(err),
++            }
++        }
++    }
++}
++
++/// How `got` bytes spread over buffers of the given sizes, in order.
++pub(crate) fn spread(got: usize, sizes: &[usize]) -> Vec<usize> {
++    let mut left = got;
++    sizes
++        .iter()
++        .map(|&s| {
++            let n = left.min(s);
++            left -= n;
++            n
++        })
++        .take_while(|&n| n > 0)
++        .collect()
++}
++
++/// Move what the host socket has into guest receive buffers. Returns
++/// whether any buffer was used and whether the guest's credit ran out,
++/// like the one-buffer-at-a-time loop it replaces.
++pub(crate) fn recv_pkts(proxy: &mut UnixProxy) -> (bool, bool) {
++    let mut have_used = false;
++    let mut wait_credit = false;
++    let queue = proxy.queue.clone();
++    let mut queue = queue.lock().unwrap();
++    let fd = proxy.fd.as_raw_fd();
++
++    while !proxy.host_read_closed {
++        let credit = proxy.peer_avail_credit();
++        if credit == 0 {
++            wait_credit = true;
++            break;
++        }
++
++        let mut room = credit;
++        let mut pkts: Vec<(u16, VsockPacket)> = Vec::with_capacity(BATCH);
++        let mut iov: Vec<libc::iovec> = Vec::with_capacity(BATCH);
++        let mut queue_empty = false;
++        while pkts.len() < BATCH && room > 0 {
++            let Some(head) = queue.pop(&proxy.mem) else {
++                queue_empty = true;
++                break;
++            };
++            let mut pkt = match VsockPacket::from_rx_virtq_head(&head) {
++                Ok(pkt) => pkt,
++                Err(e) => {
++                    debug!("recv_pkts: RX queue error: {e:?}");
++                    wait_credit = true;
++                    have_used = true;
++                    if let Err(e) = queue.add_used(&proxy.mem, head.index, 0) {
++                        error!("failed to add used elements to the queue: {e:?}");
++                    }
++                    continue;
++                }
++            };
++            let Some(buf) = pkt.buf_mut().filter(|b| !b.is_empty()) else {
++                wait_credit = true;
++                have_used = true;
++                if let Err(e) = queue.add_used(&proxy.mem, head.index, 0) {
++                    error!("failed to add used elements to the queue: {e:?}");
++                }
++                continue;
++            };
++            let len = buf.len().min(room);
++            room -= len;
++            iov.push(libc::iovec {
++                iov_base: buf.as_mut_ptr().cast(),
++                iov_len: len,
++            });
++            pkts.push((head.index, pkt));
++        }
++        if pkts.is_empty() {
++            if queue_empty {
++                proxy.rx_starved = true;
++            }
++            break;
++        }
++
++        let capacity = credit - room;
++        match recv_into(fd, &mut iov) {
++            Ok(RecvPkt::Read(got)) => {
++                let sizes: Vec<usize> = iov.iter().map(|v| v.iov_len).collect();
++                let filled = spread(got, &sizes);
++                let used_count = filled.len();
++                let mut iter = pkts.into_iter();
++                for cnt in filled {
++                    let (index, mut pkt) = iter.next().unwrap();
++                    proxy.rx_cnt += Wrapping(cnt as u32);
++                    proxy.init_data_pkt(&mut pkt);
++                    pkt.set_len(cnt as u32);
++                    let len = pkt.finish_rx().unwrap_or(0) as usize;
++                    proxy.push_cnt += Wrapping(len as u32);
++                    if let Err(e) = queue.add_used(&proxy.mem, index, len as u32) {
++                        error!("failed to add used elements to the queue: {e:?}");
++                    }
++                    have_used = true;
++                }
++                for _ in iter {
++                    queue.undo_pop();
++                }
++                if used_count == 0 || got < capacity {
++                    break;
++                }
++            }
++            Ok(RecvPkt::Close) => {
++                proxy.host_read_closed = true;
++                let mut iter = pkts.into_iter();
++                if let Some((index, mut pkt)) = iter.next() {
++                    proxy.init_data_pkt(&mut pkt);
++                    pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
++                        .set_flags(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)
++                        .set_len(0);
++                    let len = pkt.finish_rx().unwrap_or(0) as usize;
++                    proxy.push_cnt += Wrapping(len as u32);
++                    if let Err(e) = queue.add_used(&proxy.mem, index, len as u32) {
++                        error!("failed to add used elements to the queue: {e:?}");
++                    }
++                    have_used = true;
++                }
++                for _ in iter {
++                    queue.undo_pop();
++                }
++                break;
++            }
++            Ok(RecvPkt::Error | RecvPkt::WaitForCredit | RecvPkt::BadBuffer) => {
++                for _ in 0..pkts.len() {
++                    queue.undo_pop();
++                }
++                break;
++            }
++            Err(e) => {
++                debug!("recv_pkts: socket error: {e}");
++                proxy.status = ProxyStatus::Closed;
++                for _ in 0..pkts.len() {
++                    queue.undo_pop();
++                }
++                break;
++            }
++        }
++    }
++
++    (have_used, wait_credit)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::io::Write;
++    use std::os::unix::net::UnixStream;
++
++    #[test]
++    fn spread_fills_buffers_in_order() {
++        assert_eq!(spread(0, &[4, 4]), Vec::<usize>::new());
++        assert_eq!(spread(3, &[4, 4]), vec![3]);
++        assert_eq!(spread(4, &[4, 4]), vec![4]);
++        assert_eq!(spread(6, &[4, 4]), vec![4, 2]);
++        assert_eq!(spread(8, &[4, 4, 4]), vec![4, 4]);
++    }
++
++    #[test]
++    fn one_recvmsg_scatters_over_buffers() {
++        let (mut a, b) = UnixStream::pair().unwrap();
++        a.write_all(b"abcdefghij").unwrap();
++        let mut x = [0u8; 4];
++        let mut y = [0u8; 4];
++        let mut z = [0u8; 4];
++        let mut iov = [&mut x[..], &mut y[..], &mut z[..]].map(|s| libc::iovec {
++            iov_base: s.as_mut_ptr().cast(),
++            iov_len: s.len(),
++        });
++        assert!(matches!(
++            recv_into(b.as_raw_fd(), &mut iov),
++            Ok(RecvPkt::Read(10))
++        ));
++        assert_eq!((&x, &y, &z[..2]), (b"abcd", b"efgh", &b"ij"[..]));
++        assert!(matches!(
++            recv_into(b.as_raw_fd(), &mut iov),
++            Ok(RecvPkt::Error)
++        ));
++        drop(a);
++        assert!(matches!(
++            recv_into(b.as_raw_fd(), &mut iov),
++            Ok(RecvPkt::Close)
++        ));
++    }
++}
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/mod.rs b/src/devices/src/virtio/vsock/unix_proxy/mod.rs
+index 45f61bb4..9e32cb1d 100644
+--- a/src/devices/src/virtio/vsock/unix_proxy/mod.rs
++++ b/src/devices/src/virtio/vsock/unix_proxy/mod.rs
+@@ -17,6 +17,8 @@ use utils::epoll::Epoll;
+ use utils::epoll::EventSet;
+ use vm_memory::GuestMemoryMmap;
+ 
++#[cfg(unix)]
++mod batch;
+ #[cfg(unix)]
+ mod unix;
+ #[cfg(unix)]
+@@ -64,7 +66,7 @@ pub struct UnixProxy {
+     pub(crate) last_tx_cnt_sent: Wrapping<u32>,
+     pub(crate) push_cnt: Wrapping<u32>,
+     pub(crate) rx_cnt: Wrapping<u32>,
+-    rx_starved: bool,
++    pub(crate) rx_starved: bool,
+ }
+ 
+ impl UnixProxy {
+@@ -215,6 +217,12 @@ impl UnixProxy {
+     }
+ 
+     pub fn recv_pkt(&mut self) -> (bool, bool) {
++        #[cfg(unix)]
++        {
++            return batch::recv_pkts(self);
++        }
++        #[cfg(not(unix))]
++        {
+         let mut have_used = false;
+         let mut wait_credit = false;
+         let mut queue = self.queue.lock().unwrap();
+@@ -296,6 +304,7 @@ impl UnixProxy {
+ 
+         debug!("recv_pkt: have_used={have_used}");
+         (have_used, wait_credit)
++        }
+     }
+ 
+     pub(crate) fn init_data_pkt(&self, pkt: &mut VsockPacket) {
+@@ -381,6 +390,17 @@ impl Proxy for UnixProxy {
+         }
+     }
+ 
++    fn send_credit_update(&mut self) -> ProxyUpdate {
++        #[cfg(unix)]
++        {
++            sys::send_credit_update(self)
++        }
++        #[cfg(not(unix))]
++        {
++            ProxyUpdate::default()
++        }
++    }
++
+     fn push_op_request(&self) -> bool {
+         sys::push_op_request(self)
+     }
+diff --git a/src/devices/src/virtio/vsock/unix_proxy/unix.rs b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+index 49eb2ec9..1cc50e90 100644
+--- a/src/devices/src/virtio/vsock/unix_proxy/unix.rs
++++ b/src/devices/src/virtio/vsock/unix_proxy/unix.rs
+@@ -1,4 +1,5 @@
+ use std::fs;
++use std::net::{Ipv4Addr, TcpListener};
+ use std::num::Wrapping;
+ use std::os::fd::{FromRawFd, OwnedFd};
+ use std::os::unix::fs::{FileTypeExt, MetadataExt};
+@@ -6,13 +7,14 @@ use std::os::unix::io::{AsRawFd, RawFd};
+ use std::path::Path;
+ 
+ use nix::errno::Errno;
+-use nix::fcntl::{FcntlArg, OFlag, fcntl};
++use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+ use nix::sys::socket::{
+     AddressFamily, Backlog, MsgFlags, Shutdown, SockFlag, SockType, UnixAddr, accept, bind,
+     connect, listen, recv, send, shutdown, socket,
+ };
+ 
+ use super::super::defs;
++use super::super::kernel_peer;
+ use super::super::muxer::{MuxerRx, push_packet};
+ use super::super::packet::VsockPacket;
+ use super::super::proxy::{
+@@ -23,30 +25,92 @@ use utils::epoll::EventSet;
+ 
+ pub type PlatformHandle = OwnedFd;
+ 
+-pub(crate) fn create_socket(id: u64) -> Result<PlatformHandle, ProxyError> {
+-    let fd = socket(
+-        AddressFamily::Unix,
+-        SockType::Stream,
+-        SockFlag::empty(),
+-        None,
+-    )
+-    .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+-
+-    // macOS forces us to do this here instead of just using SockFlag::SOCK_NONBLOCK above.
+-    match fcntl(&fd, FcntlArg::F_GETFL) {
++fn set_nonblock(fd: &OwnedFd, id: u64) {
++    match fcntl(fd, FcntlArg::F_GETFL) {
+         Ok(flags) => match OFlag::from_bits(flags) {
+             Some(flags) => {
+-                if let Err(e) = fcntl(&fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)) {
++                if let Err(e) = fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)) {
+                     warn!("error switching to non-blocking: id={id}, err={e}");
+                 }
+             }
+             None => error!("invalid fd flags id={id}"),
+         },
+         Err(e) => error!("couldn't obtain fd flags id={id}, err={e}"),
++    }
++}
++
++fn set_cloexec(fd: &OwnedFd, id: u64) {
++    match fcntl(fd, FcntlArg::F_GETFD) {
++        Ok(flags) => {
++            let flags = FdFlag::from_bits_truncate(flags);
++            if let Err(e) = fcntl(fd, FcntlArg::F_SETFD(flags | FdFlag::FD_CLOEXEC)) {
++                warn!("error setting FD_CLOEXEC: id={id}, err={e}");
++            }
++        }
++        Err(e) => error!("couldn't obtain fd close-on-exec flags id={id}, err={e}"),
++    }
++}
++
++/// Socket buffers for a relayed stream. macOS gives a Unix stream socket
++/// 8 KiB, and a Unix sender may queue only its own send buffer's worth in
++/// the peer; the guest delivers up to 64 KiB per packet, so raising the
++/// buffer keeps bulk transfers on the direct non-copying send path while
++/// `send_queue` handles backpressure without blocking the event loop.
++const STREAM_BUF_SIZE: libc::c_int = 4 << 20;
++
++fn set_stream_buffers(fd: &OwnedFd) {
++    for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
++        // SAFETY: plain setsockopt with an int value on a socket we own.
++        let ret = unsafe {
++            libc::setsockopt(
++                fd.as_raw_fd(),
++                libc::SOL_SOCKET,
++                opt,
++                &STREAM_BUF_SIZE as *const _ as *const libc::c_void,
++                std::mem::size_of_val(&STREAM_BUF_SIZE) as libc::socklen_t,
++            )
++        };
++        if ret != 0 {
++            debug!(
++                "setting socket buffer opt {opt}: {}",
++                std::io::Error::last_os_error()
++            );
++        }
++    }
++}
++
++fn set_nodelay(fd: &OwnedFd) {
++    let on: libc::c_int = 1;
++    // SAFETY: plain setsockopt with an int value on a socket we own.
++    let ret = unsafe {
++        libc::setsockopt(
++            fd.as_raw_fd(),
++            libc::IPPROTO_TCP,
++            libc::TCP_NODELAY,
++            &on as *const _ as *const libc::c_void,
++            std::mem::size_of_val(&on) as libc::socklen_t,
++        )
+     };
++    if ret != 0 {
++        warn!("setting TCP_NODELAY: {}", std::io::Error::last_os_error());
++    }
++}
++
++pub(crate) fn create_socket(id: u64) -> Result<PlatformHandle, ProxyError> {
++    let fd = socket(
++        AddressFamily::Unix,
++        SockType::Stream,
++        SockFlag::empty(),
++        None,
++    )
++    .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+ 
++    // macOS lacks SockFlag::SOCK_NONBLOCK and SockFlag::SOCK_CLOEXEC on socket(2).
++    set_nonblock(&fd, id);
++    set_cloexec(&fd, id);
+     #[cfg(target_os = "macos")]
+     set_nosigpipe(&fd);
++    set_stream_buffers(&fd);
+ 
+     Ok(fd)
+ }
+@@ -127,6 +191,24 @@ fn credit_update(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
+     update.signal_queue = true;
+ }
+ 
++/// Respond to a guest VSOCK_OP_CREDIT_REQUEST with our current forwarded count.
++pub(crate) fn send_credit_update(proxy: &mut super::UnixProxy) -> ProxyUpdate {
++    if proxy.status == ProxyStatus::Closed {
++        return ProxyUpdate::default();
++    }
++    proxy.last_tx_cnt_sent = proxy.tx_cnt;
++    let rx = MuxerRx::CreditUpdate {
++        local_port: proxy.local_port,
++        peer_port: proxy.peer_port,
++        fwd_cnt: proxy.tx_cnt.0,
++    };
++    push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem);
++    ProxyUpdate {
++        signal_queue: true,
++        ..Default::default()
++    }
++}
++
+ fn close_after_send_error(proxy: &mut super::UnixProxy, err: Errno) -> ProxyUpdate {
+     warn!("unix proxy send error: id={}, err={}", proxy.id, err);
+     proxy.close()
+@@ -166,6 +248,7 @@ fn flush_pending(proxy: &mut super::UnixProxy, update: &mut ProxyUpdate) {
+     update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), proxy.event_interest()));
+ }
+ 
++#[allow(dead_code)]
+ pub(crate) fn recv_to_pkt(
+     proxy: &super::UnixProxy,
+     pkt: &mut VsockPacket,
+@@ -471,6 +554,9 @@ pub(crate) fn new_acceptor_proxy(
+     path: &Path,
+     peer_port: u32,
+ ) -> Result<super::UnixAcceptorProxy, ProxyError> {
++    if kernel_peer::is_loopback_tcp(path) {
++        return new_loopback_tcp_acceptor(id, path, peer_port);
++    }
+     let fd = socket(
+         AddressFamily::Unix,
+         SockType::Stream,
+@@ -478,6 +564,8 @@ pub(crate) fn new_acceptor_proxy(
+         None,
+     )
+     .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
++    set_nonblock(&fd, id);
++    set_cloexec(&fd, id);
+     let addr = UnixAddr::new(path)
+         .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+     let bound = bind(fd.as_raw_fd(), &addr);
+@@ -495,15 +583,41 @@ pub(crate) fn new_acceptor_proxy(
+         path: path.to_path_buf(),
+         identity: (metadata.dev(), metadata.ino()),
+     };
+-    listen(
+-        &proxy.fd,
+-        Backlog::new(5)
+-            .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?,
+-    )
+-    .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
++    listen(&proxy.fd, Backlog::MAXCONN)
++        .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+     Ok(proxy)
+ }
+ 
++/// A listener on a free TCP port of 127.0.0.1, whose number is written to
++/// `path` (through a rename, so a reader never sees half of it).
++fn new_loopback_tcp_acceptor(
++    id: u64,
++    path: &Path,
++    peer_port: u32,
++) -> Result<super::UnixAcceptorProxy, ProxyError> {
++    let listener =
++        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(ProxyError::CreatingSocket)?;
++    let port = listener
++        .local_addr()
++        .map_err(ProxyError::CreatingSocket)?
++        .port();
++    let tmp = path.with_extension("tmp");
++    fs::write(&tmp, format!("{port}\n"))
++        .and_then(|()| fs::rename(&tmp, path))
++        .map_err(ProxyError::CreatingSocket)?;
++    let metadata = fs::symlink_metadata(path).map_err(ProxyError::CreatingSocket)?;
++    let fd = OwnedFd::from(listener);
++    set_nonblock(&fd, id);
++    set_cloexec(&fd, id);
++    Ok(super::UnixAcceptorProxy {
++        id,
++        fd,
++        peer_port,
++        path: path.to_path_buf(),
++        identity: (metadata.dev(), metadata.ino()),
++    })
++}
++
+ fn remove_stale_socket(path: &Path) -> bool {
+     let Ok(original) = fs::symlink_metadata(path) else {
+         return false;
+@@ -568,13 +682,27 @@ pub(crate) fn process_acceptor_event(
+     }
+     if evset.contains(EventSet::IN) {
+         match accept(proxy.fd.as_raw_fd()) {
++            Ok(accept_fd) if !kernel_peer::admits(&proxy.path, accept_fd) => {
++                warn!(
++                    "refusing connection on {}: only the kernel may connect",
++                    proxy.path.display()
++                );
++                // Safe because we've just obtained the FD from the `accept` call above.
++                drop(unsafe { OwnedFd::from_raw_fd(accept_fd) });
++            }
+             Ok(accept_fd) => {
+                 // Safe because we've just obtained the FD from the `accept` call above.
+                 let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
++                set_nonblock(&new_fd, proxy.id);
++                set_cloexec(&new_fd, proxy.id);
+                 // The guest can keep writing after the host side stops, and the
+                 // host side may be gone by then: report EPIPE, don't raise SIGPIPE.
+                 #[cfg(target_os = "macos")]
+                 set_nosigpipe(&new_fd);
++                set_stream_buffers(&new_fd);
++                if kernel_peer::is_loopback_tcp(&proxy.path) {
++                    set_nodelay(&new_fd);
++                }
+                 update.new_proxy = Some((
+                     proxy.peer_port,
+                     new_fd,
+@@ -582,6 +710,12 @@ pub(crate) fn process_acceptor_event(
+                     NewProxyType::Unix,
+                 ));
+             }
++            Err(Errno::EAGAIN) => {
++                debug!(
++                    "acceptor EAGAIN (spurious/reset before accept): id={}",
++                    proxy.id
++                );
++            }
+             Err(e) => warn!("error accepting connection: id={}, err={}", proxy.id, e),
+         };
+         update.signal_queue = true;

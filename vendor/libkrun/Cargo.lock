@@ -111,24 +111,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bindgen"
-version = "0.72.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
-dependencies = [
- "bitflags 2.11.0",
- "cexpr",
- "clang-sys",
- "itertools",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash",
- "shlex",
- "syn",
-]
-
-[[package]]
 name = "bitfield"
 version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -216,15 +198,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cexpr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
-dependencies = [
- "nom",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -238,24 +211,13 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "chacha20"
-version = "0.10.0"
+version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f8d983286843e49675a4b7a2d174efe136dc93a18d69130dd18198a6c167601"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "clang-sys"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b023947811758c97c59bf9d1c188fd619ad4718dcaa767947df1cadb14f39f4"
-dependencies = [
- "glob",
- "libc",
- "libloading",
 ]
 
 [[package]]
@@ -327,12 +289,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "either"
-version = "1.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
-
-[[package]]
 name = "env_filter"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -372,9 +328,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fastrand"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+
+[[package]]
 name = "ffier"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faab99b0c8f19960b041f0721c9e0dca2e032e8930d1e4ea7c8eafebb85d595f"
 dependencies = [
  "ffier-bridge",
  "ffier-builtins",
@@ -384,16 +347,18 @@ dependencies = [
 
 [[package]]
 name = "ffier-bridge"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51924b669bfccb22db0e304e666a12fb1de742cbf725b4f84927885bad9c2fd4"
 dependencies = [
  "ffier-rt",
 ]
 
 [[package]]
 name = "ffier-builtins"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9282fde5de0d4304b672f34d5358017cb929e4a67d9cc3fd6d0be67f1647b474"
 dependencies = [
  "ffier-impl",
  "ffier-rt",
@@ -401,8 +366,9 @@ dependencies = [
 
 [[package]]
 name = "ffier-gen-rust-client"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62733fefbedb64264968584ce8f4e5105917adadd458eb7af648ae898a24b2e7"
 dependencies = [
  "ffier-schema",
  "serde_json",
@@ -410,8 +376,9 @@ dependencies = [
 
 [[package]]
 name = "ffier-impl"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9b58f2b19b162a1cf128f1217db8d3e422ce6c2e6fc8c1b2787eff024e6b2fa"
 dependencies = [
  "ffier-schema",
  "proc-macro2",
@@ -422,13 +389,15 @@ dependencies = [
 
 [[package]]
 name = "ffier-rt"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6b997a692b7db2b40bb71ed5303eae8bfac7116d404fadbed31c45d208a3eb1"
 
 [[package]]
 name = "ffier-schema"
-version = "0.3.0"
-source = "git+https://github.com/mtjhrc/ffier.git?tag=v0.3.0#51fc8b1abb282e06a81ac9658aff6ca23507004a"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12046b7d083709edf2b91d6c208c5c3705fe2208f12f5355f8633f8bce166a14"
 dependencies = [
  "serde",
  "serde_json",
@@ -510,12 +479,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "glob"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
-
-[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -591,15 +554,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "itertools"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
-dependencies = [
- "either",
-]
-
-[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -666,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "krun-arch"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "acpi_tables",
  "krun-arch-gen",
@@ -687,11 +641,11 @@ dependencies = [
 
 [[package]]
 name = "krun-arch-gen"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 
 [[package]]
 name = "krun-aws-nitro"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "krun-devices",
  "libc",
@@ -705,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "krun-cpuid"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "kvm-bindings",
  "kvm-ioctls",
@@ -714,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "krun-devices"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "bitflags 1.3.2",
  "caps",
@@ -738,6 +692,7 @@ dependencies = [
  "rand 0.10.2",
  "rutabaga_gfx",
  "smallvec",
+ "tempfile",
  "thiserror 2.0.18",
  "vhost",
  "virtio-bindings",
@@ -750,18 +705,16 @@ dependencies = [
 
 [[package]]
 name = "krun-display"
-version = "0.1.0"
+version = "0.2.0-2.0.0"
 dependencies = [
- "bindgen",
  "bitflags 2.11.0",
- "log",
- "static_assertions",
+ "ffier",
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "krun-hvf"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "crossbeam-channel",
  "krun-arch",
@@ -770,13 +723,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "krun-init"
+version = "0.1.0-2.0.0"
+dependencies = [
+ "krun-init-common",
+]
+
+[[package]]
 name = "krun-init-blob"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "ffier",
+ "krun-init",
  "krun-init-common",
  "libkrun",
- "libkrun-via-libc",
+ "libkrun-via-cdylib",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -784,28 +745,27 @@ dependencies = [
 
 [[package]]
 name = "krun-init-common"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "bincode",
+ "ffier",
  "libc",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "krun-input"
-version = "0.1.0"
+version = "0.2.0-2.0.0"
 dependencies = [
- "bindgen",
- "bitflags 2.11.0",
- "libc",
- "log",
- "static_assertions",
+ "ffier",
+ "krun-utils",
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "krun-kernel"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "krun-utils",
  "vm-memory",
@@ -813,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "krun-polly"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "krun-utils",
  "libc",
@@ -821,17 +781,18 @@ dependencies = [
 
 [[package]]
 name = "krun-smbios"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "vm-memory",
 ]
 
 [[package]]
 name = "krun-utils"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "bitflags 1.3.2",
  "crossbeam-channel",
+ "ffier",
  "kvm-bindings",
  "libc",
  "log",
@@ -842,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "krun-whp"
-version = "0.1.0-2.0.0-dev"
+version = "0.1.0-2.0.0"
 dependencies = [
  "log",
  "windows-sys",
@@ -883,7 +844,7 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 
 [[package]]
 name = "libkrun"
-version = "2.0.0-dev"
+version = "2.0.0"
 dependencies = [
  "bitfield",
  "bitflags 2.11.0",
@@ -927,12 +888,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "libkrun-via-libc"
-version = "2.0.0-dev"
+name = "libkrun-via-cdylib"
+version = "2.0.0"
 dependencies = [
  "bitflags 2.11.0",
- "ffier",
  "ffier-gen-rust-client",
+ "ffier-rt",
  "pkg-config",
 ]
 
@@ -998,14 +959,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "magma-gpu"
-version = "0.1.85"
+name = "mach2"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c19b363d05adbb8ca246d50b7d8dcac70003f7f429b52beebe7ce0d51cb39fd7"
+checksum = "b0d28e293f2b8c9d2b2d1c0193bd3c1cbdc0d2cf396888dc01162f7cf9d6c3f3"
+
+[[package]]
+name = "magma-gpu"
+version = "0.1.90"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263279861a72034f0459faadecd82c532f8c9a3f4ec2bc83f90af27566e9f119"
 dependencies = [
  "cfg-if",
  "libc",
  "log",
+ "mach2",
  "remain",
  "rustix",
  "thiserror 2.0.18",
@@ -1046,12 +1014,6 @@ checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
 ]
-
-[[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
@@ -1128,16 +1090,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nom"
-version = "7.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
-dependencies = [
- "memchr",
- "minimal-lexical",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1184,9 +1136,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -1375,12 +1327,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rustc-hash"
-version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "357703d41365b4b27c590e3ed91eabb1b663f07c4c084095e60cbed4362dff0d"
-
-[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1410,9 +1356,9 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
 name = "rutabaga_gfx"
-version = "0.1.85"
+version = "0.1.90"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52e4747a81e5e40e8f4b0d74bab0cadf675c9a470a3d75bad5989cd7c3a64fbe"
+checksum = "70cb7d48fd9a6b612304826130dfa1d777f4c31a956d42f1a4045d24c7dd172f"
 dependencies = [
  "cfg-if",
  "libc",
@@ -1540,12 +1486,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 
 [[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
 name = "strum"
 version = "0.27.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1601,6 +1541,19 @@ dependencies = [
  "libc",
  "uuid",
  "vmm-sys-util",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.2",
+ "once_cell",
+ "rustix",
+ "windows-sys",
 ]
 
 [[package]]
@@ -2038,27 +1991,27 @@ checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[package]]
 name = "zstd"
-version = "0.14.3"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "8.2.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.2+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",

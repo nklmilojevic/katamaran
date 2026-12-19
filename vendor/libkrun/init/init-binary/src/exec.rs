@@ -1,15 +1,18 @@
-use std::env;
 use std::ffi::CString;
 #[cfg(target_os = "linux")]
 use std::fs;
+use std::io;
 #[cfg(target_os = "linux")]
 use std::mem;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process;
 
+use crate::rlimit::ResourceLimit;
+use krun_init_common::init_schema::User;
+use nix::errno::Errno;
 #[cfg(target_os = "linux")]
 use nix::fcntl::{self, OFlag};
 #[cfg(target_os = "linux")]
@@ -29,11 +32,8 @@ const KRUN_EXIT_CODE_IOCTL: libc::c_ulong = 0x7602;
 const VIRTIOFS_MAGIC: libc::c_long = 0x6573_5546;
 
 #[cfg(target_os = "linux")]
-pub fn setup_redirects() {
-    let Ok(ports_dir) = fs::read_dir("/sys/class/virtio-ports") else {
-        eprintln!("Unable to open virtio-ports directory");
-        process::exit(125);
-    };
+fn setup_redirects() -> io::Result<()> {
+    let ports_dir = fs::read_dir("/sys/class/virtio-ports")?;
     for entry in ports_dir.flatten() {
         let name_path = entry.path().join("name");
         let Ok(port_name) = fs::read_to_string(&name_path) else {
@@ -61,10 +61,11 @@ pub fn setup_redirects() {
             _ => unistd::dup2_stderr(&new_fd),
         };
     }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
-pub fn set_exit_code(code: i32) {
+fn set_exit_code(code: i32) {
     let Ok(fs) = statfs::statfs(Path::new("/")) else {
         return;
     };
@@ -77,33 +78,38 @@ pub fn set_exit_code(code: i32) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn set_exit_code(_code: i32) {}
+fn set_exit_code(_code: i32) {}
 
-// Match the C init which checked *env_init_pid1 == '1' (first-byte prefix),
-// accepting "1", "10", "1\n", etc.  Exact equality with "1" would reject
-// values that arrive with a trailing newline.
-pub fn workload_is_pid1() -> bool {
-    env::var("KRUN_INIT_PID1").is_ok_and(|v| v.starts_with('1'))
+pub fn shutdown(code: i32) -> ! {
+    set_exit_code(code);
+    unistd::sync();
+    #[cfg(target_os = "linux")]
+    let _ = reboot::reboot(RebootMode::RB_AUTOBOOT);
+    process::exit(code)
 }
 
 pub fn run_workload(
     argv: &[String],
-    #[cfg(target_os = "linux")] control_server: Option<krun_init_common::server::Server>,
+    env: &[String],
+    rlimits: &[ResourceLimit],
+    user: Option<&User>,
+    as_pid1: bool,
+    #[cfg(target_os = "linux")] control_server: Option<crate::server::Server>,
 ) -> ! {
-    if workload_is_pid1() {
-        exec_workload(argv);
+    if as_pid1 {
+        shutdown(exec_workload(argv, env, rlimits, user));
     }
 
     match unsafe { unistd::fork() } {
-        Err(_) => {
-            set_exit_code(125);
-            process::exit(125);
+        Err(e) => {
+            eprintln!("fork: {e}");
+            shutdown(125);
         }
-        Ok(ForkResult::Child) => exec_workload(argv),
+        Ok(ForkResult::Child) => process::exit(exec_workload(argv, env, rlimits, user)),
         Ok(ForkResult::Parent { child }) => {
             #[cfg(target_os = "linux")]
             if let Some(server) = control_server
-                && let Err(e) = server.start(child.as_raw())
+                && let Err(e) = server.start(child.as_raw(), rlimits.to_vec())
             {
                 eprintln!("control server: {e}");
             }
@@ -117,32 +123,87 @@ pub fn run_workload(
                     _ => continue,
                 }
             };
-            set_exit_code(code);
-            unistd::sync();
-            #[cfg(target_os = "linux")]
-            let _ = reboot::reboot(RebootMode::RB_AUTOBOOT);
-            process::exit(code)
+            shutdown(code)
         }
     }
 }
 
-fn exec_workload(argv: &[String]) -> ! {
+/// `execvp(3)` on the workload's own `PATH`, not init's. Returns the errno
+/// to report when no candidate could be executed.
+fn exec_program(program: &str, argv: &[CString], env: &[String], c_env: &[CString]) -> Errno {
+    if program.contains('/') {
+        return execve_path(Path::new(program), argv, c_env);
+    }
+    let path = env
+        .iter()
+        .find_map(|e| e.strip_prefix("PATH="))
+        .unwrap_or_default();
+    let mut result = Errno::ENOENT;
+    for dir in path.split(':') {
+        let dir = if dir.is_empty() { "." } else { dir };
+        match execve_path(&Path::new(dir).join(program), argv, c_env) {
+            Errno::ENOENT | Errno::ENOTDIR => {}
+            Errno::EACCES => result = Errno::EACCES,
+            errno => return errno,
+        }
+    }
+    result
+}
+
+fn execve_path(path: &Path, argv: &[CString], c_env: &[CString]) -> Errno {
+    let path = CString::new(path.as_os_str().as_bytes()).expect("program contains null byte");
+    let Err(errno) = unistd::execve(&path, argv, c_env);
+    errno
+}
+
+fn exec_workload(
+    argv: &[String],
+    env: &[String],
+    rlimits: &[ResourceLimit],
+    user: Option<&User>,
+) -> i32 {
     #[cfg(target_os = "linux")]
-    setup_redirects();
+    if let Err(e) = setup_redirects() {
+        eprintln!("read virtio-ports directory: {e}");
+        return 125;
+    }
     #[cfg(target_os = "freebsd")]
     crate::freebsd::open_console();
+
+    for limit in rlimits {
+        if let Err(e) = limit.apply() {
+            eprintln!("setrlimit {:?}: {e}", limit.name());
+            return 125;
+        }
+    }
+
+    if let Some(u) = user {
+        let ok = unsafe {
+            if let Some(m) = u.umask {
+                libc::umask(m as _);
+            }
+            libc::setgroups(u.additional_gids.len() as _, u.additional_gids.as_ptr()) == 0
+                && libc::setgid(u.gid) == 0
+                && libc::setuid(u.uid) == 0
+        };
+        if !ok {
+            eprintln!("Could not switch to user: {}", io::Error::last_os_error());
+            return 126;
+        }
+    }
 
     let c_argv: Vec<CString> = argv
         .iter()
         .map(|s| CString::new(s.as_str()).expect("argv contains null byte"))
         .collect();
 
-    let Err(e) = unistd::execvp(&c_argv[0], &c_argv);
-    let code = if e == nix::errno::Errno::ENOENT {
-        127
-    } else {
-        126
-    };
+    let c_env: Vec<CString> = env
+        .iter()
+        .map(|s| CString::new(s.as_str()).expect("environment contains null byte"))
+        .collect();
+
+    let e = exec_program(&argv[0], &c_argv, env, &c_env);
+    let code = if e == Errno::ENOENT { 127 } else { 126 };
     eprintln!("Couldn't execute '{}': {e}", argv[0]);
-    process::exit(code);
+    code
 }

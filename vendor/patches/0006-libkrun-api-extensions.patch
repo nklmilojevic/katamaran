@@ -1,0 +1,196 @@
+Subject: libkrun/api: expose net_inproc, kernel-only vsock ports, and Katamaran FsDevice builders
+
+diff --git a/src/libkrun/src/api/device_builders.rs b/src/libkrun/src/api/device_builders.rs
+index 2f9dd877..54df04dc 100644
+--- a/src/libkrun/src/api/device_builders.rs
++++ b/src/libkrun/src/api/device_builders.rs
+@@ -37,6 +37,8 @@ use devices::virtio::CrossDomainChannel;
+ use devices::virtio::balloon::FreePageReportingMode;
+ #[cfg(feature = "blk")]
+ use devices::virtio::block::{DiskFormat, SyncMode};
++#[cfg(target_os = "macos")]
++pub use devices::virtio::fs::passthrough::{CachedNode, GuestCache, GuestCacheView};
+ #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+ use devices::virtio::fs::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent};
+ #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+@@ -45,6 +47,7 @@ pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
+ use devices::virtio::gpu::GpuBackendConfig;
+ #[cfg(all(feature = "gpu", target_os = "linux"))]
+ use devices::virtio::gpu::GpuError;
++use devices::virtio::vsock::kernel_peer;
+ use devices::virtio::{PortDescription, VirtioDevice, VirtioShmRegion, VmmExitObserver, port_io};
+ #[cfg(any(feature = "gpu", feature = "vhost-user"))]
+ use krun_display::DisplayBackend;
+@@ -807,6 +810,21 @@ impl<'vmm> FsDevice<'vmm> {
+         Ok(())
+     }
+ 
++    /// Answer permission checks (`access(2)`) as if the caller owned every file, for a guest
++    /// that mounts the share with an option showing the caller as the owner. Without it a
++    /// non-root caller gets only the "other" bits of a file it appears to own.
++    ///
++    /// Returns `ConfigurationError::InvalidArg` unless the permission semantics are `LinuxSimplifiedFixedOwner`.
++    pub fn set_caller_owns(&mut self, caller_owns: bool) -> Result<(), ConfigurationError> {
++        if !self.inner.lock().unwrap().set_caller_owns(caller_owns) {
++            return Err(ConfigurationError::invalid_arg(
++                "caller_owns",
++                "caller_owns requires LinuxSimplifiedFixedOwner semantics",
++            ));
++        }
++        Ok(())
++    }
++
+     /// Select guest file-data caching before attaching this device.
+     ///
+     /// Defaults to `Auto`, which uses close-to-open consistency. `Never` forwards file-data
+@@ -855,6 +873,85 @@ impl<'vmm> FsDevice<'vmm> {
+ 
+ #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+ impl<'vmm> FsDevice<'vmm> {
++    /// Offer the guest `n` request queues (1 to 16; one by default). A guest kernel with
++    /// multi-queue virtio-fs maps CPUs to queues, and requests on different queues are
++    /// processed in parallel. Usually the number of vCPUs.
++    pub fn set_request_queues(&mut self, n: u32) -> Result<(), ConfigurationError> {
++        if !self.inner.lock().unwrap().set_request_queues(n) {
++            return Err(ConfigurationError::invalid_arg(
++                "request_queues",
++                "invalid request queue count",
++            ));
++        }
++        Ok(())
++    }
++
++    /// Make fsync a no-op on this share (for disposable data). Off by default.
++    pub fn set_no_sync_io(&mut self, no_sync_io: bool) -> Result<(), ConfigurationError> {
++        if !self.inner.lock().unwrap().set_no_sync_io(no_sync_io) {
++            return Err(ConfigurationError::invalid_arg(
++                "no_sync_io",
++                "a NullFs device has no sync I/O setting",
++            ));
++        }
++        Ok(())
++    }
++
++    /// How long the guest may cache entries and attributes, and failed lookups (zero: not at
++    /// all), after the permission semantics are set. Long timeouts are only safe when host changes
++    /// are invalidated in the guest through [`guest_cache`](Self::guest_cache).
++    pub fn set_cache_timeouts_with_negative(
++        &mut self,
++        entry: std::time::Duration,
++        attr: std::time::Duration,
++        negative: std::time::Duration,
++    ) -> Result<(), ConfigurationError> {
++        if !self
++            .inner
++            .lock()
++            .unwrap()
++            .set_cache_timeouts_with_negative(entry, attr, negative)
++        {
++            return Err(ConfigurationError::invalid_arg(
++                "cache_timeouts",
++                "a NullFs device has no cache timeouts",
++            ));
++        }
++        Ok(())
++    }
++
++    /// Which host files the guest holds, from when the device is active; a host watcher checks
++    /// changed files against it.
++    #[cfg(target_os = "macos")]
++    pub fn guest_cache(&self) -> Option<GuestCache> {
++        self.inner.lock().unwrap().guest_cache()
++    }
++
++    /// Answer the ioctls Rosetta for Linux makes on its binary, for a share of
++    /// `/Library/Apple/usr/libexec/oah/RosettaLinux`. Fails when the shared
++    /// directory has no usable `rosetta` binary.
++    pub fn set_rosetta(&mut self) -> Result<(), ConfigurationError> {
++        if !self.inner.lock().unwrap().set_rosetta() {
++            return Err(ConfigurationError::invalid_arg(
++                "rosetta",
++                "shared directory has no usable rosetta binary",
++            ));
++        }
++        Ok(())
++    }
++
++    /// Offer the guest writeback caching. Only for shares that nothing else
++    /// changes while the guest runs. Off by default.
++    pub fn set_writeback(&mut self, writeback: bool) -> Result<(), ConfigurationError> {
++        if !self.inner.lock().unwrap().set_writeback(writeback) {
++            return Err(ConfigurationError::invalid_arg(
++                "writeback",
++                "a NullFs device has no writeback setting",
++            ));
++        }
++        Ok(())
++    }
++
+     fn new_inner(
+         tag: &str,
+         host_path: Option<PathBuf>,
+@@ -1703,6 +1800,22 @@ impl VsockDevice {
+         self.send_queue_budget =
+             (budget != 0).then_some(usize::try_from(budget).unwrap_or(usize::MAX));
+     }
++
++    /// Listen on a Unix socket for the host, like `add_unix_port` with
++    /// `listen`, but accept only connections the host kernel makes itself
++    /// (peer pid 0), such as the macOS NFS client's.
++    pub fn add_unix_port_kernel_only(&mut self, port: u32, path: &Path) {
++        kernel_peer::restrict_to_kernel(path);
++        self.add_unix_port(port, path, true);
++    }
++
++    /// Like `add_unix_port_kernel_only`, but listen on a free TCP port of
++    /// 127.0.0.1 and write its number to `port_file`. The macOS NFS client
++    /// names a server reached over TCP, unlike one behind a Unix socket.
++    pub fn add_tcp_port_kernel_only(&mut self, port: u32, port_file: &Path) {
++        kernel_peer::listen_on_loopback_tcp(port_file);
++        self.add_unix_port_kernel_only(port, port_file);
++    }
+ }
+ 
+ impl sealed::Device for VsockDevice {}
+@@ -2056,6 +2169,19 @@ impl NetDevice {
+             inner: Arc::new(Mutex::new(net)),
+         })
+     }
++
++    /// Create a net device whose frames pass by function call to and from a
++    /// network stack in this process; see [`devices::virtio::net::inproc`].
++    #[cfg(unix)]
++    pub fn new_in_process(
++        id: &str,
++        net: Arc<devices::virtio::net::inproc::InprocNet>,
++        mac: [u8; 6],
++        features: u32,
++    ) -> Result<Self, ConfigurationError> {
++        use devices::virtio::net::device::VirtioNetBackend;
++        Self::new_inner(id, VirtioNetBackend::InProcess(net), mac, features)
++    }
+ }
+ 
+ #[cfg(feature = "net")]
+diff --git a/src/libkrun/src/api/mod.rs b/src/libkrun/src/api/mod.rs
+index 817273ca..a86f360c 100644
+--- a/src/libkrun/src/api/mod.rs
++++ b/src/libkrun/src/api/mod.rs
+@@ -49,6 +49,8 @@ pub use device_builders::RtcDevice;
+ #[cfg(all(feature = "vhost-user", target_os = "linux"))]
+ pub use device_builders::VhostUserDevice;
+ pub use device_builders::{AttachDevice, DeviceManager, MmioDeviceManager, TsiFlags, VsockDevice};
++#[cfg(target_os = "macos")]
++pub use device_builders::{CachedNode, GuestCache, GuestCacheView};
+ pub use device_builders::{ConsoleBuilder, ConsoleDevice, TermSize};
+ #[cfg(feature = "gpu")]
+ pub use device_builders::{GpuCapset, GpuDevice};
+@@ -58,6 +60,8 @@ pub use devices::virtio::CrossDomainChannel;
+ pub use devices::virtio::balloon::FreePageReportingMode;
+ #[cfg(feature = "blk")]
+ pub use devices::virtio::block::{DiskFormat, SyncMode};
++#[cfg(all(feature = "net", unix))]
++pub use devices::virtio::net::inproc as net_inproc;
+ #[cfg(feature = "ffi")]
+ pub use error::LogError;
+ pub use error::{

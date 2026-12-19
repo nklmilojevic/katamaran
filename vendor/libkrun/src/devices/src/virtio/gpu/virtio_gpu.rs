@@ -1,9 +1,13 @@
 use std::collections::BTreeMap;
-use std::env;
-use std::io::IoSliceMut;
 #[cfg(target_os = "linux")]
-use std::os::unix::io::{AsFd, AsRawFd};
+use std::env;
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
+use std::io::{self, IoSliceMut};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+use std::result;
 use std::sync::{Arc, Mutex};
 
 use super::super::Queue as VirtQueue;
@@ -12,48 +16,166 @@ use super::protocol::{
     GpuResponse, GpuResponsePlaneInfo, VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE,
     VIRTIO_GPU_BLOB_MEM_HOST3D, VIRTIO_GPU_MAX_SCANOUTS, VirtioGpuResult,
 };
+#[cfg(target_os = "linux")]
+use crate::virtio::CrossDomainChannel;
 #[cfg(target_os = "macos")]
 use crossbeam_channel::{Sender, unbounded};
-use krun_display::{
-    DisplayBackend, DisplayBackendBasicFramebuffer, DisplayBackendInstance, Rect, ResourceFormat,
-};
+use krun_display::{DisplayBackend, DisplayContext, Rect, ResourceFormat};
 use libc::c_void;
-#[cfg(any(
-    all(target_os = "linux", feature = "virgl_resource_map2"),
-    target_os = "macos"
-))]
-use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_DMABUF;
-#[cfg(all(not(feature = "virgl_resource_map2"), target_os = "linux"))]
-use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_OPAQUE_FD;
-#[cfg(all(feature = "virgl_resource_map2", target_os = "linux"))]
-use rutabaga_gfx::RUTABAGA_HANDLE_TYPE_MEM_SHM;
+use nix::sys::stat::fstat;
 #[cfg(target_os = "linux")]
+use rutabaga_gfx::{RUTABAGA_CAPSET_CROSS_DOMAIN, RUTABAGA_PATH_TYPE_GPU, RutabagaPath};
 use rutabaga_gfx::{
+    RUTABAGA_CAPSET_VENUS, RUTABAGA_HANDLE_TYPE_MEM_DMABUF, RUTABAGA_HANDLE_TYPE_MEM_SHM,
     RUTABAGA_MAP_ACCESS_MASK, RUTABAGA_MAP_ACCESS_READ, RUTABAGA_MAP_ACCESS_RW,
-    RUTABAGA_MAP_ACCESS_WRITE, RUTABAGA_PATH_TYPE_PIPEWIRE, RUTABAGA_PATH_TYPE_X11,
-};
-use rutabaga_gfx::{
-    RUTABAGA_MAP_CACHE_MASK, RUTABAGA_PATH_TYPE_WAYLAND, ResourceCreate3D, ResourceCreateBlob,
-    Rutabaga, RutabagaBuilder, RutabagaDescriptor, RutabagaFence, RutabagaFenceHandler,
-    RutabagaIovec, RutabagaPath, RutabagaResult, Transfer3D, VirtioFsLookup,
+    RUTABAGA_MAP_ACCESS_WRITE, RUTABAGA_MAP_CACHE_MASK, ResourceCreate3D, ResourceCreateBlob,
+    Rutabaga, RutabagaBuilder, RutabagaComponentType, RutabagaDescriptor, RutabagaFence,
+    RutabagaFenceHandler, RutabagaIovec, RutabagaResult, Transfer3D, VirtioFsLookup,
 };
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use super::{GpuError, Result};
-use crate::display::DisplayInfo;
+use crate::display::{DisplayInfo, edid_bytes, query_displays};
 use crate::virtio::fs::ExportTable;
 use crate::virtio::gpu::protocol::VIRTIO_GPU_FLAG_INFO_RING_IDX;
 use crate::virtio::{InterruptTransport, VirtioShmRegion};
 
-// These constants match libkrun.h and virglrenderer.
-const VIRGLRENDERER_USE_EGL: u32 = 1 << 0;
-const VIRGLRENDERER_USE_GLES: u32 = 1 << 4;
-const VIRGLRENDERER_VENUS: u32 = 1 << 6;
-const VIRGLRENDERER_NO_VIRGL: u32 = 1 << 7;
-const VIRGLRENDERER_RENDER_SERVER: u32 = 1 << 9;
-const VIRGLRENDERER_DRM: u32 = 1 << 10;
+#[derive(Default)]
+pub struct GpuBackendConfig {
+    pub(crate) capset_mask: u64,
+    use_egl: bool,
+    use_gles: bool,
+    use_surfaceless: bool,
+    use_render_server: bool,
+    render_server_fd: Option<OwnedFd>,
+    #[cfg(target_os = "linux")]
+    paths: Vec<RutabagaPath>,
+}
+
+impl GpuBackendConfig {
+    pub fn new(capset_mask: u64) -> Self {
+        Self {
+            capset_mask,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_use_egl(&mut self, enable: bool) {
+        self.use_egl = enable;
+    }
+
+    pub fn set_use_gles(&mut self, enable: bool) {
+        self.use_gles = enable;
+    }
+
+    pub fn set_use_surfaceless(&mut self, enable: bool) {
+        self.use_surfaceless = enable;
+    }
+
+    pub fn set_render_server(&mut self, enable: bool) {
+        self.use_render_server = enable;
+    }
+
+    pub fn set_render_server_fd(&mut self, fd: Option<OwnedFd>) {
+        self.render_server_fd = fd;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_path(
+        &mut self,
+        channel: CrossDomainChannel,
+        path: Option<PathBuf>,
+    ) -> Result<()> {
+        let path = path.filter(|path| !path.as_os_str().is_empty());
+        if path.is_some() && !self.cross_domain_enabled() {
+            return Err(GpuError::CrossDomainRequired);
+        }
+        self.set_rutabaga_path(channel as u32, path);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_cross_domain_channel_from_env(&mut self, channel: CrossDomainChannel) -> Result<()> {
+        if !self.cross_domain_enabled() {
+            return Err(GpuError::CrossDomainRequired);
+        }
+        let path = discover_cross_domain_channel_path(channel)
+            .ok_or(GpuError::CrossDomainPathUnavailable)?;
+        self.set_cross_domain_channel_path(channel, Some(path))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_drm_render_node(&mut self, path: Option<PathBuf>) -> Result<()> {
+        let path = path.filter(|path| !path.as_os_str().is_empty());
+        // Rutabaga advertises all configured paths as guest channels with CrossDomain enabled.
+        if path.is_some() && self.cross_domain_enabled() {
+            return Err(GpuError::DrmRenderNodeWithCrossDomain);
+        }
+        self.set_rutabaga_path(RUTABAGA_PATH_TYPE_GPU, path);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn cross_domain_enabled(&self) -> bool {
+        self.capset_mask & (1 << RUTABAGA_CAPSET_CROSS_DOMAIN) != 0
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_rutabaga_path(&mut self, path_type: u32, path: Option<PathBuf>) {
+        self.paths.retain(|entry| entry.path_type != path_type);
+        if let Some(path) = path {
+            self.paths.push(RutabagaPath { path, path_type });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rutabaga_paths(&self) -> Option<Vec<RutabagaPath>> {
+        (!self.paths.is_empty()).then(|| self.paths.clone())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_cross_domain_channel_path(channel: CrossDomainChannel) -> Option<PathBuf> {
+    let get_var = |variable: &str| env::var_os(variable).filter(|value| !value.is_empty());
+    let socket_name = |variable, fallback: &str| {
+        PathBuf::from(get_var(variable).unwrap_or_else(|| OsString::from(fallback)))
+    };
+    let (socket, runtime_variables): (PathBuf, &[&str]) = match channel {
+        CrossDomainChannel::Wayland => (
+            socket_name("WAYLAND_DISPLAY", "wayland-0"),
+            &["XDG_RUNTIME_DIR"],
+        ),
+        CrossDomainChannel::X11 => {
+            let display = get_var("DISPLAY")?;
+            let local = display.to_str()?.strip_prefix(':')?;
+            let (display, screen) = local.split_once('.').unwrap_or((local, "0"));
+            if !display.bytes().all(|byte| byte.is_ascii_digit())
+                || !screen.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let display = display.parse::<u32>().ok()?;
+            screen.parse::<u32>().ok()?;
+            return Some(PathBuf::from(format!("/tmp/.X11-unix/X{display}")));
+        }
+        CrossDomainChannel::PipeWire => (
+            socket_name("PIPEWIRE_REMOTE", "pipewire-0"),
+            &["PIPEWIRE_RUNTIME_DIR", "XDG_RUNTIME_DIR", "USERPROFILE"],
+        ),
+        CrossDomainChannel::DbusSession | CrossDomainChannel::DbusSystem => return None,
+    };
+
+    if socket.is_absolute() {
+        Some(socket)
+    } else {
+        let runtime_dir = runtime_variables
+            .iter()
+            .find_map(|variable| get_var(variable))?;
+        Some(PathBuf::from(runtime_dir).join(socket))
+    }
+}
 
 struct ExportTableLookup {
     table: ExportTable,
@@ -185,7 +307,9 @@ pub struct VirtioGpuScanout {
     height: u32,
 }
 
-pub struct VirtioGpu {
+/// The GPU state on the worker thread, which creates the display backend `B`
+/// and keeps it there.
+pub struct VirtioGpu<B> {
     rutabaga: Rutabaga,
     resources: BTreeMap<u32, VirtioGpuResource>,
     fence_state: Arc<Mutex<FenceState>>,
@@ -193,10 +317,10 @@ pub struct VirtioGpu {
     map_sender: Sender<WorkerMessage>,
     scanouts: [Option<VirtioGpuScanout>; VIRTIO_GPU_MAX_SCANOUTS as usize],
     displays: Box<[DisplayInfo]>,
-    display_backend: DisplayBackendInstance,
+    display_context: B,
 }
 
-impl VirtioGpu {
+impl<B: DisplayContext> VirtioGpu<B> {
     fn create_fence_handler(
         mem: GuestMemoryMmap,
         queue_ctl: Arc<Mutex<VirtQueue>>,
@@ -258,64 +382,32 @@ impl VirtioGpu {
         queue_ctl: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
         fence_state: Arc<Mutex<FenceState>>,
-        virgl_flags: u32,
+        config: GpuBackendConfig,
         export_table: Option<ExportTable>,
     ) -> Option<Rutabaga> {
-        let xdg_runtime_dir = match env::var("XDG_RUNTIME_DIR") {
-            Ok(dir) => dir,
-            Err(_) => "/run/user/1000".to_string(),
-        };
-        let wayland_display = match env::var("WAYLAND_DISPLAY") {
-            Ok(display) => display,
-            Err(_) => "wayland-0".to_string(),
-        };
-        let path = PathBuf::from(format!("{xdg_runtime_dir}/{wayland_display}"));
-
-        #[allow(unused_mut)]
-        let mut rutabaga_paths: Vec<RutabagaPath> = vec![RutabagaPath {
-            path,
-            path_type: RUTABAGA_PATH_TYPE_WAYLAND,
-        }];
-
-        #[cfg(target_os = "linux")]
-        if let Ok(x_display) = env::var("DISPLAY")
-            && let Some(x_display) = x_display.strip_prefix(":")
-        {
-            let x_path = PathBuf::from(format!("/tmp/.X11-unix/X{x_display}"));
-            rutabaga_paths.push(RutabagaPath {
-                path: x_path,
-                path_type: RUTABAGA_PATH_TYPE_X11,
-            });
-        }
-        #[cfg(target_os = "linux")]
-        if let Ok(pw_sock_dir) = env::var("PIPEWIRE_RUNTIME_DIR")
-            .or_else(|_| env::var("XDG_RUNTIME_DIR"))
-            .or_else(|_| env::var("USERPROFILE"))
-        {
-            let name = env::var("PIPEWIRE_REMOTE").unwrap_or_else(|_| "pipewire-0".to_string());
-            let mut pw_path = PathBuf::from(pw_sock_dir);
-            pw_path.push(name);
-            rutabaga_paths.push(RutabagaPath {
-                path: pw_path,
-                path_type: RUTABAGA_PATH_TYPE_PIPEWIRE,
-            });
-        }
-
         let fence =
             Self::create_fence_handler(mem, queue_ctl.clone(), fence_state.clone(), interrupt);
 
-        let capset_mask: u64 = virgl_flags_to_capsets(virgl_flags);
-
-        let use_egl = virgl_flags & VIRGLRENDERER_USE_EGL != 0;
-        let use_gles = virgl_flags & VIRGLRENDERER_USE_GLES != 0;
-        let use_render_server = virgl_flags & VIRGLRENDERER_RENDER_SERVER != 0;
-
-        let mut builder = RutabagaBuilder::new(capset_mask, fence)
-            .set_default_component(rutabaga_gfx::RutabagaComponentType::VirglRenderer)
-            .set_use_egl(use_egl)
-            .set_use_gles(use_gles)
-            .set_rutabaga_paths(Some(rutabaga_paths))
+        let venus = config.capset_mask & (1 << RUTABAGA_CAPSET_VENUS) != 0;
+        let use_render_server =
+            config.use_render_server || venus || config.render_server_fd.is_some();
+        // Rutabaga selects the renderer and sets NO_VIRGL for nonempty masks.
+        // Select 2D by default so an empty mask advertises zero capsets.
+        let mut builder = RutabagaBuilder::new(config.capset_mask, fence)
+            .set_default_component(RutabagaComponentType::Rutabaga2D)
+            .set_use_egl(config.use_egl)
+            .set_use_gles(config.use_gles)
+            .set_use_surfaceless(config.use_surfaceless)
             .set_use_render_server(use_render_server);
+
+        #[cfg(target_os = "linux")]
+        {
+            builder = builder
+                .set_use_external_blob(true)
+                .set_rutabaga_paths(config.rutabaga_paths());
+        }
+
+        builder = builder.set_server_descriptor(config.render_server_fd.map(Into::into));
 
         if let Some(export_table) = export_table {
             let lookup: Arc<dyn VirtioFsLookup> = Arc::new(ExportTableLookup::new(export_table));
@@ -334,11 +426,8 @@ impl VirtioGpu {
         let fence =
             Self::create_fence_handler(mem, queue_ctl.clone(), fence_state.clone(), interrupt);
 
-        // Fallback with minimal capset mask and no EGL/GLES
-        let capset_mask = 0;
-
-        RutabagaBuilder::new(capset_mask, fence)
-            .set_default_component(rutabaga_gfx::RutabagaComponentType::VirglRenderer)
+        RutabagaBuilder::new(0, fence)
+            .set_default_component(RutabagaComponentType::Rutabaga2D)
             .build()
             .ok()
     }
@@ -348,11 +437,11 @@ impl VirtioGpu {
         mem: GuestMemoryMmap,
         queue_ctl: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
-        virgl_flags: u32,
+        config: GpuBackendConfig,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
         export_table: Option<ExportTable>,
-        displays: Box<[DisplayInfo]>,
-        display_backend: DisplayBackend,
+        num_scanouts: u32,
+        display_backend: &mut impl DisplayBackend<Context = B>,
     ) -> Self {
         let fence_state = Arc::new(Mutex::new(Default::default()));
 
@@ -361,7 +450,7 @@ impl VirtioGpu {
             queue_ctl.clone(),
             interrupt.clone(),
             fence_state.clone(),
-            virgl_flags,
+            config,
             export_table.clone(),
         ) {
             Some(rutabaga) => rutabaga,
@@ -379,9 +468,10 @@ impl VirtioGpu {
             }
         };
 
-        let display_backend = display_backend
-            .create_instance()
-            .expect("Failed to create display backend instance!");
+        let mut display_context = display_backend
+            .create_context()
+            .expect("Failed to create display context");
+        let displays = query_displays(&mut display_context, num_scanouts);
 
         Self {
             rutabaga,
@@ -389,7 +479,7 @@ impl VirtioGpu {
             fence_state,
             scanouts: Default::default(),
             displays,
-            display_backend,
+            display_context,
             #[cfg(target_os = "macos")]
             map_sender,
         }
@@ -480,6 +570,9 @@ impl VirtioGpu {
         width: u32,
         height: u32,
     ) -> VirtioGpuResult {
+        if scanout_id as usize >= self.displays.len() {
+            return Err(ErrInvalidScanoutId);
+        }
         let scanout = self
             .scanouts
             .get_mut(scanout_id as usize)
@@ -500,7 +593,7 @@ impl VirtioGpu {
         if resource_id == 0 {
             debug!("Disabling scanout {scanout_id:?}");
             *scanout = None;
-            self.display_backend.disable_scanout(scanout_id)?;
+            self.display_context.disable_scanout(scanout_id)?;
             return Ok(OkNoData);
         }
 
@@ -516,19 +609,8 @@ impl VirtioGpu {
             return Err(ErrUnspec);
         };
 
-        let display_info = self
-            .displays
-            .get(scanout_id as usize)
-            .ok_or(ErrInvalidScanoutId)?;
-
-        self.display_backend.configure_scanout(
-            scanout_id,
-            display_info.width,
-            display_info.height,
-            width,
-            height,
-            format,
-        )?;
+        self.display_context
+            .configure_scanout_frame(scanout_id, width, height, format)?;
 
         *scanout = Some(VirtioGpuScanout {
             resource_id,
@@ -577,12 +659,20 @@ impl VirtioGpu {
             let Some(Some(scanout)) = self.scanouts.get(scanout_id as usize) else {
                 continue;
             };
-            let (frame_id, buffer) = self.display_backend.alloc_frame(scanout_id)?;
-            let read = Self::read_2d_resource(&mut self.rutabaga, resource, scanout, buffer);
-            // Present the frame even if the read failed: the display API has no
-            // way to release it, and a backend may not hand out another one.
-            self.display_backend
-                .present_frame(scanout_id, frame_id, Some(&rect))?;
+            let frame_id = self.display_context.alloc_frame(scanout_id)?;
+            let read = {
+                let buffer = self.display_context.frame_buffer(frame_id)?;
+                Self::read_2d_resource(&mut self.rutabaga, resource, scanout, buffer)
+            };
+            if read.is_err() {
+                // Release the frame instead of presenting a half-written
+                // buffer; the backend is free to ignore this and reclaim the
+                // frame on the next allocation.
+                self.display_context.release_frame(frame_id);
+            } else {
+                self.display_context
+                    .present_frame(scanout_id, frame_id, Some(&rect))?;
+            }
             if let Err(e) = read {
                 log::error!("Failed to read resource {resource_id} for scanout {scanout_id}: {e}");
                 return Err(ErrUnspec);
@@ -603,7 +693,7 @@ impl VirtioGpu {
         let display_info = self
             .displays
             .iter()
-            .map(|d| (d.width, d.height, true))
+            .map(|d| (d.width, d.height, d.is_connected()))
             .collect();
 
         Ok(OkDisplayInfo(display_info))
@@ -615,7 +705,7 @@ impl VirtioGpu {
             .get(scanout_id as usize)
             .ok_or(ErrInvalidScanoutId)?;
 
-        Ok(OkEdid(display.edid_bytes()))
+        Ok(OkEdid(edid_bytes(display)))
     }
 
     /// Copies data to host resource from the attached iovecs. Can also be used to flush caches.
@@ -746,6 +836,18 @@ impl VirtioGpu {
         Ok(OkNoData)
     }
 
+    /// Returns the last fence on `ring` that hasn't completed, or 0.
+    pub fn last_pending_fence(&self, ring: &VirtioGpuRing) -> u64 {
+        let fence_state = self.fence_state.lock().unwrap();
+        fence_state
+            .descs
+            .iter()
+            .filter(|desc| desc.ring == *ring)
+            .map(|desc| desc.fence_id)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn process_fence(
         &mut self,
         ring: VirtioGpuRing,
@@ -803,13 +905,7 @@ impl VirtioGpu {
         Ok(self.result_from_query(resource_id))
     }
 
-    /// Uses the hypervisor to map the rutabaga blob resource.
-    ///
-    /// When sandboxing is disabled, external_blob is unset and opaque fds are mapped by
-    /// rutabaga as ExternalMapping.
-    /// When sandboxing is enabled, external_blob is set and opaque fds must be mapped in the
-    /// hypervisor process by Vulkano using metadata provided by Rutabaga::vulkan_info().
-    #[cfg(all(not(feature = "virgl_resource_map2"), target_os = "linux"))]
+    /// Maps the blob resource into the guest's shared memory region.
     pub fn resource_map_blob(
         &mut self,
         resource_id: u32,
@@ -820,68 +916,9 @@ impl VirtioGpu {
             .resources
             .get_mut(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
-
-        let map_info = self.rutabaga.map_info(resource_id).map_err(|_| ErrUnspec)?;
-
-        if let Ok(export) = self.rutabaga.export_blob(resource_id)
-            && let Some(mesa_handle) = export.as_mesa_handle()
-        {
-            if mesa_handle.handle_type != RUTABAGA_HANDLE_TYPE_MEM_OPAQUE_FD {
-                let prot = match map_info & RUTABAGA_MAP_ACCESS_MASK {
-                    RUTABAGA_MAP_ACCESS_READ => libc::PROT_READ,
-                    RUTABAGA_MAP_ACCESS_WRITE => libc::PROT_WRITE,
-                    RUTABAGA_MAP_ACCESS_RW => libc::PROT_READ | libc::PROT_WRITE,
-                    _ => return Err(ErrUnspec),
-                };
-
-                let addr = checked_blob_map_addr(
-                    shm_region.host_addr,
-                    offset,
-                    resource.size,
-                    shm_region.size as u64,
-                )
-                .ok_or(ErrUnspec)?;
-                debug!(
-                    "mapping: host_addr={:x}, addr={:x}, size={}",
-                    shm_region.host_addr, addr, resource.size
-                );
-                let ret = unsafe {
-                    libc::mmap(
-                        addr as *mut libc::c_void,
-                        resource.size as usize,
-                        prot,
-                        libc::MAP_SHARED | libc::MAP_FIXED,
-                        mesa_handle.os_handle.as_fd().as_raw_fd(),
-                        0 as libc::off_t,
-                    )
-                };
-                if ret == libc::MAP_FAILED {
-                    return Err(ErrUnspec);
-                }
-            } else {
-                return Err(ErrUnspec);
-            }
-        } else {
-            return Err(ErrUnspec);
+        if resource.shmem_offset.is_some() {
+            return Err(ErrInvalidParameter);
         }
-
-        resource.shmem_offset = Some(offset);
-        // Access flags not a part of the virtio-gpu spec.
-        Ok(OkMapInfo {
-            map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
-        })
-    }
-    #[cfg(all(feature = "virgl_resource_map2", target_os = "linux"))]
-    pub fn resource_map_blob(
-        &mut self,
-        resource_id: u32,
-        shm_region: &VirtioShmRegion,
-        offset: u64,
-    ) -> VirtioGpuResult {
-        let resource = self
-            .resources
-            .get_mut(&resource_id)
-            .ok_or(ErrInvalidResourceId)?;
 
         let map_info = self.rutabaga.map_info(resource_id).map_err(|_| ErrUnspec)?;
 
@@ -899,97 +936,84 @@ impl VirtioGpu {
             shm_region.size as u64,
         )
         .ok_or(ErrUnspec)?;
+        // Checked before anything is placed, so a failure can't leak a placement.
+        #[cfg(target_os = "macos")]
+        let guest_addr = checked_blob_map_addr(
+            shm_region.guest_addr,
+            offset,
+            resource.size,
+            shm_region.size as u64,
+        )
+        .ok_or(ErrUnspec)?;
 
-        if let Ok(export) = self.rutabaga.export_blob(resource_id) {
-            if let Some(mesa_handle) = export.as_mesa_handle() {
-                if mesa_handle.handle_type == RUTABAGA_HANDLE_TYPE_MEM_SHM
-                    || mesa_handle.handle_type == RUTABAGA_HANDLE_TYPE_MEM_DMABUF
-                {
-                    let ret = unsafe {
-                        libc::mmap(
-                            addr as *mut libc::c_void,
-                            resource.size as usize,
-                            prot,
-                            libc::MAP_SHARED | libc::MAP_FIXED,
-                            mesa_handle.os_handle.as_fd().as_raw_fd(),
-                            0 as libc::off_t,
-                        )
-                    };
-                    if ret == libc::MAP_FAILED {
-                        error!(
-                            "failed to mmap resource in shm region(handle_type={:#x})",
-                            mesa_handle.handle_type
-                        );
-                        return Err(ErrUnspec);
-                    }
-                } else {
-                    self.rutabaga.resource_map(
-                        resource_id,
-                        addr,
-                        resource.size,
-                        prot,
-                        libc::MAP_SHARED | libc::MAP_FIXED,
-                    )?;
-                }
-            } else {
+        debug!(
+            "mapping resource {resource_id}: addr={addr:x}, size={}",
+            resource.size
+        );
+
+        let export = self
+            .rutabaga
+            .export_blob(resource_id)
+            .map_err(|_| ErrUnspec)?;
+        let Some(mesa_handle) = export.as_mesa_handle() else {
+            return Err(ErrUnspec);
+        };
+
+        if !matches!(
+            mesa_handle.handle_type,
+            RUTABAGA_HANDLE_TYPE_MEM_DMABUF | RUTABAGA_HANDLE_TYPE_MEM_SHM
+        ) {
+            return Err(ErrUnspec);
+        }
+
+        #[cfg(target_os = "linux")]
+        let fd = mesa_handle.os_handle.as_fd();
+        #[cfg(target_os = "macos")]
+        let fd = match &mesa_handle.os_handle {
+            RutabagaDescriptor::Fd(fd) => fd.as_fd(),
+            _ => return Err(ErrUnspec),
+        };
+
+        // map_placed maps read/write and can use the native buffer's full size.
+        // Check the backing size before letting the renderer place it in the window.
+        let placed = prot == (libc::PROT_READ | libc::PROT_WRITE)
+            && fstat(fd).is_ok_and(|stat| u64::try_from(stat.st_size) == Ok(resource.size))
+            && self.rutabaga.map_placed(resource_id, addr).is_ok();
+        if !placed {
+            let ret = unsafe {
+                libc::mmap(
+                    addr as *mut libc::c_void,
+                    resource.size as usize,
+                    prot,
+                    libc::MAP_SHARED | libc::MAP_FIXED,
+                    fd.as_raw_fd(),
+                    0 as libc::off_t,
+                )
+            };
+            if ret == libc::MAP_FAILED {
+                error!(
+                    "failed to mmap resource in shm region(handle_type={:#x})",
+                    mesa_handle.handle_type
+                );
                 return Err(ErrUnspec);
             }
         }
-
-        resource.shmem_offset = Some(offset);
-        // Access flags not a part of the virtio-gpu spec.
-        Ok(OkMapInfo {
-            map_info: map_info & RUTABAGA_MAP_CACHE_MASK,
-        })
-    }
-    #[cfg(target_os = "macos")]
-    pub fn resource_map_blob(
-        &mut self,
-        resource_id: u32,
-        shm_region: &VirtioShmRegion,
-        offset: u64,
-    ) -> VirtioGpuResult {
-        let resource = self
-            .resources
-            .get_mut(&resource_id)
-            .ok_or(ErrInvalidResourceId)?;
-
-        let map_info = self.rutabaga.map_info(resource_id).map_err(|_| ErrUnspec)?;
-        let map_ptr = self.rutabaga.map(resource_id).map_err(|_| ErrUnspec)?.ptr;
-
-        if let Ok(export) = self.rutabaga.export_blob(resource_id)
-            && let Some(mesa_handle) = export.as_mesa_handle()
+        #[cfg(target_os = "macos")]
         {
-            if mesa_handle.handle_type == RUTABAGA_HANDLE_TYPE_MEM_DMABUF {
-                let guest_addr = checked_blob_map_addr(
-                    shm_region.guest_addr,
-                    offset,
+            let (reply_sender, reply_receiver) = unbounded();
+            self.map_sender
+                .send(WorkerMessage::GpuAddMapping(
+                    reply_sender,
+                    addr,
+                    guest_addr,
                     resource.size,
-                    shm_region.size as u64,
-                )
-                .ok_or(ErrUnspec)?;
-                debug!(
-                    "mapping: map_ptr={:x}, guest_addr={:x}, size={}",
-                    map_ptr, guest_addr, resource.size
-                );
-
-                let (reply_sender, reply_receiver) = unbounded();
-                self.map_sender
-                    .send(WorkerMessage::GpuAddMapping(
-                        reply_sender,
-                        map_ptr,
-                        guest_addr,
-                        resource.size,
-                    ))
-                    .unwrap();
-                if !reply_receiver.recv().unwrap() {
-                    return Err(ErrUnspec);
-                }
-            } else {
+                    true,
+                ))
+                .unwrap();
+            if !reply_receiver.recv().unwrap() {
+                let _ = Self::release_blob_placement(addr, resource.size);
                 return Err(ErrUnspec);
             }
-        } else {
-            return Err(ErrUnspec);
         }
 
         resource.shmem_offset = Some(offset);
@@ -1000,7 +1024,6 @@ impl VirtioGpu {
     }
 
     /// Uses the hypervisor to unmap the blob resource.
-    #[cfg(target_os = "linux")]
     pub fn resource_unmap_blob(
         &mut self,
         resource_id: u32,
@@ -1011,72 +1034,59 @@ impl VirtioGpu {
             .get_mut(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
 
-        // The guest unmaps a blob it asked to map even when the mapping
-        // failed, and there's nothing in the window to take back.
-        let Some(shmem_offset) = resource.shmem_offset else {
+        // A later map at this offset can replace a placement that cleanup couldn't release.
+        let Some(offset) = resource.shmem_offset.take() else {
             return Ok(OkNoData);
         };
 
-        let addr = shm_region.host_addr + shmem_offset;
+        debug!(
+            "unmapping resource {resource_id}: offset={offset:x}, size={}",
+            resource.size
+        );
 
-        let ret = unsafe {
-            libc::mmap(
-                addr as *mut libc::c_void,
-                resource.size as usize,
-                libc::PROT_NONE,
-                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED,
-                -1,
-                0_i64,
-            )
-        };
-        if ret == libc::MAP_FAILED {
-            error!("failed to unmap blob resource");
-            return Err(ErrUnspec);
+        let addr = shm_region.host_addr + offset;
+        #[cfg(target_os = "macos")]
+        {
+            let guest_addr = shm_region.guest_addr + offset;
+            let (reply_sender, reply_receiver) = unbounded();
+            self.map_sender
+                .send(WorkerMessage::GpuRemoveMapping(
+                    reply_sender,
+                    guest_addr,
+                    resource.size,
+                ))
+                .unwrap();
+            if !reply_receiver.recv().unwrap() {
+                error!("failed to remove guest mapping for resource {resource_id}");
+                return Err(ErrUnspec);
+            }
         }
 
-        resource.shmem_offset = None;
+        Self::release_blob_placement(addr, resource.size)?;
 
         Ok(OkNoData)
     }
-    #[cfg(target_os = "macos")]
-    pub fn resource_unmap_blob(
-        &mut self,
-        resource_id: u32,
-        shm_region: &VirtioShmRegion,
-    ) -> VirtioGpuResult {
-        let resource = self
-            .resources
-            .get_mut(&resource_id)
-            .ok_or(ErrInvalidResourceId)?;
 
-        debug!("resource_unmap_blob");
-        // The guest unmaps a blob it asked to map even when the mapping
-        // failed, and there's nothing in the window to take back.
-        let Some(shmem_offset) = resource.shmem_offset else {
-            return Ok(OkNoData);
+    fn release_blob_placement(addr: u64, size: u64) -> result::Result<(), GpuResponse> {
+        // map_placed leaves ownership with the caller. Keep the range reserved for future blobs.
+        let ret = unsafe {
+            libc::mmap(
+                addr as *mut libc::c_void,
+                size as usize,
+                libc::PROT_NONE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_FIXED,
+                -1,
+                0,
+            )
         };
-
-        let guest_addr = shm_region.guest_addr + shmem_offset;
-        debug!(
-            "unmapping: guest_addr={:x}, size={}",
-            guest_addr, resource.size
-        );
-
-        let (reply_sender, reply_receiver) = unbounded();
-        self.map_sender
-            .send(WorkerMessage::GpuRemoveMapping(
-                reply_sender,
-                guest_addr,
-                resource.size,
-            ))
-            .unwrap();
-        if !reply_receiver.recv().unwrap() {
+        if ret == libc::MAP_FAILED {
+            error!(
+                "failed to release blob mapping at {addr:x}: {}",
+                io::Error::last_os_error()
+            );
             return Err(ErrUnspec);
         }
-
-        resource.shmem_offset = None;
-
-        Ok(OkNoData)
+        Ok(())
     }
 }
 
@@ -1092,6 +1102,214 @@ fn checked_blob_map_addr(base: u64, offset: u64, size: u64, shm_size: u64) -> Op
 #[cfg(test)]
 mod test {
     use crate::virtio::gpu::protocol::VIRTIO_GPU_MAX_SCANOUTS;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn blob_can_remap_after_unmap_failure() {
+        use super::VirtioGpu;
+        use crate::display::NoopDisplay;
+        use crate::virtio::VirtioShmRegion;
+        use crate::virtio::gpu::protocol::GpuResponse::{
+            ErrInvalidParameter, ErrUnspec, OkMapInfo, OkNoData,
+        };
+        use crossbeam_channel::unbounded;
+        use rutabaga_gfx::{
+            RUTABAGA_BLOB_FLAG_USE_MAPPABLE, RUTABAGA_BLOB_FLAG_USE_SHAREABLE,
+            RUTABAGA_BLOB_MEM_HOST3D, RUTABAGA_CAPSET_CROSS_DOMAIN, ResourceCreateBlob,
+            RutabagaBuilder, RutabagaFenceHandler,
+        };
+        use std::thread;
+        use utils::worker_message::WorkerMessage;
+        use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let offset = page_size as u64;
+        let guest_base = GuestAddress(0);
+        let memory = GuestMemoryMmap::<()>::from_ranges(&[(guest_base, 2 * page_size)]).unwrap();
+        let mut shm_region = VirtioShmRegion {
+            host_addr: memory.get_host_address(guest_base).unwrap() as u64,
+            guest_addr: 0,
+            size: 2 * page_size,
+        };
+        let (map_sender, map_receiver) = unbounded();
+        let mut gpu = VirtioGpu {
+            rutabaga: RutabagaBuilder::new(
+                1 << RUTABAGA_CAPSET_CROSS_DOMAIN,
+                RutabagaFenceHandler::new(|_| {}),
+            )
+            .set_use_shareable_ring_blob(true)
+            .build()
+            .unwrap(),
+            resources: Default::default(),
+            fence_state: Default::default(),
+            map_sender,
+            scanouts: Default::default(),
+            displays: Box::new([]),
+            display_context: NoopDisplay,
+        };
+        gpu.rutabaga
+            .create_context(1, RUTABAGA_CAPSET_CROSS_DOMAIN, None)
+            .unwrap();
+        gpu.resource_create_blob(
+            1,
+            1,
+            ResourceCreateBlob {
+                blob_mem: RUTABAGA_BLOB_MEM_HOST3D,
+                blob_flags: RUTABAGA_BLOB_FLAG_USE_MAPPABLE | RUTABAGA_BLOB_FLAG_USE_SHAREABLE,
+                blob_id: 0,
+                size: page_size as u64,
+            },
+            Vec::new(),
+            &memory,
+        )
+        .unwrap();
+
+        let worker = thread::spawn(move || {
+            let complete_map = || {
+                let WorkerMessage::GpuAddMapping(reply, _, guest_addr, size, true) =
+                    map_receiver.recv().unwrap()
+                else {
+                    panic!("expected a writable GPU mapping request");
+                };
+                assert_eq!(guest_addr, offset);
+                assert_eq!(size, page_size as u64);
+                reply.send(true).unwrap();
+            };
+            let complete_unmap = |success| {
+                let WorkerMessage::GpuRemoveMapping(reply, guest_addr, size) =
+                    map_receiver.recv().unwrap()
+                else {
+                    panic!("expected a GPU unmap request");
+                };
+                assert_eq!(guest_addr, offset);
+                assert_eq!(size, page_size as u64);
+                reply.send(success).unwrap();
+            };
+
+            complete_map();
+            complete_unmap(false);
+            complete_map();
+            complete_unmap(true);
+            complete_map();
+            complete_unmap(true);
+        });
+
+        assert!(matches!(
+            gpu.resource_map_blob(1, &shm_region, offset),
+            Ok(OkMapInfo { .. })
+        ));
+        assert!(matches!(
+            gpu.resource_map_blob(1, &shm_region, 0),
+            Err(ErrInvalidParameter)
+        ));
+        assert!(matches!(
+            gpu.resource_unmap_blob(1, &shm_region),
+            Err(ErrUnspec)
+        ));
+        assert!(matches!(
+            gpu.resource_map_blob(1, &shm_region, offset),
+            Ok(OkMapInfo { .. })
+        ));
+
+        // A misaligned host address makes reservation fail after the worker reports success.
+        shm_region.host_addr += 1;
+        assert!(matches!(
+            gpu.resource_unmap_blob(1, &shm_region),
+            Err(ErrUnspec)
+        ));
+        shm_region.host_addr -= 1;
+        assert!(matches!(
+            gpu.resource_map_blob(1, &shm_region, offset),
+            Ok(OkMapInfo { .. })
+        ));
+        assert!(matches!(
+            gpu.resource_unmap_blob(1, &shm_region),
+            Ok(OkNoData)
+        ));
+        assert!(gpu.resources[&1].shmem_offset.is_none());
+        worker.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rutabaga_paths_follow_capset_selection() {
+        use super::{CrossDomainChannel, GpuBackendConfig, GpuError};
+        use rutabaga_gfx::{
+            RUTABAGA_CAPSET_CROSS_DOMAIN, RUTABAGA_PATH_TYPE_GPU, RUTABAGA_PATH_TYPE_WAYLAND,
+        };
+        use std::path::PathBuf;
+
+        let mut config = GpuBackendConfig::default();
+        let wayland = CrossDomainChannel::Wayland;
+        assert!(matches!(
+            config.set_cross_domain_channel_path(wayland, Some("/run/wayland-0".into())),
+            Err(GpuError::CrossDomainRequired)
+        ));
+        assert!(matches!(
+            config.set_cross_domain_channel_from_env(CrossDomainChannel::DbusSystem),
+            Err(GpuError::CrossDomainRequired)
+        ));
+        config.set_cross_domain_channel_path(wayland, None).unwrap();
+        assert!(config.rutabaga_paths().is_none());
+
+        let render_node = PathBuf::from("/dev/dri/renderD128");
+        config
+            .set_drm_render_node(Some(render_node.clone()))
+            .unwrap();
+        let paths = config.rutabaga_paths().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path_type, RUTABAGA_PATH_TYPE_GPU);
+        assert_eq!(paths[0].path, render_node);
+        config.set_drm_render_node(None).unwrap();
+        assert!(config.rutabaga_paths().is_none());
+
+        let mut config = GpuBackendConfig::new(1 << RUTABAGA_CAPSET_CROSS_DOMAIN);
+        let wayland_socket = PathBuf::from("/run/wayland-1");
+        config
+            .set_cross_domain_channel_path(wayland, Some("/run/wayland-0".into()))
+            .unwrap();
+        config
+            .set_cross_domain_channel_path(wayland, Some(wayland_socket.clone()))
+            .unwrap();
+        assert!(matches!(
+            config.set_drm_render_node(Some(render_node)),
+            Err(GpuError::DrmRenderNodeWithCrossDomain)
+        ));
+        config.set_drm_render_node(None).unwrap();
+
+        let paths = config.rutabaga_paths().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path_type, RUTABAGA_PATH_TYPE_WAYLAND);
+        assert_eq!(paths[0].path, wayland_socket);
+
+        config
+            .set_cross_domain_channel_path(wayland, Some(PathBuf::new()))
+            .unwrap();
+        assert!(config.rutabaga_paths().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsupported_discovery_keeps_configured_path() {
+        use super::{CrossDomainChannel, GpuBackendConfig, GpuError};
+        use rutabaga_gfx::{RUTABAGA_CAPSET_CROSS_DOMAIN, RUTABAGA_PATH_TYPE_DBUS_SYSTEM};
+        use std::path::PathBuf;
+
+        let mut config = GpuBackendConfig::new(1 << RUTABAGA_CAPSET_CROSS_DOMAIN);
+        let channel = CrossDomainChannel::DbusSystem;
+        let socket = PathBuf::from("/run/dbus/system_bus_socket");
+        config
+            .set_cross_domain_channel_path(channel, Some(socket.clone()))
+            .unwrap();
+        assert!(matches!(
+            config.set_cross_domain_channel_from_env(channel),
+            Err(GpuError::CrossDomainPathUnavailable)
+        ));
+        let paths = config.rutabaga_paths().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].path_type, RUTABAGA_PATH_TYPE_DBUS_SYSTEM);
+        assert_eq!(paths[0].path, socket);
+    }
 
     #[test]
     fn checked_blob_map_addr_rejects_out_of_range_and_wrapping_offsets() {
@@ -1204,35 +1422,16 @@ mod test {
             height: 2,
         };
         let mut frame = [0u8; 2 * 2 * 4];
-        VirtioGpu::read_2d_resource(&mut rutabaga, resource, &scanout, &mut frame).unwrap();
+        VirtioGpu::<crate::display::NoopDisplay>::read_2d_resource(
+            &mut rutabaga,
+            resource,
+            &scanout,
+            &mut frame,
+        )
+        .unwrap();
 
         let row = |y: usize| &guest[y * 4 * 4..][..2 * 4];
         assert_eq!(frame[..2 * 4], *row(0));
         assert_eq!(frame[2 * 4..], *row(1));
     }
-}
-
-/// Translate virglrenderer flags (which became part of the libkrun 1.x public API) to a rutabaga_gfx capset mask.
-/// Won't be necessary anymore when libkrun 2.x removes these from the API.
-pub fn virgl_flags_to_capsets(flags: u32) -> u64 {
-    let mut capset_mask = 0;
-
-    capset_mask |= 1 << rutabaga_gfx::RUTABAGA_CAPSET_CROSS_DOMAIN;
-
-    if flags & VIRGLRENDERER_NO_VIRGL == 0 {
-        capset_mask |= 1 << rutabaga_gfx::RUTABAGA_CAPSET_VIRGL;
-        capset_mask |= 1 << rutabaga_gfx::RUTABAGA_CAPSET_VIRGL2;
-    }
-
-    // Enable Venus if requested (requires render server mode)
-    if flags & VIRGLRENDERER_VENUS != 0 {
-        capset_mask |= 1 << rutabaga_gfx::RUTABAGA_CAPSET_VENUS;
-    }
-
-    // Enable DRM native context if requested (in-process mode)
-    if flags & VIRGLRENDERER_DRM != 0 {
-        capset_mask |= 1 << rutabaga_gfx::RUTABAGA_CAPSET_DRM;
-    }
-
-    capset_mask
 }

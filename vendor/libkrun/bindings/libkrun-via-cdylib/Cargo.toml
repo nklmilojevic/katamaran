@@ -1,0 +1,33 @@
+[package]
+name = "libkrun-via-cdylib"
+version = "2.0.0"
+edition = "2024"
+description = "Rust client for libkrun (links libkrun.so)"
+license = "Apache-2.0"
+repository = "https://github.com/libkrun/libkrun"
+build = "build.rs"
+
+[features]
+# The linking mode has no default: the consuming application has to choose.
+# Enabling neither is a compile error in the generated client.
+ffier-dynlookup = ["dep:libloading"]
+ffier-strong = []
+# Mirror the libkrun build features that gate exported API. They select the
+# generated client's signatures and enable optional symbols in dynamic lookup.
+blk = []
+net = []
+gpu = []
+gpu-gfxstream = ["gpu"]
+input = []
+vhost-user = []
+tee = []
+aws-nitro = []
+
+[build-dependencies]
+ffier-gen-rust-client = "0.4.1"
+pkg-config = "0.3"
+
+[dependencies]
+bitflags = "2"
+ffier-rt = "0.4.1"
+libloading = { version = "0.8", optional = true }

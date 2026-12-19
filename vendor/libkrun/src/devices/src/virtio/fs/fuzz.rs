@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicI32;
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -26,8 +25,6 @@ pub fn fuzz_virtio_fs_server(data: &[u8]) {
     }
 
     let server = Server::with_policy(NullFs, Arc::new(SyncPolicy::default()));
-    let exit_code = AtomicI32::new(0);
-    let exit_code = Arc::new(exit_code);
     #[cfg(target_os = "macos")]
     let map_sender = None;
 
@@ -41,8 +38,7 @@ pub fn fuzz_virtio_fs_server(data: &[u8]) {
                 r,
                 w,
                 true,
-                &None,
-                &exit_code,
+                None,
                 #[cfg(target_os = "macos")]
                 &map_sender,
             );
@@ -68,8 +64,7 @@ pub fn fuzz_virtio_fs_server(data: &[u8]) {
                     r,
                     w,
                     false,
-                    &None,
-                    &exit_code,
+                    None,
                     #[cfg(target_os = "macos")]
                     &map_sender,
                 );
@@ -109,15 +104,13 @@ pub fn fuzz_kat_fs_direct(data: &[u8]) {
 
     if let Ok((r, w)) = direct::buffers(&mem, &segs) {
         let server = Server::with_policy(NullFs, Arc::new(SyncPolicy::default()));
-        let exit_code = Arc::new(AtomicI32::new(0));
         #[cfg(target_os = "macos")]
         let map_sender = None;
         let _ = server.handle_message(
             r,
             w,
             true,
-            &None,
-            &exit_code,
+            None,
             #[cfg(target_os = "macos")]
             &map_sender,
         );
@@ -142,6 +135,7 @@ mod tests {
             uid: 0,
             gid: 0,
             pid: 1,
+            total_extlen: 0,
             padding: 0,
         };
         getattr_pkt.extend_from_slice(hdr.as_slice());
@@ -169,6 +163,7 @@ mod tests {
             uid: 0,
             gid: 0,
             pid: 1,
+            total_extlen: 0,
             padding: 0,
         };
         lookup_bad_name.extend_from_slice(lhdr.as_slice());
@@ -213,6 +208,7 @@ mod tests {
             uid: 0,
             gid: 0,
             pid: 1,
+            total_extlen: 0,
             padding: 0,
         };
         valid_table.extend_from_slice(ghdr.as_slice());

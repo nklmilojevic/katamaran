@@ -34,8 +34,10 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinSock::FD_ACCEPT;
 use windows_sys::Win32::Networking::WinSock::FD_CLOSE;
 use windows_sys::Win32::Networking::WinSock::FD_CONNECT;
+use windows_sys::Win32::Networking::WinSock::FD_CONNECT_BIT;
 use windows_sys::Win32::Networking::WinSock::FD_READ;
 use windows_sys::Win32::Networking::WinSock::FD_WRITE;
+use windows_sys::Win32::Networking::WinSock::WSASetEvent;
 
 use bitflags::bitflags;
 
@@ -51,8 +53,9 @@ use windows_sys::Win32::System::IO::{
 
 use windows_sys::Win32::Networking::WinSock::SOCKET;
 use windows_sys::Win32::Networking::WinSock::{
-    SOCKET_ERROR, WSACleanup, WSACloseEvent, WSACreateEvent, WSADATA, WSAEnumNetworkEvents,
-    WSAEventSelect, WSANETWORKEVENTS, WSAStartup,
+    MSG_PEEK, SOCKET_ERROR, WSACleanup, WSACloseEvent, WSACreateEvent, WSADATA, WSAECONNABORTED,
+    WSAECONNRESET, WSAENETRESET, WSAEnumNetworkEvents, WSAEventSelect, WSAGetLastError,
+    WSANETWORKEVENTS, WSAStartup, recv,
 };
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
@@ -78,9 +81,7 @@ pub enum ControlOperation {
 bitflags! {
     /// Bitmask of I/O readiness event types.
     ///
-    /// Bit values are intentionally identical to the macOS implementation so
-    /// that device code using these constants is portable across all three
-    /// supported platforms.
+    /// Shared event types use the same bit values as the macOS implementation.
     pub struct EventSet: u32 {
         /// The handle is ready for reading.
         const IN = 0b00000001;
@@ -93,6 +94,8 @@ bitflags! {
         /// Request edge-triggered notification. The WCP is not re-armed
         /// after delivery; use [`ControlOperation::Modify`] to re-register.
         const EDGE_TRIGGERED = 0b00010000;
+        /// A nonblocking Winsock connection attempt finished.
+        const CONNECT = 0b00100000;
     }
 }
 
@@ -100,6 +103,7 @@ bitflags! {
 #[derive(Clone, Copy, Default)]
 pub struct EpollEvent {
     pub events: u32,
+    connect_error: i32,
     u64: u64,
 }
 
@@ -114,6 +118,7 @@ impl EpollEvent {
     pub fn new(events: EventSet, data: u64) -> Self {
         EpollEvent {
             events: events.bits(),
+            connect_error: 0,
             u64: data,
         }
     }
@@ -137,6 +142,13 @@ impl EpollEvent {
     pub fn fd(&self) -> RawFd {
         self.u64 as RawFd
     }
+
+    /// The Winsock result for a connect notification. Zero means success.
+    pub fn connect_error(&self) -> Option<i32> {
+        self.event_set()
+            .contains(EventSet::CONNECT)
+            .then_some(self.connect_error)
+    }
 }
 
 /// A watched handle and its associated metadata.
@@ -149,6 +161,8 @@ struct Watch {
     wcp: HANDLE,
     events: AtomicU32,
     data: AtomicU64,
+    // EOF and resets can outlive the FD_CLOSE that originally signaled them.
+    readable_close: AtomicBool,
     /// Cleared by [`ControlOperation::Delete`] so that in-flight completion
     /// packets already queued by the kernel are silently ignored.
     is_active: AtomicBool,
@@ -246,29 +260,68 @@ fn associate_wcp(
 fn calculate_net_events(events: EventSet) -> i32 {
     let mut net_events = 0;
     if events.contains(EventSet::IN) {
-        net_events |= FD_READ | FD_ACCEPT;
+        // Winsock reports peer shutdown via FD_CLOSE instead of FD_READ.
+        net_events |= FD_READ | FD_ACCEPT | FD_CLOSE;
     }
     if events.contains(EventSet::OUT) {
-        net_events |= FD_WRITE | FD_CONNECT;
+        net_events |= FD_WRITE;
+    }
+    if events.contains(EventSet::CONNECT) {
+        net_events |= FD_CONNECT;
     }
     if events.intersects(EventSet::HANG_UP | EventSet::READ_HANG_UP) {
         net_events |= FD_CLOSE;
     }
     net_events as i32
 }
-fn parse_net_events(net_ev: &WSANETWORKEVENTS) -> EventSet {
+/// WSAEventSelect only reports network events occurring after the call, so a
+/// condition that is already true -- data already sitting in the receive
+/// buffer, recorded and consumed with an earlier event -- is never signaled
+/// again. Linux epoll re-evaluates readiness on every registration, so probe
+/// the socket to re-arm FD_READ for data that is still pending.
+fn probe_socket_readability(socket: SOCKET, interests: EventSet) -> bool {
+    if !interests.contains(EventSet::IN) {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let result = unsafe { recv(socket, byte.as_mut_ptr().cast(), 1, MSG_PEEK) };
+    result == 0
+        || (result == SOCKET_ERROR
+            && matches!(
+                unsafe { WSAGetLastError() },
+                WSAECONNABORTED | WSAECONNRESET | WSAENETRESET
+            ))
+}
+
+fn parse_net_events(
+    net_ev: &WSANETWORKEVENTS,
+    interests: EventSet,
+    data: u64,
+    readable_close: bool,
+) -> Option<EpollEvent> {
     let mut actual = EventSet::empty();
-    if net_ev.lNetworkEvents & (FD_READ as i32 | FD_ACCEPT as i32) != 0 {
+    if readable_close || net_ev.lNetworkEvents & (FD_READ as i32 | FD_ACCEPT as i32) != 0 {
         actual |= EventSet::IN;
     }
-    if net_ev.lNetworkEvents & (FD_WRITE as i32 | FD_CONNECT as i32) != 0 {
+    if net_ev.lNetworkEvents & FD_WRITE as i32 != 0 {
         actual |= EventSet::OUT;
     }
+    if net_ev.lNetworkEvents & FD_CONNECT as i32 != 0 {
+        actual |= EventSet::CONNECT;
+    }
     if net_ev.lNetworkEvents & FD_CLOSE as i32 != 0 {
-        actual |= EventSet::HANG_UP | EventSet::READ_HANG_UP;
+        actual |= EventSet::IN | EventSet::HANG_UP | EventSet::READ_HANG_UP;
     }
 
-    actual
+    let ready = actual & interests;
+    if ready.is_empty() {
+        return None;
+    }
+    let mut event = EpollEvent::new(ready, data);
+    if ready.contains(EventSet::CONNECT) {
+        event.connect_error = net_ev.iErrorCode[FD_CONNECT_BIT as usize];
+    }
+    Some(event)
 }
 
 /// Epoll-compatible polling abstraction backed by an I/O Completion Port.
@@ -340,7 +393,8 @@ impl Epoll {
     /// network events (read/write/close) into the event object, and watches
     /// that event via the IOCP. When [`wait`](Self::wait) returns an event
     /// for this socket, the [`EventSet`] will reflect the actual network
-    /// events (IN / OUT / HANG_UP) obtained via `WSAEnumNetworkEvents`.
+    /// events obtained via `WSAEnumNetworkEvents`. Connect notifications
+    /// carry their completion status in [`EpollEvent::connect_error`].
     ///
     /// * `socket` – the Winsock `SOCKET` handle.
     /// * `event` – carries the desired [`EventSet`] mask and a `u64` data
@@ -371,8 +425,8 @@ impl Epoll {
                     ));
                 }
 
-                let (fd, socket) = match handle {
-                    PollHandle::Event(fd) => (fd, None),
+                let (fd, socket, readable_close) = match handle {
+                    PollHandle::Event(fd) => (fd, None, false),
                     PollHandle::Socket(socket) => {
                         let wsa_event = unsafe { WSACreateEvent() };
                         if wsa_event == 0 {
@@ -388,7 +442,11 @@ impl Epoll {
                             }
                             return Err(err);
                         }
-                        (wsa_event as HANDLE, Some(socket))
+                        let readable_close = probe_socket_readability(socket, event.event_set());
+                        if readable_close {
+                            unsafe { WSASetEvent(wsa_event) };
+                        }
+                        (wsa_event as HANDLE, Some(socket), readable_close)
                     }
                 };
 
@@ -410,6 +468,7 @@ impl Epoll {
                     wcp,
                     events: AtomicU32::new(event.events()),
                     data: AtomicU64::new(event.data()),
+                    readable_close: AtomicBool::new(readable_close),
                     is_active: AtomicBool::new(true),
                     socket,
                 }));
@@ -442,6 +501,13 @@ impl Epoll {
                         == SOCKET_ERROR
                     {
                         return Err(io::Error::last_os_error());
+                    }
+                    let readable_close = probe_socket_readability(socket, event.event_set());
+                    watch
+                        .readable_close
+                        .store(readable_close, Ordering::Release);
+                    if readable_close {
+                        unsafe { WSASetEvent(watch.fd as isize) };
                     }
                 }
 
@@ -553,10 +619,7 @@ impl Epoll {
                 continue;
             }
 
-            let current_events = watch.events.load(Ordering::Acquire);
-            let event_set = EventSet::from_bits_truncate(current_events);
-
-            let (bits, should_report) = if let Some(socket) = watch.socket {
+            let socket_events = watch.socket.map(|socket| {
                 // WSAEnumNetworkEvents atomically retrieves the pending
                 // network events AND resets the WSAEvent object so the
                 // next WSAEventSelect notification can re-signal it.
@@ -568,16 +631,20 @@ impl Epoll {
                         "WSAEnumNetworkEvents failed: {}",
                         io::Error::last_os_error()
                     );
-                    (0, false)
+                    None
                 } else {
-                    let actual = parse_net_events(&net_ev);
-                    let reported = actual & event_set;
-                    if reported.is_empty() {
-                        (0, false)
-                    } else {
-                        (reported.bits(), true)
-                    }
+                    let readable_close = watch.readable_close.swap(false, Ordering::AcqRel);
+                    Some((net_ev, readable_close))
                 }
+            });
+
+            let current_events = watch.events.load(Ordering::Acquire);
+            let event_set = EventSet::from_bits_truncate(current_events);
+            let data = watch.data.load(Ordering::Acquire);
+            let event = if let Some(socket_events) = socket_events {
+                socket_events.and_then(|(net_ev, readable_close)| {
+                    parse_net_events(&net_ev, event_set, data, readable_close)
+                })
             } else {
                 // The WCP is one-shot: once it fires, re-arming it while the
                 // handle is still signaled (because the caller hasn't drained
@@ -588,18 +655,11 @@ impl Epoll {
                 // current state here so we don't report a stale/phantom
                 // notification for an event that was already drained.
                 let signaled = unsafe { WaitForSingleObject(watch.fd, 0) } == WAIT_OBJECT_0;
-                if signaled {
-                    ((event_set & (EventSet::IN | EventSet::OUT)).bits(), true)
-                } else {
-                    (0, false)
-                }
+                signaled.then(|| EpollEvent::new(event_set & (EventSet::IN | EventSet::OUT), data))
             };
 
-            if should_report {
-                events[result_count] = EpollEvent {
-                    events: bits,
-                    u64: watch.data.load(Ordering::Acquire),
-                };
+            if let Some(event) = event {
+                events[result_count] = event;
                 result_count += 1;
             }
 
@@ -648,6 +708,7 @@ impl AsRawFd for Epoll {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Networking::WinSock::WSAETIMEDOUT;
     use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 
     /// Create a manual-reset, initially non-signaled Windows Event object.
@@ -688,6 +749,42 @@ mod tests {
     fn test_events_debug() {
         let event = EpollEvent::new(EventSet::IN, 42);
         assert_eq!(format!("{:?}", event), "{ events: 1, data: 42 }");
+    }
+
+    #[test]
+    fn connect_completion_preserves_its_result_separately_from_write_readiness() {
+        assert_eq!(calculate_net_events(EventSet::CONNECT), FD_CONNECT as i32);
+        assert_eq!(calculate_net_events(EventSet::OUT), FD_WRITE as i32);
+
+        let mut net = WSANETWORKEVENTS {
+            lNetworkEvents: FD_WRITE as i32,
+            ..Default::default()
+        };
+        net.iErrorCode[FD_CONNECT_BIT as usize] = WSAETIMEDOUT;
+        assert!(parse_net_events(&net, EventSet::CONNECT, 42, false).is_none());
+        let ready = parse_net_events(&net, EventSet::OUT, 42, false).unwrap();
+        assert_eq!(ready.connect_error(), None);
+
+        net.lNetworkEvents |= FD_CONNECT as i32;
+        let ready = parse_net_events(&net, EventSet::OUT | EventSet::CONNECT, 42, false).unwrap();
+        assert_eq!(ready.event_set(), EventSet::OUT | EventSet::CONNECT);
+        assert_eq!(ready.connect_error(), Some(WSAETIMEDOUT));
+
+        net.iErrorCode[FD_CONNECT_BIT as usize] = 0;
+        let ready = parse_net_events(&net, EventSet::CONNECT, 42, false).unwrap();
+        assert_eq!(ready.event_set(), EventSet::CONNECT);
+        assert_eq!(ready.connect_error(), Some(0));
+    }
+
+    #[test]
+    fn probed_close_is_reported_alongside_write_readiness() {
+        let net = WSANETWORKEVENTS {
+            lNetworkEvents: FD_WRITE as i32,
+            ..Default::default()
+        };
+        let interests = EventSet::IN | EventSet::OUT;
+        let ready = parse_net_events(&net, interests, 42, true).unwrap();
+        assert_eq!(ready.event_set(), interests);
     }
 
     #[test]
@@ -941,5 +1038,198 @@ mod tests {
             .ctl(ControlOperation::Delete, ev, &EpollEvent::default())
             .unwrap();
         close(ev);
+    }
+
+    #[test]
+    fn test_modify_reports_data_pending_before_rearm() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket};
+        use std::ptr::{from_ref, null_mut};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use windows_sys::Win32::Networking::WinSock::{
+            AF_UNIX, FD_SET, FIONBIO, INVALID_SOCKET, SOCK_STREAM, SOCKADDR_UN, TIMEVAL,
+            WSAEWOULDBLOCK, accept, bind, connect, ioctlsocket, listen, select, socket,
+        };
+
+        fn owned(socket: SOCKET) -> OwnedSocket {
+            assert_ne!(socket, INVALID_SOCKET);
+            unsafe { OwnedSocket::from_raw_socket(socket as _) }
+        }
+
+        fn set_nonblocking(socket: SOCKET) {
+            let mut mode = 1;
+            assert_eq!(unsafe { ioctlsocket(socket, FIONBIO, &mut mode) }, 0);
+        }
+
+        struct SocketPath(String);
+        impl Drop for SocketPath {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        // Epoll::new initializes Winsock for the raw socket calls.
+        let mut epoll = Epoll::new().unwrap();
+        let path = SocketPath(format!(
+            "epoll-rearm-{}-{:x}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut address = SOCKADDR_UN {
+            sun_family: AF_UNIX,
+            ..Default::default()
+        };
+        for (slot, byte) in address.sun_path.iter_mut().zip(path.0.bytes()) {
+            *slot = byte as i8;
+        }
+
+        let listener = owned(unsafe { socket(AF_UNIX.into(), SOCK_STREAM, 0) });
+        let listener_fd = listener.as_raw_socket() as SOCKET;
+        set_nonblocking(listener_fd);
+        assert_eq!(
+            unsafe {
+                bind(
+                    listener_fd,
+                    from_ref(&address).cast(),
+                    size_of_val(&address) as i32,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { listen(listener_fd, 1) }, 0);
+
+        let mut client = TcpStream::from(owned(unsafe { socket(AF_UNIX.into(), SOCK_STREAM, 0) }));
+        let client_fd = client.as_raw_socket() as SOCKET;
+        client.set_nonblocking(true).unwrap();
+        let result = unsafe {
+            connect(
+                client_fd,
+                from_ref(&address).cast(),
+                size_of_val(&address) as i32,
+            )
+        };
+        if result == SOCKET_ERROR {
+            assert_eq!(unsafe { WSAGetLastError() }, WSAEWOULDBLOCK);
+        }
+
+        let mut incoming = FD_SET {
+            fd_count: 1,
+            ..Default::default()
+        };
+        incoming.fd_array[0] = listener_fd;
+        let timeout = TIMEVAL {
+            tv_sec: 5,
+            tv_usec: 0,
+        };
+        assert_eq!(
+            unsafe { select(0, &mut incoming, null_mut(), null_mut(), &timeout) },
+            1,
+            "the listener must become ready to accept the connection"
+        );
+        let mut server = TcpStream::from(owned(unsafe {
+            accept(listener_fd, null_mut(), null_mut())
+        }));
+        server.set_nonblocking(true).unwrap();
+
+        let interests = EventSet::IN | EventSet::EDGE_TRIGGERED;
+        epoll
+            .ctl_socket(
+                ControlOperation::Add,
+                client_fd,
+                &EpollEvent::new(interests, client_fd as u64),
+            )
+            .unwrap();
+
+        server.write_all(b"ping!").unwrap();
+
+        // Consume FD_READ and leave its bytes pending as the watch is re-armed.
+        let mut ready = [EpollEvent::default(); 1];
+        assert_eq!(epoll.wait(1, 5000, &mut ready).unwrap(), 1);
+        assert_eq!(ready[0].event_set(), EventSet::IN);
+
+        epoll
+            .ctl_socket(
+                ControlOperation::Modify,
+                client_fd,
+                &EpollEvent::new(EventSet::IN, client_fd as u64),
+            )
+            .unwrap();
+
+        assert_eq!(
+            epoll.wait(1, 5000, &mut ready).unwrap(),
+            1,
+            "pending data must be reported after Modify re-arm"
+        );
+        assert_eq!(ready[0].event_set(), EventSet::IN);
+        let mut reply = [0; 5];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ping!");
+
+        epoll
+            .ctl_socket(ControlOperation::Delete, client_fd, &EpollEvent::default())
+            .unwrap();
+    }
+
+    #[test]
+    fn test_add_reports_reset_after_close_notification_was_consumed() {
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::windows::io::AsRawSocket;
+        use std::ptr::from_ref;
+
+        use windows_sys::Win32::Networking::WinSock::{LINGER, SO_LINGER, SOL_SOCKET, setsockopt};
+
+        let mut epoll = Epoll::new().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let client_fd = client.as_raw_socket() as SOCKET;
+        let watch = EpollEvent::new(EventSet::IN | EventSet::READ_HANG_UP, 1);
+        epoll
+            .ctl_socket(ControlOperation::Add, client_fd, &watch)
+            .unwrap();
+
+        let linger = LINGER {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        assert_eq!(
+            unsafe {
+                setsockopt(
+                    peer.as_raw_socket() as SOCKET,
+                    SOL_SOCKET,
+                    SO_LINGER,
+                    from_ref(&linger).cast(),
+                    size_of_val(&linger) as i32,
+                )
+            },
+            0
+        );
+        drop(peer);
+
+        let mut events = [EpollEvent::default(); 4];
+        assert_eq!(epoll.wait(4, 2000, &mut events).unwrap(), 1);
+        assert!(events[0].event_set().contains(EventSet::READ_HANG_UP));
+        epoll
+            .ctl_socket(ControlOperation::Delete, client_fd, &watch)
+            .unwrap();
+        epoll
+            .ctl_socket(ControlOperation::Add, client_fd, &watch)
+            .unwrap();
+
+        assert_eq!(epoll.wait(4, 2000, &mut events).unwrap(), 1);
+        assert!(events[0].event_set().contains(EventSet::IN));
+        assert_eq!(
+            client.read(&mut [0]).unwrap_err().raw_os_error(),
+            Some(WSAECONNRESET)
+        );
+        epoll
+            .ctl_socket(ControlOperation::Delete, client_fd, &watch)
+            .unwrap();
     }
 }

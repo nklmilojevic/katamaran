@@ -1,30 +1,87 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
-use std::num::Wrapping;
-use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
+use std::mem::size_of;
+use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 
-use utils::windows::RawFd;
 use windows_sys::Win32::Networking::WinSock::{
-    FIONBIO, INVALID_SOCKET, SD_BOTH, SD_RECEIVE, SD_SEND, SOCK_STREAM, SOCKADDR, SOCKET,
-    SOCKET_ERROR, WSAEINTR, WSAESHUTDOWN, WSAEWOULDBLOCK, WSAGetLastError, accept, bind,
-    closesocket, connect, getpeername, ioctlsocket, listen, recv, send, shutdown, socket,
+    AF_INET6, AF_UNIX, FIONBIO, INVALID_SOCKET, IPPROTO_IPV6, IPV6_V6ONLY, SD_RECEIVE, SD_SEND,
+    SOCK_STREAM, SOCKADDR, SOCKET, SOCKET_ERROR, WSAEINTR, WSAESHUTDOWN, WSAEWOULDBLOCK,
+    WSAGetLastError, accept, bind, closesocket, connect, getpeername, getsockname, ioctlsocket,
+    listen, recv, setsockopt, shutdown, socket,
 };
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+    FileDispositionInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
+};
+use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_AF_UNIX;
 
 use crate::virtio::vsock::windows::sockaddr_storage::{
     SockaddrStorage, storage_to_winsock, winsock_to_storage,
 };
 
 use super::super::super::linux_errno::wsa_errno_to_linux;
-use super::super::defs;
 use super::super::defs::uapi;
 use super::super::muxer::{MuxerRx, push_packet};
 use super::super::packet::{TsiAcceptReq, TsiConnectReq, TsiGetnameRsp, TsiListenReq, VsockPacket};
 use super::super::proxy::{
-    AddressFamily, AsRawFd, NewProxyType, OwnedFd, Proxy, ProxyError, ProxyRemoval, ProxyStatus,
-    ProxyUpdate, RecvPkt, address_family_from_linux,
+    AddressFamily, AsRawFd, NewProxyType, OwnedFd, Proxy, ProxyError, ProxyStatus, ProxyUpdate,
+    RecvPkt, address_family_from_linux,
 };
-use utils::epoll::EventSet;
+use super::super::tsi_wire::{EADDRINUSE, EINVAL, EIO};
+use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+
+pub(super) struct BoundUnixSocket(File);
+
+impl BoundUnixSocket {
+    fn open(path: &str) -> io::Result<Self> {
+        // Keep the entry from being replaced while this listener owns it.
+        let file = File::options()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if tag.ReparseTag != IO_REPARSE_TAG_AF_UNIX {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for BoundUnixSocket {
+    fn drop(&mut self) {
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        if unsafe {
+            SetFileInformationByHandle(
+                self.0.as_raw_handle(),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        } == 0
+        {
+            debug!(
+                "failed to remove closed UNIX socket: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+}
 
 fn create_stream_socket(win_family: i32) -> Result<SOCKET, i32> {
     let sock = unsafe { socket(win_family, SOCK_STREAM, 0) };
@@ -33,6 +90,25 @@ fn create_stream_socket(win_family: i32) -> Result<SOCKET, i32> {
     }
     let mut mode: u32 = 1;
     if unsafe { ioctlsocket(sock, FIONBIO, &mut mode) } == SOCKET_ERROR {
+        let e = unsafe { WSAGetLastError() };
+        unsafe {
+            closesocket(sock);
+        }
+        return Err(e);
+    }
+    // Linux guests expect dual-stack IPv6 sockets (bindv6only=0), but Winsock
+    // defaults to v6-only.
+    if win_family == AF_INET6 as i32
+        && unsafe {
+            setsockopt(
+                sock,
+                IPPROTO_IPV6,
+                IPV6_V6ONLY,
+                (&0u32 as *const u32).cast(),
+                size_of::<u32>() as i32,
+            )
+        } == SOCKET_ERROR
+    {
         let e = unsafe { WSAGetLastError() };
         unsafe {
             closesocket(sock);
@@ -59,6 +135,24 @@ pub(crate) fn create_socket(
 
 fn sock(proxy: &super::TsiStreamProxy) -> SOCKET {
     proxy.fd.as_raw_socket() as SOCKET
+}
+
+pub(super) use super::super::windows::{is_retryable_write_error, try_write};
+
+pub(super) fn shutdown_write(fd: &OwnedSocket) {
+    let res = unsafe { shutdown(fd.as_raw_socket() as SOCKET, SD_SEND) };
+    if res == SOCKET_ERROR {
+        let e = unsafe { WSAGetLastError() };
+        debug!("error sending shutdown(SD_SEND) to socket: {e}");
+    }
+}
+
+pub(super) fn shutdown_read(fd: &OwnedSocket) {
+    let res = unsafe { shutdown(fd.as_raw_socket() as SOCKET, SD_RECEIVE) };
+    if res == SOCKET_ERROR {
+        let e = unsafe { WSAGetLastError() };
+        debug!("error sending shutdown(SD_RECEIVE) to socket: {e}");
+    }
 }
 
 pub(crate) fn recv_to_pkt(
@@ -92,7 +186,42 @@ pub(crate) fn recv_to_pkt(
             }
         }
     } else {
-        Ok(RecvPkt::Error)
+        Ok(RecvPkt::BadBuffer)
+    }
+}
+
+fn listen_error(family: u16, strict: bool, error: i32) -> i32 {
+    use super::super::defs::{LINUX_AF_INET, LINUX_AF_INET6};
+    use super::super::tsi_wire::{EACCES, EPERM};
+    use windows_sys::Win32::Networking::WinSock::WSAEACCES;
+
+    // Best-effort publication can leave a guest-local listener when the
+    // host denies publication. EPERM is the existing TSI fallback result.
+    if error == WSAEACCES && matches!(family, LINUX_AF_INET | LINUX_AF_INET6) {
+        if strict { -EACCES } else { -EPERM }
+    } else {
+        -wsa_errno_to_linux(error)
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::{listen_error, wsa_errno_to_linux};
+    use crate::virtio::vsock::defs::{LINUX_AF_INET, LINUX_AF_INET6, LINUX_AF_UNIX};
+    use crate::virtio::vsock::tsi_wire::{EACCES, EADDRINUSE, EPERM};
+    use windows_sys::Win32::Networking::WinSock::{WSAEACCES, WSAEADDRINUSE};
+
+    #[test]
+    fn access_denied_is_a_fallback_result_only_for_best_effort_inet() {
+        for family in [LINUX_AF_INET, LINUX_AF_INET6] {
+            assert_eq!(listen_error(family, false, WSAEACCES), -EPERM);
+            assert_eq!(listen_error(family, true, WSAEACCES), -EACCES);
+            assert_eq!(listen_error(family, false, WSAEADDRINUSE), -EADDRINUSE);
+        }
+        assert_eq!(
+            listen_error(LINUX_AF_UNIX, false, WSAEACCES),
+            -wsa_errno_to_linux(WSAEACCES)
+        );
     }
 }
 
@@ -100,6 +229,15 @@ fn try_listen(
     proxy: &mut super::TsiStreamProxy,
     req: &TsiListenReq,
     host_port_map: &Option<HashMap<u16, u16>>,
+) -> i32 {
+    try_listen_with(proxy, req, host_port_map, BoundUnixSocket::open)
+}
+
+fn try_listen_with(
+    proxy: &mut super::TsiStreamProxy,
+    req: &TsiListenReq,
+    host_port_map: &Option<HashMap<u16, u16>>,
+    pin: impl Fn(&str) -> io::Result<BoundUnixSocket>,
 ) -> i32 {
     if proxy.status == ProxyStatus::Listening || proxy.status == ProxyStatus::WaitingOnAccept {
         return 0;
@@ -112,6 +250,15 @@ fn try_listen(
             } else {
                 req.addr.clone()
             }
+        } else if let Some(v6) = req.addr.to_std_v6() {
+            // Port overrides apply to IPv6 listeners too; without this a
+            // guest dual-stack listener publishes its IPv6 socket on the
+            // unmapped host port.
+            if let Some(&mapped_port) = port_map.get(&v6.port()) {
+                SocketAddrV6::new(*v6.ip(), mapped_port, v6.flowinfo(), v6.scope_id()).into()
+            } else {
+                req.addr.clone()
+            }
         } else {
             req.addr.clone()
         }
@@ -119,33 +266,39 @@ fn try_listen(
         req.addr.clone()
     };
 
-    let unixsock_path = if effective_addr.family() == defs::LINUX_AF_UNIX {
-        effective_addr.unix_path().map(std::path::PathBuf::from)
-    } else {
-        None
+    let Some((sa_bytes, sa_len)) = storage_to_winsock(&effective_addr) else {
+        return -EINVAL;
     };
 
-    if let Some(path) = &unixsock_path
-        && let Err(e) = std::fs::remove_file(path)
-    {
-        debug!("error removing previous socket path: {e}");
-    }
-
-    let (sa_bytes, sa_len) = match storage_to_winsock(&effective_addr) {
-        Some(v) => v,
-        None => {
-            return -22; // LINUX_EINVAL
-        }
-    };
-
+    // Winsock cannot distinguish an abandoned path from a socket that is
+    // bound but has yet to listen. Keep existing entries intact.
     let bind_res = unsafe { bind(sock(proxy), sa_bytes.as_ptr() as *const SOCKADDR, sa_len) };
     if bind_res == SOCKET_ERROR {
         let e = unsafe { WSAGetLastError() };
-        warn!("bind failed: id={} err={e}", proxy.id);
-        return -wsa_errno_to_linux(e);
+        warn!(
+            "bind failed: id={} addr={:?} err={e}",
+            proxy.id, effective_addr
+        );
+        return listen_error(req.addr.family(), req.strict, e);
     }
 
-    proxy.unixsock_path = unixsock_path;
+    if let Some(path) = effective_addr.unix_path().filter(|path| !path.is_empty()) {
+        match pin(path) {
+            Ok(socket_file) => proxy.bound_unix_socket = Some(socket_file),
+            Err(e) => {
+                // Closing the bound socket does not remove its entry, and
+                // without the pin the entry can no longer be proven ours,
+                // so the path stays behind as an abandoned socket. Replace
+                // the socket so the proxy can still listen elsewhere, and
+                // report the path as taken.
+                warn!("cannot pin bound UNIX socket path for cleanup: {e}");
+                if let Ok(sock) = create_stream_socket(AF_UNIX as i32) {
+                    proxy.fd = unsafe { OwnedSocket::from_raw_socket(sock as RawSocket) };
+                }
+                return -EADDRINUSE;
+            }
+        }
+    }
 
     // Fixed: Constrain the network queue size utilizing the configuration parameters sent by the guest
     let clamped_backlog = req.backlog.clamp(0, 0x7fff_ffff);
@@ -153,7 +306,7 @@ fn try_listen(
     if listen_res == SOCKET_ERROR {
         let e = unsafe { WSAGetLastError() };
         warn!("listen failed: id={} err={e}", proxy.id);
-        return -wsa_errno_to_linux(e);
+        return listen_error(req.addr.family(), req.strict, e);
     }
 
     0
@@ -163,63 +316,77 @@ pub(crate) fn do_connect(
     proxy: &mut super::TsiStreamProxy,
     _pkt: &VsockPacket,
     req: TsiConnectReq,
+    epoll: &Epoll,
+    poll_token: u64,
 ) -> ProxyUpdate {
-    let mut update = ProxyUpdate::default();
-
     let (sa_bytes, sa_len) = match storage_to_winsock(&req.addr) {
         Some(v) => v,
         None => {
             proxy.push_connect_rsp(-22); // EINVAL
-            return update;
+            return ProxyUpdate::default();
         }
     };
+
+    // Register first so a fast completion cannot race the FD_CONNECT watch.
+    let event = EpollEvent::new(EventSet::CONNECT | EventSet::EDGE_TRIGGERED, poll_token);
+    if let Err(error) = epoll.ctl_socket(ControlOperation::Add, sock(proxy), &event) {
+        warn!(
+            "could not watch connect completion: id={} err={error}",
+            proxy.id
+        );
+        proxy.push_connect_rsp(-EIO);
+        return ProxyUpdate::default();
+    }
 
     let res = unsafe { connect(sock(proxy), sa_bytes.as_ptr() as *const SOCKADDR, sa_len) };
 
     let result = if res == 0 {
-        proxy.status = ProxyStatus::Connected;
+        proxy.status = ProxyStatus::AwaitingRequest;
         0
     } else {
         let e = unsafe { WSAGetLastError() };
         if e == WSAEWOULDBLOCK {
             proxy.status = ProxyStatus::Connecting;
-            0
-        } else {
-            debug!("connect error: id={} err={e}", proxy.id);
-            -wsa_errno_to_linux(e)
+            return ProxyUpdate::default();
         }
+        debug!("connect error: id={} err={e}", proxy.id);
+        -wsa_errno_to_linux(e)
     };
 
-    if proxy.status == ProxyStatus::Connecting {
-        update.polling = Some((
-            proxy.id,
-            proxy.fd.as_raw_fd(),
-            EventSet::OUT | EventSet::EDGE_TRIGGERED,
-        ));
-    } else if proxy.status == ProxyStatus::Connected {
-        update.polling = Some((
-            proxy.id,
-            proxy.fd.as_raw_fd(),
-            EventSet::IN | EventSet::READ_HANG_UP,
-        ));
-        proxy.push_connect_rsp(result);
-    } else {
-        proxy.push_connect_rsp(result);
+    proxy.push_connect_rsp(result);
+    ProxyUpdate {
+        polling: Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty())),
+        ..Default::default()
     }
-
-    update
 }
 
-pub(crate) fn do_getpeername(proxy: &mut super::TsiStreamProxy, pkt: &VsockPacket) {
+pub(super) fn finish_connect(proxy: &mut super::TsiStreamProxy, error: i32) -> ProxyUpdate {
+    debug!("FD_CONNECT completed: id={} err={error}", proxy.id);
+    let result = if error == 0 {
+        proxy.status = ProxyStatus::AwaitingRequest;
+        0
+    } else {
+        proxy.status = ProxyStatus::Closed;
+        -wsa_errno_to_linux(error)
+    };
+    proxy.push_connect_rsp(result);
+    ProxyUpdate {
+        polling: Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty())),
+        signal_queue: true,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn do_getname(proxy: &mut super::TsiStreamProxy, pkt: &VsockPacket, peer: bool) {
     let mut sa_buf = [0u8; 128];
     let mut sa_len: i32 = 128;
 
     let res = unsafe {
-        getpeername(
-            sock(proxy),
-            sa_buf.as_mut_ptr() as *mut SOCKADDR,
-            &mut sa_len,
-        )
+        if peer {
+            getpeername(sock(proxy), sa_buf.as_mut_ptr().cast(), &mut sa_len)
+        } else {
+            getsockname(sock(proxy), sa_buf.as_mut_ptr().cast(), &mut sa_len)
+        }
     };
 
     let (result, addr_len, addr) = if res == 0 {
@@ -249,107 +416,12 @@ pub(crate) fn do_getpeername(proxy: &mut super::TsiStreamProxy, pkt: &VsockPacke
         addr,
     };
     let rx = MuxerRx::GetnameResponse {
-        local_port: pkt.dst_port(),
+        request_id: pkt.control_request_id(),
+        operation: pkt.control_operation(),
         peer_port: pkt.src_port(),
         data,
     };
     push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem);
-}
-
-pub(crate) fn sendmsg(proxy: &mut super::TsiStreamProxy, pkt: &VsockPacket) -> ProxyUpdate {
-    let mut update = ProxyUpdate::default();
-
-    let ret = if let Some(buf) = pkt.buf() {
-        let res = unsafe { send(sock(proxy), buf.as_ptr() as _, buf.len() as i32, 0) };
-
-        if res >= 0 {
-            proxy.tx_cnt += Wrapping(res as u32);
-            res
-        } else {
-            let e = unsafe { WSAGetLastError() };
-            if e != WSAEWOULDBLOCK {
-                debug!("send error: id={} err={e}", proxy.id);
-            }
-            -wsa_errno_to_linux(e)
-        }
-    } else {
-        -22 // LINUX_EINVAL
-    };
-
-    if ret > 0 && (proxy.tx_cnt - proxy.last_tx_cnt_sent).0 >= proxy.peer_buf_alloc / 2 {
-        proxy.last_tx_cnt_sent = proxy.tx_cnt;
-        let rx = MuxerRx::CreditUpdate {
-            local_port: pkt.dst_port(),
-            peer_port: pkt.src_port(),
-            fwd_cnt: proxy.tx_cnt.0,
-        };
-        push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem);
-        update.signal_queue = true;
-    }
-
-    update
-}
-
-pub(crate) fn update_peer_credit(
-    proxy: &mut super::TsiStreamProxy,
-    pkt: &VsockPacket,
-) -> ProxyUpdate {
-    proxy.peer_buf_alloc = pkt.buf_alloc();
-    proxy.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
-    let mut update = ProxyUpdate::default();
-
-    if proxy.host_read_closed || proxy.status == ProxyStatus::Closed {
-        return update;
-    }
-
-    // If we were deadlocked waiting for credit, and credit is now restored:
-    if proxy.status == ProxyStatus::WaitingCreditUpdate && proxy.peer_avail_credit() > 0 {
-        proxy.status = ProxyStatus::Connected;
-
-        // Proactively pull data to bypass the missed Windows edge-trigger
-        let (signal_queue, wait_credit) = proxy.recv_pkt();
-        update.signal_queue = signal_queue;
-
-        if proxy.status == ProxyStatus::Closed {
-            proxy.push_reset();
-            update.signal_queue = true;
-            update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
-            update.remove_proxy = ProxyRemoval::Deferred;
-        } else if proxy.host_read_closed {
-            update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
-        } else if wait_credit {
-            // We immediately ran out of credit again. Suspend again and ask for more.
-            proxy.status = ProxyStatus::WaitingCreditUpdate;
-            let rx = MuxerRx::CreditRequest {
-                local_port: proxy.local_port,
-                peer_port: proxy.peer_port,
-                fwd_cnt: proxy.tx_cnt.0,
-            };
-            update.push_credit_req = Some(rx);
-            update.polling = Some((
-                proxy.id,
-                proxy.fd.as_raw_socket() as RawFd,
-                EventSet::empty(),
-            ));
-        } else {
-            // Successfully drained, safe to listen for the next edge
-            update.polling = Some((
-                proxy.id,
-                proxy.fd.as_raw_socket() as RawFd,
-                EventSet::IN | EventSet::READ_HANG_UP,
-            ));
-        }
-    } else {
-        // Normal update (wasn't suspended)
-        proxy.status = ProxyStatus::Connected;
-        update.polling = Some((
-            proxy.id,
-            proxy.fd.as_raw_socket() as RawFd,
-            EventSet::IN | EventSet::READ_HANG_UP,
-        ));
-    }
-
-    update
 }
 
 pub(crate) fn do_listen(
@@ -363,9 +435,11 @@ pub(crate) fn do_listen(
     let result = try_listen(proxy, &req, host_port_map);
 
     let rx = MuxerRx::ListenResponse {
-        local_port: pkt.dst_port(),
+        request_id: pkt.control_request_id(),
+        operation: pkt.control_operation(),
         peer_port: pkt.src_port(),
         result,
+        flags: req.response_flags(),
     };
     push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem);
 
@@ -378,16 +452,12 @@ pub(crate) fn do_listen(
     update
 }
 
-pub(crate) fn do_accept(proxy: &mut super::TsiStreamProxy, req: TsiAcceptReq) -> ProxyUpdate {
+pub(crate) fn do_accept(proxy: &mut super::TsiStreamProxy, _req: TsiAcceptReq) -> ProxyUpdate {
     let mut update = ProxyUpdate::default();
 
-    const O_NONBLOCK: u32 = 2048;
     if proxy.pending_accepts > 0 {
         proxy.pending_accepts -= 1;
         proxy.push_accept_rsp(0);
-        update.signal_queue = true;
-    } else if (req.flags & O_NONBLOCK) != 0 {
-        proxy.push_accept_rsp(-11); // LINUX_EAGAIN
         update.signal_queue = true;
     } else {
         proxy.status = ProxyStatus::WaitingOnAccept;
@@ -396,120 +466,192 @@ pub(crate) fn do_accept(proxy: &mut super::TsiStreamProxy, req: TsiAcceptReq) ->
     update
 }
 
-pub(crate) fn process_op_response(
-    proxy: &mut super::TsiStreamProxy,
-    pkt: &VsockPacket,
-) -> ProxyUpdate {
-    proxy.peer_buf_alloc = pkt.buf_alloc();
-    proxy.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
-    proxy.status = ProxyStatus::Connected;
+pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) -> ProxyUpdate {
+    if !matches!(
+        proxy.status,
+        ProxyStatus::Listening | ProxyStatus::WaitingOnAccept
+    ) {
+        return ProxyUpdate::default();
+    }
+    if evset.contains(EventSet::HANG_UP) {
+        return proxy.reset_after_error();
+    }
+    if !evset.contains(EventSet::IN) {
+        return ProxyUpdate::default();
+    }
+
+    let socket = unsafe { accept(sock(proxy), std::ptr::null_mut(), std::ptr::null_mut()) };
+    if socket == INVALID_SOCKET {
+        let e = unsafe { WSAGetLastError() };
+        if e != WSAEWOULDBLOCK {
+            warn!("accept error: id={} err={e}", proxy.id);
+        }
+        return ProxyUpdate::default();
+    }
+    let fd = unsafe { OwnedSocket::from_raw_socket(socket as RawSocket) };
+    let mut mode = 1;
+    if unsafe { ioctlsocket(socket, FIONBIO, &mut mode) } == SOCKET_ERROR {
+        let e = unsafe { WSAGetLastError() };
+        warn!("error setting up accepted socket: id={}, err={e}", proxy.id);
+        return ProxyUpdate::default();
+    }
 
     ProxyUpdate {
-        polling: Some((
-            proxy.id,
-            proxy.fd.as_raw_fd(),
-            EventSet::IN | EventSet::READ_HANG_UP,
-        )),
-        push_accept: Some((proxy.id, proxy.parent_id)),
+        new_proxy: Some((proxy.peer_port, fd, proxy.family, NewProxyType::Tcp)),
         ..Default::default()
     }
 }
 
-pub(crate) fn do_shutdown(proxy: &mut super::TsiStreamProxy, pkt: &VsockPacket) {
-    let recv_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
-    let send_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::virtio::Queue;
+    use crate::virtio::vsock::defs::{LINUX_AF_UNIX, TSI_CONTROL_PORT, TSI_PROXY_PORT};
+    use crate::virtio::vsock::muxer_rxq::MuxerRxQ;
+    use crate::virtio::vsock::tsi_stream::TsiStreamProxy;
+    use crate::virtio::vsock::tsi_wire::EADDRINUSE;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use utils::epoll::Epoll;
+    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use windows_sys::Win32::Networking::WinSock::AF_UNIX;
 
-    let how = if recv_off && send_off {
-        SD_BOTH
-    } else if recv_off {
-        SD_RECEIVE
-    } else {
-        SD_SEND
-    };
-
-    unsafe {
-        shutdown(sock(proxy), how);
+    struct TestPath {
+        dir: PathBuf,
+        socket: PathBuf,
     }
-}
 
-pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) -> ProxyUpdate {
-    let mut update = ProxyUpdate::default();
+    impl TestPath {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("krun-{:08x}", rand::random::<u32>()));
+            fs::create_dir(&dir).unwrap();
+            let socket = dir.join("s");
+            Self { dir, socket }
+        }
 
-    // A hung-up stream can still hold unread data. Only recv() can establish
-    // EOF, so stay in the draining states.
-    if evset.contains(EventSet::HANG_UP)
-        && !matches!(
-            proxy.status,
-            ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
+        fn request(&self) -> TsiListenReq {
+            let mut bytes = LINUX_AF_UNIX.to_le_bytes().to_vec();
+            bytes.extend_from_slice(self.socket.to_str().unwrap().as_bytes());
+            bytes.push(0);
+            TsiListenReq {
+                peer_port: 4000,
+                vm_port: 4001,
+                backlog: 1,
+                addr: SockaddrStorage::from_linux_bytes(&bytes, bytes.len() as u32).unwrap(),
+                strict: true,
+            }
+        }
+    }
+
+    impl Drop for TestPath {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.socket);
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn proxy(req: &TsiListenReq) -> TsiStreamProxy {
+        TsiStreamProxy::new(
+            1,
+            3,
+            LINUX_AF_UNIX,
+            TSI_PROXY_PORT,
+            req.peer_port,
+            TSI_CONTROL_PORT,
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).unwrap(),
+            Arc::new(Mutex::new(Queue::new(8))),
+            Arc::new(Mutex::new(MuxerRxQ::new())),
         )
-    {
-        if proxy.status == ProxyStatus::Connecting {
-            proxy.push_connect_rsp(-111); // ECONNREFUSED
-        } else {
-            proxy.push_reset();
-        }
-        proxy.status = ProxyStatus::Closed;
-        update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
-        update.signal_queue = true;
-        update.remove_proxy = if proxy.status == ProxyStatus::Listening {
-            ProxyRemoval::Immediate
-        } else {
-            ProxyRemoval::Deferred
-        };
-        return update;
+        .unwrap()
     }
 
-    if evset.intersects(EventSet::IN | EventSet::READ_HANG_UP | EventSet::HANG_UP) {
-        if proxy.status == ProxyStatus::Connected {
-            let (signal_queue, wait_credit) = proxy.recv_pkt();
-            update.signal_queue = signal_queue || wait_credit;
-
-            if wait_credit && proxy.status != ProxyStatus::WaitingCreditUpdate {
-                proxy.status = ProxyStatus::WaitingCreditUpdate;
-                let rx = MuxerRx::CreditRequest {
-                    local_port: proxy.local_port,
-                    peer_port: proxy.peer_port,
-                    fwd_cnt: proxy.tx_cnt.0,
-                };
-                update.push_credit_req = Some(rx);
-            }
-
-            if proxy.status == ProxyStatus::Closed {
-                proxy.push_reset();
-                update.signal_queue = true;
-                update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
-                update.remove_proxy = ProxyRemoval::Deferred;
-                return update;
-            } else if proxy.host_read_closed || proxy.status == ProxyStatus::WaitingCreditUpdate {
-                update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
-            }
-        } else if proxy.status == ProxyStatus::Listening
-            || proxy.status == ProxyStatus::WaitingOnAccept
-        {
-            let new_sock =
-                unsafe { accept(sock(proxy), std::ptr::null_mut(), std::ptr::null_mut()) };
-            if new_sock != INVALID_SOCKET {
-                let mut mode: u32 = 1;
-                unsafe {
-                    ioctlsocket(new_sock, FIONBIO, &mut mode);
-                }
-                let new_fd = unsafe { OwnedSocket::from_raw_socket(new_sock as RawSocket) };
-                update.new_proxy = Some((proxy.peer_port, new_fd, proxy.family, NewProxyType::Tcp));
-            } else {
-                let e = unsafe { WSAGetLastError() };
-                warn!("accept error: id={} err={e}", proxy.id);
-            }
-            update.signal_queue = true;
-            return update;
-        }
+    fn unix_socket() -> OwnedSocket {
+        let fd = unsafe { socket(AF_UNIX as i32, SOCK_STREAM, 0) };
+        assert_ne!(fd, INVALID_SOCKET, "Winsock error {}", unsafe {
+            WSAGetLastError()
+        });
+        unsafe { OwnedSocket::from_raw_socket(fd as RawSocket) }
     }
 
-    if evset.contains(EventSet::OUT) && proxy.status == ProxyStatus::Connecting {
-        proxy.status = ProxyStatus::Connected;
-        proxy.push_connect_rsp(0);
-        update.signal_queue = true;
-        update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::empty()));
+    fn assert_connects(req: &TsiListenReq) {
+        let client = unix_socket();
+        let (addr, len) = storage_to_winsock(&req.addr).unwrap();
+        let result =
+            unsafe { connect(client.as_raw_socket() as SOCKET, addr.as_ptr().cast(), len) };
+        assert_eq!(result, 0, "Winsock error {}", unsafe { WSAGetLastError() });
     }
 
-    update
+    #[test]
+    fn unix_listen_preserves_regular_file() {
+        let _epoll = Epoll::new().unwrap();
+        let path = TestPath::new();
+        let req = path.request();
+        fs::write(&path.socket, b"sentinel").unwrap();
+
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), -EADDRINUSE);
+        assert_eq!(fs::read(&path.socket).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn unix_listen_preserves_existing_socket() {
+        let _epoll = Epoll::new().unwrap();
+        let path = TestPath::new();
+        let req = path.request();
+        let listener = unix_socket();
+        let fd = listener.as_raw_socket() as SOCKET;
+        let (addr, len) = storage_to_winsock(&req.addr).unwrap();
+        assert_eq!(unsafe { bind(fd, addr.as_ptr().cast(), len) }, 0);
+
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), -EADDRINUSE);
+        assert_eq!(unsafe { listen(fd, req.backlog) }, 0);
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), -EADDRINUSE);
+        assert_connects(&req);
+
+        drop(listener);
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), -EADDRINUSE);
+        assert!(fs::symlink_metadata(&path.socket).is_ok());
+    }
+
+    #[test]
+    fn unix_listener_removes_its_socket_on_close() {
+        let _epoll = Epoll::new().unwrap();
+        let path = TestPath::new();
+        let req = path.request();
+        let mut listener = proxy(&req);
+        assert_eq!(try_listen(&mut listener, &req, &None), 0);
+        assert_connects(&req);
+
+        drop(listener);
+        assert_eq!(
+            fs::symlink_metadata(&path.socket).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(try_listen(&mut proxy(&req), &req, &None), 0);
+    }
+
+    #[test]
+    fn unix_listen_pin_failure_leaves_an_abandoned_path() {
+        let _epoll = Epoll::new().unwrap();
+        let path = TestPath::new();
+        let req = path.request();
+        let mut listener = proxy(&req);
+
+        let result = try_listen_with(&mut listener, &req, &None, |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(result, -EADDRINUSE);
+        assert!(listener.bound_unix_socket.is_none());
+
+        // Without the pin, closing the bound socket leaves its entry
+        // behind, so the path stays taken like any abandoned socket.
+        assert_eq!(try_listen(&mut listener, &req, &None), -EADDRINUSE);
+        assert!(fs::symlink_metadata(&path.socket).is_ok());
+
+        // The socket was replaced, so the proxy can listen on another path.
+        let other = TestPath::new();
+        let other_req = other.request();
+        assert_eq!(try_listen(&mut listener, &other_req, &None), 0);
+        assert_connects(&other_req);
+    }
 }

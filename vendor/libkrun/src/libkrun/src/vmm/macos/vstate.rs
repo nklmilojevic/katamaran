@@ -312,9 +312,15 @@ impl Vm {
         host_addr: u64,
         guest_addr: u64,
         len: u64,
+        writable: bool,
     ) {
-        debug!("add_mapping: host_addr={host_addr:x}, guest_addr={guest_addr:x}, len={len}");
-        if let Err(e) = self.hvf_vm.replace_mapping(host_addr, guest_addr, len) {
+        debug!(
+            "add_mapping: host_addr={host_addr:x}, guest_addr={guest_addr:x}, len={len}, writable={writable}"
+        );
+        if let Err(e) = self
+            .hvf_vm
+            .replace_mapping(host_addr, guest_addr, len, writable)
+        {
             error!("Error adding memory map: {e:?}");
             reply_sender.send(false).unwrap();
         } else {

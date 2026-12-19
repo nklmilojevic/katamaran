@@ -261,15 +261,12 @@ impl Epoll {
                         ));
                     }
                 }
-                // Delete each filter individually: XNU aborts a batched
-                // kevent() changelist (with nevents=0) on the first ENOENT,
-                // which would leave EVFILT_WRITE registered whenever
-                // EVFILT_READ was not present.
+                // A missing filter must not prevent deleting the other one.
                 for kev in &kevs {
                     let _ = unsafe {
                         libc::kevent(
                             self.queue,
-                            kev as *const Kevent as *const libc::kevent,
+                            (kev as *const Kevent).cast(),
                             1,
                             ptr::null_mut(),
                             0,

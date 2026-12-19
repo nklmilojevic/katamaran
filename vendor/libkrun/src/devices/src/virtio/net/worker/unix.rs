@@ -1,5 +1,5 @@
 use std::cmp;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::result;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -48,31 +48,24 @@ impl NetWorker {
         interrupt: InterruptTransport,
         mem: GuestMemoryMmap,
         _vnet_features: u64,
-        cfg_backend: VirtioNetBackend,
+        cfg_backend: &VirtioNetBackend,
     ) -> Result<Self, ConnectError> {
-        let backend = match cfg_backend {
-            VirtioNetBackend::UnixstreamFd(fd) => {
-                // SAFETY: we need to trust that the library user has configured
-                // the backend with a healthy file descriptor.
-                let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-                Box::new(Unixstream::new(owned_fd)) as Box<dyn NetBackend + Send>
-            }
-            VirtioNetBackend::UnixstreamPath(path) => {
-                Box::new(Unixstream::open(path)?) as Box<dyn NetBackend + Send>
-            }
-            VirtioNetBackend::UnixgramFd(fd) => {
-                // SAFETY: we need to trust that the library user has configured
-                // the backend with a healthy file descriptor.
-                let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-                Box::new(Unixgram::new(owned_fd)) as Box<dyn NetBackend + Send>
-            }
-            VirtioNetBackend::UnixgramPath(path, vfkit_magic) => {
-                Box::new(Unixgram::open(path, vfkit_magic)?) as Box<dyn NetBackend + Send>
+        let backend: Box<dyn NetBackend + Send> = match cfg_backend {
+            VirtioNetBackend::UnixstreamFd(fd) => Box::new(Unixstream::new(
+                fd.try_clone().map_err(ConnectError::DuplicateSocket)?,
+            )),
+            VirtioNetBackend::UnixstreamPath(path) => Box::new(Unixstream::open(path.clone())?),
+            VirtioNetBackend::UnixgramFd(fd, vnet_hdr) => Box::new(
+                Unixgram::new(fd.try_clone().map_err(ConnectError::DuplicateSocket)?)
+                    .with_vnet_hdr(*vnet_hdr),
+            ),
+            VirtioNetBackend::UnixgramPath(path, vfkit_magic, vnet_hdr) => {
+                Box::new(Unixgram::open(path.clone(), *vfkit_magic, *vnet_hdr)?)
             }
             VirtioNetBackend::InProcess(_) => unreachable!("in-process backends use InprocWorker"),
             #[cfg(target_os = "linux")]
             VirtioNetBackend::Tap(tap_name) => {
-                Box::new(Tap::new(tap_name, _vnet_features)?) as Box<dyn NetBackend + Send>
+                Box::new(Tap::new(tap_name.clone(), _vnet_features)?)
             }
         };
 
@@ -216,9 +209,7 @@ impl NetWorker {
         if let Err(e) = self.rx_q.queue.disable_notification(&self.mem) {
             error!("error disabling queue notifications: {e:?}");
         }
-        if let Err(e) = self.process_rx() {
-            log::error!("Failed to process rx: {e:?} (triggered by queue event)")
-        };
+        self.process_rx_until_blocked("queue event");
         if let Err(e) = self.rx_q.queue.enable_notification(&self.mem) {
             error!("error disabling queue notifications: {e:?}");
         }
@@ -237,11 +228,40 @@ impl NetWorker {
         if let Err(e) = self.rx_q.queue.enable_notification(&self.mem) {
             error!("error disabling queue notifications: {e:?}");
         }
-        if let Err(e) = self.process_rx() {
-            log::error!("Failed to process rx: {e:?} (triggered by backend socket readable)");
-        };
-        if let Err(e) = self.rx_q.queue.disable_notification(&self.mem) {
+        self.process_rx_until_blocked("backend socket readable");
+        if !self.rx_has_deferred_frame
+            && let Err(e) = self.rx_q.queue.disable_notification(&self.mem)
+        {
             error!("error disabling queue notifications: {e:?}");
+        }
+    }
+
+    // With EVENT_IDX the guest only notifies once it passes the last published avail_event, and
+    // one published before a pass that deferred a frame is never passed again. Two passes that
+    // take no descriptor mean pop() refuses them: stop rather than spin.
+    fn process_rx_until_blocked(&mut self, trigger: &str) {
+        let mut idle_passes = 0;
+        loop {
+            let next_avail = self.rx_q.queue.next_avail;
+            if let Err(e) = self.process_rx() {
+                log::error!("Failed to process rx: {e:?} (triggered by {trigger})");
+            }
+            if !self.rx_has_deferred_frame {
+                return;
+            }
+            idle_passes = if self.rx_q.queue.next_avail == next_avail {
+                idle_passes + 1
+            } else {
+                0
+            };
+            match self.rx_q.queue.enable_notification(&self.mem) {
+                Ok(true) if idle_passes < 2 => continue,
+                Ok(_) => return,
+                Err(e) => {
+                    error!("error enabling queue notifications: {e:?}");
+                    return;
+                }
+            }
         }
     }
 
@@ -285,15 +305,15 @@ impl NetWorker {
     fn process_rx_once(&mut self) -> result::Result<(), RxError> {
         // if we have a deferred frame we try to process it first,
         // if that is not possible, we don't continue processing other frames
+        let mut signal_queue = false;
         if self.rx_has_deferred_frame {
             if self.write_frame_to_guest() {
                 self.rx_has_deferred_frame = false;
+                signal_queue = true;
             } else {
                 return Ok(());
             }
         }
-
-        let mut signal_queue = false;
 
         // Read as many frames as possible.
         let result = loop {
@@ -351,17 +371,24 @@ impl NetWorker {
         loop {
             tx.q.queue.disable_notification(&self.mem).unwrap();
 
-            self.tx_has_deferred_frame = match self.process_tx(&mut tx) {
-                Err(TxError::Backend(WriteError::NothingWritten)) => true,
-                Err(e) => {
-                    log::error!("Failed to process tx: {e:?}");
-                    false
-                }
-                _ => false,
-            };
+            let result = self.process_tx(&mut tx);
+            self.tx_has_deferred_frame = matches!(
+                result,
+                Err(TxError::Backend(
+                    WriteError::NothingWritten | WriteError::PartialWrite
+                ))
+            );
+            if let Err(ref e) = result
+                && !self.tx_has_deferred_frame
+            {
+                log::error!("Failed to process tx: {e:?}");
+            }
 
             let has_new_entries = tx.q.queue.enable_notification(&self.mem).unwrap();
-            if self.tx_has_deferred_frame || !has_new_entries {
+            // A failed continuation cannot consume the next descriptor until
+            // the buffered frame is finished; retrying here would spin.
+            let continuation_failed = result.is_err() && self.backend.has_unfinished_write();
+            if self.tx_has_deferred_frame || continuation_failed || !has_new_entries {
                 break;
             }
         }
@@ -370,14 +397,10 @@ impl NetWorker {
     fn process_tx(&mut self, tx: &mut TxShared) -> result::Result<(), TxError> {
         let tx_queue = &mut tx.q.queue;
 
-        if self.backend.has_unfinished_write()
-            && self
-                .backend
+        if self.backend.has_unfinished_write() {
+            self.backend
                 .try_finish_write(VNET_HDR_LEN, &self.tx_frame_buf[..self.tx_frame_len])
-                .is_err()
-        {
-            log::trace!("Cannot process tx because of unfinished partial write!");
-            return Ok(());
+                .map_err(TxError::Backend)?;
         }
 
         let mut raise_irq = false;
@@ -467,6 +490,7 @@ impl NetWorker {
                         .add_used(&self.mem, head_index, 0)
                         .map_err(TxError::QueueError)?;
                     raise_irq = true;
+                    result = Err(TxError::Backend(WriteError::PartialWrite));
                     break;
                 }
                 Err(e @ WriteError::Internal(_) | e @ WriteError::ProcessNotRunning) => {
