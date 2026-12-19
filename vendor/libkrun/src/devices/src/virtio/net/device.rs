@@ -28,9 +28,9 @@ use std::cmp;
 use std::io::Write;
 use std::mem::size_of;
 #[cfg(unix)]
-use std::os::fd::RawFd;
+use std::os::fd::OwnedFd;
 #[cfg(windows)]
-use std::os::windows::io::{AsSocket, BorrowedSocket, OwnedSocket, RawSocket};
+use std::os::windows::io::{AsSocket, OwnedSocket};
 use std::path::PathBuf;
 use virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
@@ -73,17 +73,19 @@ struct VirtioNetConfig {
 // Safe because it only has data and has no implicit padding.
 unsafe impl ByteValued for VirtioNetConfig {}
 
-#[derive(Clone)]
 pub enum VirtioNetBackend {
     #[cfg(unix)]
-    UnixstreamFd(RawFd),
+    UnixstreamFd(OwnedFd),
     #[cfg(windows)]
-    UnixstreamFd(RawSocket),
+    UnixstreamFd(OwnedSocket),
     UnixstreamPath(PathBuf),
+    /// The fd, and whether frames carry the virtio-net header.
     #[cfg(unix)]
-    UnixgramFd(RawFd),
+    UnixgramFd(OwnedFd, bool),
+    /// The path, whether to send the vfkit magic, and whether frames carry the
+    /// virtio-net header.
     #[cfg(unix)]
-    UnixgramPath(PathBuf, bool),
+    UnixgramPath(PathBuf, bool, bool),
     #[cfg(target_os = "linux")]
     Tap(String),
     /// A network stack in this process; see [`InprocNet`].
@@ -229,7 +231,7 @@ impl VirtioDevice for Net {
             }
 
             let worker_socket = match &self.cfg_backend {
-                VirtioNetBackend::UnixstreamFd(fd) => unsafe { BorrowedSocket::borrow_raw(*fd) },
+                VirtioNetBackend::UnixstreamFd(fd) => fd.as_socket(),
                 VirtioNetBackend::UnixstreamPath(path) => {
                     if self.worker_socket.is_none() {
                         let stream = Unixstream::open(path.clone())
@@ -273,7 +275,7 @@ impl VirtioDevice for Net {
                 interrupt.clone(),
                 mem.clone(),
                 self.acked_features,
-                self.cfg_backend.clone(),
+                &self.cfg_backend,
             ) {
                 Ok(worker) => {
                     self.inline_tx = worker.inline_tx();
@@ -296,7 +298,7 @@ impl VirtioDevice for Net {
     fn handles_notify_inline(&self) -> bool {
         matches!(
             self.cfg_backend,
-            VirtioNetBackend::UnixgramFd(_)
+            VirtioNetBackend::UnixgramFd(_, _)
                 | VirtioNetBackend::UnixgramPath(..)
                 | VirtioNetBackend::InProcess(_)
         )

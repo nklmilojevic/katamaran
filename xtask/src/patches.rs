@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use crate::Sha256;
 
 const LIBKRUN_BASE_SHA256: &str =
-    "983efa2c114ea2098b6d255d1526170a98a7cf92c7a097d40fee214f24f8f4ab";
+    "f2e60efb317d6d5f5a73bea41ce8ee1079448824909f0d4d5db7d4503d83de09";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

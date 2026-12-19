@@ -1,9 +1,9 @@
-use std::env;
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufRead, BufReader};
 use std::os::unix::fs::{self as unix_fs, PermissionsExt};
 
 use anyhow::{Context, bail};
+use krun_init_common::init_schema::RootDisk;
 use nix::errno::Errno;
 use nix::mount::{self, MsFlags};
 use nix::unistd;
@@ -78,21 +78,17 @@ pub fn mount_filesystems() -> anyhow::Result<()> {
 ///
 /// Uses /proc/mounts instead of stat() because Podman arranges tmpfs
 /// auto-mounts that would be triggered by a stat call.
-pub fn is_mount_point(path: &str) -> bool {
+pub fn is_mount_point(path: &[u8]) -> bool {
     let Ok(f) = File::open("/proc/mounts") else {
         return false;
     };
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        let mut parts = line.split_whitespace();
-        let _ = parts.next(); // device
-        if parts.next() == Some(path) {
-            return true;
-        }
-    }
-    false
+    BufReader::new(f)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .any(|line| line.split(|&b| b == b' ').nth(1) == Some(path))
 }
 
-pub fn mount_tmpfs(path: &str) -> anyhow::Result<()> {
+pub fn mount_tmpfs(path: &[u8]) -> anyhow::Result<()> {
     mount::mount(
         Some("tmpfs"),
         path,
@@ -100,7 +96,7 @@ pub fn mount_tmpfs(path: &str) -> anyhow::Result<()> {
         MsFlags::MS_NOEXEC | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_RELATIME,
         None::<&str>,
     )
-    .with_context(|| format!("mount tmpfs at {path}"))
+    .with_context(|| format!("mount tmpfs at {path:?}"))
 }
 
 /// Mount /dev/vda as ext4, then pivot root into it.
@@ -123,7 +119,7 @@ pub fn mount_tee_block_device() -> anyhow::Result<()> {
 /// Mount source onto target, trying each non-virtual filesystem listed in
 /// /proc/filesystems when fstype is None.
 pub fn try_mount(
-    source: &str,
+    source: &[u8],
     target: &str,
     fstype: Option<&str>,
     flags: MsFlags,
@@ -131,7 +127,7 @@ pub fn try_mount(
 ) -> anyhow::Result<()> {
     if let Some(fs) = fstype {
         return mount::mount(Some(source), target, Some(fs), flags, data)
-            .with_context(|| format!("mount {source} -> {target} as {fs}"));
+            .with_context(|| format!("mount {source:?} -> {target} as {fs}"));
     }
 
     let f = File::open("/proc/filesystems").context("open /proc/filesystems")?;
@@ -144,28 +140,24 @@ pub fn try_mount(
             return Ok(());
         }
     }
-    bail!("no supported filesystem found for {source}")
+    bail!("no supported filesystem found for {source:?}")
 }
 
-/// Handle KRUN_BLOCK_ROOT_DEVICE: mount the block device at /newroot,
-/// ask the virtiofs device to remove the temporary root, then pivot.
-pub fn mount_block_root_device() -> anyhow::Result<()> {
-    let Some(krun_root) = env::var_os("KRUN_BLOCK_ROOT_DEVICE") else {
+/// Mount the configured root disk at /newroot, ask the virtiofs device to
+/// remove the temporary root, then pivot.
+pub fn mount_block_root_device(root_disk: Option<&RootDisk>) -> anyhow::Result<()> {
+    let Some(root_disk) = root_disk else {
         return Ok(());
     };
-    let krun_root = krun_root.to_string_lossy().into_owned();
 
     fs::create_dir_all("/newroot").context("create /newroot")?;
 
-    let fstype = env::var("KRUN_BLOCK_ROOT_FSTYPE").ok();
-    let options = env::var("KRUN_BLOCK_ROOT_OPTIONS").ok();
-
     try_mount(
-        &krun_root,
+        &root_disk.device,
         "/newroot",
-        fstype.as_deref(),
+        root_disk.fstype.as_deref(),
         MsFlags::empty(),
-        options.as_deref(),
+        root_disk.options.as_deref(),
     )?;
 
     unistd::chdir("/newroot").context("chdir /newroot")?;

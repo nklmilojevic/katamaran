@@ -298,15 +298,15 @@ impl VmConfig {
 #[cfg(target_os = "macos")]
 pub mod run {
     use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, anyhow};
+    use anyhow::Context;
     use krun::{
-        BalloonDevice, BlockDevice, CachePolicy, ConsoleDevice, DiskFormat, FsDevice, KernelFormat,
-        MmioDeviceManager, NetDevice, NetFlags, Payload, PermissionSemantics, RngDevice, TsiFlags,
-        VmmBuilder, VsockDevice,
+        BalloonDevice, BlockDevice, CachePolicy, ConsoleDevice, DeviceManager, DiskFormat,
+        FsDevice, KernelFormat, MmioDeviceManager, NetDevice, NetFlags, Payload,
+        PermissionSemantics, RngDevice, TermSize, TsiFlags, VmmBuilder, VsockDevice,
     };
 
     use super::{Amd64, Permissions, VmConfig};
@@ -342,7 +342,6 @@ pub mod run {
     /// once the guest runs, libkrun exits the process when it powers off.
     pub fn run(cfg: &VmConfig) -> anyhow::Result<()> {
         cfg.validate()?;
-        let err = |e: krun::VmmError| anyhow!("{e}");
         crate::vmctl::install_signal_handlers().context("install control signal handlers")?;
         set_interactive_qos();
 
@@ -351,62 +350,53 @@ pub mod run {
             .append(true)
             .open(&cfg.console_log)
             .with_context(|| format!("open console log {}", cfg.console_log.display()))?;
-        // EXTERNAL: Port 0 with an empty name and terminal properties is the guest's hvc0.
-        // libkrun duplicates the descriptor, so ours can close.
-        let output = krun::port_io::output_to_raw_fd_dup(console_out.as_raw_fd())
-            .map_err(|e| anyhow!("console fd: {e}"))?;
+        // EXTERNAL: Port 0 with an empty name and a TermSize is the guest's hvc0.
+        // libkrun borrows console_out for the VM lifetime.
         let mut console = ConsoleDevice::builder();
-        console.add_console_port("", output);
-        let console = console.build().map_err(err)?;
+        let term_size = TermSize { cols: 80, rows: 25 };
+        console.add_inout_port("", None, Some(console_out.as_fd()), Some(&term_size))?;
+        let console = console.build()?;
 
         // EXTERNAL: libkrun `TsiFlags::empty()` disables TSI socket hijacking; `listen = true` ports accept only host-initiated connections and reset guest connects.
-        let mut vsock = VsockDevice::new(GUEST_CID, TsiFlags::empty()).map_err(err)?;
-        let control = cfg
-            .control_socket
-            .to_str()
-            .context("control socket path is not utf-8")?;
-        vsock.add_unix_port(kat_proto::CONTROL_PORT, control, false);
+        let mut vsock = VsockDevice::new(GUEST_CID, TsiFlags::empty())?;
+        vsock.add_unix_port(kat_proto::CONTROL_PORT, &cfg.control_socket, false);
         let fscache = match crate::fscache::Timeouts::from_env() {
             Some(t) if !cfg.shares.is_empty() => {
                 let sock = crate::fscache::socket_path(&cfg.control_socket);
                 let _ = std::fs::remove_file(&sock);
-                let path = sock.to_str().context("fscache socket path is not utf-8")?;
-                vsock.add_unix_port(kat_proto::FSCACHE_PORT, path, true);
+                vsock.add_unix_port(kat_proto::FSCACHE_PORT, &sock, true);
                 Some((t, sock, Vec::new()))
             }
             _ => None,
         };
         for l in &cfg.host_listeners {
             let _ = std::fs::remove_file(&l.path);
-            let path = l.path.to_str().context("listener path is not utf-8")?;
             if l.kernel_only && l.loopback_tcp {
-                vsock.add_tcp_port_kernel_only(l.port, path);
+                vsock.add_tcp_port_kernel_only(l.port, &l.path);
             } else if l.kernel_only {
-                vsock.add_unix_port_kernel_only(l.port, path);
+                vsock.add_unix_port_kernel_only(l.port, &l.path);
             } else {
-                vsock.add_unix_port(l.port, path, true);
+                vsock.add_unix_port(l.port, &l.path, true);
             }
         }
 
         let mut devices = MmioDeviceManager::new();
         devices.add(console);
         devices.add(vsock);
-        devices.add(RngDevice::new().map_err(err)?);
+        devices.add(RngDevice::new()?);
         if let Some(mode) = crate::vmctl::balloon_mode() {
-            let mut balloon = BalloonDevice::new().map_err(err)?;
+            let mut balloon = BalloonDevice::new()?;
             balloon.set_free_page_reporting_mode(mode);
             devices.add(balloon);
         }
         for d in &cfg.disks {
-            let path = d.path.to_str().context("disk path is not utf-8")?;
-            let mut blk = BlockDevice::new(&d.id, path, DiskFormat::Raw).map_err(err)?;
+            let mut blk = BlockDevice::new(&d.id, &d.path, DiskFormat::Raw)?;
             blk.set_read_only(d.read_only);
             devices.add(blk);
         }
         let mut fscache = fscache;
         for s in &cfg.shares {
-            let path = s.host_path.to_str().context("share path is not utf-8")?;
-            let mut fs = FsDevice::new(&s.tag, path).map_err(err)?;
+            let mut fs = FsDevice::new(&s.tag, &s.host_path)?;
             match s.permissions {
                 Permissions::Xattr => {
                     fs.set_permission_semantics(PermissionSemantics::LinuxComplete)
@@ -421,13 +411,10 @@ pub mod run {
                 Permissions::Fixed { uid, gid } => fs
                     .set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner)
                     .and_then(|()| fs.set_fixed_owner(uid, gid)),
-            }
-            .map_err(err)?;
-            fs.set_request_queues(crate::fs_request_queues(cfg.cpus))
-                .map_err(err)?;
+            }?;
+            fs.set_request_queues(crate::fs_request_queues(cfg.cpus))?;
             if let Some((t, _, caches)) = &mut fscache {
-                fs.set_cache_timeouts(t.entry, t.attr, t.negative)
-                    .map_err(err)?;
+                fs.set_cache_timeouts_with_negative(t.entry, t.attr, t.negative)?;
                 caches.push(crate::fscache::Share {
                     root: s.host_path.clone(),
                     cache: fs.guest_cache().context("share without a file system")?,
@@ -436,15 +423,13 @@ pub mod run {
             devices.add(fs);
         }
         if let Amd64::Rosetta { dir } = &cfg.amd64 {
-            let path = dir.to_str().context("Rosetta path is not utf-8")?;
-            let mut fs = FsDevice::new_read_only("rosetta", path).map_err(err)?;
+            let mut fs = FsDevice::new_read_only("rosetta", dir)?;
             let day = Duration::from_secs(86400);
             fs.set_permission_semantics(PermissionSemantics::LinuxSimplifiedFixedOwner)
                 .and_then(|()| fs.set_fixed_owner(0, 0))
                 .and_then(|()| fs.set_cache_policy(CachePolicy::Always))
-                .and_then(|()| fs.set_cache_timeouts(day, day, day))
-                .and_then(|()| fs.set_rosetta())
-                .map_err(err)?;
+                .and_then(|()| fs.set_cache_timeouts_with_negative(day, day, day))
+                .and_then(|()| fs.set_rosetta())?;
             devices.add(fs);
         }
         let mut gvproxy_starting = None;
@@ -452,26 +437,25 @@ pub mod run {
             let net = if let Some(p) = &n.in_process {
                 let (stack, starting) = crate::inproc::start(&p.library, &p.args)?;
                 gvproxy_starting = Some(starting);
-                NetDevice::new_in_process("net0", stack, &n.mac, NET_FEATURES).map_err(err)?
+                NetDevice::new_in_process("net0", stack, n.mac, NET_FEATURES)?
             } else {
-                let path = n
-                    .socket
-                    .to_str()
-                    .context("network socket path is not utf-8")?;
-                NetDevice::new_unixgram_path("net0", path, &n.mac, NET_FEATURES, NetFlags::VFKIT)
-                    .map_err(err)?
+                NetDevice::new_unixgram_path(
+                    "net0",
+                    &n.socket,
+                    n.mac,
+                    NET_FEATURES,
+                    NetFlags::VFKIT,
+                )?
             };
             devices.add(net);
         }
 
-        let kernel = cfg.kernel.to_str().context("kernel path is not utf-8")?;
-        let initramfs = cfg
-            .initramfs
-            .to_str()
-            .context("initramfs path is not utf-8")?;
-        let payload =
-            Payload::load_external(kernel, KernelFormat::Raw, Some(initramfs), &cfg.cmdline())
-                .map_err(err)?;
+        let payload = Payload::load_external(
+            &cfg.kernel,
+            KernelFormat::Raw,
+            Some(&cfg.initramfs),
+            &cfg.cmdline(),
+        )?;
 
         if let Some((_, sock, shares)) = fscache {
             let mut exclusions = Vec::new();
@@ -491,16 +475,14 @@ pub mod run {
             crate::fscache::start(shares, exclusions, sock).context("watch the shares")?;
         }
 
-        let vmm = VmmBuilder::new()
-            .vcpus(cfg.cpus)
-            .map_err(err)?
-            .ram_mib(cfg.memory_mib)
-            .map_err(err)?
+        let mut builder = VmmBuilder::new();
+        builder
+            .vcpus(cfg.cpus)?
+            .ram_mib(cfg.memory_mib)?
             .payload(payload)
-            .devices(devices)
-            .build()
-            .map_err(err)?;
-        crate::vmctl::serve_signals(vmm.handle().map_err(err)?).context("serve control signals")?;
+            .devices(devices);
+        let vmm = builder.build()?;
+        crate::vmctl::serve_signals(vmm.handle()?).context("serve control signals")?;
         // EXTERNAL: libkrun connects to the network socket when the guest driver
         // activates the device, so gvproxy only has to be up by then; the
         // daemon starts both processes at once and this wait overlaps them.
@@ -510,8 +492,7 @@ pub mod run {
         if let Some(starting) = gvproxy_starting {
             starting.wait()?;
         }
-        vmm.run();
-        Err(anyhow!("libkrun event loop returned"))
+        match vmm.run_and_exit()? {}
     }
 
     fn wait_for_socket(path: &Path, timeout: Duration) -> anyhow::Result<()> {

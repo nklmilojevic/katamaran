@@ -1,4 +1,4 @@
-use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use nix::sys::socket::{
@@ -78,7 +78,7 @@ fn harness(mem: &GuestMemoryMmap, size: u16, posted: u16) -> Harness<'_> {
         InterruptTransport::from_handler(irqs.clone()),
         mem.clone(),
         0,
-        VirtioNetBackend::UnixgramFd(ours.into_raw_fd()),
+        &VirtioNetBackend::UnixgramFd(ours.into(), false),
     )
     .unwrap();
     Harness {

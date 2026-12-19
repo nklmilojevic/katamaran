@@ -1,13 +1,23 @@
 use super::scanout_paintable::ScanoutPaintable;
 use crate::{Axis, DisplayEvent, DisplayInputOptions, TouchArea, TouchScreenOptions};
-use krun_display::Rect;
-use krun_input::{InputEvent, InputEventType};
+use krun::Rect;
+#[cfg(target_os = "linux")]
+use krun::{DisplayBackendError, DmabufInfo};
+use krun::{InputEvent, InputEventType};
 use log::{debug, trace, warn};
 use std::cell::RefCell;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
+#[cfg(target_os = "linux")]
+use std::ops::Deref;
 use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::{OwnedFd, RawFd};
 use std::rc::Rc;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::Duration;
 
 use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender};
@@ -31,15 +41,17 @@ use gtk::{
     graphene::Point,
     prelude::*,
 };
-use krun_display::MAX_DISPLAYS;
 
 type EventSender = PollableChannelSender<InputEvent>;
+
+/// Matches `VIRTIO_GPU_MAX_SCANOUTS`, the most scanouts a guest can ask for.
+const MAX_DISPLAYS: usize = 16;
 
 #[derive(Debug)]
 struct FingerState {
     seq: Option<EventSequence>,
     tracking_id: Option<u16>,
-    pos: Option<(u32, u32)>,
+    pos: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Default)]
@@ -98,7 +110,7 @@ enum TouchState {
 
 struct TouchEventSequencedSender {
     fingers: FingerTracker,
-    synced_finger_zero_pos: (u32, u32),
+    synced_finger_zero_pos: (i32, i32),
     last_tracking_id: u16,
     active_finger_idx: u16,
     options: TouchScreenOptions,
@@ -190,13 +202,13 @@ impl TouchEventSequencedSender {
                 },
         }: TouchArea,
         (x, y): (f64, f64),
-    ) -> (u32, u32) {
-        let mapped_x = (x * (max_x - min_x) as f64) + min_x as f64;
-        let mapped_y = (y * (max_y - min_y) as f64) + min_y as f64;
+    ) -> (i32, i32) {
+        let mapped_x = x * (f64::from(max_x) - f64::from(min_x)) + f64::from(min_x);
+        let mapped_y = y * (f64::from(max_y) - f64::from(min_y)) + f64::from(min_y);
 
         // Clamp the coordinates to be sure they cannot be  slightly out of bounds due to rounding
-        let mapped_x = (mapped_x.round() as u32).clamp(min_x, max_x);
-        let mapped_y = (mapped_y.round() as u32).clamp(min_y, max_y);
+        let mapped_x = (mapped_x.round() as i32).clamp(min_x, max_x);
+        let mapped_y = (mapped_y.round() as i32).clamp(min_y, max_y);
         (mapped_x, mapped_y)
     }
 
@@ -226,7 +238,7 @@ impl TouchEventSequencedSender {
                 self.queue.push(InputEvent {
                     type_: InputEventType::Abs as u16,
                     code: ABS_MT_SLOT,
-                    value: finger_idx as u32,
+                    value: i32::from(finger_idx),
                 });
                 self.active_finger_idx = finger_idx;
             }
@@ -237,7 +249,7 @@ impl TouchEventSequencedSender {
                 self.queue.push(InputEvent {
                     type_: InputEventType::Abs as u16,
                     code: ABS_MT_TRACKING_ID,
-                    value: self.last_tracking_id as u32,
+                    value: i32::from(self.last_tracking_id),
                 });
             }
 
@@ -279,7 +291,7 @@ impl TouchEventSequencedSender {
                     self.queue.push(InputEvent {
                         type_: InputEventType::Abs as u16,
                         code: ABS_MT_TRACKING_ID,
-                        value: u32::MAX,
+                        value: -1,
                     });
                 }
 
@@ -313,6 +325,10 @@ struct ScanoutWindow {
     height: i32,
     format: MemoryFormat,
     scanout_paintable: ScanoutPaintable,
+    #[cfg(target_os = "linux")]
+    current_dmabuf_id: Option<u32>,
+    #[cfg(target_os = "linux")]
+    last_displayed_dmabuf_id: Option<u32>,
 }
 
 impl ScanoutWindow {
@@ -404,6 +420,10 @@ impl ScanoutWindow {
             height,
             format,
             scanout_paintable,
+            #[cfg(target_os = "linux")]
+            current_dmabuf_id: None,
+            #[cfg(target_os = "linux")]
+            last_displayed_dmabuf_id: None,
         }
     }
 
@@ -416,6 +436,28 @@ impl ScanoutWindow {
     pub fn update(&self, buffer: Bytes, rect: Option<Rect>) {
         self.scanout_paintable
             .update(buffer, self.width, self.height, self.format, rect);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_dmabuf(
+        &mut self,
+        dmabuf: SharedDmabuf,
+        _src_rect: Option<Rect>,
+        damage_area: Option<Rect>,
+    ) -> bool {
+        // Build texture immediately and return success/failure
+        self.scanout_paintable
+            .configure_dmabuf(dmabuf, None, damage_area)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_current_dmabuf_id(&mut self, dmabuf_id: u32) {
+        self.current_dmabuf_id = Some(dmabuf_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn get_current_dmabuf_id(&self) -> Option<u32> {
+        self.current_dmabuf_id
     }
 }
 
@@ -654,6 +696,42 @@ fn build_overlay(window: &Window) -> Overlay {
     overlay
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct DmabufInner {
+    fd: OwnedFd,
+    info: DmabufInfo,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+pub struct SharedDmabuf(Arc<DmabufInner>);
+
+#[cfg(target_os = "linux")]
+impl SharedDmabuf {
+    pub fn new(fds: [Option<OwnedFd>; 4], info: DmabufInfo) -> Result<Self, DisplayBackendError> {
+        let [Some(fd), None, None, None] = fds else {
+            return Err(DisplayBackendError::InvalidParam);
+        };
+        Ok(Self(Arc::new(DmabufInner { fd, info })))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl AsRawFd for SharedDmabuf {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.fd.as_raw_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Deref for SharedDmabuf {
+    type Target = DmabufInfo;
+    fn deref(&self) -> &Self::Target {
+        &self.0.info
+    }
+}
+
 pub struct DisplayWorker {
     app: Application,
     app_name: String,
@@ -661,6 +739,8 @@ pub struct DisplayWorker {
     keyboard_event_tx: Option<EventSender>,
     per_display_inputs: Vec<Vec<(PollableChannelSender<InputEvent>, DisplayInputOptions)>>,
     scanouts: RefCell<[Option<ScanoutWindow>; MAX_DISPLAYS]>,
+    #[cfg(target_os = "linux")]
+    imported_dmabufs: RefCell<HashMap<u32, SharedDmabuf>>,
 }
 
 impl DisplayWorker {
@@ -678,6 +758,8 @@ impl DisplayWorker {
             keyboard_event_tx,
             per_display_inputs,
             scanouts: Default::default(),
+            #[cfg(target_os = "linux")]
+            imported_dmabufs: RefCell::new(HashMap::new()),
         }
     }
 
@@ -737,12 +819,118 @@ impl DisplayWorker {
                         warn!("Attempted to update non-existent scanout: {scanout_id}");
                     }
                 }
+                #[cfg(target_os = "linux")]
+                DisplayEvent::ImportDmabuf { dmabuf_id, dmabuf } => {
+                    self.imported_dmabufs.borrow_mut().insert(dmabuf_id, dmabuf);
+                }
+                #[cfg(target_os = "linux")]
+                DisplayEvent::ReleaseDmabuf { dmabuf_id } => {
+                    self.imported_dmabufs.borrow_mut().remove(&dmabuf_id);
+                }
+                #[cfg(target_os = "linux")]
+                DisplayEvent::ConfigureScanoutDmabuf {
+                    scanout_id,
+                    display_width,
+                    display_height,
+                    dmabuf_id,
+                } => {
+                    let dmabuf = self
+                        .imported_dmabufs
+                        .borrow()
+                        .get(&dmabuf_id)
+                        .cloned()
+                        .expect("DMABUF ID not found");
+
+                    // Create scanout window if it doesn't exist (DMABUF-only path)
+                    if scanouts[scanout_id as usize].is_none() {
+                        debug!(
+                            "Enable DMABUF scanout {scanout_id} width={} height={}",
+                            dmabuf.width, dmabuf.height
+                        );
+                        scanouts[scanout_id as usize] = Some(ScanoutWindow::new(
+                            &self.app,
+                            &format!(
+                                "{name} - display {scanout_id} ({width}x{height})",
+                                name = self.app_name,
+                                width = dmabuf.width,
+                                height = dmabuf.height
+                            ),
+                            display_width as i32,
+                            display_height as i32,
+                            dmabuf.width as i32,
+                            dmabuf.height as i32,
+                            gtk::gdk::MemoryFormat::B8g8r8a8, // Default format, not used for DMABUF
+                            self.keyboard_event_tx.clone(),
+                            self.per_display_inputs
+                                .get(scanout_id as usize)
+                                .cloned()
+                                .unwrap_or_default(),
+                        ));
+                    }
+
+                    if let Some(scanout) = &mut scanouts[scanout_id as usize] {
+                        scanout.set_current_dmabuf_id(dmabuf_id);
+                    } else {
+                        warn!(
+                            "Attempted to configure DMABUF on non-existent scanout: {scanout_id}"
+                        );
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                DisplayEvent::UpdateScanoutDmabuf {
+                    scanout_id,
+                    rect,
+                    response_tx,
+                } => {
+                    if let Some(scanout) = &mut scanouts[scanout_id as usize] {
+                        if let Some(dmabuf_id) = scanout.get_current_dmabuf_id() {
+                            let dmabuf = self
+                                .imported_dmabufs
+                                .borrow()
+                                .get(&dmabuf_id)
+                                .cloned()
+                                .expect("DMABUF ID not found");
+
+                            let success = scanout.set_dmabuf(dmabuf, None, rect);
+
+                            if success {
+                                if let Some(old_id) = scanout.last_displayed_dmabuf_id
+                                    && old_id != dmabuf_id
+                                {
+                                    self.imported_dmabufs.borrow_mut().remove(&old_id);
+                                }
+                                scanout.last_displayed_dmabuf_id = Some(dmabuf_id);
+                                if response_tx.send(true).is_err() {
+                                    warn!(
+                                        "Failed to send DMABUF update response: receiver dropped"
+                                    );
+                                }
+                            } else {
+                                if response_tx.send(false).is_err() {
+                                    warn!(
+                                        "Failed to send DMABUF update response: receiver dropped"
+                                    );
+                                }
+                            }
+                        } else {
+                            warn!("Attempted to update DMABUF scanout without a configured DMABUF");
+                            if response_tx.send(false).is_err() {
+                                warn!("Failed to send DMABUF update response: receiver dropped");
+                            }
+                        }
+                    } else {
+                        warn!("Attempted to update non-existent DMABUF scanout: {scanout_id}");
+                        if response_tx.send(false).is_err() {
+                            warn!("Failed to send DMABUF update response: receiver dropped");
+                        }
+                    }
+                }
             }
         }
     }
 
     /// Run a GTK application in the current thread handling the krun_gtk_display events send over the channel.
-    /// The events are produces by the `DisplayBackend` which is hooked up into libkrun.
+    /// The display context sends these events from the GPU thread.
     pub fn run(
         app_name: String,
         rx: PollableChannelReciever<DisplayEvent>,
@@ -772,5 +960,50 @@ impl DisplayWorker {
             });
         });
         app.run_with_args::<&str>(&[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Axis, TouchArea, TouchEventSequencedSender};
+
+    #[test]
+    fn maps_signed_touchscreen_coordinates() {
+        let area = TouchArea {
+            x: Axis {
+                min: -100,
+                max: 100,
+                ..Default::default()
+            },
+            y: Axis {
+                min: -200,
+                max: -100,
+                ..Default::default()
+            },
+        };
+
+        assert_eq!(
+            TouchEventSequencedSender::map_position(area, (0.25, 0.75)),
+            (-50, -125)
+        );
+        assert_eq!(
+            TouchEventSequencedSender::map_position(area, (-0.01, 1.01)),
+            (-100, -100)
+        );
+    }
+
+    #[test]
+    fn maps_full_signed_axis_range() {
+        let axis = Axis {
+            min: i32::MIN,
+            max: i32::MAX,
+            ..Default::default()
+        };
+        let area = TouchArea { x: axis, y: axis };
+
+        assert_eq!(
+            TouchEventSequencedSender::map_position(area, (0.0, 1.0)),
+            (i32::MIN, i32::MAX)
+        );
     }
 }

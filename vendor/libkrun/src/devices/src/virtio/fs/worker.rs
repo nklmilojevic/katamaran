@@ -3,10 +3,11 @@ use crossbeam_channel::Sender;
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 
+#[cfg(unix)]
 use std::io;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,25 +26,58 @@ use super::defs::{HPQ_INDEX, REQ_INDEX};
 use super::descriptor_utils::{Reader, Writer};
 use super::direct;
 use super::fuse::{InHeader, Opcode, ReadIn, WriteIn};
-use super::inode_alloc::InodeAllocator;
 #[cfg(target_os = "macos")]
 use super::macos::syncopen;
 use super::null_fs::NullFs;
 use super::passthrough::{self, PassthroughFs};
 use super::read_only::PassthroughFsRo;
-use super::rosetta::Rosetta;
 use super::server::{MAX_NAME_BUF, PeekedArgs, Server};
 use super::sync_policy::{Peek, Route, SyncPolicy};
-use super::virtual_entry::VirtualDirEntry;
-use crate::virtio::{InterruptTransport, VirtioShmRegion};
+use crate::virtio::{DeviceShm, InterruptTransport, VirtioShmRegion};
 
-enum FsServer {
+pub(super) enum FsServer {
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
     Null(Server<AugmentFs<NullFs>>),
 }
 
 impl FsServer {
+    pub(super) fn handle_message(
+        &self,
+        r: Reader,
+        w: Writer,
+        allow_idmap: bool,
+        shm_region: Option<&VirtioShmRegion>,
+        #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
+    ) -> super::Result<usize> {
+        match self {
+            FsServer::ReadWrite(s) => s.handle_message(
+                r,
+                w,
+                allow_idmap,
+                shm_region,
+                #[cfg(target_os = "macos")]
+                map_sender,
+            ),
+            FsServer::ReadOnly(s) => s.handle_message(
+                r,
+                w,
+                allow_idmap,
+                shm_region,
+                #[cfg(target_os = "macos")]
+                map_sender,
+            ),
+            FsServer::Null(s) => s.handle_message(
+                r,
+                w,
+                allow_idmap,
+                shm_region,
+                #[cfg(target_os = "macos")]
+                map_sender,
+            ),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_message_with_header(
         &self,
@@ -52,8 +86,7 @@ impl FsServer {
         r: Reader,
         w: Writer,
         allow_idmap: bool,
-        shm_region: &Option<VirtioShmRegion>,
-        exit_code: &Arc<AtomicI32>,
+        shm_region: Option<&VirtioShmRegion>,
         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
     ) -> super::Result<usize> {
         match self {
@@ -64,7 +97,6 @@ impl FsServer {
                 w,
                 allow_idmap,
                 shm_region,
-                exit_code,
                 #[cfg(target_os = "macos")]
                 map_sender,
             ),
@@ -75,7 +107,6 @@ impl FsServer {
                 w,
                 allow_idmap,
                 shm_region,
-                exit_code,
                 #[cfg(target_os = "macos")]
                 map_sender,
             ),
@@ -86,7 +117,6 @@ impl FsServer {
                 w,
                 allow_idmap,
                 shm_region,
-                exit_code,
                 #[cfg(target_os = "macos")]
                 map_sender,
             ),
@@ -125,11 +155,10 @@ pub struct FsCore {
     interrupt: InterruptTransport,
     mem: GuestMemoryMmap,
     allow_idmap: bool,
-    shm_region: Option<VirtioShmRegion>,
-    server: FsServer,
+    shm_region: Option<DeviceShm>,
+    server: Arc<FsServer>,
     policy: Arc<SyncPolicy>,
     pool: Mutex<Option<crossbeam_channel::Sender<Job>>>,
-    exit_code: Arc<AtomicI32>,
     #[cfg(target_os = "macos")]
     map_sender: Option<Sender<WorkerMessage>>,
 }
@@ -154,7 +183,7 @@ pub fn set_interactive_qos() {
 }
 
 #[cfg(target_os = "macos")]
-fn new_policy(cfg: Option<&passthrough::Config>) -> Arc<SyncPolicy> {
+pub(super) fn new_policy(cfg: Option<&passthrough::Config>) -> Arc<SyncPolicy> {
     use super::macos::boundaries::MountBoundaries;
     use std::os::unix::fs::MetadataExt;
 
@@ -169,7 +198,7 @@ fn new_policy(cfg: Option<&passthrough::Config>) -> Arc<SyncPolicy> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn new_policy(_cfg: Option<&passthrough::Config>) -> Arc<SyncPolicy> {
+pub(super) fn new_policy(_cfg: Option<&passthrough::Config>) -> Arc<SyncPolicy> {
     Arc::new(SyncPolicy::default())
 }
 
@@ -181,37 +210,12 @@ impl FsWorker {
         interrupt: InterruptTransport,
         mem: GuestMemoryMmap,
         allow_idmap: bool,
-        shm_region: Option<VirtioShmRegion>,
-        passthrough_cfg: Option<passthrough::Config>,
-        read_only: bool,
-        virtual_entries: Vec<VirtualDirEntry<'static>>,
-        rosetta: Option<Arc<Rosetta>>,
+        shm_region: Option<DeviceShm>,
+        server: Arc<FsServer>,
+        policy: Arc<SyncPolicy>,
         stop_fd: EventFd,
-        exit_code: Arc<AtomicI32>,
         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
-    ) -> Result<Self, io::Error> {
-        let inode_alloc = Arc::new(InodeAllocator::new());
-        let policy = new_policy(passthrough_cfg.as_ref());
-        let server = match passthrough_cfg {
-            Some(cfg) if read_only => {
-                let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
-                FsServer::ReadOnly(Server::with_policy(
-                    AugmentFs::new(inner, &inode_alloc, virtual_entries).with_rosetta(rosetta),
-                    policy.clone(),
-                ))
-            }
-            Some(cfg) => {
-                let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
-                FsServer::ReadWrite(Server::with_policy(
-                    AugmentFs::new(inner, &inode_alloc, virtual_entries).with_rosetta(rosetta),
-                    policy.clone(),
-                ))
-            }
-            None => FsServer::Null(Server::with_policy(
-                AugmentFs::new(NullFs, &inode_alloc, virtual_entries),
-                policy.clone(),
-            )),
-        };
+    ) -> Self {
         let core = Arc::new(FsCore {
             desc_tables: queues.iter().map(|q| q.desc_table.0).collect(),
             queues: queues.into_iter().map(Mutex::new).collect(),
@@ -222,16 +226,15 @@ impl FsWorker {
             server,
             policy,
             pool: Mutex::new(None),
-            exit_code,
             #[cfg(target_os = "macos")]
             map_sender,
         });
         core.start_pool(pool_size());
-        Ok(Self {
+        Self {
             core,
             queue_evts,
             stop_fd,
-        })
+        }
     }
 
     pub fn core(&self) -> Arc<FsCore> {
@@ -248,21 +251,23 @@ impl FsWorker {
     fn work(self) {
         set_interactive_qos();
         let stop_ev_fd = self.stop_fd.as_raw_fd();
+        let stop_token = self.queue_evts.len() as u64;
 
         let mut epoll = Epoll::new().unwrap();
 
-        for evt in &self.queue_evts {
-            let fd = evt.as_raw_fd();
-            let _ = epoll.ctl(
-                ControlOperation::Add,
-                fd,
-                &EpollEvent::new(EventSet::IN, fd as u64),
-            );
+        for (index, (queue, event)) in self.core.queues.iter().zip(&self.queue_evts).enumerate() {
+            if queue.lock().unwrap().ready {
+                let _ = epoll.ctl(
+                    ControlOperation::Add,
+                    event.as_raw_fd(),
+                    &EpollEvent::new(EventSet::IN, index as u64),
+                );
+            }
         }
         let _ = epoll.ctl(
             ControlOperation::Add,
             stop_ev_fd,
-            &EpollEvent::new(EventSet::IN, stop_ev_fd as u64),
+            &EpollEvent::new(EventSet::IN, stop_token),
         );
 
         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
@@ -270,19 +275,13 @@ impl FsWorker {
             match epoll.wait(epoll_events.len(), -1, epoll_events.as_mut_slice()) {
                 Ok(ev_cnt) => {
                     for event in &epoll_events[0..ev_cnt] {
-                        let source = event.fd();
+                        let source = event.data();
                         let event_set = event.event_set();
-                        let queue = self
-                            .queue_evts
-                            .iter()
-                            .position(|evt| evt.as_raw_fd() == source);
                         match event_set {
-                            EventSet::IN if queue.is_some() => {
-                                if let Some(q) = queue {
-                                    self.handle_event(q);
-                                }
+                            EventSet::IN if source < stop_token => {
+                                self.handle_event(source as usize);
                             }
-                            EventSet::IN if source == stop_ev_fd => {
+                            EventSet::IN if source == stop_token => {
                                 debug!("stopping worker thread");
                                 let _ = self.stop_fd.read();
                                 self.core.stop_pool();
@@ -290,7 +289,7 @@ impl FsWorker {
                             }
                             _ => {
                                 log::warn!(
-                                    "Received unknown event: {event_set:?} from fd: {source:?}"
+                                    "Received unknown event: {event_set:?} from source: {source:?}"
                                 );
                             }
                         }
@@ -806,8 +805,7 @@ impl FsCore {
             reader,
             writer,
             self.allow_idmap,
-            &self.shm_region,
-            &self.exit_code,
+            self.shm_region.as_ref().map(|shm| &shm.region),
             #[cfg(target_os = "macos")]
             &self.map_sender,
         ) {
@@ -966,6 +964,17 @@ mod tests {
         let hpq = VirtQueue::new(GuestAddress(0), &mem, 16);
         let q1 = queue_with_getattr(&mem, 0x10000);
         let q2 = queue_with_getattr(&mem, 0x20000);
+        let inode_alloc = Arc::new(super::super::inode_alloc::InodeAllocator::new());
+        let cfg = passthrough::Config {
+            root_dir: "/".into(),
+            ..Default::default()
+        };
+        let policy = new_policy(Some(&cfg));
+        let inner = PassthroughFs::new(cfg, inode_alloc.clone()).unwrap();
+        let server = Arc::new(FsServer::ReadWrite(Server::with_policy(
+            AugmentFs::new(inner, &inode_alloc, Vec::new(), None),
+            policy.clone(),
+        )));
         let worker = FsWorker::new(
             vec![hpq.create_queue(), q1.create_queue(), q2.create_queue()],
             (0..3)
@@ -975,19 +984,12 @@ mod tests {
             mem.clone(),
             false,
             None,
-            Some(passthrough::Config {
-                root_dir: "/".into(),
-                ..Default::default()
-            }),
-            false,
-            Vec::new(),
-            None,
+            server,
+            policy,
             EventFd::new(EFD_NONBLOCK).unwrap(),
-            Arc::new(AtomicI32::new(0)),
             #[cfg(target_os = "macos")]
             None,
-        )
-        .unwrap();
+        );
         let core = worker.core();
 
         // Another vCPU is processing the first request queue.
@@ -1012,6 +1014,17 @@ mod tests {
             .iter()
             .map(|&b| VirtQueue::new(GuestAddress(b), mem, 16).create_queue())
             .collect();
+        let inode_alloc = Arc::new(super::super::inode_alloc::InodeAllocator::new());
+        let cfg = passthrough::Config {
+            root_dir: "/".into(),
+            ..Default::default()
+        };
+        let policy = new_policy(Some(&cfg));
+        let inner = PassthroughFs::new(cfg, inode_alloc.clone()).unwrap();
+        let server = Arc::new(FsServer::ReadWrite(Server::with_policy(
+            AugmentFs::new(inner, &inode_alloc, Vec::new(), None),
+            policy.clone(),
+        )));
         FsWorker::new(
             queues,
             bases
@@ -1022,19 +1035,12 @@ mod tests {
             mem.clone(),
             false,
             None,
-            Some(passthrough::Config {
-                root_dir: "/".into(),
-                ..Default::default()
-            }),
-            false,
-            Vec::new(),
-            None,
+            server,
+            policy,
             EventFd::new(EFD_NONBLOCK).unwrap(),
-            Arc::new(AtomicI32::new(0)),
             #[cfg(target_os = "macos")]
             None,
         )
-        .unwrap()
         .core()
     }
 
@@ -1194,7 +1200,7 @@ mod tests {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap();
         let policy = Arc::new(SyncPolicy::new(Arc::new(BoundaryRoot)));
         policy.note_root(super::super::fuse::ROOT_ID, 1, 2);
-        let inode_alloc = Arc::new(InodeAllocator::new());
+        let inode_alloc = Arc::new(super::super::inode_alloc::InodeAllocator::new());
         let core = FsCore {
             queues: vec![
                 Mutex::new(VirtQueue::new(GuestAddress(0x1000), &mem, 16).create_queue()),
@@ -1206,13 +1212,12 @@ mod tests {
             mem: mem.clone(),
             allow_idmap: false,
             shm_region: None,
-            server: FsServer::Null(Server::with_policy(
-                AugmentFs::new(NullFs, &inode_alloc, Vec::new()),
+            server: Arc::new(FsServer::Null(Server::with_policy(
+                AugmentFs::new(NullFs, &inode_alloc, Vec::new(), None),
                 policy.clone(),
-            )),
+            ))),
             policy,
             pool: Mutex::new(None),
-            exit_code: Arc::new(AtomicI32::new(0)),
             #[cfg(target_os = "macos")]
             map_sender: None,
         };

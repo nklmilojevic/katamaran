@@ -8,7 +8,11 @@ extern crate krun_init_blob as krun_init;
 #[cfg(feature = "dynamic-linking")]
 extern crate krun_init_cdylib as krun_init;
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_vm_config;
+#[cfg(all(unix, feature = "host"))]
+use test_vm_config::TestInitFailure;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use test_vm_config::TestVmConfig;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -16,12 +20,14 @@ mod test_invariant_tsc;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use test_invariant_tsc::TestInvariantTsc;
 
-#[cfg(any(feature = "guest", target_os = "macos"))]
+#[cfg(all(unix, any(feature = "guest", target_os = "macos", target_os = "linux")))]
 mod test_vm_pause;
-#[cfg(any(feature = "guest", target_os = "macos"))]
+#[cfg(all(unix, any(feature = "guest", target_os = "macos", target_os = "linux")))]
 use test_vm_pause::TestVmPause;
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_acpi_smp;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use test_acpi_smp::TestAcpiSmp;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -29,14 +35,26 @@ mod test_virtio_blk_irq;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use test_virtio_blk_irq::TestVirtioBlkIrq;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
 mod test_vsock_guest_connect;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
 use test_vsock_guest_connect::TestVsockGuestConnect;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
 mod test_vsock_guest_reconnect;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
 use test_vsock_guest_reconnect::TestVsockGuestReconnect;
 
 #[cfg(target_os = "linux")]
@@ -44,72 +62,175 @@ mod test_vsock_host_close;
 #[cfg(target_os = "linux")]
 use test_vsock_host_close::TestVsockHostClose;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
 mod test_vsock_host_connect_refused;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
 use test_vsock_host_connect_refused::TestVsockHostConnectRefused;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
 mod test_vsock_guest_connect_refused;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
 use test_vsock_guest_connect_refused::TestVsockGuestConnectRefused;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 mod test_vsock_guest_connect_emfile;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 use test_vsock_guest_connect_emfile::TestVsockGuestConnectEmfile;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 mod test_init_control;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 use test_init_control::TestInitControl;
 
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+mod test_init_oci_user;
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+use test_init_oci_user::TestInitOciUser;
+
+#[cfg(all(
+    any(unix, all(windows, feature = "static-linking")),
+    any(feature = "host", target_os = "linux")
+))]
+mod test_virtiofs_host_changes;
+#[cfg(all(
+    any(unix, all(windows, feature = "static-linking")),
+    any(feature = "host", target_os = "linux")
+))]
+use test_virtiofs_host_changes::TestVirtiofsHostChanges;
+
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
+mod test_vsock_unix_half_close;
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
+use test_vsock_unix_half_close::TestVsockUnixHalfClose;
+
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+mod test_vsock_unix_slow_reader;
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+use test_vsock_unix_slow_reader::TestVsockUnixSlowReader;
+
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_tsi_tcp_guest_connect;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use test_tsi_tcp_guest_connect::TestTsiTcpGuestConnect;
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_tsi_tcp_guest_listen;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use test_tsi_tcp_guest_listen::TestTsiTcpGuestListen;
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_tsi_tcp_half_close;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use test_tsi_tcp_half_close::TestTsiTcpHalfClose;
+
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+mod test_tsi_socket_contract;
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+use test_tsi_socket_contract::TestTsiSocketContract;
+
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+mod test_tsi_control_protocol;
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+use test_tsi_control_protocol::TestTsiControlProtocol;
+
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+mod test_tsi_applications;
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+use test_tsi_applications::{AddressFamily, Application, TestTsiApplication};
 
 #[cfg(target_os = "linux")]
 mod test_tsi_unix_host_close;
 #[cfg(target_os = "linux")]
 use test_tsi_unix_host_close::TestTsiUnixHostClose;
 
+#[cfg(unix)]
 pub(crate) mod test_net;
-use test_net::{TestNet, TestTapRenew};
+#[cfg(unix)]
+use test_net::{TestNet, TestTapClassless, TestTapRenew};
 
+#[cfg(unix)]
 mod test_net_perf;
+#[cfg(unix)]
 use test_net_perf::TestNetPerf;
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_multiport_console;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use test_multiport_console::TestMultiportConsole;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+mod test_console_term_size;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+use test_console_term_size::TestConsoleTermSize;
+
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+mod test_virtio_input;
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+use test_virtio_input::TestVirtioInput;
+
+#[cfg(all(
+    any(unix, all(windows, feature = "static-linking")),
+    any(feature = "host", target_os = "linux")
+))]
 mod test_virtiofs_root_ro;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(all(
+    any(unix, all(windows, feature = "static-linking")),
+    any(feature = "host", target_os = "linux")
+))]
 use test_virtiofs_root_ro::TestVirtiofsRootRo;
 
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod test_augmentfs;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 use test_augmentfs::TestAugmentFs;
 
+#[cfg(unix)]
 mod test_root_disk_remount;
+#[cfg(unix)]
 use test_root_disk_remount::TestRootDiskRemount;
 
+#[cfg(unix)]
 mod test_pjdfstest;
+#[cfg(unix)]
 use test_pjdfstest::TestPjdfstest;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 mod test_virtiofs_misc;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 use test_virtiofs_misc::TestVirtioFsMisc;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+mod test_virtiofs_readdirplus_refs;
+#[cfg(target_os = "linux")]
+use test_virtiofs_readdirplus_refs::TestVirtiofsReaddirplusRefs;
+
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 mod test_virtiofs_fixed_owner;
-#[cfg(any(feature = "host", target_os = "linux"))]
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
 use test_virtiofs_fixed_owner::TestVirtiofsFixedOwner;
+
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+mod test_virtiofs_append;
+#[cfg(all(unix, any(feature = "host", target_os = "linux")))]
+use test_virtiofs_append::TestVirtiofsAppend;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod test_virtio_pci;
@@ -129,15 +250,22 @@ pub enum TestOutcome {
     Report(Box<dyn ReportImpl>),
 }
 
+#[cfg(unix)]
 mod test_freebsd_boot;
+#[cfg(unix)]
 use test_freebsd_boot::TestFreeBsdBoot;
 
+#[cfg(unix)]
 mod test_freebsd_gvproxy_tcp_guest_connect;
+#[cfg(unix)]
 use test_freebsd_gvproxy_tcp_guest_connect::TestFreeBsdGvproxyTcpGuestConnect;
 
+#[cfg(unix)]
 mod test_freebsd_gvproxy_tcp_guest_listen;
+#[cfg(unix)]
 use test_freebsd_gvproxy_tcp_guest_listen::TestFreeBsdGvproxyTcpGuestListen;
 
+#[cfg(unix)]
 pub mod freebsd_guest;
 
 pub enum ShouldRun {
@@ -145,18 +273,95 @@ pub enum ShouldRun {
     No(&'static str),
 }
 
-impl ShouldRun {
-    /// Returns Yes unless on macOS, in which case returns No with the given reason.
-    pub fn yes_unless_macos(reason: &'static str) -> Self {
-        if cfg!(target_os = "macos") {
-            ShouldRun::No(reason)
-        } else {
-            ShouldRun::Yes
-        }
-    }
-}
+#[cfg(all(
+    target_arch = "x86_64",
+    any(
+        all(windows, feature = "static-linking"),
+        all(target_os = "linux", feature = "guest")
+    )
+))]
+mod test_tsi_windows;
 
 pub fn test_cases() -> Vec<TestCase> {
+    let mut cases = Vec::new();
+    #[cfg(any(unix, all(windows, feature = "static-linking")))]
+    cases.extend(portable_test_cases());
+    #[cfg(unix)]
+    cases.extend(unix_test_cases());
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(
+            all(windows, feature = "static-linking"),
+            all(target_os = "linux", feature = "guest")
+        )
+    ))]
+    cases.extend(test_tsi_windows::cases());
+    cases
+}
+
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
+fn portable_test_cases() -> Vec<TestCase> {
+    vec![
+        TestCase::new(
+            "configure-vm-1cpu-256MiB",
+            Box::new(TestVmConfig {
+                num_cpus: 1,
+                ram_mib: 256,
+            }),
+        ),
+        TestCase::new(
+            "configure-vm-2cpu-1GiB",
+            Box::new(TestVmConfig {
+                num_cpus: 2,
+                ram_mib: 1024,
+            }),
+        ),
+        TestCase::new("acpi-smp-4cpu", Box::new(TestAcpiSmp { num_cpus: 4 })),
+        TestCase::new(
+            "tsi-tcp-guest-connect",
+            Box::new(TestTsiTcpGuestConnect::new()),
+        ),
+        TestCase::new(
+            "tsi-tcp-guest-listen",
+            Box::new(TestTsiTcpGuestListen::new()),
+        ),
+        TestCase::new("tsi-tcp-half-close", Box::new(TestTsiTcpHalfClose)),
+        TestCase::new("augmentfs", Box::new(TestAugmentFs)),
+        TestCase::new("multiport-console", Box::new(TestMultiportConsole)),
+        TestCase::new("console-term-size", Box::new(TestConsoleTermSize)),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new("virtiofs-host-changes", Box::new(TestVirtiofsHostChanges)),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new("virtiofs-root-ro", Box::new(TestVirtiofsRootRo)),
+        #[cfg(any(feature = "host", target_os = "linux", windows))]
+        TestCase::new("vsock-guest-connect", Box::new(TestVsockGuestConnect)),
+        #[cfg(any(feature = "host", target_os = "linux", windows))]
+        TestCase::new(
+            "vsock-guest-reconnect",
+            Box::new(TestVsockGuestReconnect::GuestClose),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux", windows))]
+        TestCase::new(
+            "vsock-guest-reconnect-host-close",
+            Box::new(TestVsockGuestReconnect::HostClose),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux", windows))]
+        TestCase::new(
+            "vsock-host-connect-refused",
+            Box::new(TestVsockHostConnectRefused),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux", windows))]
+        TestCase::new(
+            "vsock-guest-connect-refused",
+            Box::new(TestVsockGuestConnectRefused),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux", windows))]
+        TestCase::new("vsock-unix-half-close", Box::new(TestVsockUnixHalfClose)),
+    ]
+}
+
+#[cfg(unix)]
+fn unix_test_cases() -> Vec<TestCase> {
     #[cfg(feature = "dynamic-linking")]
     {
         use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
@@ -175,20 +380,6 @@ pub fn test_cases() -> Vec<TestCase> {
     }
 
     vec![
-        TestCase::new(
-            "configure-vm-1cpu-256MiB",
-            Box::new(TestVmConfig {
-                num_cpus: 1,
-                ram_mib: 256,
-            }),
-        ),
-        TestCase::new(
-            "configure-vm-2cpu-1GiB",
-            Box::new(TestVmConfig {
-                num_cpus: 2,
-                ram_mib: 1024,
-            }),
-        ),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         TestCase::new(
             "cpu-invariant-tsc-default",
@@ -208,9 +399,8 @@ pub fn test_cases() -> Vec<TestCase> {
                 enabled: Some(true),
             }),
         ),
-        #[cfg(any(feature = "guest", target_os = "macos"))]
+        #[cfg(any(feature = "guest", target_os = "macos", target_os = "linux"))]
         TestCase::new("vm-pause", Box::new(TestVmPause)),
-        TestCase::new("acpi-smp-4cpu", Box::new(TestAcpiSmp { num_cpus: 4 })),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         TestCase::new(
             "virtio-blk-irq-acpi",
@@ -221,42 +411,327 @@ pub fn test_cases() -> Vec<TestCase> {
             "virtio-blk-irq-no-acpi",
             Box::new(TestVirtioBlkIrq { acpi: false }),
         ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new("vsock-guest-connect", Box::new(TestVsockGuestConnect)),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new("vsock-guest-reconnect", Box::new(TestVsockGuestReconnect)),
         #[cfg(target_os = "linux")]
         TestCase::new("vsock-host-close", Box::new(TestVsockHostClose)),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "vsock-host-connect-refused",
-            Box::new(TestVsockHostConnectRefused),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "vsock-guest-connect-refused",
-            Box::new(TestVsockGuestConnectRefused),
-        ),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new(
             "vsock-guest-connect-emfile",
             Box::new(TestVsockGuestConnectEmfile),
         ),
         #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new("init-control", Box::new(TestInitControl)),
+        TestCase::new("init-control", Box::new(TestInitControl { pid1: false })),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new("vsock-unix-slow-reader", Box::new(TestVsockUnixSlowReader)),
+        #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new(
-            "tsi-tcp-guest-connect",
-            Box::new(TestTsiTcpGuestConnect::new()),
+            "init-control-pid1",
+            Box::new(TestInitControl { pid1: true }),
         ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new(
-            "tsi-tcp-guest-listen",
-            Box::new(TestTsiTcpGuestListen::new()),
+            "init-oci-user",
+            Box::new(TestInitOciUser {
+                optional_fields: true,
+            }),
         ),
-        TestCase::new("tsi-tcp-half-close", Box::new(TestTsiTcpHalfClose)),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "init-oci-user-defaults",
+            Box::new(TestInitOciUser {
+                optional_fields: false,
+            }),
+        ),
+        #[cfg(feature = "host")]
+        TestCase::new(
+            "init-missing-command",
+            Box::new(TestInitFailure::MissingCommand),
+        ),
+        #[cfg(feature = "host")]
+        TestCase::new(
+            "init-empty-command",
+            Box::new(TestInitFailure::EmptyCommand),
+        ),
+        #[cfg(feature = "host")]
+        TestCase::new(
+            "init-unknown-command",
+            Box::new(TestInitFailure::UnknownCommand),
+        ),
+        #[cfg(feature = "host")]
+        TestCase::new(
+            "init-unsupported-resource",
+            Box::new(TestInitFailure::UnsupportedResource),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-control-wire",
+            Box::new(TestTsiControlProtocol { faults: false }),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-control-faults",
+            Box::new(TestTsiControlProtocol { faults: true }),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-socket-contract",
+            Box::new(TestTsiSocketContract {
+                ipv6: false,
+                hijack: true,
+            }),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-socket-contract-ipv6",
+            Box::new(TestTsiSocketContract {
+                ipv6: true,
+                hijack: true,
+            }),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-socket-contract-explicit",
+            Box::new(TestTsiSocketContract {
+                ipv6: false,
+                hijack: false,
+            }),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-socket-contract-explicit-ipv6",
+            Box::new(TestTsiSocketContract {
+                ipv6: true,
+                hijack: false,
+            }),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-curl-http",
+            Box::new(TestTsiApplication::new(
+                Application::CurlHttp,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-curl-https",
+            Box::new(TestTsiApplication::new(
+                Application::CurlHttps,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-curl-parallel-delayed",
+            Box::new(TestTsiApplication::new(
+                Application::CurlParallelDelayed,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-curl-parallel-timeout",
+            Box::new(TestTsiApplication::new(
+                Application::CurlParallelTimeout,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-wget-http",
+            Box::new(TestTsiApplication::new(
+                Application::WgetHttp,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dig-udp",
+            Box::new(TestTsiApplication::new(
+                Application::DigUdp,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dig-tcp",
+            Box::new(TestTsiApplication::new(
+                Application::DigTcp,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-openssl-dtls",
+            Box::new(TestTsiApplication::new(
+                Application::OpenSslDtls,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-python-http",
+            Box::new(TestTsiApplication::new(
+                Application::PythonHttp,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-curl-http-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::CurlHttp,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-curl-https-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::CurlHttps,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-curl-parallel-delayed-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::CurlParallelDelayed,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-curl-parallel-timeout-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::CurlParallelTimeout,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-wget-http-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::WgetHttp,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dig-udp-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::DigUdp,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dig-tcp-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::DigTcp,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-openssl-dtls-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::OpenSslDtls,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-python-http-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::PythonHttp,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dig-udp-large",
+            Box::new(TestTsiApplication::new(
+                Application::DigUdpLarge,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dig-udp-fallback",
+            Box::new(TestTsiApplication::new(
+                Application::DigUdpFallback,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dnsmasq",
+            Box::new(TestTsiApplication::new(
+                Application::Dnsmasq,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dig-udp-large-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::DigUdpLarge,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dig-udp-fallback-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::DigUdpFallback,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dnsmasq-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::Dnsmasq,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dnsmasq-wildcard",
+            Box::new(TestTsiApplication::new(
+                Application::DnsmasqWildcard,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-dnsmasq-wildcard-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::DnsmasqWildcard,
+                AddressFamily::Ipv6,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-ping",
+            Box::new(TestTsiApplication::new(
+                Application::Ping,
+                AddressFamily::Ipv4,
+            )),
+        ),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new(
+            "tsi-app-ping-ipv6",
+            Box::new(TestTsiApplication::new(
+                Application::Ping,
+                AddressFamily::Ipv6,
+            )),
+        ),
         #[cfg(target_os = "linux")]
         TestCase::new("tsi-unix-host-close", Box::new(TestTsiUnixHostClose)),
         TestCase::new("net-passt", Box::new(TestNet::new_passt())),
         TestCase::new("net-tap", Box::new(TestNet::new_tap())),
+        TestCase::new("net-tap-classless", Box::new(TestTapClassless)),
         TestCase::new("net-tap-renew", Box::new(TestTapRenew)),
         TestCase::new("net-gvproxy", Box::new(TestNet::new_gvproxy())),
         TestCase::new(
@@ -264,15 +739,20 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestNet::new_gvproxy_long_path()),
         ),
         TestCase::new("net-vmnet-helper", Box::new(TestNet::new_vmnet_helper())),
-        TestCase::new("multiport-console", Box::new(TestMultiportConsole)),
         #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new("virtiofs-root-ro", Box::new(TestVirtiofsRootRo)),
-        TestCase::new("augmentfs", Box::new(TestAugmentFs)),
+        TestCase::new("virtio-input", Box::new(TestVirtioInput)),
         TestCase::new("root-disk-remount", Box::new(TestRootDiskRemount)),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-misc", Box::new(TestVirtioFsMisc)),
+        #[cfg(target_os = "linux")]
+        TestCase::new(
+            "virtiofs-readdirplus-refs",
+            Box::new(TestVirtiofsReaddirplusRefs),
+        ),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("virtiofs-fixed-owner", Box::new(TestVirtiofsFixedOwner)),
+        #[cfg(any(feature = "host", target_os = "linux"))]
+        TestCase::new("virtiofs-append", Box::new(TestVirtiofsAppend)),
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
         TestCase::new("virtio-pci", Box::new(TestVirtioPci)),
         #[cfg(target_os = "linux")]
@@ -362,12 +842,18 @@ mod common;
 #[cfg(feature = "host")]
 pub use common::init_krun;
 
-#[cfg(feature = "host")]
+#[cfg(all(unix, feature = "host"))]
 pub mod common_freebsd;
 
 #[cfg(feature = "host")]
 pub mod rootfs;
+#[cfg(any(unix, all(windows, feature = "static-linking")))]
 mod tcp_tester;
+#[cfg(any(
+    all(unix, any(feature = "host", target_os = "linux")),
+    all(windows, feature = "static-linking")
+))]
+mod unix_net;
 
 #[cfg(feature = "guest")]
 pub mod freebsd_network;
@@ -381,6 +867,7 @@ pub struct TestSetup {
 }
 
 #[host]
+#[cfg(unix)]
 impl TestSetup {
     /// Register a PID to be killed after the test finishes.
     ///
@@ -403,6 +890,10 @@ impl TestSetup {
 pub trait Test {
     /// Start the VM
     fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()>;
+
+    fn expected_exit_code(&self) -> i32 {
+        0
+    }
 
     /// Checks the output of the (host) process which started the VM
     fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {

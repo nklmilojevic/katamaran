@@ -498,17 +498,23 @@ impl HvfVm {
         }
     }
 
+    /// Maps host memory into the guest, with write access if `writable` is set.
     pub fn map_memory(
         &self,
         host_start_addr: u64,
         guest_start_addr: u64,
         size: u64,
+        writable: bool,
     ) -> Result<(), Error> {
+        let mut flags = HV_MEMORY_READ | HV_MEMORY_EXEC;
+        if writable {
+            flags |= HV_MEMORY_WRITE;
+        }
         self.map_memory_with_flags(
             host_start_addr,
             guest_start_addr,
             size,
-            DEFAULT_MEM_FLAGS,
+            flags.into(),
             false,
         )
     }
@@ -564,6 +570,7 @@ impl HvfVm {
         host_start_addr: u64,
         guest_start_addr: u64,
         size: u64,
+        writable: bool,
     ) -> Result<(), Error> {
         let size_usize: usize = size.try_into().map_err(|_| Error::MemoryMap)?;
         if guest_start_addr.checked_add(size).is_none()
@@ -571,6 +578,11 @@ impl HvfVm {
         {
             return Err(Error::MemoryMap);
         }
+        let mut flags = HV_MEMORY_READ | HV_MEMORY_EXEC;
+        if writable {
+            flags |= HV_MEMORY_WRITE;
+        }
+        let flags: u64 = flags.into();
         let mut state = STAGE2.lock().unwrap_or_else(|e| e.into_inner());
         let unmap_ret = unsafe { hv_vm_unmap(guest_start_addr, size_usize) };
         if unmap_ret == HV_SUCCESS {
@@ -583,7 +595,7 @@ impl HvfVm {
                 host_start_addr as *mut core::ffi::c_void,
                 guest_start_addr,
                 size_usize,
-                DEFAULT_MEM_FLAGS,
+                flags,
             )
         };
         if ret != HV_SUCCESS {
@@ -593,7 +605,7 @@ impl HvfVm {
                 guest_start_addr,
                 size,
                 host_start_addr,
-                DEFAULT_MEM_FLAGS,
+                flags,
                 false,
             );
             Ok(())

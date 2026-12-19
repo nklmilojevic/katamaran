@@ -29,10 +29,13 @@ use std::sync::{Arc, Mutex};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 
+#[cfg(target_os = "linux")]
+use super::VcpuRunState;
 use super::{Error, Vmm};
 
+use crate::api::ConfigurationError;
 #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
-use crate::api::{AttachContext, AttachDevice, RtcDevice};
+use crate::api::device_builders::{AttachContext, AttachDevice, RtcDevice};
 use crate::vmm::device_manager::irq::IrqAllocator;
 #[cfg(target_arch = "x86_64")]
 use crate::vmm::device_manager::legacy::PortIODeviceManager;
@@ -66,6 +69,8 @@ use kbs_types::Tee;
 use crate::vmm::device_manager;
 #[cfg(feature = "tdx")]
 use crate::vmm::linux::tee::tdshim::{self, TdShim};
+#[cfg(windows)]
+use crate::vmm::terminal::term_acquire_utf8_output;
 use crate::vmm::terminal::{term_restore_mode, term_set_raw_mode};
 #[cfg(feature = "tdx")]
 use crate::vmm::vmm_config::firmware::TeeFirmwareType;
@@ -94,7 +99,6 @@ use utils::worker_message::WorkerMessage;
 use vm_memory::Bytes;
 #[cfg(all(feature = "vhost-user", target_os = "linux"))]
 use vm_memory::FileOffset;
-#[cfg(any(feature = "tdx", target_os = "linux"))]
 use vm_memory::GuestMemoryRegion;
 #[cfg(all(
     target_arch = "x86_64",
@@ -165,6 +169,8 @@ pub enum StartMicrovmError {
     ImageZstdLoadKernel(linux_loader::loader::Error),
     /// Cannot open the file containing the kernel code.
     ImageZstdOpenKernel(io::Error),
+    /// The initrd would overlap the kernel, which ends at the given address.
+    InitrdDoesNotFit(u64, usize),
     /// Cannot load initrd due to an invalid memory configuration.
     InitrdLoad,
     /// Cannot load initrd due to an invalid image.
@@ -202,7 +208,7 @@ pub enum StartMicrovmError {
     /// Cannot open the file containing the kernel code.
     RawOpenKernel(io::Error),
     /// Cannot attach a device via the device manager.
-    AttachDevice(String),
+    AttachDevice(ConfigurationError),
     /// Cannot initialize a MMIO Balloon device or add a device to the MMIO Bus.
     RegisterBalloonDevice(device_manager::mmio::Error),
     /// Cannot initialize a MMIO Block Device or add a device to the MMIO Bus.
@@ -363,12 +369,17 @@ impl Display for StartMicrovmError {
             ImageZstdOpenKernel(ref err) => {
                 write!(f, "Cannot open the file containing the kernel code. {err}")
             }
+            InitrdDoesNotFit(kernel_end, size) => write!(
+                f,
+                "The initrd doesn't fit in the microVM memory above the kernel \
+                 (kernel_end={kernel_end:#x}, size={size})"
+            ),
             InitrdLoad => write!(
                 f,
                 "Cannot load initrd due to an invalid memory configuration."
             ),
             InitrdRead(ref err) => write!(f, "Cannot load initrd due to an invalid image: {err}"),
-            Internal(ref err) => write!(f, "Internal error while starting microVM: {err:?}"),
+            Internal(ref err) => write!(f, "Internal error while starting microVM: {err}"),
             InvalidKernelBundle(ref err) => {
                 let mut err_msg = format!("{err}");
                 err_msg = err_msg.replace('\"', "");
@@ -803,7 +814,7 @@ pub fn build_microvm(
     #[cfg(all(
         target_arch = "x86_64",
         any(target_os = "linux", target_os = "windows"),
-        feature = "gpu"
+        any(feature = "gpu", feature = "vhost-user")
     ))]
     if pci_enabled
         && requirements
@@ -813,9 +824,18 @@ pub fn build_microvm(
         return Err(StartMicrovmError::PciSharedMemoryNotSupported);
     }
     let fs_shm_sizes: Vec<Option<usize>> = requirements.iter().map(|r| r.shm_size).collect();
-    #[cfg(feature = "gpu")]
-    let gpu_shm_size = requirements.iter().filter_map(|r| r.gpu_shm).next();
-    #[cfg(not(feature = "gpu"))]
+    #[cfg(any(feature = "gpu", feature = "vhost-user"))]
+    let gpu_shm_size = {
+        let mut gpu_shms = requirements.iter().filter_map(|r| r.gpu_shm);
+        let size = gpu_shms.next();
+        if gpu_shms.next().is_some() {
+            return Err(StartMicrovmError::ShmCreate(
+                device_manager::shm::Error::DuplicatedGpuRegion,
+            ));
+        }
+        size
+    };
+    #[cfg(not(any(feature = "gpu", feature = "vhost-user")))]
     let gpu_shm_size: Option<usize> = None;
     let use_vhost_user = requirements.iter().any(|r| r.process_shareable_memory);
     #[cfg(target_os = "macos")]
@@ -841,7 +861,7 @@ pub fn build_microvm(
     let fw_range_for_mem: Option<(u64, usize)> = None;
 
     #[allow(unused_mut)]
-    let (guest_memory, mut arch_memory_info, _shm_manager, payload_config) = create_guest_memory(
+    let (guest_memory, mut arch_memory_info, shm_manager, payload_config) = create_guest_memory(
         vm_resources
             .vm_config()
             .mem_size_mib
@@ -928,17 +948,21 @@ pub fn build_microvm(
         }
     }
 
+    // Only the hypervisor registers device SHM alongside RAM. Virtio queues use guest_memory.
+    let hypervisor_memory = shm_manager
+        .hypervisor_memory(&guest_memory)
+        .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
     #[cfg(all(not(feature = "tee"), not(target_os = "windows")))]
     #[allow(unused_mut)]
     let mut vm = setup_vm(
-        &guest_memory,
+        &hypervisor_memory,
         &mut arch_memory_info,
         vm_resources.nested_enabled,
     )?;
     #[cfg(all(not(feature = "tee"), target_os = "windows"))]
     #[allow(unused_mut)]
     let mut vm = setup_vm(
-        &guest_memory,
+        &hypervisor_memory,
         vcpu_config.vcpu_count,
         vm_resources.invariant_tsc,
     )?;
@@ -950,7 +974,7 @@ pub fn build_microvm(
             .map_err(StartMicrovmError::Internal)?;
         let vm = setup_vm(
             &kvm,
-            &guest_memory,
+            &hypervisor_memory,
             vm_resources,
             #[cfg(feature = "tdx")]
             _sender.clone(),
@@ -1063,6 +1087,8 @@ pub fn build_microvm(
     // so let's keep track of FDs connected to legacy serial devices here
     // and set raw mode on them later.
     let mut serial_ttys = Vec::new();
+    #[cfg(windows)]
+    let mut has_terminal_serial_output = false;
 
     #[cfg(unix)]
     for s in &vm_resources.serial_consoles {
@@ -1087,33 +1113,61 @@ pub fn build_microvm(
 
     #[cfg(windows)]
     for s in &vm_resources.serial_consoles {
-        let input: Option<Box<dyn devices::legacy::ReadableFd + Send>> =
-            if is_valid_handle(s.input_handle) {
-                let handle = unsafe { BorrowedHandle::borrow_raw(s.input_handle) };
-                let owned_handle = handle
-                    .try_clone_to_owned()
-                    .map_err(StartMicrovmError::DuplicateSerialHandle)?;
-                if owned_handle.as_handle().is_terminal() {
-                    serial_ttys.push(
-                        owned_handle
-                            .try_clone()
-                            .map_err(StartMicrovmError::DuplicateSerialHandle)?,
-                    );
-                }
-                Some(Box::new(File::from(owned_handle)))
-            } else {
-                None
-            };
+        let mut terminal = None;
+        let input_file = if is_valid_handle(s.input_handle) {
+            let handle = unsafe { BorrowedHandle::borrow_raw(s.input_handle) };
+            let owned_handle = handle
+                .try_clone_to_owned()
+                .map_err(StartMicrovmError::DuplicateSerialHandle)?;
+            if owned_handle.as_handle().is_terminal() {
+                terminal = Some(
+                    owned_handle
+                        .try_clone()
+                        .map_err(StartMicrovmError::DuplicateSerialHandle)?,
+                );
+            }
+            Some(File::from(owned_handle))
+        } else {
+            None
+        };
 
-        let output: Option<Box<dyn io::Write + Send>> = if is_valid_handle(s.output_handle) {
+        let output_file = if is_valid_handle(s.output_handle) {
             let handle = unsafe { BorrowedHandle::borrow_raw(s.output_handle) };
             let owned_handle = handle
                 .try_clone_to_owned()
                 .map_err(StartMicrovmError::DuplicateSerialHandle)?;
-            Some(Box::new(File::from(owned_handle)))
+            Some(File::from(owned_handle))
         } else {
             None
         };
+
+        has_terminal_serial_output |= output_file.as_ref().is_some_and(File::is_terminal);
+
+        let is_interactive_console = terminal.is_some() && output_file.is_some();
+        let is_output_only_console =
+            input_file.is_none() && output_file.as_ref().is_some_and(File::is_terminal);
+        let (input, output) = match (input_file, output_file) {
+            (input, Some(output)) if is_interactive_console || is_output_only_console => {
+                let (input, output) = crate::vmm::windows::serial_console::serial_console_bridge(
+                    input,
+                    output,
+                    !is_interactive_console,
+                )
+                .map_err(StartMicrovmError::DuplicateSerialHandle)?;
+                (Some(input), Some(output))
+            }
+            (input, output) => (
+                input.map(|file| Box::new(file) as Box<dyn devices::legacy::ReadableFd + Send>),
+                output.map(|file| Box::new(file) as Box<dyn io::Write + Send>),
+            ),
+        };
+        if let Some(terminal) = terminal {
+            // Interactive consoles process raw INPUT_RECORDs in libkrun, so Windows VT
+            // translation must be disabled to avoid double-translating keys.
+            // Non-interactive paths keep VT translation enabled for byte-stream readers.
+            let enable_vt_translation = !is_interactive_console;
+            serial_ttys.push((terminal, enable_vt_translation));
+        }
 
         serial_devices.push(setup_serial_device(event_manager, input, output)?);
     }
@@ -1149,7 +1203,7 @@ pub fn build_microvm(
 
     // Every device manager draws its interrupt lines from this one allocator,
     // so that devices on different transports never share a line.
-    let irq_allocator = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX);
+    let irq_allocator = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
 
     #[cfg(all(
         target_arch = "x86_64",
@@ -1250,6 +1304,7 @@ pub fn build_microvm(
         )))));
 
         attach_legacy_devices_whp(
+            event_manager,
             &mut pio_device_manager,
             &mut mmio_device_manager,
             Some(intc.clone()),
@@ -1380,13 +1435,14 @@ pub fn build_microvm(
     // We use this atomic to record the exit code set by init/init.c in the VM.
     let exit_code = Arc::new(AtomicI32::new(i32::MAX));
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (vm_ctl_tx, vm_ctl_rx) = utils::pollable_channel::pollable_channel()
         .map_err(Error::EventFd)
         .map_err(StartMicrovmError::Internal)?;
 
     let mut vmm = Vmm {
         guest_memory,
+        shm_manager,
         arch_memory_info,
         kernel_cmdline,
         vcpus_handles: Vec::new(),
@@ -1404,16 +1460,25 @@ pub fn build_microvm(
             any(target_os = "linux", target_os = "windows")
         ))]
         pci_device_manager,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         vm_ctl_tx,
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         vm_ctl_rx,
         #[cfg(target_os = "macos")]
         paused: false,
+        #[cfg(target_os = "linux")]
+        vcpu_run_state: VcpuRunState::Running,
         #[cfg(target_os = "macos")]
         paused_at: 0,
         #[cfg(target_os = "macos")]
         ram_in_blocks: payload_config.ram_in_blocks,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        paused_clock: None,
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "riscv64")
+        ))]
+        paused_counter: None,
     };
 
     // Set raw mode for FDs that are connected to legacy serial devices.
@@ -1421,35 +1486,44 @@ pub fn build_microvm(
         #[cfg(unix)]
         setup_terminal_raw_mode(&mut vmm, Some(serial_tty), false);
         #[cfg(windows)]
-        setup_terminal_raw_mode(&mut vmm, Some(serial_tty.as_handle()), false);
+        setup_terminal_raw_mode(
+            &mut vmm,
+            Some(serial_tty.0.as_handle()),
+            false,
+            serial_tty.1,
+        );
     }
 
     #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
     if !requirements.iter().any(|r| r.replaces_legacy_rtc) {
-        let rtc =
-            RtcDevice::new().map_err(|e| StartMicrovmError::AttachDevice(format!("{e:?}")))?;
+        let rtc = RtcDevice::new().map_err(StartMicrovmError::AttachDevice)?;
         let mut ctx = AttachContext::new_mmio(
             &mut vmm,
             event_manager,
-            &_shm_manager,
             intc.clone(),
             requirements.len(),
+            vcpu_config.vcpu_count,
         );
         Box::new(rtc)
             .attach(&mut ctx)
-            .map_err(|e| StartMicrovmError::AttachDevice(format!("{e:?}")))?;
+            .map_err(StartMicrovmError::AttachDevice)?;
+    }
+
+    #[cfg(windows)]
+    if has_terminal_serial_output {
+        setup_terminal_utf8_output(&mut vmm);
     }
 
     device_manager
         .attach_all(
             &mut vmm,
             event_manager,
-            &_shm_manager,
             intc.clone(),
+            vcpu_config.vcpu_count,
             #[cfg(target_os = "macos")]
             Some(_sender.clone()),
         )
-        .map_err(|e| StartMicrovmError::AttachDevice(format!("{e:?}")))?;
+        .map_err(StartMicrovmError::AttachDevice)?;
 
     if let Some(s) = &vm_resources.kernel_cmdline.epilog {
         vmm.kernel_cmdline.insert_str(s).unwrap();
@@ -1597,7 +1671,7 @@ fn load_external_kernel(
 > {
     #[allow(unused_mut)]
     let mut pvh = false;
-    let entry_addr = match external_kernel.format {
+    let (entry_addr, kernel_end) = match external_kernel.format {
         // Raw images are treated as bundled kernels on x86_64
         #[cfg(target_arch = "x86_64")]
         KernelFormat::Raw => unreachable!(),
@@ -1606,7 +1680,7 @@ fn load_external_kernel(
             let data: Vec<u8> = std::fs::read(external_kernel.path.clone())
                 .map_err(StartMicrovmError::RawOpenKernel)?;
             guest_mem.write(&data, GuestAddress(0x8000_0000)).unwrap();
-            GuestAddress(0x8000_0000)
+            (GuestAddress(0x8000_0000), 0x8000_0000 + data.len() as u64)
         }
         #[cfg(target_arch = "x86_64")]
         KernelFormat::Elf => {
@@ -1617,13 +1691,14 @@ fn load_external_kernel(
                 .map_err(StartMicrovmError::ElfOpenKernel)?;
             let load_result = loader::Elf::load(guest_mem, None, &mut file, None)
                 .map_err(StartMicrovmError::ElfLoadKernel)?;
-            match load_result.pvh_boot_cap {
+            let entry_addr = match load_result.pvh_boot_cap {
                 loader::PvhBootCapability::PvhEntryPresent(guest_address) => {
                     pvh = true;
                     guest_address
                 }
                 _ => load_result.kernel_load,
-            }
+            };
+            (entry_addr, load_result.kernel_end)
         }
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         KernelFormat::PeGz => {
@@ -1642,7 +1717,10 @@ fn load_external_kernel(
                 guest_mem
                     .write(&kernel_data, GuestAddress(0x8000_0000))
                     .unwrap();
-                GuestAddress(0x8000_0000)
+                (
+                    GuestAddress(0x8000_0000),
+                    0x8000_0000 + kernel_data.len() as u64,
+                )
             } else {
                 return Err(StartMicrovmError::PeGzInvalid);
             }
@@ -1665,7 +1743,7 @@ fn load_external_kernel(
                     None,
                 )
                 .map_err(StartMicrovmError::ImageBz2LoadKernel)?;
-                load_result.kernel_load
+                (load_result.kernel_load, load_result.kernel_end)
             } else {
                 return Err(StartMicrovmError::ImageBz2Invalid);
             }
@@ -1691,7 +1769,7 @@ fn load_external_kernel(
                     None,
                 )
                 .map_err(StartMicrovmError::ImageGzLoadKernel)?;
-                load_result.kernel_load
+                (load_result.kernel_load, load_result.kernel_end)
             } else {
                 return Err(StartMicrovmError::ImageGzInvalid);
             }
@@ -1715,7 +1793,7 @@ fn load_external_kernel(
                     None,
                 )
                 .map_err(StartMicrovmError::ImageZstdLoadKernel)?;
-                load_result.kernel_load
+                (load_result.kernel_load, load_result.kernel_end)
             } else {
                 return Err(StartMicrovmError::ImageZstdInvalid);
             }
@@ -1727,9 +1805,12 @@ fn load_external_kernel(
 
     let initrd_config = if let Some(initramfs_path) = &external_kernel.initramfs_path {
         let data = std::fs::read(initramfs_path).map_err(StartMicrovmError::InitrdRead)?;
+        if arch_mem_info.initrd_addr < kernel_end {
+            return Err(StartMicrovmError::InitrdDoesNotFit(kernel_end, data.len()));
+        }
         guest_mem
-            .write(&data, GuestAddress(arch_mem_info.initrd_addr))
-            .unwrap();
+            .write_slice(&data, GuestAddress(arch_mem_info.initrd_addr))
+            .map_err(|_| StartMicrovmError::InitrdLoad)?;
         Some(InitrdConfig {
             address: GuestAddress(arch_mem_info.initrd_addr),
             size: data.len(),
@@ -2066,7 +2147,7 @@ pub fn create_guest_memory(
     };
 
     #[cfg(target_arch = "x86_64")]
-    let (mut arch_mem_info, mut arch_mem_regions) = match payload {
+    let (mut arch_mem_info, arch_mem_regions) = match payload {
         #[cfg(not(any(feature = "tee", target_os = "windows")))]
         Payload::KernelMmap => {
             let (kernel_guest_addr, kernel_size) = if let Some(kernel_bundle) = kernel_bundle {
@@ -2109,7 +2190,7 @@ pub fn create_guest_memory(
         Payload::Firmware => arch::arch_memory_regions(mem_size, None, 0, 0, None),
     };
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    let (mut arch_mem_info, mut arch_mem_regions) = match payload {
+    let (mut arch_mem_info, arch_mem_regions) = match payload {
         Payload::ExternalKernel(external_kernel) => {
             arch::arch_memory_regions(mem_size, external_kernel.initramfs_size, None)
         }
@@ -2129,19 +2210,16 @@ pub fn create_guest_memory(
                 .map_err(StartMicrovmError::ShmCreate)?;
         }
     }
-    #[cfg(feature = "gpu")]
+    #[cfg(any(feature = "gpu", feature = "vhost-user"))]
     if let Some(size) = gpu_shm_size {
         shm_manager
             .create_gpu_region(size)
             .map_err(StartMicrovmError::ShmCreate)?;
     }
-    #[cfg(not(feature = "gpu"))]
+    #[cfg(not(any(feature = "gpu", feature = "vhost-user")))]
     let _ = gpu_shm_size;
 
     let _ = use_vhost_user;
-
-    // Add SHM regions before creating guest memory
-    arch_mem_regions.extend(shm_manager.regions());
 
     let guest_mem = if use_vhost_user {
         #[cfg(all(feature = "vhost-user", target_os = "linux"))]
@@ -2260,8 +2338,11 @@ pub fn create_guest_memory(
         ram_in_blocks,
     };
 
-    arch_mem_info.guest_last_addr = guest_mem.last_addr().raw_value();
-
+    arch_mem_info.guest_last_addr = shm_manager
+        .regions()
+        .map(|region| region.last_addr())
+        .fold(guest_mem.last_addr(), GuestAddress::max)
+        .raw_value();
     Ok((guest_mem, arch_mem_info, shm_manager, payload_config))
 }
 
@@ -2423,6 +2504,7 @@ fn attach_legacy_devices(
 
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
 fn attach_legacy_devices_whp(
+    event_manager: &mut EventManager,
     pio_device_manager: &mut PortIODeviceManager,
     mmio_device_manager: &mut MMIODeviceManager,
     intc: Option<Arc<Mutex<IrqChipDevice>>>,
@@ -2433,8 +2515,13 @@ fn attach_legacy_devices_whp(
         .map_err(StartMicrovmError::Internal)?;
 
     mmio_device_manager
-        .register_mmio_ioapic(intc)
+        .register_mmio_ioapic(intc.clone())
         .map_err(Error::RegisterMMIODevice)
+        .map_err(StartMicrovmError::Internal)?;
+
+    pio_device_manager
+        .register_irq_events(event_manager, intc)
+        .map_err(Error::LegacyIOBus)
         .map_err(StartMicrovmError::Internal)?;
 
     Ok(())
@@ -2669,7 +2756,6 @@ fn create_vcpus_riscv64(
 #[allow(unused)]
 pub(crate) fn attach_mmio_device(
     vmm: &mut Vmm,
-    id: String,
     intc: IrqChip,
     device: Arc<Mutex<dyn VirtioDevice>>,
 ) -> std::result::Result<(), device_manager::mmio::Error> {
@@ -2680,11 +2766,11 @@ pub(crate) fn attach_mmio_device(
     #[cfg(target_os = "linux")]
     let (_mmio_base, _irq) =
         vmm.mmio_device_manager
-            .register_mmio_device(vmm.vm.fd(), mmio_device, type_id, id)?;
+            .register_mmio_device(vmm.vm.fd(), mmio_device, type_id)?;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let (_mmio_base, _irq) =
-        vmm.mmio_device_manager
-            .register_mmio_device(mmio_device, type_id, id)?;
+    let (_mmio_base, _irq) = vmm
+        .mmio_device_manager
+        .register_mmio_device(mmio_device, type_id)?;
 
     Ok(())
 }
@@ -2695,7 +2781,6 @@ pub(crate) fn attach_mmio_device(
 ))]
 pub(crate) fn attach_pci_device(
     vmm: &mut Vmm,
-    _id: String,
     _intc: IrqChip,
     device: Arc<Mutex<dyn VirtioDevice>>,
 ) -> std::result::Result<(), device_manager::pci::Error> {
@@ -2745,14 +2830,34 @@ pub fn setup_terminal_raw_mode(
     }
 }
 
+#[cfg(windows)]
+fn setup_terminal_utf8_output(vmm: &mut Vmm) {
+    match term_acquire_utf8_output() {
+        Ok(guard) => {
+            let guard = Arc::new(Mutex::new(guard));
+            vmm.exit_observers.push(Arc::new(Mutex::new(move || {
+                if let Err(e) = guard.lock().unwrap().release() {
+                    log::error!("Failed to restore terminal output code page: {e}");
+                }
+            })))
+        }
+        Err(e) => log::error!("Failed to set terminal output code page to UTF-8: {e}"),
+    }
+}
+
 #[cfg(target_os = "windows")]
 pub fn setup_terminal_raw_mode(
     vmm: &mut Vmm,
     term_handle: Option<BorrowedHandle<'_>>,
     handle_signals_by_terminal: bool,
+    enable_vt_translation: bool,
 ) {
     if let Some(term_handle) = term_handle {
-        match term_set_raw_mode(term_handle, handle_signals_by_terminal) {
+        match term_set_raw_mode(
+            term_handle,
+            handle_signals_by_terminal,
+            enable_vt_translation,
+        ) {
             Ok(old_mode) => {
                 if let Ok(owned_handle) = term_handle.try_clone_to_owned() {
                     vmm.exit_observers.push(Arc::new(Mutex::new(move || {
@@ -2771,6 +2876,9 @@ pub fn setup_terminal_raw_mode(
 #[cfg(not(target_os = "windows"))]
 #[cfg(test)]
 pub mod tests {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    use std::{env, fs, process};
+
     use super::*;
     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
 
@@ -2810,6 +2918,46 @@ pub mod tests {
     }
 
     #[test]
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    fn device_shm_is_only_in_the_hypervisor_memory_map() {
+        let (ram, info, shm, _) = create_guest_memory(
+            64,
+            None,
+            None,
+            &[Some(1), None, Some(1)],
+            Some(1),
+            false,
+            &Payload::Empty,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            false,
+        )
+        .unwrap();
+        let physical_memory = shm.hypervisor_memory(&ram).unwrap();
+        assert_eq!(physical_memory.last_addr().0, info.guest_last_addr);
+        let ram_addr = ram.iter().next().unwrap().start_addr();
+        assert_eq!(
+            physical_memory.get_host_address(ram_addr).unwrap(),
+            ram.get_host_address(ram_addr).unwrap()
+        );
+        assert!(shm.fs_region(1).is_none());
+        let fs_regions = [shm.fs_region(0).unwrap(), shm.fs_region(2).unwrap()];
+        let regions = fs_regions.into_iter();
+        #[cfg(feature = "gpu")]
+        let regions = regions.chain([shm.gpu_region().unwrap()]);
+        for (index, region) in regions.enumerate() {
+            let start = GuestAddress(info.shm_start_addr + (index * info.page_size) as u64);
+            assert_eq!(region.start_addr(), start);
+            assert_eq!(region.size(), info.page_size);
+            assert!(ram.get_slice(start, 1).is_err());
+            assert!(ram.get_slice(region.last_addr(), 1).is_err());
+            assert_eq!(
+                physical_memory.get_host_address(start).unwrap(),
+                region.as_ptr()
+            );
+        }
+    }
+
+    #[test]
     #[cfg(all(target_os = "linux", not(feature = "tee")))]
     fn test_create_guest_memory_advises_huge_pages_only_when_asked() {
         for thp in [true, false] {
@@ -2818,19 +2966,37 @@ pub mod tests {
                     .unwrap();
             let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
             for region in guest_memory.iter() {
-                let start = format!("{:x}-", region.as_ptr() as usize);
-                let flags = smaps
-                    .split_inclusive('\n')
-                    .skip_while(|line| !line.starts_with(&start))
-                    .find_map(|line| line.strip_prefix("VmFlags:"))
-                    .unwrap();
+                let addr = region.as_ptr() as usize;
+                let flags = vma_flags(&smaps, addr).unwrap();
                 assert_eq!(
                     flags.split_whitespace().any(|flag| flag == "hg"),
                     thp,
-                    "{thp}, {start}"
+                    "{thp}, {addr:x}"
                 );
             }
         }
+    }
+
+    // Returns the VmFlags of the mapping that contains addr. The kernel
+    // merges adjacent mappings that have the same flags, so the guest memory
+    // can be part of a larger mapping that starts before it.
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    fn vma_flags(smaps: &str, addr: usize) -> Option<&str> {
+        let mut inside = false;
+        for line in smaps.lines() {
+            let range = line
+                .split_whitespace()
+                .next()
+                .and_then(|r| r.split_once('-'));
+            if let Some((Ok(start), Ok(end))) =
+                range.map(|(s, e)| (usize::from_str_radix(s, 16), usize::from_str_radix(e, 16)))
+            {
+                inside = (start..end).contains(&addr);
+            } else if inside && let Some(flags) = line.strip_prefix("VmFlags:") {
+                return Some(flags);
+            }
+        }
+        None
     }
 
     #[test]
@@ -3039,5 +3205,76 @@ pub mod tests {
     fn test_kernel_cmdline_err_to_startuvm_err() {
         let err = StartMicrovmError::from(kernel::cmdline::Error::HasSpace);
         let _ = format!("{err}{err:?}");
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn elf_with_one_segment(load_addr: u64, segment: &[u8]) -> Vec<u8> {
+        const EHDR_SIZE: usize = 64;
+        const PHDR_SIZE: usize = 56;
+        const E_ENTRY: usize = 24;
+        const E_PHOFF: usize = 32;
+        const E_PHENTSIZE: usize = 54;
+        const E_PHNUM: usize = 56;
+        const P_OFFSET: usize = EHDR_SIZE + 8;
+        const P_PADDR: usize = EHDR_SIZE + 24;
+        const P_FILESZ: usize = EHDR_SIZE + 32;
+        const P_MEMSZ: usize = EHDR_SIZE + 40;
+        const PT_LOAD: u32 = 1;
+
+        let size = segment.len() as u64;
+        let mut elf = vec![0; EHDR_SIZE + PHDR_SIZE];
+        let mut put = |offset: usize, bytes: &[u8]| {
+            elf[offset..offset + bytes.len()].copy_from_slice(bytes);
+        };
+        put(0, b"\x7fELF\x02\x01\x01");
+        put(E_ENTRY, &load_addr.to_le_bytes());
+        put(E_PHOFF, &(EHDR_SIZE as u64).to_le_bytes());
+        put(E_PHENTSIZE, &(PHDR_SIZE as u16).to_le_bytes());
+        put(E_PHNUM, &1u16.to_le_bytes());
+        put(EHDR_SIZE, &PT_LOAD.to_le_bytes());
+        put(P_OFFSET, &((EHDR_SIZE + PHDR_SIZE) as u64).to_le_bytes());
+        put(P_PADDR, &load_addr.to_le_bytes());
+        put(P_FILESZ, &size.to_le_bytes());
+        put(P_MEMSZ, &size.to_le_bytes());
+        elf.extend_from_slice(segment);
+        elf
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn test_external_initramfs_must_not_overlap_the_kernel() {
+        let id = process::id();
+        let kernel_path = env::temp_dir().join(format!("krun-test-kernel-{id}.elf"));
+        let initramfs_path = env::temp_dir().join(format!("krun-test-initramfs-{id}"));
+        fs::write(&kernel_path, elf_with_one_segment(0x1000, &[0; 4])).unwrap();
+        fs::write(&initramfs_path, [0; 16]).unwrap();
+        let external_kernel = ExternalKernel {
+            path: kernel_path.clone(),
+            format: KernelFormat::Elf,
+            initramfs_path: Some(initramfs_path.clone()),
+            initramfs_size: 16,
+            cmdline: None,
+        };
+        let guest_mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_000)]).unwrap();
+
+        let below_kernel_end = ArchMemoryInfo {
+            initrd_addr: 0x1000,
+            ..Default::default()
+        };
+        assert!(matches!(
+            load_external_kernel(&guest_mem, &below_kernel_end, &external_kernel),
+            Err(StartMicrovmError::InitrdDoesNotFit(0x1004, 16))
+        ));
+
+        let above_kernel_end = ArchMemoryInfo {
+            initrd_addr: 0x10_000,
+            ..Default::default()
+        };
+        let (_, initrd, _, _) =
+            load_external_kernel(&guest_mem, &above_kernel_end, &external_kernel).unwrap();
+        assert_eq!(initrd.unwrap().address, GuestAddress(0x10_000));
+
+        fs::remove_file(kernel_path).unwrap();
+        fs::remove_file(initramfs_path).unwrap();
     }
 }

@@ -1,14 +1,28 @@
+#[cfg(target_os = "linux")]
+use crate::display_worker::SharedDmabuf;
+#[cfg(target_os = "linux")]
+use gtk::gdk::DmabufTextureBuilder;
 use gtk::{
-    cairo::Region,
+    cairo::{RectangleInt as CairoRect, Region},
     gdk::{Paintable, PaintableFlags, RGBA, Snapshot, Texture},
     glib,
     graphene::Rect,
     prelude::*,
     subclass::prelude::*,
 };
+#[cfg(target_os = "linux")]
+use krun::Rect as KrunRect;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 
 use log::debug;
 use std::cell::{Cell, RefCell};
+
+#[cfg(target_os = "linux")]
+pub struct DmabufUpdate {
+    pub dmabuf: SharedDmabuf,
+    pub damage_area: Option<KrunRect>,
+}
 
 #[derive(Default, glib::Properties)]
 #[properties(wrapper_type = super::ScanoutPaintable)]
@@ -36,16 +50,78 @@ impl ObjectImpl for ScanoutPaintable {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub fn build_dmabuf_texture(
+    update: DmabufUpdate,
+    old_texture: Option<&Texture>,
+) -> Option<Texture> {
+    let dmabuf = update.dmabuf;
+    let damage_area = update.damage_area;
+
+    let mut builder = DmabufTextureBuilder::new()
+        .set_width(dmabuf.width)
+        .set_height(dmabuf.height)
+        .set_fourcc(dmabuf.fourcc)
+        .set_modifier(dmabuf.modifier)
+        .set_n_planes(1)
+        .set_stride(0, dmabuf.planes[0].stride)
+        .set_offset(0, dmabuf.planes[0].offset);
+
+    if let Some(damage) = damage_area
+        && let Some(old_tex) = old_texture
+    {
+        let rect = CairoRect::new(
+            damage.x as i32,
+            damage.y as i32,
+            damage.width as i32,
+            damage.height as i32,
+        );
+        let region = Region::create_rectangle(&rect);
+
+        builder = builder
+            .set_update_texture(Some(old_tex))
+            .set_update_region(Some(&region));
+    }
+
+    // SAFETY: The release callback keeps the descriptor alive for the texture.
+    unsafe {
+        builder = builder.set_fd(0, dmabuf.as_raw_fd());
+    }
+
+    match unsafe {
+        builder.build_with_release_func({
+            let dmabuf = dmabuf.clone();
+            move || {
+                drop(dmabuf);
+            }
+        })
+    } {
+        Ok(texture) => {
+            let texture_upcast: Texture = texture.upcast();
+            Some(texture_upcast)
+        }
+        Err(e) => {
+            log::error!(
+                "Failed to build dmabuf texture: {e} (fd={}, fourcc=0x{:08x}, modifier=0x{:016x})",
+                dmabuf.as_raw_fd(),
+                dmabuf.fourcc,
+                dmabuf.modifier
+            );
+            None
+        }
+    }
+}
+
 impl PaintableImpl for ScanoutPaintable {
     fn snapshot(&self, snapshot: &Snapshot, width: f64, height: f64) {
+        snapshot.append_color(
+            &RGBA::BLACK,
+            &Rect::new(0.0, 0.0, width as f32, height as f32),
+        );
+
         if let Some(texture) = self.texture.borrow().as_ref() {
             snapshot.append_texture(texture, &Rect::new(0.0, 0.0, width as f32, height as f32));
             self.update_region.replace(None);
-        } else {
-            snapshot.append_color(
-                &RGBA::new(0.0, 0.0, 0.0, 1.0),
-                &Rect::new(0.0, 0.0, width as f32, height as f32),
-            );
         }
     }
 

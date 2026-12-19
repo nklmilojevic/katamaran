@@ -1,19 +1,24 @@
+use std::io;
 use std::num::Wrapping;
 use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 use std::path::Path;
 use windows_sys::Win32::Networking::WinSock::{
     AF_UNIX, FIONBIO, INVALID_SOCKET, SD_BOTH, SD_RECEIVE, SD_SEND, SOCK_STREAM, SOCKADDR,
-    SOCKADDR_UN, SOCKET, SOCKET_ERROR, WSAECONNREFUSED, WSAEWOULDBLOCK, WSAGetLastError, accept,
-    bind, connect, ioctlsocket, listen, recv, send, shutdown, socket,
+    SOCKADDR_UN, SOCKET, SOCKET_ERROR, WSAEINTR, WSAESHUTDOWN, WSAEWOULDBLOCK, WSAGetLastError,
+    accept, bind, connect, ioctlsocket, listen, recv, shutdown, socket,
 };
 
-use super::super::super::linux_errno::wsa_errno_to_linux;
+use super::super::defs::{self, uapi};
 use super::super::muxer::{MuxerRx, push_packet};
-use super::super::packet::{TsiConnectReq, VsockPacket};
+use super::super::packet::VsockPacket;
 use super::super::proxy::{
     NewProxyType, OwnedFd, ProxyError, ProxyRemoval, ProxyStatus, ProxyUpdate, RawFd, RecvPkt,
 };
+use super::super::windows::{is_retryable_write_error, try_write};
+use super::{SHUTDOWN_MASK, UnixProxy};
 use utils::epoll::EventSet;
+
+pub(super) const READ_EVENTS: EventSet = EventSet::IN.union(EventSet::READ_HANG_UP);
 
 pub(crate) fn create_socket(_id: u64) -> Result<OwnedFd, ProxyError> {
     let sock = unsafe { socket(AF_UNIX as i32, SOCK_STREAM, 0) };
@@ -55,21 +60,15 @@ pub(crate) fn switch_to_connected(proxy: &mut super::UnixProxy) {
     // to prevent freezing the event loop thread during `recv_pkt` iterations.
 }
 
-fn push_connect_rsp(proxy: &super::UnixProxy, result: i32) {
-    let rx = MuxerRx::ConnResponse {
-        local_port: 1025,
-        peer_port: proxy.control_port,
-        result,
-    };
-    push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem);
-}
-
-pub(crate) fn recv_to_pkt(proxy: &super::UnixProxy, pkt: &mut VsockPacket) -> RecvPkt {
+pub(crate) fn recv_to_pkt(
+    proxy: &super::UnixProxy,
+    pkt: &mut VsockPacket,
+) -> std::io::Result<RecvPkt> {
     if let Some(buf) = pkt.buf_mut() {
         let peer_credit = proxy.peer_avail_credit();
         let max_len = std::cmp::min(buf.len(), peer_credit);
         if max_len == 0 {
-            return RecvPkt::WaitForCredit;
+            return Ok(RecvPkt::WaitForCredit);
         }
 
         let res = unsafe {
@@ -82,29 +81,28 @@ pub(crate) fn recv_to_pkt(proxy: &super::UnixProxy, pkt: &mut VsockPacket) -> Re
         };
 
         if res > 0 {
-            RecvPkt::Read(res as usize)
+            Ok(RecvPkt::Read(res as usize))
         } else if res == 0 {
-            RecvPkt::Eof
+            Ok(RecvPkt::Close)
         } else {
             let e = unsafe { WSAGetLastError() };
-            if e == WSAEWOULDBLOCK {
+            if e == WSAEWOULDBLOCK || e == WSAEINTR {
                 // Map WSAEWOULDBLOCK to an expected exit for the mod.rs loop without tearing down the proxy.
-                RecvPkt::Error
+                Ok(RecvPkt::Error)
+            } else if e == WSAESHUTDOWN
+                && proxy.peer_shutdown & super::uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0
+            {
+                Ok(RecvPkt::Close)
             } else {
-                warn!("unix proxy recv error: id={}, err={}", proxy.id, e);
-                RecvPkt::Error
+                Err(std::io::Error::from_raw_os_error(e))
             }
         }
     } else {
-        RecvPkt::Error
+        Ok(RecvPkt::BadBuffer)
     }
 }
 
-pub(crate) fn do_connect(
-    proxy: &mut super::UnixProxy,
-    _pkt: &VsockPacket,
-    _req: TsiConnectReq,
-) -> ProxyUpdate {
+pub(crate) fn do_connect(proxy: &mut super::UnixProxy) -> ProxyUpdate {
     let mut update = ProxyUpdate::default();
 
     let path_str = match proxy.path.to_str() {
@@ -126,8 +124,8 @@ pub(crate) fn do_connect(
 
     if res == 0 {
         switch_to_connected(proxy);
-        update.polling = Some((proxy.id, proxy.fd.as_raw_socket() as RawFd, EventSet::IN));
-        push_connect_rsp(proxy, 0);
+        update.polling = Some((proxy.id, proxy.fd.as_raw_socket() as RawFd, READ_EVENTS));
+        proxy.push_op_response();
     } else {
         let e = unsafe { WSAGetLastError() };
         if e == WSAEWOULDBLOCK {
@@ -136,11 +134,10 @@ pub(crate) fn do_connect(
             update.polling = Some((
                 proxy.id,
                 proxy.fd.as_raw_socket() as RawFd,
-                EventSet::IN | EventSet::OUT | EventSet::EDGE_TRIGGERED,
+                EventSet::IN | EventSet::OUT | EventSet::CONNECT | EventSet::EDGE_TRIGGERED,
             ));
         } else {
             warn!("unix proxy connect error: id={} err={e}", proxy.id);
-            push_connect_rsp(proxy, -wsa_errno_to_linux(e));
         }
     }
 
@@ -151,6 +148,9 @@ pub(crate) fn confirm_connect(
     proxy: &mut super::UnixProxy,
     pkt: &VsockPacket,
 ) -> Option<ProxyUpdate> {
+    if proxy.peer_shutdown == SHUTDOWN_MASK {
+        return None;
+    }
     proxy.peer_buf_alloc = pkt.buf_alloc();
     proxy.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
     proxy.local_port = pkt.dst_port();
@@ -163,108 +163,120 @@ pub(crate) fn confirm_connect(
     push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem);
 
     Some(ProxyUpdate {
-        polling: Some((proxy.id, proxy.fd.as_raw_socket() as RawFd, EventSet::IN)),
+        polling: (!proxy.has_pending_tx()).then(|| {
+            (
+                proxy.id,
+                proxy.fd.as_raw_socket() as RawFd,
+                proxy.event_interest(),
+            )
+        }),
         ..Default::default()
     })
 }
 
-pub(crate) fn sendmsg(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
-    let mut update = ProxyUpdate::default();
-
-    let ret = if let Some(buf) = pkt.buf() {
-        let res = unsafe {
-            send(
-                proxy.fd.as_raw_socket() as SOCKET,
-                buf.as_ptr() as _,
-                buf.len() as i32,
-                0,
-            )
-        };
-        if res >= 0 {
-            proxy.tx_cnt += Wrapping(res as u32);
-            res
-        } else {
-            let e = unsafe { WSAGetLastError() };
-            -wsa_errno_to_linux(e)
-        }
-    } else {
-        -22 // LINUX_EINVAL
+pub(crate) fn sendmsg(proxy: &mut UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
+    let Some(data) = pkt.buf() else {
+        return ProxyUpdate::default();
     };
 
-    if ret > 0 && (proxy.tx_cnt - proxy.last_tx_cnt_sent).0 >= proxy.peer_buf_alloc / 2 {
-        proxy.last_tx_cnt_sent = proxy.tx_cnt;
-        let rx = MuxerRx::CreditUpdate {
-            local_port: pkt.dst_port(),
-            peer_port: pkt.src_port(),
-            fwd_cnt: proxy.tx_cnt.0,
+    if !matches!(
+        proxy.status,
+        ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
+    ) || proxy.peer_shutdown & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0
+    {
+        return proxy.close();
+    }
+
+    let previous = proxy.event_interest();
+    let mut written = 0;
+    if proxy.send_queue.is_empty() {
+        written = match write_host(proxy, data) {
+            Ok(count) => count,
+            Err(error) => return fail_write(proxy, error),
         };
-        push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem);
-        update.signal_queue = true;
     }
-
-    update
+    if written < data.len()
+        && let Err(error) = proxy.send_queue.push(&data[written..])
+    {
+        warn!(
+            "unix proxy send queue refused data: id={}, err={error:?}",
+            proxy.id
+        );
+        return proxy.close();
+    }
+    record_write(proxy, written);
+    ProxyUpdate {
+        polling: proxy.polling_change(previous),
+        ..Default::default()
+    }
 }
 
-pub(crate) fn update_peer_credit(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
-    proxy.peer_buf_alloc = pkt.buf_alloc();
-    proxy.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
-    let mut update = ProxyUpdate::default();
+fn write_host(proxy: &UnixProxy, data: &[u8]) -> io::Result<usize> {
+    match try_write(&proxy.fd, data) {
+        Err(error) if is_retryable_write_error(&error) => Ok(0),
+        result => result,
+    }
+}
 
-    // If we were deadlocked waiting for credit, and credit is now restored:
-    if proxy.status == ProxyStatus::WaitingCreditUpdate && proxy.peer_avail_credit() > 0 {
-        proxy.status = ProxyStatus::Connected;
+fn fail_write(proxy: &mut UnixProxy, error: io::Error) -> ProxyUpdate {
+    warn!("unix proxy send error: id={}, err={error}", proxy.id);
+    proxy.close()
+}
 
-        // Proactively pull data to bypass the missed Windows edge-trigger
-        let (signal_queue, wait_credit) = proxy.recv_pkt();
-        update.signal_queue = signal_queue;
+fn record_write(proxy: &mut UnixProxy, written: usize) {
+    if written > 0 {
+        proxy.tx_cnt += Wrapping(written as u32);
+        proxy
+            .rxq
+            .lock()
+            .unwrap()
+            .stage_stream_credit(proxy.id, proxy.tx_cnt.0, false);
+    }
+}
 
-        if wait_credit {
-            // We immediately ran out of credit again. Suspend again and ask for more.
-            proxy.status = ProxyStatus::WaitingCreditUpdate;
-            let rx = MuxerRx::CreditRequest {
-                local_port: proxy.local_port,
-                peer_port: proxy.peer_port,
-                fwd_cnt: proxy.tx_cnt.0,
-            };
-            update.push_credit_req = Some(rx);
-            update.polling = Some((
-                proxy.id,
-                proxy.fd.as_raw_socket() as RawFd,
-                EventSet::empty(),
-            ));
-        } else {
-            // Successfully drained, safe to listen for the next edge
-            update.polling = Some((proxy.id, proxy.fd.as_raw_socket() as RawFd, EventSet::IN));
+fn flush_pending(proxy: &mut UnixProxy) -> io::Result<()> {
+    let mut written = 0;
+    while !proxy.send_queue.is_empty() {
+        let chunk = proxy.send_queue.front(defs::CONN_TX_BUF_SIZE);
+        let count = write_host(proxy, chunk)?;
+        if count == 0 {
+            break;
         }
-    } else {
-        // Normal update (wasn't suspended)
-        proxy.status = ProxyStatus::Connected;
-        update.polling = Some((proxy.id, proxy.fd.as_raw_socket() as RawFd, EventSet::IN));
+        proxy.send_queue.consume(count);
+        written += count;
     }
-
-    update
+    record_write(proxy, written);
+    Ok(())
 }
 
-pub(crate) fn push_op_request(proxy: &super::UnixProxy) {
+pub(crate) fn push_op_request(proxy: &super::UnixProxy) -> bool {
     let rx = MuxerRx::OpRequest {
         local_port: proxy.local_port,
         peer_port: proxy.peer_port,
     };
-    push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem);
+    push_packet(proxy.cid, rx, &proxy.rxq, &proxy.queue, &proxy.mem)
 }
 
 pub(crate) fn process_op_response(proxy: &mut super::UnixProxy, pkt: &VsockPacket) -> ProxyUpdate {
+    if proxy.peer_shutdown == SHUTDOWN_MASK {
+        return ProxyUpdate::default();
+    }
+    let previous = proxy.event_interest();
     proxy.peer_buf_alloc = pkt.buf_alloc();
     proxy.peer_fwd_cnt = Wrapping(pkt.fwd_cnt());
     proxy.status = ProxyStatus::Connected;
 
     ProxyUpdate {
-        polling: Some((proxy.id, proxy.fd.as_raw_socket() as RawFd, EventSet::IN)),
+        polling: proxy.polling_change(previous),
         ..Default::default()
     }
 }
 
-pub(crate) fn do_shutdown_dirs(proxy: &mut super::UnixProxy, recv_off: bool, send_off: bool) {
+pub(crate) fn do_shutdown(proxy: &mut super::UnixProxy, pkt: &VsockPacket) {
+    let recv_off = pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_RCV != 0;
+    let send_off =
+        pkt.flags() & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0 && proxy.send_queue.is_empty();
+
     let how = match (recv_off, send_off) {
         (true, true) => SD_BOTH,
         (true, false) => SD_RECEIVE,
@@ -276,50 +288,42 @@ pub(crate) fn do_shutdown_dirs(proxy: &mut super::UnixProxy, recv_off: bool, sen
 }
 
 pub(crate) fn release(proxy: &mut super::UnixProxy) -> ProxyUpdate {
-    debug!(
-        "release: id={}, tx_cnt={}, last_tx_cnt={}",
-        proxy.id, proxy.tx_cnt, proxy.last_tx_cnt_sent
-    );
-
-    // A connection that never reached Connected carries no data and is not
-    // registered for polling yet, so there is nothing to reserve its id for.
-    // Keeping it would leave the accepted host socket open, and its peer
-    // blocked, until the reaper reclaims the proxy.
-    let remove_proxy = match proxy.status {
-        ProxyStatus::ReverseInit | ProxyStatus::Connecting => ProxyRemoval::Immediate,
-        _ => ProxyRemoval::Deferred,
-    };
+    debug!("release: id={}, tx_cnt={}", proxy.id, proxy.tx_cnt);
+    proxy.send_queue.clear();
+    proxy.rxq.lock().unwrap().clear_stream_credit(proxy.id);
 
     ProxyUpdate {
-        remove_proxy,
+        polling: Some((
+            proxy.id,
+            proxy.fd.as_raw_socket() as RawFd,
+            EventSet::empty(),
+        )),
+        remove_proxy: ProxyRemoval::Immediate,
         ..Default::default()
     }
 }
 
 pub(crate) fn process_event(proxy: &mut super::UnixProxy, evset: EventSet) -> ProxyUpdate {
+    let previous = proxy.event_interest();
     let mut update = ProxyUpdate::default();
 
-    if evset.contains(EventSet::HANG_UP) {
-        if proxy.status == ProxyStatus::Connecting {
-            push_connect_rsp(proxy, -wsa_errno_to_linux(WSAECONNREFUSED));
-        } else {
-            proxy.push_reset();
-        }
-        proxy.status = ProxyStatus::Closed;
-        update.polling = Some((
-            proxy.id,
-            proxy.fd.as_raw_socket() as RawFd,
-            EventSet::empty(),
-        ));
-        update.signal_queue = true;
-        update.remove_proxy = ProxyRemoval::Deferred;
-        return update;
+    if evset.contains(EventSet::HANG_UP)
+        && !matches!(
+            proxy.status,
+            ProxyStatus::Connected | ProxyStatus::WaitingCreditUpdate
+        )
+    {
+        return proxy.close();
     }
 
-    if evset.contains(EventSet::IN) {
-        if proxy.status == ProxyStatus::Connected {
+    if evset.intersects(READ_EVENTS | EventSet::HANG_UP) {
+        if previous.contains(EventSet::IN) {
             let (signal_queue, wait_credit) = proxy.recv_pkt();
+            if proxy.status == ProxyStatus::Closed {
+                return proxy.close();
+            }
             update.signal_queue = signal_queue;
+            update.rx_starved = proxy.rx_starved;
 
             if wait_credit && proxy.status != ProxyStatus::WaitingCreditUpdate {
                 proxy.status = ProxyStatus::WaitingCreditUpdate;
@@ -329,23 +333,6 @@ pub(crate) fn process_event(proxy: &mut super::UnixProxy, evset: EventSet) -> Pr
                     fwd_cnt: proxy.tx_cnt.0,
                 };
                 update.push_credit_req = Some(rx);
-            }
-
-            if proxy.status == ProxyStatus::Closed {
-                proxy.push_reset();
-                update.signal_queue = true;
-                update.polling = Some((
-                    proxy.id,
-                    proxy.fd.as_raw_socket() as RawFd,
-                    EventSet::empty(),
-                ));
-                return update;
-            } else if proxy.status == ProxyStatus::WaitingCreditUpdate {
-                update.polling = Some((
-                    proxy.id,
-                    proxy.fd.as_raw_socket() as RawFd,
-                    EventSet::empty(),
-                ));
             }
         } else if proxy.status == ProxyStatus::Listening
             || proxy.status == ProxyStatus::WaitingOnAccept
@@ -373,13 +360,26 @@ pub(crate) fn process_event(proxy: &mut super::UnixProxy, evset: EventSet) -> Pr
         }
     }
 
-    if evset.contains(EventSet::OUT) && proxy.status == ProxyStatus::Connecting {
+    if evset.intersects(EventSet::OUT | EventSet::CONNECT)
+        && proxy.status == ProxyStatus::Connecting
+    {
         switch_to_connected(proxy);
-        push_connect_rsp(proxy, 0);
+        proxy.push_op_response();
         update.signal_queue = true;
-        update.polling = Some((proxy.id, proxy.fd.as_raw_socket() as RawFd, EventSet::IN));
+    } else if !proxy.send_queue.is_empty() && evset.intersects(EventSet::OUT | EventSet::HANG_UP) {
+        if let Err(error) = flush_pending(proxy) {
+            return fail_write(proxy, error);
+        }
+        if proxy.send_queue.is_empty() && proxy.peer_shutdown & uapi::VSOCK_FLAGS_SHUTDOWN_SEND != 0
+        {
+            let _ret = unsafe { shutdown(proxy.fd.as_raw_socket() as SOCKET, SD_SEND) };
+            if proxy.peer_shutdown == SHUTDOWN_MASK {
+                return proxy.close();
+            }
+        }
     }
 
+    update.polling = proxy.polling_change(previous);
     update
 }
 

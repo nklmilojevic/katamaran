@@ -13,6 +13,20 @@ jobs:
 
       - name: Verify guest init Cargo.lock
         run: cargo check -j11 --locked --manifest-path init/init-binary/Cargo.toml
+
+      - name: Test packaged krun-init-blob outside the checkout
+        run: |
+          root="$PWD"
+          stage=$(mktemp -d)
+          cargo package -p krun-init-blob --no-verify --exclude-lockfile --target-dir "$stage"
+          tar xf "$stage"/package/krun-init-blob-*.crate -C "$stage"
+          cd "$stage"/krun-init-blob-*
+          # The matching dependencies may not have been published yet.
+          cargo test --target-dir "$root/target" \
+            --config "patch.crates-io.krun-init.path='$root/init/init-binary'" \
+            --config "patch.crates-io.krun-init-common.path='$root/init/common'" \
+            --config "patch.crates-io.libkrun.path='$root/src/libkrun'" \
+            --config "patch.crates-io.libkrun-via-cdylib.path='$root/bindings/libkrun-via-cdylib'"
       
       - name: Create a fake init
         run: touch init/init
@@ -26,8 +40,8 @@ jobs:
       - name: Clippy (tdx)
         run: cargo clippy --locked -p libkrun --features tdx -- -D warnings
       
-      - name: Clippy (net+blk+gpu+input)
-        run: cargo clippy --locked --features net,blk,gpu,input -- -D warnings
+      - name: Clippy (net+blk+gpu-virglrenderer+input)
+        run: cargo clippy --locked --features net,blk,gpu-virglrenderer,input -- -D warnings
       
       - name: Clippy (aws-nitro+net)
         run: cargo clippy --locked -p libkrun --features aws-nitro,net -- -D warnings
@@ -47,8 +61,8 @@ jobs:
       - name: Clippy (default)
         run: cargo clippy --locked -- -D warnings
       
-      - name: Clippy (net+blk+gpu+input)
-        run: cargo clippy --locked --features net,blk,gpu,input -- -D warnings
+      - name: Clippy (net+blk+gpu-virglrenderer+input)
+        run: cargo clippy --locked --features net,blk,gpu-virglrenderer,input -- -D warnings
 
   code-quality-macos:
     name: libkrun (macOS aarch64)
@@ -62,8 +76,8 @@ jobs:
       - name: Create a fake init
         run: touch init/init
       
-      - name: Clippy (gpu)
-        run: cargo clippy --locked --features gpu -- -D warnings
+      - name: Clippy (gpu-virglrenderer)
+        run: cargo clippy --locked --features gpu-virglrenderer -- -D warnings
         env:
           KRUN_INIT_BINARY_PATH: ${{ github.workspace }}/init/init
 
@@ -125,7 +139,7 @@ jobs:
         uses: ./.github/actions/setup-build-env
 
       - name: Install ffier-gen-c-header
-        run: cargo install --git https://github.com/mtjhrc/ffier.git --tag v0.3.0 --locked ffier-gen-c-header
+        run: cargo install --locked ffier-gen-c-header --version 0.4.1
 
       - name: Regenerate libkrun bindings
         run: make gen-libkrun-bindings
@@ -135,7 +149,7 @@ jobs:
 
       - name: Verify libkrun bindings are up to date
         run: |
-          git diff --exit-code bindings/libkrun-via-libc/ffier-krun.json include/libkrun.h \
+          git diff --exit-code bindings/libkrun-via-cdylib/ffier-krun.json include/libkrun.h \
             || { echo "error: libkrun bindings or schema out of date — run 'make gen-libkrun-bindings' and commit the result"; exit 1; }
 
       - name: Verify init-blob bindings are up to date

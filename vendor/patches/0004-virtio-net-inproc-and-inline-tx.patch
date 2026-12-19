@@ -1,0 +1,1780 @@
+Subject: virtio/net: in-process network backend, inline vCPU TX, zero-copy iovec TX, and worker QoS
+
+diff --git a/src/devices/src/virtio/net/backend.rs b/src/devices/src/virtio/net/backend.rs
+index 6598605c..c07c0942 100644
+--- a/src/devices/src/virtio/net/backend.rs
++++ b/src/devices/src/virtio/net/backend.rs
+@@ -73,6 +73,20 @@ pub trait NetBackend {
+     fn try_finish_write(&mut self, hdr_len: usize, buf: &[u8]) -> Result<(), WriteError>;
+     fn raw_socket_fd(&self) -> RawFd;
+ 
++    /// Write one frame gathered from `iov` (host addresses of guest memory)
++    /// without staging it in a buffer. `None` if the backend can't, as a
++    /// stream backend that may write part of a frame can't.
++    fn write_frame_iov(&mut self, _iov: &[libc::iovec]) -> Option<Result<(), WriteError>> {
++        None
++    }
++
++    /// A duplicate of the socket for vCPU threads to send small frames on
++    /// with [`write_frame_iov`](Self::write_frame_iov)'s semantics, if the
++    /// backend allows sending from two threads.
++    fn inline_tx_socket(&self) -> Option<std::os::fd::OwnedFd> {
++        None
++    }
++
+     /// Delay in microseconds before retrying after NothingWritten.
+     /// Returns 0 if no delay-based retry is needed (e.g. on Linux where
+     /// EAGAIN + EPOLLET handles retries via writable events).
+diff --git a/src/devices/src/virtio/net/device.rs b/src/devices/src/virtio/net/device.rs
+index ec43a653..354a5503 100644
+--- a/src/devices/src/virtio/net/device.rs
++++ b/src/devices/src/virtio/net/device.rs
+@@ -14,7 +14,13 @@ use crate::virtio::{
+ };
+ 
+ use super::backend::{ReadError, WriteError};
++#[cfg(unix)]
++use super::inproc::InprocNet;
+ use super::worker::NetWorker;
++#[cfg(unix)]
++use super::worker::{InlineTx, InprocWorker};
++#[cfg(unix)]
++use std::sync::Arc;
+ 
+ #[cfg(windows)]
+ use super::unixstream::Unixstream;
+@@ -31,6 +37,8 @@ use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+ use vm_memory::{ByteValued, GuestMemoryError, GuestMemoryMmap};
+ 
+ const VIRTIO_F_VERSION_1: u32 = 32;
++#[cfg(unix)]
++const TX_INDEX: u32 = 1;
+ 
+ #[derive(Debug)]
+ pub enum FrontendError {
+@@ -80,6 +88,9 @@ pub enum VirtioNetBackend {
+     UnixgramPath(PathBuf, bool, bool),
+     #[cfg(target_os = "linux")]
+     Tap(String),
++    /// A network stack in this process; see [`InprocNet`].
++    #[cfg(unix)]
++    InProcess(Arc<InprocNet>),
+ }
+ 
+ pub struct Net {
+@@ -93,6 +104,9 @@ pub struct Net {
+ 
+     config: VirtioNetConfig,
+ 
++    #[cfg(unix)]
++    inline_tx: Option<InlineTx>,
++
+     #[cfg(windows)]
+     worker_socket: Option<OwnedSocket>,
+     #[cfg(windows)]
+@@ -127,6 +141,8 @@ impl Net {
+ 
+             device_state: DeviceState::Inactive,
+             config,
++            #[cfg(unix)]
++            inline_tx: None,
+             #[cfg(windows)]
+             worker_socket: None,
+             #[cfg(windows)]
+@@ -242,6 +258,15 @@ impl VirtioDevice for Net {
+             Ok(())
+         }
+ 
++        #[cfg(unix)]
++        if let VirtioNetBackend::InProcess(net) = &self.cfg_backend {
++            let worker = InprocWorker::new(rx_q, tx_q, interrupt.clone(), mem.clone(), net.clone());
++            self.inline_tx = Some(worker.inline_tx());
++            worker.run();
++            self.device_state = DeviceState::Activated(mem, interrupt);
++            return Ok(());
++        }
++
+         #[cfg(not(windows))]
+         {
+             match NetWorker::new(
+@@ -253,6 +278,7 @@ impl VirtioDevice for Net {
+                 &self.cfg_backend,
+             ) {
+                 Ok(worker) => {
++                    self.inline_tx = worker.inline_tx();
+                     worker.run();
+                     self.device_state = DeviceState::Activated(mem, interrupt);
+                     Ok(())
+@@ -268,6 +294,21 @@ impl VirtioDevice for Net {
+         }
+     }
+ 
++    #[cfg(unix)]
++    fn handles_notify_inline(&self) -> bool {
++        matches!(
++            self.cfg_backend,
++            VirtioNetBackend::UnixgramFd(_, _)
++                | VirtioNetBackend::UnixgramPath(..)
++                | VirtioNetBackend::InProcess(_)
++        )
++    }
++
++    #[cfg(unix)]
++    fn notify_inline(&mut self, queue_index: u32) -> bool {
++        queue_index == TX_INDEX && self.inline_tx.as_ref().is_some_and(InlineTx::kick)
++    }
++
+     fn is_activated(&self) -> bool {
+         self.device_state.is_activated()
+     }
+diff --git a/src/devices/src/virtio/net/inproc.rs b/src/devices/src/virtio/net/inproc.rs
+new file mode 100644
+index 00000000..bd566fc2
+--- /dev/null
++++ b/src/devices/src/virtio/net/inproc.rs
+@@ -0,0 +1,292 @@
++//! A virtio-net backend for a network stack loaded into the VMM process, as
++//! katamaran loads gvproxy. Frames pass by function call both ways, so no
++//! socket and no thread hand-off sit between the guest and the stack:
++//! - the guest's frames go to the stack's transmit function, from the
++//!   vCPU that kicked the queue for small frames and from the net worker for
++//!   the rest ([`InprocNet::send`]);
++//! - the stack writes frames for the guest into the receive queue itself,
++//!   on its own threads, through [`inproc_net_rx`].
++//!
++//! When the receive queue is full, frames wait in a bounded backlog that the
++//! worker flushes when the guest adds buffers, as a socket's buffer did;
++//! beyond it they are dropped, as a full NIC ring drops them.
++
++use std::collections::VecDeque;
++use std::ffi::{c_int, c_void};
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++use vm_memory::{Address, Bytes, GuestMemoryMmap};
++
++use super::backend::WriteError;
++use crate::virtio::InterruptTransport;
++use crate::virtio::queue::Queue;
++
++/// The stack's transmit function: one frame from the guest, without its
++/// virtio-net header. Returns 0 or an errno.
++pub type TxFn = unsafe extern "C" fn(iov: *const libc::iovec, iovcnt: c_int) -> c_int;
++
++/// Frames kept while the guest has no receive buffers; about 2 ms at full
++/// speed, as much as the datagram socket used to hold.
++const BACKLOG_MAX_BYTES: usize = 8 << 20;
++
++pub struct InprocNet {
++    tx: TxFn,
++    rx: Mutex<Option<RxRing>>,
++    rx_dropped: AtomicU64,
++}
++
++struct RxRing {
++    queue: Queue,
++    mem: GuestMemoryMmap,
++    interrupt: InterruptTransport,
++    backlog: VecDeque<Vec<u8>>,
++    backlog_bytes: usize,
++}
++
++impl InprocNet {
++    pub fn new(tx: TxFn) -> Self {
++        InprocNet {
++            tx,
++            rx: Mutex::new(None),
++            rx_dropped: AtomicU64::new(0),
++        }
++    }
++
++    /// Frames for the guest dropped because its receive queue and the
++    /// backlog were full.
++    pub fn rx_dropped(&self) -> u64 {
++        self.rx_dropped.load(Ordering::Relaxed)
++    }
++
++    /// Send a frame, without its virtio-net header, to the stack. Returns
++    /// the stack's 0 or errno.
++    pub fn transmit(&self, iov: &[libc::iovec]) -> c_int {
++        if iov.is_empty() {
++            return libc::EINVAL;
++        }
++        let Ok(iovcnt) = c_int::try_from(iov.len()) else {
++            return libc::EINVAL;
++        };
++        let mut total = 0usize;
++        for v in iov {
++            if v.iov_len > 0 && v.iov_base.is_null() {
++                return libc::EINVAL;
++            }
++            let Some(next) = total.checked_add(v.iov_len) else {
++                return libc::EINVAL;
++            };
++            if next > super::MAX_BUFFER_SIZE - super::VNET_HDR_LEN {
++                return libc::EMSGSIZE;
++            }
++            total = next;
++        }
++        // SAFETY: the iovecs are non-empty, bounded, and non-null for positive lengths;
++        // the stack copies what it keeps.
++        unsafe { (self.tx)(iov.as_ptr(), iovcnt) }
++    }
++
++    pub(crate) fn send(&self, iov: &[libc::iovec]) -> Result<(), WriteError> {
++        match self.transmit(iov) {
++            0 => Ok(()),
++            e => Err(WriteError::Internal(nix::Error::from_raw(e))),
++        }
++    }
++
++    pub(crate) fn attach_rx(
++        &self,
++        queue: Queue,
++        mem: GuestMemoryMmap,
++        interrupt: InterruptTransport,
++    ) {
++        *self.rx.lock().unwrap() = Some(RxRing {
++            queue,
++            mem,
++            interrupt,
++            backlog: VecDeque::new(),
++            backlog_bytes: 0,
++        });
++    }
++
++    /// Write a frame from the stack (virtio-net header, then the frame) to
++    /// the guest. Returns 0, or EAGAIN if it was dropped.
++    pub fn deliver(&self, iov: &[libc::iovec]) -> c_int {
++        if iov.iter().any(|v| v.iov_len > 0 && v.iov_base.is_null()) {
++            return libc::EINVAL;
++        }
++        let Some(len) = iov
++            .iter()
++            .try_fold(0usize, |acc, v| acc.checked_add(v.iov_len))
++        else {
++            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
++            return libc::EINVAL;
++        };
++        let mut guard = self.rx.lock().unwrap();
++        let Some(ring) = guard.as_mut() else {
++            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
++            return libc::EAGAIN;
++        };
++        ring.flush();
++        if ring.backlog.is_empty() && ring.write(iov) {
++            ring.signal();
++            return 0;
++        }
++        let Some(next_backlog) = ring.backlog_bytes.checked_add(len) else {
++            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
++            return libc::EAGAIN;
++        };
++        if next_backlog > BACKLOG_MAX_BYTES {
++            self.rx_dropped.fetch_add(1, Ordering::Relaxed);
++            return libc::EAGAIN;
++        }
++        let mut frame = Vec::with_capacity(len);
++        for v in iov {
++            if v.iov_len == 0 {
++                continue;
++            }
++            // SAFETY: the stack passes readable non-null memory for positive lengths.
++            frame.extend_from_slice(unsafe {
++                std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len)
++            });
++        }
++        ring.backlog_bytes = next_backlog;
++        ring.backlog.push_back(frame);
++        ring.arm();
++        0
++    }
++
++    /// The guest added receive buffers: move waiting frames into them.
++    pub(crate) fn refill(&self) {
++        if let Some(ring) = self.rx.lock().unwrap().as_mut() {
++            ring.flush();
++            if !ring.backlog.is_empty() {
++                ring.arm();
++            }
++        }
++    }
++}
++
++impl RxRing {
++    /// Copy one frame into the next receive buffer. False if there is none.
++    fn write(&mut self, iov: &[libc::iovec]) -> bool {
++        let Some(head) = self.queue.pop(&self.mem) else {
++            return false;
++        };
++        let index = head.index;
++        let mut written = 0usize;
++        let mut ok = true;
++        let mut src = iov.iter().filter(|v| v.iov_len > 0).map(|v| {
++            // SAFETY: deliver() verified non-null iov_base when iov_len > 0.
++            unsafe { std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len) }
++        });
++        let mut chunk: &[u8] = src.next().unwrap_or_default();
++        let mut desc = Some(head);
++        'chain: while let Some(d) = desc {
++            if !d.is_write_only() {
++                ok = false;
++                break;
++            }
++            let mut off = 0usize;
++            while off < d.len as usize {
++                while chunk.is_empty() {
++                    match src.next() {
++                        Some(c) => chunk = c,
++                        None => break 'chain,
++                    }
++                }
++                let n = chunk.len().min(d.len as usize - off);
++                let Some(addr) = d.addr.checked_add(off as u64) else {
++                    ok = false;
++                    break 'chain;
++                };
++                if self.mem.write_slice(&chunk[..n], addr).is_err() {
++                    ok = false;
++                    break 'chain;
++                }
++                chunk = &chunk[n..];
++                off += n;
++                written += n;
++            }
++            desc = d.next_descriptor();
++        }
++        if ok && (!chunk.is_empty() || src.any(|c| !c.is_empty())) {
++            log::warn!("Receiving buffer is too small to hold the frame");
++            ok = false;
++        }
++        let used = if ok { written as u32 } else { 0 };
++        if let Err(e) = self.queue.add_used(&self.mem, index, used) {
++            log::error!("net: failed to add used buffer: {e:?}");
++        }
++        true
++    }
++
++    fn flush(&mut self) {
++        let mut wrote = false;
++        while let Some(frame) = self.backlog.pop_front() {
++            let iov = [libc::iovec {
++                iov_base: frame.as_ptr() as *mut c_void,
++                iov_len: frame.len(),
++            }];
++            if !self.write(&iov) {
++                self.backlog.push_front(frame);
++                break;
++            }
++            self.backlog_bytes -= frame.len();
++            wrote = true;
++        }
++        if wrote {
++            self.signal();
++        }
++    }
++
++    /// Ask the guest to kick the queue when it adds buffers.
++    fn arm(&mut self) {
++        while let Ok(true) = self.queue.enable_notification(&self.mem) {
++            // Buffers arrived while arming.
++            let before = self.backlog.len();
++            self.flush();
++            if self.backlog.is_empty() || self.backlog.len() == before {
++                return;
++            }
++        }
++    }
++
++    fn signal(&mut self) {
++        if self.queue.needs_notification(&self.mem).unwrap_or(true)
++            && let Err(e) = self.interrupt.try_signal_used_queue()
++        {
++            log::error!("net: failed to signal the guest: {e:?}");
++        }
++    }
++}
++
++/// The receive function for the stack: `ctx` is the [`InprocNet`], which
++/// must outlive the stack.
++///
++/// # Safety
++/// `ctx` must point to a live `InprocNet` and `iov` to `iovcnt` iovecs of
++/// readable memory.
++pub unsafe extern "C" fn inproc_net_rx(
++    ctx: *mut c_void,
++    iov: *const libc::iovec,
++    iovcnt: c_int,
++) -> c_int {
++    if ctx.is_null() || iov.is_null() || iovcnt <= 0 || iovcnt > 1024 {
++        return libc::EINVAL;
++    }
++    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        // SAFETY: `ctx` and `iov` are validated non-null and `0 < iovcnt <= 1024`.
++        let (net, iov) = unsafe {
++            (
++                &*(ctx as *const InprocNet),
++                std::slice::from_raw_parts(iov, iovcnt as usize),
++            )
++        };
++        net.deliver(iov)
++    }))
++    .unwrap_or(libc::EINVAL)
++}
++
++#[cfg(test)]
++#[path = "inproc_tests.rs"]
++mod tests;
+diff --git a/src/devices/src/virtio/net/inproc_tests.rs b/src/devices/src/virtio/net/inproc_tests.rs
+new file mode 100644
+index 00000000..ed4a84c9
+--- /dev/null
++++ b/src/devices/src/virtio/net/inproc_tests.rs
+@@ -0,0 +1,294 @@
++use std::cell::RefCell;
++use std::sync::atomic::AtomicUsize;
++
++use utils::eventfd::{EFD_NONBLOCK, EventFd};
++use vm_memory::GuestAddress;
++
++use super::*;
++use crate::virtio::device::{InterruptHandler, InterruptType};
++use crate::virtio::net::VNET_HDR_LEN;
++use crate::virtio::net::worker::InprocWorker;
++use crate::virtio::queue::tests::VirtQueue;
++use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
++use crate::virtio::{DeviceQueue, InterruptTransport};
++use std::sync::Arc;
++
++const BUFFERS: u64 = 0x10000;
++const BUF_LEN: u32 = 0x1000;
++
++thread_local! {
++    static SENT: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
++}
++
++/// The stack's transmit function: records each frame.
++unsafe extern "C" fn record_tx(iov: *const libc::iovec, iovcnt: c_int) -> c_int {
++    let iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
++    let mut frame = Vec::new();
++    for v in iov {
++        frame.extend_from_slice(unsafe {
++            std::slice::from_raw_parts(v.iov_base as *const u8, v.iov_len)
++        });
++    }
++    SENT.with(|s| s.borrow_mut().push(frame));
++    0
++}
++
++#[derive(Default)]
++struct Irqs(AtomicUsize);
++
++impl InterruptHandler for Irqs {
++    fn try_signal(&self, _: InterruptType) -> Result<(), crate::Error> {
++        self.0.fetch_add(1, Ordering::SeqCst);
++        Ok(())
++    }
++}
++
++fn memory() -> GuestMemoryMmap {
++    GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x80000)]).unwrap()
++}
++
++/// Post receive buffer `i` in descriptor `i` and avail slot `i`.
++fn post(rxq: &VirtQueue, i: u16) {
++    let addr = BUFFERS + u64::from(i) * u64::from(BUF_LEN);
++    rxq.dtable[i as usize].set(addr, BUF_LEN, VIRTQ_DESC_F_WRITE, 0);
++    rxq.avail.ring[i as usize].set(i);
++    rxq.avail.idx.set(i + 1);
++}
++
++fn iov(parts: &[&[u8]]) -> Vec<libc::iovec> {
++    parts
++        .iter()
++        .map(|p| libc::iovec {
++            iov_base: p.as_ptr() as *mut c_void,
++            iov_len: p.len(),
++        })
++        .collect()
++}
++
++fn received(mem: &GuestMemoryMmap, rxq: &VirtQueue, n: u16) -> Vec<u8> {
++    let used = rxq.used.ring[n as usize].get();
++    let mut buf = vec![0u8; used.len as usize];
++    mem.read_slice(
++        &mut buf,
++        GuestAddress(BUFFERS + u64::from(used.id) * u64::from(BUF_LEN)),
++    )
++    .unwrap();
++    buf
++}
++
++fn attached<'a>(mem: &'a GuestMemoryMmap, posted: u16) -> (InprocNet, VirtQueue<'a>, Arc<Irqs>) {
++    let rxq = VirtQueue::new(GuestAddress(0), mem, 16);
++    for i in 0..posted {
++        post(&rxq, i);
++    }
++    let irqs = Arc::new(Irqs::default());
++    let net = InprocNet::new(record_tx);
++    let mut queue = rxq.create_queue();
++    queue.set_event_idx(true);
++    net.attach_rx(
++        queue,
++        mem.clone(),
++        InterruptTransport::from_handler(irqs.clone()),
++    );
++    (net, rxq, irqs)
++}
++
++#[test]
++fn frames_before_activation_are_dropped() {
++    let net = InprocNet::new(record_tx);
++    assert_eq!(net.deliver(&iov(&[&[0; 12], &[1; 60]])), libc::EAGAIN);
++    assert_eq!(net.rx_dropped(), 1);
++}
++
++#[test]
++fn a_frame_lands_in_the_next_buffer_and_interrupts() {
++    let mem = memory();
++    let (net, rxq, irqs) = attached(&mem, 2);
++    let hdr = [7u8; VNET_HDR_LEN];
++    let frame: Vec<u8> = (0..1500u32).map(|i| i as u8).collect();
++    assert_eq!(net.deliver(&iov(&[&hdr, &frame[..100], &frame[100..]])), 0);
++    assert_eq!(rxq.used.idx.get(), 1);
++    assert_eq!(received(&mem, &rxq, 0), [&hdr[..], &frame].concat());
++    assert_eq!(irqs.0.load(Ordering::SeqCst), 1);
++}
++
++#[test]
++fn a_full_queue_backlogs_frames_until_the_guest_refills_it() {
++    let mem = memory();
++    let (net, rxq, _) = attached(&mem, 1);
++    for i in 1..=3u8 {
++        assert_eq!(net.deliver(&iov(&[&[i; 80]])), 0);
++    }
++    assert_eq!(rxq.used.idx.get(), 1);
++    // Armed: the guest kicks once it posts past what was consumed.
++    assert_eq!(rxq.used.event.get(), 1);
++
++    post(&rxq, 1);
++    post(&rxq, 2);
++    net.refill();
++    assert_eq!(rxq.used.idx.get(), 3);
++    for (n, i) in (1..=2u16).zip(2..=3u8) {
++        assert_eq!(received(&mem, &rxq, n), [i; 80]);
++    }
++    assert_eq!(net.rx_dropped(), 0);
++}
++
++#[test]
++fn the_backlog_is_bounded() {
++    let mem = memory();
++    let (net, _, _) = attached(&mem, 0);
++    let frame = vec![0u8; 64 << 10];
++    let fits = BACKLOG_MAX_BYTES / frame.len();
++    for _ in 0..fits {
++        assert_eq!(net.deliver(&iov(&[&frame])), 0);
++    }
++    assert_eq!(net.deliver(&iov(&[&frame])), libc::EAGAIN);
++    assert_eq!(net.rx_dropped(), 1);
++}
++
++#[test]
++fn the_worker_sends_scattered_frames_without_their_header() {
++    let mem = memory();
++    let rxq = VirtQueue::new(GuestAddress(0), &mem, 16);
++    let txq = VirtQueue::new(GuestAddress(0x8000), &mem, 16);
++    // Header and frame over three descriptors, the header split in two.
++    let mut bytes = vec![0u8; VNET_HDR_LEN];
++    let frame: Vec<u8> = (0..3000u32).map(|i| (i * 7) as u8).collect();
++    bytes.extend_from_slice(&frame);
++    let parts = [&bytes[..5], &bytes[5..1000], &bytes[1000..]];
++    for (d, part) in parts.iter().enumerate() {
++        let addr = 0x40000 + d as u64 * 0x2000;
++        mem.write_slice(part, GuestAddress(addr)).unwrap();
++        let flags = if d + 1 < parts.len() {
++            VIRTQ_DESC_F_NEXT
++        } else {
++            0
++        };
++        txq.dtable[d].set(addr, part.len() as u32, flags, d as u16 + 1);
++    }
++    txq.avail.ring[0].set(0);
++    txq.avail.idx.set(1);
++
++    let net = Arc::new(InprocNet::new(record_tx));
++    let irqs = Arc::new(Irqs::default());
++    let event = || Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
++    let mut worker = InprocWorker::new(
++        DeviceQueue::new(rxq.create_queue(), event()),
++        DeviceQueue::new(txq.create_queue(), event()),
++        InterruptTransport::from_handler(irqs),
++        mem.clone(),
++        net,
++    );
++    SENT.with(|s| s.borrow_mut().clear());
++    worker.process_tx();
++    assert_eq!(SENT.with(|s| s.borrow().clone()), [frame]);
++    assert_eq!(txq.used.idx.get(), 1);
++}
++
++#[test]
++fn inproc_worker_process_tx_rejects_oversized_frame_without_calling_tx() {
++    use crate::virtio::net::MAX_BUFFER_SIZE;
++
++    let mem = memory();
++    let rxq = VirtQueue::new(GuestAddress(0), &mem, 16);
++    let txq = VirtQueue::new(GuestAddress(0x8000), &mem, 16);
++    // Split a frame exceeding MAX_BUFFER_SIZE across two descriptors.
++    let part1 = 0x10000u32;
++    let part2 = (MAX_BUFFER_SIZE as u32 + 1) - part1;
++    txq.dtable[0].set(0x40000, part1, VIRTQ_DESC_F_NEXT, 1);
++    txq.dtable[1].set(0x50000, part2, 0, 0);
++    txq.avail.ring[0].set(0);
++    txq.avail.idx.set(1);
++
++    let net = Arc::new(InprocNet::new(record_tx));
++    let irqs = Arc::new(Irqs::default());
++    let event = || Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
++    let mut worker = InprocWorker::new(
++        DeviceQueue::new(rxq.create_queue(), event()),
++        DeviceQueue::new(txq.create_queue(), event()),
++        InterruptTransport::from_handler(irqs),
++        mem.clone(),
++        net,
++    );
++    SENT.with(|s| s.borrow_mut().clear());
++    worker.process_tx();
++    assert!(SENT.with(|s| s.borrow().is_empty()));
++    assert_eq!(txq.used.idx.get(), 1);
++}
++
++#[test]
++fn inproc_net_rx_and_transmit_validate_pointers_and_bounds() {
++    use crate::virtio::net::MAX_BUFFER_SIZE;
++    use crate::virtio::net::worker::inline_tx::frame_iovecs;
++
++    let mem = memory();
++    let (net, rxq, _) = attached(&mem, 1);
++    let valid_buf = [1u8; 64];
++    let valid_iov = [libc::iovec {
++        iov_base: valid_buf.as_ptr() as *mut c_void,
++        iov_len: valid_buf.len(),
++    }];
++
++    // Null ctx / null iov / invalid iovcnt must return EINVAL without UB.
++    assert_eq!(
++        unsafe { inproc_net_rx(std::ptr::null_mut(), valid_iov.as_ptr(), 1) },
++        libc::EINVAL
++    );
++    assert_eq!(
++        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, std::ptr::null(), 1) },
++        libc::EINVAL
++    );
++    assert_eq!(
++        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, valid_iov.as_ptr(), 0) },
++        libc::EINVAL
++    );
++    assert_eq!(
++        unsafe { inproc_net_rx((&net as *const InprocNet) as *mut c_void, valid_iov.as_ptr(), -1) },
++        libc::EINVAL
++    );
++    assert_eq!(
++        unsafe {
++            inproc_net_rx(
++                (&net as *const InprocNet) as *mut c_void,
++                valid_iov.as_ptr(),
++                1025,
++            )
++        },
++        libc::EINVAL
++    );
++
++    // Null iov_base with positive iov_len must return EINVAL.
++    let null_base_iov = [libc::iovec {
++        iov_base: std::ptr::null_mut(),
++        iov_len: 16,
++    }];
++    assert_eq!(
++        unsafe {
++            inproc_net_rx(
++                (&net as *const InprocNet) as *mut c_void,
++                null_base_iov.as_ptr(),
++                1,
++            )
++        },
++        libc::EINVAL
++    );
++
++    // Transmit validation: empty, null iov_base, and oversized payload.
++    assert_eq!(net.transmit(&[]), libc::EINVAL);
++    assert_eq!(net.transmit(&null_base_iov), libc::EINVAL);
++    let too_big = vec![0u8; MAX_BUFFER_SIZE - VNET_HDR_LEN + 1];
++    assert_eq!(net.transmit(&iov(&[&too_big])), libc::EMSGSIZE);
++
++    // frame_iovecs rejects guest address wrap-around via checked_add.
++    let mut out = Vec::new();
++    assert!(!frame_iovecs(
++        &mem,
++        &[(GuestAddress(u64::MAX - 4), 100)],
++        &mut out
++    ));
++
++    // RxRing::write rejects overflowing descriptor address cleanly.
++    rxq.dtable[0].set(u64::MAX - 4, 64, VIRTQ_DESC_F_WRITE, 0);
++    assert_eq!(net.deliver(&valid_iov), 0);
++    assert_eq!(rxq.used.ring[0].get().len, 0);
++}
+diff --git a/src/devices/src/virtio/net/mod.rs b/src/devices/src/virtio/net/mod.rs
+index 15b919d1..173f3061 100644
+--- a/src/devices/src/virtio/net/mod.rs
++++ b/src/devices/src/virtio/net/mod.rs
+@@ -13,6 +13,8 @@ pub static QUEUE_CONFIG: [QueueConfig; NUM_QUEUES] = [QueueConfig::new(QUEUE_SIZ
+ 
+ mod backend;
+ pub mod device;
++#[cfg(unix)]
++pub mod inproc;
+ #[cfg(target_os = "linux")]
+ mod tap;
+ #[cfg(unix)]
+diff --git a/src/devices/src/virtio/net/unixgram.rs b/src/devices/src/virtio/net/unixgram.rs
+index b9fbebfa..c646ea5f 100644
+--- a/src/devices/src/virtio/net/unixgram.rs
++++ b/src/devices/src/virtio/net/unixgram.rs
+@@ -155,6 +155,27 @@ impl Unixgram {
+     }
+ }
+ 
++/// Send one frame gathered from `iov`.
++pub(crate) fn send_iov(fd: RawFd, iov: &[libc::iovec]) -> Result<(), WriteError> {
++    // SAFETY: msghdr is plain data; all-zero is a valid empty header.
++    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
++    msg.msg_iov = iov.as_ptr() as *mut libc::iovec;
++    msg.msg_iovlen = iov.len() as _;
++    // SAFETY: the caller guarantees each iovec points to readable memory
++    // that stays mapped for the duration of the call.
++    if unsafe { libc::sendmsg(fd, &msg, 0) } >= 0 {
++        return Ok(());
++    }
++    match nix::Error::last() {
++        // macOS returns ENOBUFS; Linux returns EAGAIN when the socket buffer is full.
++        #[allow(unreachable_patterns)]
++        nix::Error::EAGAIN | nix::Error::EWOULDBLOCK | nix::Error::ENOBUFS => {
++            Err(WriteError::NothingWritten)
++        }
++        e => Err(WriteError::Internal(e)),
++    }
++}
++
+ impl NetBackend for Unixgram {
+     /// Try to read a frame the proxy. If no bytes are available reports ReadError::NothingRead
+     fn read_frame(&mut self, buf: &mut [u8]) -> Result<usize, ReadError> {
+@@ -213,6 +234,20 @@ impl NetBackend for Unixgram {
+         Ok(())
+     }
+ 
++    fn write_frame_iov(&mut self, iov: &[libc::iovec]) -> Option<Result<(), WriteError>> {
++        let result = send_iov(self.fd.as_raw_fd(), iov);
++        match result {
++            Ok(()) => self.retries = 0,
++            Err(WriteError::NothingWritten) => self.retries += 1,
++            Err(_) => {}
++        }
++        Some(result)
++    }
++
++    fn inline_tx_socket(&self) -> Option<OwnedFd> {
++        self.fd.try_clone().ok()
++    }
++
+     fn has_unfinished_write(&self) -> bool {
+         false
+     }
+diff --git a/src/devices/src/virtio/net/worker/inline_tx.rs b/src/devices/src/virtio/net/worker/inline_tx.rs
+new file mode 100644
+index 00000000..fa3837b3
+--- /dev/null
++++ b/src/devices/src/virtio/net/worker/inline_tx.rs
+@@ -0,0 +1,216 @@
++//! Transmit state shared between the net worker and the vCPU threads, so a
++//! vCPU that kicks the transmit queue can send small frames itself instead of
++//! waking the worker, which on macOS costs about 7 us per kick: most of what
++//! a request/response round trip spends in the device.
++
++use std::os::fd::{AsRawFd, OwnedFd};
++use std::sync::{Arc, Mutex};
++
++use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
++
++use crate::virtio::net::backend::WriteError;
++use crate::virtio::net::inproc::InprocNet;
++use crate::virtio::net::unixgram::send_iov;
++use crate::virtio::net::{MAX_BUFFER_SIZE, VNET_HDR_LEN};
++use crate::virtio::queue::DescriptorChain;
++use crate::virtio::{DeviceQueue, InterruptTransport};
++
++/// Largest frame a vCPU sends inline. Bigger ones are left to the worker, so
++/// a bulk transfer keeps the guest producing frames while the worker sends.
++pub const INLINE_TX_MAX: usize = 4096;
++
++pub struct TxShared {
++    pub q: DeviceQueue,
++    /// Guest buffers of the frame being sent.
++    pub chain: Vec<(GuestAddress, usize)>,
++    pub host_iov: HostIovecs,
++}
++
++impl TxShared {
++    pub fn new(q: DeviceQueue, capacity: usize) -> Self {
++        TxShared {
++            q,
++            chain: Vec::with_capacity(capacity),
++            host_iov: HostIovecs(Vec::with_capacity(capacity)),
++        }
++    }
++}
++
++/// Host addresses of the frame being sent, valid only while it is sent.
++pub struct HostIovecs(pub Vec<libc::iovec>);
++
++// SAFETY: the pointers are only used under the TxShared lock, into guest
++// memory that both the worker and the device keep mapped.
++unsafe impl Send for HostIovecs {}
++
++/// The readable buffers of the chain at `head`; empty if it has a writable
++/// one, which a transmit chain must not.
++pub fn read_chain(head: DescriptorChain, out: &mut Vec<(GuestAddress, usize)>) {
++    out.clear();
++    let mut next = Some(head);
++    while let Some(desc) = next {
++        if desc.is_write_only() {
++            out.clear();
++            return;
++        }
++        out.push((desc.addr, desc.len as usize));
++        next = desc.next_descriptor();
++    }
++}
++
++/// Fill `out` with the host addresses of the frame in `chain`, leaving out the
++/// virtio-net header in front of it. False if a buffer is not within one
++/// mapped region of guest memory.
++pub fn frame_iovecs(
++    mem: &GuestMemoryMmap,
++    chain: &[(GuestAddress, usize)],
++    out: &mut Vec<libc::iovec>,
++) -> bool {
++    out.clear();
++    let mut skip = VNET_HDR_LEN;
++    let mut total = 0usize;
++    for &(addr, len) in chain {
++        if len <= skip {
++            skip -= len;
++            continue;
++        }
++        let len = len - skip;
++        let Some(next_total) = total.checked_add(len) else {
++            return false;
++        };
++        if next_total > MAX_BUFFER_SIZE - VNET_HDR_LEN || out.len() >= 1024 {
++            return false;
++        }
++        total = next_total;
++        let Some(start) = addr.checked_add(skip as u64) else {
++            return false;
++        };
++        let Ok(slice) = mem.get_slice(start, len) else {
++            return false;
++        };
++        out.push(libc::iovec {
++            iov_base: slice.ptr_guard().as_ptr() as *mut libc::c_void,
++            iov_len: len,
++        });
++        skip = 0;
++    }
++    true
++}
++
++/// Where frames from the guest go.
++pub enum TxSink {
++    /// The worker's datagram socket, duplicated.
++    Socket(OwnedFd),
++    InProcess(Arc<InprocNet>),
++}
++
++impl TxSink {
++    pub fn send(&self, iov: &[libc::iovec]) -> Result<(), WriteError> {
++        match self {
++            TxSink::Socket(fd) => send_iov(fd.as_raw_fd(), iov),
++            TxSink::InProcess(net) => net.send(iov),
++        }
++    }
++}
++
++/// Sends small frames on the vCPU thread that kicked the transmit queue.
++pub struct InlineTx {
++    shared: Arc<Mutex<TxShared>>,
++    sink: TxSink,
++    mem: GuestMemoryMmap,
++    interrupt: InterruptTransport,
++}
++
++enum Sent {
++    All,
++    /// Stopped at a frame the worker must send.
++    HandOff,
++}
++
++impl InlineTx {
++    pub fn new(
++        shared: Arc<Mutex<TxShared>>,
++        sink: TxSink,
++        mem: GuestMemoryMmap,
++        interrupt: InterruptTransport,
++    ) -> Self {
++        InlineTx {
++            shared,
++            sink,
++            mem,
++            interrupt,
++        }
++    }
++
++    /// Send what the guest queued, as the worker would. False leaves the
++    /// rest to the worker: the worker is sending, a frame is large or not in
++    /// one mapped region, or the socket is full.
++    pub fn kick(&self) -> bool {
++        let Ok(mut guard) = self.shared.try_lock() else {
++            return false;
++        };
++        let tx = &mut *guard;
++        loop {
++            if tx.q.queue.disable_notification(&self.mem).is_err() {
++                return false;
++            }
++            let sent = self.send_small(tx);
++            let more = tx.q.queue.enable_notification(&self.mem).unwrap_or(true);
++            match sent {
++                Sent::HandOff => return false,
++                Sent::All if more => continue,
++                Sent::All => return true,
++            }
++        }
++    }
++
++    fn send_small(&self, tx: &mut TxShared) -> Sent {
++        let mut used = false;
++        let sent = loop {
++            let Some(head) = tx.q.queue.pop(&self.mem) else {
++                break Sent::All;
++            };
++            let index = head.index;
++            read_chain(head, &mut tx.chain);
++            let Some(len) = tx
++                .chain
++                .iter()
++                .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l))
++            else {
++                log::error!("Dropping transmit frame with overflowing descriptor lengths");
++                if tx.q.queue.add_used(&self.mem, index, 0).is_err() {
++                    break Sent::HandOff;
++                }
++                used = true;
++                continue;
++            };
++            if len > INLINE_TX_MAX + VNET_HDR_LEN
++                || !frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0)
++            {
++                tx.q.queue.undo_pop();
++                break Sent::HandOff;
++            }
++            let result = if tx.host_iov.0.is_empty() {
++                Err(WriteError::Internal(nix::Error::EINVAL))
++            } else {
++                self.sink.send(&tx.host_iov.0)
++            };
++            match result {
++                Ok(()) => {}
++                Err(WriteError::NothingWritten) => {
++                    tx.q.queue.undo_pop();
++                    break Sent::HandOff;
++                }
++                Err(e) => log::error!("Dropping a frame the backend refused: {e:?}"),
++            }
++            if tx.q.queue.add_used(&self.mem, index, 0).is_err() {
++                break Sent::HandOff;
++            }
++            used = true;
++        };
++        if used && tx.q.queue.needs_notification(&self.mem).unwrap_or(true) {
++            let _ = self.interrupt.try_signal_used_queue();
++        }
++        sent
++    }
++}
+diff --git a/src/devices/src/virtio/net/worker/inproc.rs b/src/devices/src/virtio/net/worker/inproc.rs
+new file mode 100644
+index 00000000..9ad74572
+--- /dev/null
++++ b/src/devices/src/virtio/net/worker/inproc.rs
+@@ -0,0 +1,180 @@
++//! The net worker for an in-process network stack ([`InprocNet`]): it sends
++//! the frames vCPUs leave to it (large ones) and refills the receive queue
++//! from the backlog when the guest adds buffers. Frames for the guest do not
++//! pass through it.
++
++use std::os::fd::AsRawFd;
++use std::sync::{Arc, Mutex};
++use std::thread;
++
++use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
++use utils::eventfd::EventFd;
++use vm_memory::{Bytes, GuestMemoryMmap};
++
++use super::inline_tx::{InlineTx, TxShared, TxSink, frame_iovecs, read_chain};
++use crate::virtio::net::backend::WriteError;
++use crate::virtio::net::inproc::InprocNet;
++use crate::virtio::net::{MAX_BUFFER_SIZE, QUEUE_SIZE, VNET_HDR_LEN};
++use crate::virtio::{DeviceQueue, InterruptTransport};
++
++pub struct InprocWorker {
++    net: Arc<InprocNet>,
++    tx: Arc<Mutex<TxShared>>,
++    tx_event: Arc<EventFd>,
++    rx_event: Arc<EventFd>,
++    mem: GuestMemoryMmap,
++    interrupt: InterruptTransport,
++    /// For a frame whose buffers are not in one mapped region.
++    copy_buf: Vec<u8>,
++}
++
++impl InprocWorker {
++    pub fn new(
++        rx_q: DeviceQueue,
++        tx_q: DeviceQueue,
++        interrupt: InterruptTransport,
++        mem: GuestMemoryMmap,
++        net: Arc<InprocNet>,
++    ) -> Self {
++        let rx_event = rx_q.event.clone();
++        net.attach_rx(rx_q.queue, mem.clone(), interrupt.clone());
++        InprocWorker {
++            net,
++            tx_event: tx_q.event.clone(),
++            tx: Arc::new(Mutex::new(TxShared::new(tx_q, QUEUE_SIZE as usize))),
++            rx_event,
++            mem,
++            interrupt,
++            copy_buf: Vec::with_capacity(MAX_BUFFER_SIZE),
++        }
++    }
++
++    pub fn inline_tx(&self) -> InlineTx {
++        InlineTx::new(
++            self.tx.clone(),
++            TxSink::InProcess(self.net.clone()),
++            self.mem.clone(),
++            self.interrupt.clone(),
++        )
++    }
++
++    pub fn run(self) {
++        thread::Builder::new()
++            .name("virtio-net worker".into())
++            .spawn(|| self.work())
++            .unwrap();
++    }
++
++    fn work(mut self) {
++        #[cfg(target_os = "macos")]
++        {
++            unsafe extern "C" {
++                fn pthread_set_qos_class_self_np(qos: u32, relpri: i32) -> i32;
++            }
++            const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
++            unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
++        }
++        let tx_fd = self.tx_event.as_raw_fd();
++        let rx_fd = self.rx_event.as_raw_fd();
++        let mut epoll = Epoll::new().unwrap();
++        for fd in [tx_fd, rx_fd] {
++            epoll
++                .ctl(
++                    ControlOperation::Add,
++                    fd,
++                    &EpollEvent::new(EventSet::IN, fd as u64),
++                )
++                .unwrap();
++        }
++        let mut events = vec![EpollEvent::new(EventSet::empty(), 0); 4];
++        loop {
++            let n = match epoll.wait(events.len(), -1, &mut events) {
++                Ok(n) => n,
++                Err(e) => {
++                    log::debug!("net worker: epoll wait: {e}");
++                    continue;
++                }
++            };
++            for ev in &events[..n] {
++                if ev.fd() == tx_fd {
++                    let _ = self.tx_event.read();
++                    self.process_tx();
++                } else if ev.fd() == rx_fd {
++                    let _ = self.rx_event.read();
++                    self.net.refill();
++                }
++            }
++        }
++    }
++
++    pub(crate) fn process_tx(&mut self) {
++        let shared = self.tx.clone();
++        let mut guard = shared.lock().unwrap();
++        let tx = &mut *guard;
++        loop {
++            if tx.q.queue.disable_notification(&self.mem).is_err() {
++                return;
++            }
++            let mut used = false;
++            while let Some(head) = tx.q.queue.pop(&self.mem) {
++                let index = head.index;
++                read_chain(head, &mut tx.chain);
++                let total = tx
++                    .chain
++                    .iter()
++                    .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l));
++                let result = match total {
++                    Some(len) if len > VNET_HDR_LEN && len <= MAX_BUFFER_SIZE => {
++                        if frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0)
++                            && !tx.host_iov.0.is_empty()
++                        {
++                            self.net.send(&tx.host_iov.0)
++                        } else {
++                            self.send_copy(&tx.chain)
++                        }
++                    }
++                    _ => Err(WriteError::Internal(nix::Error::EINVAL)),
++                };
++                if let Err(e) = result {
++                    log::error!("Dropping a frame the network stack refused: {e:?}");
++                }
++                if let Err(e) = tx.q.queue.add_used(&self.mem, index, 0) {
++                    log::error!("net: failed to add used buffer: {e:?}");
++                }
++                used = true;
++            }
++            if used && tx.q.queue.needs_notification(&self.mem).unwrap_or(true) {
++                let _ = self.interrupt.try_signal_used_queue();
++            }
++            if !tx.q.queue.enable_notification(&self.mem).unwrap_or(false) {
++                return;
++            }
++        }
++    }
++
++    /// Send a frame through a copy, for buffers [`frame_iovecs`] can't map.
++    fn send_copy(&mut self, chain: &[(vm_memory::GuestAddress, usize)]) -> Result<(), WriteError> {
++        let Some(len) = chain
++            .iter()
++            .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l))
++        else {
++            return Err(WriteError::Internal(nix::Error::EINVAL));
++        };
++        if len <= VNET_HDR_LEN || len > MAX_BUFFER_SIZE {
++            return Err(WriteError::Internal(nix::Error::EINVAL));
++        }
++        self.copy_buf.resize(len, 0);
++        let mut off = 0;
++        for &(addr, l) in chain {
++            self.mem
++                .read_slice(&mut self.copy_buf[off..off + l], addr)
++                .map_err(|_| WriteError::Internal(nix::Error::EFAULT))?;
++            off += l;
++        }
++        let iov = [libc::iovec {
++            iov_base: self.copy_buf[VNET_HDR_LEN..].as_mut_ptr() as *mut libc::c_void,
++            iov_len: len - VNET_HDR_LEN,
++        }];
++        self.net.send(&iov)
++    }
++}
+diff --git a/src/devices/src/virtio/net/worker/mod.rs b/src/devices/src/virtio/net/worker/mod.rs
+index a723a3ab..b0d5aade 100644
+--- a/src/devices/src/virtio/net/worker/mod.rs
++++ b/src/devices/src/virtio/net/worker/mod.rs
+@@ -1,6 +1,14 @@
+ #[cfg(unix)]
++pub(crate) mod inline_tx;
++#[cfg(unix)]
++mod inproc;
++#[cfg(unix)]
+ mod unix;
+ #[cfg(unix)]
++pub use inline_tx::InlineTx;
++#[cfg(unix)]
++pub use inproc::InprocWorker;
++#[cfg(unix)]
+ pub use unix::NetWorker;
+ 
+ #[cfg(windows)]
+diff --git a/src/devices/src/virtio/net/worker/unix.rs b/src/devices/src/virtio/net/worker/unix.rs
+index 8e821e95..74ff515e 100644
+--- a/src/devices/src/virtio/net/worker/unix.rs
++++ b/src/devices/src/virtio/net/worker/unix.rs
+@@ -1,10 +1,14 @@
+ use std::cmp;
+ use std::os::fd::AsRawFd;
+ use std::result;
++use std::sync::{Arc, Mutex};
+ use std::thread;
+ 
+ use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
++use vm_memory::{Bytes, GuestMemoryMmap};
++
++use super::inline_tx::{InlineTx, TxShared, TxSink, frame_iovecs, read_chain};
++use utils::eventfd::EventFd;
+ 
+ use crate::virtio::net::backend::ConnectError;
+ use crate::virtio::net::backend::{NetBackend, ReadError, WriteError};
+@@ -21,7 +25,8 @@ use std::os::fd::RawFd;
+ 
+ pub struct NetWorker {
+     rx_q: DeviceQueue,
+-    tx_q: DeviceQueue,
++    tx: Arc<Mutex<TxShared>>,
++    tx_event: Arc<EventFd>,
+     interrupt: InterruptTransport,
+ 
+     mem: GuestMemoryMmap,
+@@ -31,7 +36,6 @@ pub struct NetWorker {
+     rx_frame_buf_len: usize,
+     rx_has_deferred_frame: bool,
+ 
+-    tx_iovec: Vec<(GuestAddress, usize)>,
+     tx_frame_buf: [u8; MAX_BUFFER_SIZE],
+     tx_frame_len: usize,
+     tx_has_deferred_frame: bool,
+@@ -58,6 +62,7 @@ impl NetWorker {
+             VirtioNetBackend::UnixgramPath(path, vfkit_magic, vnet_hdr) => {
+                 Box::new(Unixgram::open(path.clone(), *vfkit_magic, *vnet_hdr)?)
+             }
++            VirtioNetBackend::InProcess(_) => unreachable!("in-process backends use InprocWorker"),
+             #[cfg(target_os = "linux")]
+             VirtioNetBackend::Tap(tap_name) => {
+                 Box::new(Tap::new(tap_name.clone(), _vnet_features)?)
+@@ -66,7 +71,8 @@ impl NetWorker {
+ 
+         Ok(Self {
+             rx_q,
+-            tx_q,
++            tx_event: tx_q.event.clone(),
++            tx: Arc::new(Mutex::new(TxShared::new(tx_q, QUEUE_SIZE as usize))),
+ 
+             mem,
+             backend,
+@@ -78,15 +84,29 @@ impl NetWorker {
+ 
+             tx_frame_buf: [0u8; MAX_BUFFER_SIZE],
+             tx_frame_len: 0,
+-            tx_iovec: Vec::with_capacity(QUEUE_SIZE as usize),
+             tx_has_deferred_frame: false,
+         })
+     }
+ 
++    /// Lets vCPU threads send small frames on a transmit kick, if the
++    /// backend can be sent on from two threads.
++    pub fn inline_tx(&self) -> Option<InlineTx> {
++        let socket = self.backend.inline_tx_socket()?;
++        Some(InlineTx::new(
++            self.tx.clone(),
++            TxSink::Socket(socket),
++            self.mem.clone(),
++            self.interrupt.clone(),
++        ))
++    }
++
+     pub fn run(self) {
+         thread::Builder::new()
+             .name("virtio-net worker".into())
+-            .spawn(|| self.work())
++            .spawn(|| {
++                set_interactive_qos();
++                self.work()
++            })
+             .unwrap();
+     }
+ 
+@@ -95,7 +115,7 @@ impl NetWorker {
+         const TX_TIMER_FD: RawFd = -2;
+ 
+         let virtq_rx_ev_fd = self.rx_q.event.as_raw_fd();
+-        let virtq_tx_ev_fd = self.tx_q.event.as_raw_fd();
++        let virtq_tx_ev_fd = self.tx_event.as_raw_fd();
+         let backend_socket = self.backend.raw_socket_fd();
+ 
+         let mut epoll = Epoll::new().unwrap();
+@@ -196,7 +216,7 @@ impl NetWorker {
+     }
+ 
+     fn process_tx_queue_event(&mut self) {
+-        match self.tx_q.event.read() {
++        match self.tx_event.read() {
+             Ok(_) => self.process_tx_loop(),
+             Err(e) => {
+                 log::error!("Failed to get tx queue event from queue: {e:?}");
+@@ -262,6 +282,27 @@ impl NetWorker {
+     }
+ 
+     fn process_rx(&mut self) -> result::Result<(), RxError> {
++        loop {
++            let result = self.process_rx_once();
++            if !self.rx_has_deferred_frame {
++                return result;
++            }
++            // Out of guest buffers. The guest kicks for new ones only if
++            // avail_event points past what we consumed; arming it before
++            // consuming (as the socket path does) leaves it stale, and with
++            // the socket full nothing else would wake us.
++            match self.rx_q.queue.enable_notification(&self.mem) {
++                Ok(true) => continue,
++                Ok(false) => return result,
++                Err(e) => {
++                    error!("error enabling queue notifications: {e:?}");
++                    return result;
++                }
++            }
++        }
++    }
++
++    fn process_rx_once(&mut self) -> result::Result<(), RxError> {
+         // if we have a deferred frame we try to process it first,
+         // if that is not possible, we don't continue processing other frames
+         let mut signal_queue = false;
+@@ -280,6 +321,10 @@ impl NetWorker {
+                 Ok(()) => {
+                     if self.write_frame_to_guest() {
+                         signal_queue = true;
++                        if self.rx_q.queue.event_idx_enabled() {
++                            signal_queue = false;
++                            self.signal_rx_if_needed()?;
++                        }
+                     } else {
+                         self.rx_has_deferred_frame = true;
+                         break Ok(());
+@@ -292,6 +337,7 @@ impl NetWorker {
+ 
+         // At this point we processed as many Rx frames as possible.
+         // We have to wake the guest if at least one descriptor chain has been used.
++        // With EVENT_IDX the guest was already woken frame by frame as it asked.
+         if signal_queue {
+             self.interrupt
+                 .try_signal_used_queue()
+@@ -301,11 +347,31 @@ impl NetWorker {
+         result
+     }
+ 
++    /// Interrupt the guest if it asked to be woken at this point of the used
++    /// ring (EVENT_IDX). Done per frame rather than once per burst, so the
++    /// guest starts draining the ring while it is still being filled instead
++    /// of only after it ran out of buffers.
++    fn signal_rx_if_needed(&mut self) -> result::Result<(), RxError> {
++        let needed = self
++            .rx_q
++            .queue
++            .needs_notification(&self.mem)
++            .unwrap_or(true);
++        if needed {
++            self.interrupt
++                .try_signal_used_queue()
++                .map_err(RxError::DeviceError)?;
++        }
++        Ok(())
++    }
++
+     fn process_tx_loop(&mut self) {
++        let shared = self.tx.clone();
++        let mut tx = shared.lock().unwrap();
+         loop {
+-            self.tx_q.queue.disable_notification(&self.mem).unwrap();
++            tx.q.queue.disable_notification(&self.mem).unwrap();
+ 
+-            let result = self.process_tx();
++            let result = self.process_tx(&mut tx);
+             self.tx_has_deferred_frame = matches!(
+                 result,
+                 Err(TxError::Backend(
+@@ -318,7 +384,7 @@ impl NetWorker {
+                 log::error!("Failed to process tx: {e:?}");
+             }
+ 
+-            let has_new_entries = self.tx_q.queue.enable_notification(&self.mem).unwrap();
++            let has_new_entries = tx.q.queue.enable_notification(&self.mem).unwrap();
+             // A failed continuation cannot consume the next descriptor until
+             // the buffered frame is finished; retrying here would spin.
+             let continuation_failed = result.is_err() && self.backend.has_unfinished_write();
+@@ -328,8 +394,8 @@ impl NetWorker {
+         }
+     }
+ 
+-    fn process_tx(&mut self) -> result::Result<(), TxError> {
+-        let tx_queue = &mut self.tx_q.queue;
++    fn process_tx(&mut self, tx: &mut TxShared) -> result::Result<(), TxError> {
++        let tx_queue = &mut tx.q.queue;
+ 
+         if self.backend.has_unfinished_write() {
+             self.backend
+@@ -342,21 +408,37 @@ impl NetWorker {
+ 
+         while let Some(head) = tx_queue.pop(&self.mem) {
+             let head_index = head.index;
+-            let mut next_desc = Some(head);
+-
+-            self.tx_iovec.clear();
+-            while let Some(desc) = next_desc {
+-                if desc.is_write_only() {
+-                    self.tx_iovec.clear();
+-                    break;
++            read_chain(head, &mut tx.chain);
++
++            // Send straight from guest memory when the backend can, which
++            // saves copying every frame through tx_frame_buf.
++            if frame_iovecs(&self.mem, &tx.chain, &mut tx.host_iov.0) {
++                let written = if tx.host_iov.0.is_empty() {
++                    Some(Err(WriteError::Internal(nix::Error::EINVAL)))
++                } else {
++                    self.backend.write_frame_iov(&tx.host_iov.0)
++                };
++                if let Some(written) = written {
++                    match written {
++                        Ok(()) => {}
++                        Err(WriteError::NothingWritten) => {
++                            tx_queue.undo_pop();
++                            result = Err(TxError::Backend(WriteError::NothingWritten));
++                            break;
++                        }
++                        Err(e) => log::error!("Dropping a frame the backend refused: {e:?}"),
++                    }
++                    tx_queue
++                        .add_used(&self.mem, head_index, 0)
++                        .map_err(TxError::QueueError)?;
++                    raise_irq = true;
++                    continue;
+                 }
+-                self.tx_iovec.push((desc.addr, desc.len as usize));
+-                next_desc = desc.next_descriptor();
+             }
+ 
+             // Copy buffer from across multiple descriptors.
+             let mut read_count = 0;
+-            for (desc_addr, desc_len) in self.tx_iovec.drain(..) {
++            for &(desc_addr, desc_len) in &tx.chain {
+                 let limit = cmp::min(read_count + desc_len, self.tx_frame_buf.len());
+ 
+                 let read_result = self
+@@ -503,5 +585,19 @@ impl NetWorker {
+     }
+ }
+ 
++/// Keep the worker off the efficiency cores: every frame between the guest
++/// and the network proxy passes through this one thread.
++fn set_interactive_qos() {
++    #[cfg(target_os = "macos")]
++    {
++        unsafe extern "C" {
++            fn pthread_set_qos_class_self_np(qos: u32, relpri: i32) -> i32;
++        }
++        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
++        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
++    }
++}
++
+ #[cfg(test)]
++#[path = "unix_tests.rs"]
+ mod tests;
+diff --git a/src/devices/src/virtio/net/worker/unix_tests.rs b/src/devices/src/virtio/net/worker/unix_tests.rs
+new file mode 100644
+index 00000000..276665cd
+--- /dev/null
++++ b/src/devices/src/virtio/net/worker/unix_tests.rs
+@@ -0,0 +1,279 @@
++use std::os::fd::{AsRawFd, OwnedFd};
++use std::sync::{Arc, Mutex};
++
++use nix::sys::socket::{
++    AddressFamily, MsgFlags, SockFlag, SockType, recv, send, setsockopt, socketpair, sockopt,
++};
++use utils::eventfd::{EFD_NONBLOCK, EventFd};
++use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
++
++use super::super::inline_tx::INLINE_TX_MAX;
++use super::NetWorker;
++use crate::virtio::device::{InterruptHandler, InterruptType};
++use crate::virtio::net::VNET_HDR_LEN;
++use crate::virtio::net::device::VirtioNetBackend;
++use crate::virtio::queue::tests::VirtQueue;
++use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
++use crate::virtio::{DeviceQueue, InterruptTransport};
++
++const RX_BUFFERS: u64 = 0x10000;
++const BUF_LEN: u32 = 0x1000;
++const TX_BUFFERS: u64 = 0x20000;
++
++/// Records the used index of the rx ring each time the guest is interrupted.
++struct Recorder {
++    mem: GuestMemoryMmap,
++    used_idx: GuestAddress,
++    seen: Mutex<Vec<u16>>,
++}
++
++impl InterruptHandler for Recorder {
++    fn try_signal(&self, _: InterruptType) -> Result<(), crate::Error> {
++        let idx: u16 = self.mem.read_obj(self.used_idx).unwrap();
++        self.seen.lock().unwrap().push(idx);
++        Ok(())
++    }
++}
++
++struct Harness<'a> {
++    rxq: VirtQueue<'a>,
++    txq: VirtQueue<'a>,
++    worker: NetWorker,
++    peer: OwnedFd,
++    irqs: Arc<Recorder>,
++}
++
++/// A worker on a datagram socketpair whose rx ring has `posted` writable
++/// buffers out of `size` slots, with EVENT_IDX negotiated.
++fn harness(mem: &GuestMemoryMmap, size: u16, posted: u16) -> Harness<'_> {
++    let rxq = VirtQueue::new(GuestAddress(0), mem, size);
++    let txq = VirtQueue::new(GuestAddress(0x8000), mem, size);
++    for i in 0..posted {
++        post(&rxq, i);
++    }
++    rxq.avail.idx.set(posted);
++
++    let mut rx = rxq.create_queue();
++    rx.set_event_idx(true);
++    let mut tx = txq.create_queue();
++    tx.set_event_idx(true);
++    let irqs = Arc::new(Recorder {
++        mem: mem.clone(),
++        used_idx: rxq.used.idx.location,
++        seen: Mutex::new(Vec::new()),
++    });
++    let (ours, peer) = socketpair(
++        AddressFamily::Unix,
++        SockType::Datagram,
++        None,
++        SockFlag::empty(),
++    )
++    .unwrap();
++    // As Unixgram::open does: on macOS the send buffer caps a datagram.
++    setsockopt(&ours, sockopt::SndBuf, &0x10000).unwrap();
++    setsockopt(&peer, sockopt::RcvBuf, &0x40000).unwrap();
++    let worker = NetWorker::new(
++        DeviceQueue::new(rx, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
++        DeviceQueue::new(tx, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
++        InterruptTransport::from_handler(irqs.clone()),
++        mem.clone(),
++        0,
++        &VirtioNetBackend::UnixgramFd(ours.into(), false),
++    )
++    .unwrap();
++    Harness {
++        rxq,
++        txq,
++        worker,
++        peer,
++        irqs,
++    }
++}
++
++/// Post rx buffer `i` in descriptor `i` and avail slot `i`.
++fn post(rxq: &VirtQueue, i: u16) {
++    let addr = RX_BUFFERS + u64::from(i) * u64::from(BUF_LEN);
++    rxq.dtable[i as usize].set(addr, BUF_LEN, VIRTQ_DESC_F_WRITE, 0);
++    rxq.avail.ring[i as usize].set(i);
++}
++
++fn send_frames(peer: &OwnedFd, n: usize) {
++    for i in 0..n {
++        let frame = [i as u8; 100];
++        send(peer.as_raw_fd(), &frame, MsgFlags::empty()).unwrap();
++    }
++}
++
++fn memory() -> GuestMemoryMmap {
++    GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap()
++}
++
++#[test]
++fn rx_rearms_guest_kick_after_running_out_of_buffers() {
++    let mem = memory();
++    let mut h = harness(&mem, 8, 2);
++    send_frames(&h.peer, 3);
++
++    h.worker.process_backend_socket_readable();
++
++    assert_eq!(h.rxq.used.idx.get(), 2);
++    assert!(h.worker.rx_has_deferred_frame);
++    // The guest must kick when it posts the next buffer (avail index 2).
++    // Armed before the two buffers were consumed, avail_event would still
++    // be 0 and the guest would never kick: with the socket drained into a
++    // deferred frame, nothing would wake the worker again.
++    assert_eq!(h.rxq.used.event.get(), 2);
++
++    post(&h.rxq, 2);
++    h.rxq.avail.idx.set(3);
++    h.worker.rx_q.event.write(1).unwrap();
++    h.worker.process_rx_queue_event();
++    assert_eq!(h.rxq.used.idx.get(), 3);
++    assert!(!h.worker.rx_has_deferred_frame);
++    let third = mem.read_obj::<u8>(GuestAddress(
++        RX_BUFFERS + 2 * u64::from(BUF_LEN) + VNET_HDR_LEN as u64,
++    ));
++    assert_eq!(third.unwrap(), 2);
++}
++
++#[test]
++fn rx_interrupts_as_soon_as_the_guest_asks() {
++    let mem = memory();
++    let h = &mut harness(&mem, 8, 4);
++    // used_event 0: interrupt once the first buffer is used.
++    h.rxq.avail.event.set(0);
++    send_frames(&h.peer, 4);
++    h.worker.process_backend_socket_readable();
++    assert_eq!(h.rxq.used.idx.get(), 4);
++    // Woken after the first frame, not after the whole burst, so the guest
++    // drains the ring while it is being filled.
++    assert_eq!(*h.irqs.seen.lock().unwrap(), [1]);
++}
++
++#[test]
++fn rx_does_not_interrupt_a_guest_that_is_polling() {
++    let mem = memory();
++    let h = &mut harness(&mem, 8, 4);
++    // The guest is in NAPI and asked to be woken only past index 6.
++    h.rxq.avail.event.set(6);
++    send_frames(&h.peer, 3);
++    h.worker.process_backend_socket_readable();
++    assert_eq!(h.rxq.used.idx.get(), 3);
++    assert!(h.irqs.seen.lock().unwrap().is_empty());
++}
++
++/// Queue `frame` for transmit behind a virtio-net header, split over the
++/// descriptors `first..first + parts` (the header split too), in avail slot
++/// `slot`.
++fn queue_tx(
++    mem: &GuestMemoryMmap,
++    txq: &VirtQueue,
++    slot: u16,
++    first: u16,
++    frame: &[u8],
++    parts: u16,
++) {
++    let mut bytes = vec![0u8; VNET_HDR_LEN];
++    bytes.extend_from_slice(frame);
++    let chunk = bytes.len().div_ceil(parts as usize).max(1);
++    for (k, part) in bytes.chunks(chunk).enumerate() {
++        let d = first + k as u16;
++        let addr = TX_BUFFERS + u64::from(d) * 0x2000;
++        mem.write_slice(part, GuestAddress(addr)).unwrap();
++        let last = (k + 1) * chunk >= bytes.len();
++        let flags = if last { 0 } else { VIRTQ_DESC_F_NEXT };
++        txq.dtable[d as usize].set(addr, part.len() as u32, flags, d + 1);
++    }
++    txq.avail.ring[slot as usize].set(first);
++    txq.avail.idx.set(slot + 1);
++}
++
++fn received(peer: &OwnedFd) -> Vec<Vec<u8>> {
++    let mut out = Vec::new();
++    let mut buf = vec![0u8; 0x10000];
++    while let Ok(n) = recv(peer.as_raw_fd(), &mut buf, MsgFlags::MSG_DONTWAIT) {
++        out.push(buf[..n].to_vec());
++    }
++    out
++}
++
++fn tx_memory() -> GuestMemoryMmap {
++    GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40000)]).unwrap()
++}
++
++#[test]
++fn tx_sends_a_scattered_frame_without_its_header() {
++    let mem = tx_memory();
++    let mut h = harness(&mem, 8, 0);
++    // Five parts of 220 bytes: the 12-byte header and the frame both span
++    // descriptors only at the first boundary.
++    let frame: Vec<u8> = (0..1088u32).map(|i| i as u8).collect();
++    queue_tx(&mem, &h.txq, 0, 0, &frame, 5);
++    h.worker.process_tx_loop();
++    assert_eq!(received(&h.peer), [frame]);
++    assert_eq!(h.txq.used.idx.get(), 1);
++}
++
++#[test]
++fn inline_kick_sends_small_frames_in_order() {
++    let mem = tx_memory();
++    let h = harness(&mem, 8, 0);
++    let inline = h
++        .worker
++        .inline_tx()
++        .expect("a datagram backend sends inline");
++    queue_tx(&mem, &h.txq, 0, 0, &[1u8; 60], 1);
++    queue_tx(&mem, &h.txq, 1, 1, &[2u8; 1500], 2);
++    assert!(inline.kick());
++    assert_eq!(received(&h.peer), [vec![1u8; 60], vec![2u8; 1500]]);
++    assert_eq!(h.txq.used.idx.get(), 2);
++}
++
++#[test]
++fn inline_kick_leaves_large_frames_to_the_worker() {
++    let mem = tx_memory();
++    let mut h = harness(&mem, 8, 0);
++    let inline = h.worker.inline_tx().unwrap();
++    let large = vec![3u8; INLINE_TX_MAX + 1];
++    queue_tx(&mem, &h.txq, 0, 0, &[1u8; 60], 1);
++    queue_tx(&mem, &h.txq, 1, 1, &large, 2);
++    queue_tx(&mem, &h.txq, 2, 3, &[2u8; 60], 1);
++    // The small frame ahead of the large one goes; the rest keeps its order
++    // for the worker.
++    assert!(!inline.kick());
++    assert_eq!(received(&h.peer), [vec![1u8; 60]]);
++    assert_eq!(h.txq.used.idx.get(), 1);
++    h.worker.process_tx_loop();
++    assert_eq!(received(&h.peer), [large, vec![2u8; 60]]);
++    assert_eq!(h.txq.used.idx.get(), 3);
++}
++
++#[test]
++fn inline_kick_does_not_wait_for_the_worker() {
++    let mem = tx_memory();
++    let h = harness(&mem, 8, 0);
++    let inline = h.worker.inline_tx().unwrap();
++    queue_tx(&mem, &h.txq, 0, 0, &[1u8; 60], 1);
++    let held = h.worker.tx.lock().unwrap();
++    assert!(!inline.kick());
++    drop(held);
++    assert!(received(&h.peer).is_empty());
++    assert_eq!(h.txq.used.idx.get(), 0);
++}
++
++#[test]
++fn inline_kick_hands_a_full_socket_to_the_worker() {
++    let mem = tx_memory();
++    let mut h = harness(&mem, 8, 0);
++    let inline = h.worker.inline_tx().unwrap();
++    let fd = h.worker.backend.raw_socket_fd();
++    while send(fd, &[0u8; 1000], MsgFlags::MSG_DONTWAIT).is_ok() {}
++    queue_tx(&mem, &h.txq, 0, 0, &[7u8; 60], 1);
++    assert!(!inline.kick());
++    assert_eq!(h.txq.used.idx.get(), 0);
++    let backlog = received(&h.peer);
++    assert!(backlog.iter().all(|f| f.len() == 1000));
++    h.worker.process_tx_loop();
++    assert_eq!(received(&h.peer), [vec![7u8; 60]]);
++    assert_eq!(h.txq.used.idx.get(), 1);
++}

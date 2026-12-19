@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vm_memory::ByteValued;
 
@@ -52,6 +52,11 @@ struct ZCReader<'a>(Reader<'a>);
 impl ZeroCopyReader for ZCReader<'_> {
     fn read_to(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
         self.0.read_to_at(f, count, off)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn append_to(&mut self, f: &File, count: usize) -> io::Result<usize> {
+        self.0.append_to(f, count)
     }
 }
 
@@ -138,15 +143,13 @@ impl<F: FileSystem + Sync> Server<F> {
             .note_entry(parent, name, nodeid, dev, st.st_ino, dir);
     }
 
-    #[cfg(any(test, feature = "fuzz"))]
     #[allow(clippy::cognitive_complexity)]
     pub fn handle_message(
         &self,
         mut r: Reader,
         w: Writer,
         allow_idmap: bool,
-        shm_region: &Option<VirtioShmRegion>,
-        exit_code: &Arc<AtomicI32>,
+        shm_region: Option<&VirtioShmRegion>,
         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
     ) -> Result<usize> {
         let in_header: InHeader = r.read_obj().map_err(Error::DecodeMessage)?;
@@ -157,7 +160,6 @@ impl<F: FileSystem + Sync> Server<F> {
             w,
             allow_idmap,
             shm_region,
-            exit_code,
             #[cfg(target_os = "macos")]
             map_sender,
         )
@@ -171,8 +173,7 @@ impl<F: FileSystem + Sync> Server<F> {
         r: Reader,
         w: Writer,
         allow_idmap: bool,
-        shm_region: &Option<VirtioShmRegion>,
-        exit_code: &Arc<AtomicI32>,
+        shm_region: Option<&VirtioShmRegion>,
         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
     ) -> Result<usize> {
         if in_header.len > (MAX_BUFFER_SIZE + BUFFER_HEADER_SIZE) {
@@ -253,7 +254,7 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Interrupt as u32 => self.interrupt(in_header),
             x if x == Opcode::Bmap as u32 => self.bmap(in_header, r, w),
             x if x == Opcode::Destroy as u32 => self.destroy(),
-            x if x == Opcode::Ioctl as u32 => self.ioctl(in_header, r, w, exit_code),
+            x if x == Opcode::Ioctl as u32 => self.ioctl(in_header, r, w),
             x if x == Opcode::Poll as u32 => self.poll(in_header, r, w),
             x if x == Opcode::NotifyReply as u32 => self.notify_reply(in_header, r, w),
             x if x == Opcode::BatchForget as u32 => self.batch_forget(in_header, r, w),
@@ -263,7 +264,7 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Lseek as u32 => self.lseek(in_header, r, w),
             x if x == Opcode::CopyFileRange as u32 => self.copyfilerange(in_header, r, w),
             x if x == Opcode::SetupMapping as u32 => {
-                if let Some(shm) = shm_region.as_ref() {
+                if let Some(shm) = shm_region {
                     #[cfg(any(target_os = "linux", target_os = "windows"))]
                     let shm_base_addr = shm.host_addr;
                     #[cfg(target_os = "macos")]
@@ -286,7 +287,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 }
             }
             x if x == Opcode::RemoveMapping as u32 => {
-                if let Some(shm) = shm_region.as_ref() {
+                if let Some(shm) = shm_region {
                     #[cfg(any(target_os = "linux", target_os = "windows"))]
                     let shm_base_addr = shm.host_addr;
                     #[cfg(target_os = "macos")]
@@ -1107,6 +1108,9 @@ impl<F: FileSystem + Sync> Server<F> {
         if !allow_idmap {
             supported.remove(FsOptions::ALLOW_IDMAP);
         }
+        if cfg!(target_os = "windows") {
+            supported |= FsOptions::SECURITY_CTX;
+        }
 
         let flags_64 = ((flags2 as u64) << 32) | (flags as u64);
         let capable = FsOptions::from_bits_truncate(flags_64);
@@ -1408,13 +1412,7 @@ impl<F: FileSystem + Sync> Server<F> {
         Ok(0)
     }
 
-    fn ioctl(
-        &self,
-        in_header: InHeader,
-        mut r: Reader,
-        w: Writer,
-        exit_code: &Arc<AtomicI32>,
-    ) -> Result<usize> {
+    fn ioctl(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let IoctlIn {
             fh,
             flags,
@@ -1433,7 +1431,6 @@ impl<F: FileSystem + Sync> Server<F> {
             arg,
             in_size,
             out_size,
-            exit_code,
         ) {
             Ok(data) => {
                 let out = IoctlOut {
@@ -2222,13 +2219,11 @@ mod tests {
             .unwrap();
         let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)]).unwrap();
         let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
-        let exit_code = Arc::new(AtomicI32::new(0));
         let res = server.handle_message(
             r,
             w,
             false,
-            &None,
-            &exit_code,
+            None,
             #[cfg(target_os = "macos")]
             &None,
         );
@@ -2457,7 +2452,6 @@ mod tests {
     #[test]
     fn variable_length_opcodes_reject_oversized_or_truncated_lengths_without_oom() {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
-        let exit_code = Arc::new(AtomicI32::new(0));
         let shm = Some(VirtioShmRegion {
             host_addr: 0,
             guest_addr: 0x1000_0000,
@@ -2484,8 +2478,7 @@ mod tests {
                     r,
                     w,
                     false,
-                    &shm,
-                    &exit_code,
+                    shm.as_ref(),
                     #[cfg(target_os = "macos")]
                     &None,
                 )
@@ -2579,7 +2572,6 @@ mod tests {
     #[test]
     fn read_and_readdir_reject_short_writer_without_panicking() {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
-        let exit_code = Arc::new(AtomicI32::new(0));
         let s = make_server();
 
         for wlen in [0u32, 8, 15] {
@@ -2636,8 +2628,7 @@ mod tests {
                     r,
                     w,
                     false,
-                    &None,
-                    &exit_code,
+                    None,
                     #[cfg(target_os = "macos")]
                     &None,
                 );
@@ -2669,7 +2660,6 @@ mod tests {
     #[test]
     fn fallocate_setupmapping_removemapping_and_setattr_reject_overflow_without_panicking() {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
-        let exit_code = Arc::new(AtomicI32::new(0));
         let shm = Some(VirtioShmRegion {
             host_addr: 0x1_0000_0000,
             guest_addr: 0x2_0000_0000,
@@ -2694,8 +2684,7 @@ mod tests {
                 r,
                 w,
                 false,
-                &shm,
-                &exit_code,
+                shm.as_ref(),
                 #[cfg(target_os = "macos")]
                 &None,
             );
@@ -2816,7 +2805,7 @@ mod tests {
         std::fs::write(cloud.join("doc2"), b"2").unwrap();
 
         let cfg = Config {
-            root_dir: dir.0.to_str().unwrap().to_string(),
+            root_dir: dir.0.clone(),
             ..Default::default()
         };
         let fs = PassthroughFs::new(cfg, Arc::new(InodeAllocator::new())).unwrap();
@@ -2824,7 +2813,6 @@ mod tests {
         let s = Server::with_policy(fs, Arc::clone(&policy));
 
         let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0x1000), 0x10000)]).unwrap();
-        let exit_code = Arc::new(AtomicI32::new(0));
         let dispatch = |opcode: Opcode, nodeid: u64, body: &[u8]| {
             let req_len = (size_of::<InHeader>() + body.len()) as u32;
             let header = InHeader {
@@ -2839,7 +2827,7 @@ mod tests {
                 .unwrap();
             let r = Reader::from_guest_buffers(&mem, [(GuestAddress(0x1000), req_len)]).unwrap();
             let w = Writer::from_guest_buffers(&mem, [(GuestAddress(0x4000), 0x1000)]).unwrap();
-            s.handle_message(r, w, false, &None, &exit_code, &None)
+            s.handle_message(r, w, false, None, &None)
                 .unwrap();
             let out: OutHeader = mem.read_obj(GuestAddress(0x4000)).unwrap();
             let entry: EntryOut = mem

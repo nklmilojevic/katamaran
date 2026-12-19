@@ -11,13 +11,14 @@
 use std::io;
 use std::num::Wrapping;
 
+use super::super::defs::uapi;
 use super::super::packet::VsockPacket;
 use super::{AsRawFd, ProxyStatus, RecvPkt, UnixProxy};
 
 /// Guest buffers per `recvmsg`: about 230 KiB with Linux's buffer size.
 const BATCH: usize = 64;
 
-fn recv_into(fd: libc::c_int, iov: &mut [libc::iovec]) -> RecvPkt {
+fn recv_into(fd: libc::c_int, iov: &mut [libc::iovec]) -> io::Result<RecvPkt> {
     // SAFETY: a zeroed msghdr is valid; it points at `iov`, which lives
     // across the call, and every iovec points at writable guest memory.
     let n = unsafe {
@@ -27,12 +28,15 @@ fn recv_into(fd: libc::c_int, iov: &mut [libc::iovec]) -> RecvPkt {
         libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT)
     };
     match n {
-        n if n > 0 => RecvPkt::Read(n as usize),
-        0 => RecvPkt::Eof,
-        _ => match io::Error::last_os_error().raw_os_error() {
-            Some(libc::EAGAIN) | Some(libc::EINTR) => RecvPkt::Error,
-            _ => RecvPkt::Close,
-        },
+        n if n > 0 => Ok(RecvPkt::Read(n as usize)),
+        0 => Ok(RecvPkt::Close),
+        _ => {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(RecvPkt::Error),
+                _ => Err(err),
+            }
+        }
     }
 }
 
@@ -60,7 +64,7 @@ pub(crate) fn recv_pkts(proxy: &mut UnixProxy) -> (bool, bool) {
     let mut queue = queue.lock().unwrap();
     let fd = proxy.fd.as_raw_fd();
 
-    loop {
+    while !proxy.host_read_closed {
         let credit = proxy.peer_avail_credit();
         if credit == 0 {
             wait_credit = true;
@@ -70,21 +74,31 @@ pub(crate) fn recv_pkts(proxy: &mut UnixProxy) -> (bool, bool) {
         let mut room = credit;
         let mut pkts: Vec<(u16, VsockPacket)> = Vec::with_capacity(BATCH);
         let mut iov: Vec<libc::iovec> = Vec::with_capacity(BATCH);
+        let mut queue_empty = false;
         while pkts.len() < BATCH && room > 0 {
             let Some(head) = queue.pop(&proxy.mem) else {
+                queue_empty = true;
                 break;
             };
             let mut pkt = match VsockPacket::from_rx_virtq_head(&head) {
                 Ok(pkt) => pkt,
                 Err(e) => {
                     debug!("recv_pkts: RX queue error: {e:?}");
-                    queue.undo_pop();
-                    break;
+                    wait_credit = true;
+                    have_used = true;
+                    if let Err(e) = queue.add_used(&proxy.mem, head.index, 0) {
+                        error!("failed to add used elements to the queue: {e:?}");
+                    }
+                    continue;
                 }
             };
             let Some(buf) = pkt.buf_mut().filter(|b| !b.is_empty()) else {
-                queue.undo_pop();
-                break;
+                wait_credit = true;
+                have_used = true;
+                if let Err(e) = queue.add_used(&proxy.mem, head.index, 0) {
+                    error!("failed to add used elements to the queue: {e:?}");
+                }
+                continue;
             };
             let len = buf.len().min(room);
             room -= len;
@@ -95,43 +109,72 @@ pub(crate) fn recv_pkts(proxy: &mut UnixProxy) -> (bool, bool) {
             pkts.push((head.index, pkt));
         }
         if pkts.is_empty() {
+            if queue_empty {
+                proxy.rx_starved = true;
+            }
             break;
         }
 
         let capacity = credit - room;
-        let got = match recv_into(fd, &mut iov) {
-            RecvPkt::Read(n) => n,
-            RecvPkt::Eof => {
-                proxy.local_shutdown = true;
-                0
+        match recv_into(fd, &mut iov) {
+            Ok(RecvPkt::Read(got)) => {
+                let sizes: Vec<usize> = iov.iter().map(|v| v.iov_len).collect();
+                let filled = spread(got, &sizes);
+                let used_count = filled.len();
+                let mut iter = pkts.into_iter();
+                for cnt in filled {
+                    let (index, mut pkt) = iter.next().unwrap();
+                    proxy.rx_cnt += Wrapping(cnt as u32);
+                    proxy.init_data_pkt(&mut pkt);
+                    pkt.set_len(cnt as u32);
+                    let len = pkt.finish_rx().unwrap_or(0) as usize;
+                    proxy.push_cnt += Wrapping(len as u32);
+                    if let Err(e) = queue.add_used(&proxy.mem, index, len as u32) {
+                        error!("failed to add used elements to the queue: {e:?}");
+                    }
+                    have_used = true;
+                }
+                for _ in iter {
+                    queue.undo_pop();
+                }
+                if used_count == 0 || got < capacity {
+                    break;
+                }
             }
-            RecvPkt::Close => {
+            Ok(RecvPkt::Close) => {
+                proxy.host_read_closed = true;
+                let mut iter = pkts.into_iter();
+                if let Some((index, mut pkt)) = iter.next() {
+                    proxy.init_data_pkt(&mut pkt);
+                    pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
+                        .set_flags(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)
+                        .set_len(0);
+                    let len = pkt.finish_rx().unwrap_or(0) as usize;
+                    proxy.push_cnt += Wrapping(len as u32);
+                    if let Err(e) = queue.add_used(&proxy.mem, index, len as u32) {
+                        error!("failed to add used elements to the queue: {e:?}");
+                    }
+                    have_used = true;
+                }
+                for _ in iter {
+                    queue.undo_pop();
+                }
+                break;
+            }
+            Ok(RecvPkt::Error | RecvPkt::WaitForCredit | RecvPkt::BadBuffer) => {
+                for _ in 0..pkts.len() {
+                    queue.undo_pop();
+                }
+                break;
+            }
+            Err(e) => {
+                debug!("recv_pkts: socket error: {e}");
                 proxy.status = ProxyStatus::Closed;
-                0
+                for _ in 0..pkts.len() {
+                    queue.undo_pop();
+                }
+                break;
             }
-            RecvPkt::Error | RecvPkt::WaitForCredit => 0,
-        };
-
-        let sizes: Vec<usize> = iov.iter().map(|v| v.iov_len).collect();
-        let filled = spread(got, &sizes);
-        for ((index, pkt), &cnt) in pkts.iter_mut().zip(&filled) {
-            proxy.rx_cnt += Wrapping(cnt as u32);
-            proxy.init_data_pkt(pkt);
-            pkt.set_len(cnt as u32);
-            let len = pkt.hdr().len() + cnt;
-            proxy.push_cnt += Wrapping(len as u32);
-            if let Err(e) = queue.add_used(&proxy.mem, *index, len as u32) {
-                error!("failed to add used elements to the queue: {e:?}");
-            }
-            have_used = true;
-        }
-        for _ in filled.len()..pkts.len() {
-            queue.undo_pop();
-        }
-
-        // A short read means the socket is drained, closed or failed.
-        if got < capacity {
-            break;
         }
     }
 
@@ -166,11 +209,17 @@ mod tests {
         });
         assert!(matches!(
             recv_into(b.as_raw_fd(), &mut iov),
-            RecvPkt::Read(10)
+            Ok(RecvPkt::Read(10))
         ));
         assert_eq!((&x, &y, &z[..2]), (b"abcd", b"efgh", &b"ij"[..]));
-        assert!(matches!(recv_into(b.as_raw_fd(), &mut iov), RecvPkt::Error));
+        assert!(matches!(
+            recv_into(b.as_raw_fd(), &mut iov),
+            Ok(RecvPkt::Error)
+        ));
         drop(a);
-        assert!(matches!(recv_into(b.as_raw_fd(), &mut iov), RecvPkt::Eof));
+        assert!(matches!(
+            recv_into(b.as_raw_fd(), &mut iov),
+            Ok(RecvPkt::Close)
+        ));
     }
 }

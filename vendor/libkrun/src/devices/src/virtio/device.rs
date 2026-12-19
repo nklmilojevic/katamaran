@@ -10,10 +10,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{ActivateResult, Queue, device_status};
+use crate::BusWriteAction;
 use crate::virtio::AsAny;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
-use vm_memory::GuestMemoryMmap;
+use vm_memory::{GuestMemoryMmap, GuestMemoryRegion, GuestRegionMmap};
 
 /// Configuration for a single virtqueue.
 /// This is used by devices to declare their queue requirements,
@@ -22,11 +23,27 @@ use vm_memory::GuestMemoryMmap;
 pub struct QueueConfig {
     /// Maximum size of the queue.
     pub size: u16,
+    /// Notifications must exit to the VMM instead of using ioeventfd.
+    pub synchronous: bool,
+    /// Feature mask required for this queue to be available to the driver.
+    pub required_features: u64,
 }
 
 impl QueueConfig {
     pub const fn new(size: u16) -> Self {
-        Self { size }
+        Self {
+            size,
+            synchronous: false,
+            required_features: 0,
+        }
+    }
+
+    pub const fn new_sync(size: u16, required_features: u64) -> Self {
+        Self {
+            size,
+            synchronous: true,
+            required_features,
+        }
     }
 }
 
@@ -159,9 +176,17 @@ impl VirtioTransportState {
     }
 
     pub(crate) fn queue_max_size(&self, queue_select: u32) -> u16 {
-        self.queue_config
-            .get(queue_select as usize)
-            .map_or(0, |config| config.size)
+        let Some(config) = self.queue_config.get(queue_select as usize) else {
+            return 0;
+        };
+        let required = config.required_features;
+        if required != 0
+            && (self.device_status & device_status::FEATURES_OK == 0
+                || self.locked_device().acked_features() & required != required)
+        {
+            return 0;
+        }
+        config.size
     }
 
     pub(crate) fn with_queue<U, F>(&self, queue_select: u32, default: U, f: F) -> U
@@ -312,6 +337,42 @@ pub struct VirtioShmRegion {
     pub size: usize,
 }
 
+impl From<&GuestRegionMmap> for VirtioShmRegion {
+    fn from(mapping: &GuestRegionMmap) -> Self {
+        Self {
+            host_addr: mapping.as_ptr() as u64,
+            guest_addr: mapping.start_addr().0,
+            size: mapping.size(),
+        }
+    }
+}
+
+#[cfg_attr(any(feature = "tee", feature = "aws-nitro"), allow(dead_code))]
+#[derive(Clone)]
+pub(crate) struct DeviceShm {
+    pub region: VirtioShmRegion,
+    // A worker can outlive its device and the VMM that registered the window.
+    _mapping: Option<Arc<GuestRegionMmap>>,
+}
+
+impl From<Arc<GuestRegionMmap>> for DeviceShm {
+    fn from(mapping: Arc<GuestRegionMmap>) -> Self {
+        Self {
+            region: mapping.as_ref().into(),
+            _mapping: Some(mapping),
+        }
+    }
+}
+
+impl From<VirtioShmRegion> for DeviceShm {
+    fn from(region: VirtioShmRegion) -> Self {
+        Self {
+            region,
+            _mapping: None,
+        }
+    }
+}
+
 /// Trait for virtio devices to be driven by a virtio transport.
 ///
 /// The lifecycle of a virtio device is to be moved to a virtio transport, which will then query the
@@ -423,6 +484,12 @@ pub trait VirtioDevice: AsAny + Send {
 
     /// Get base and size of the SHM region
     fn shm_region(&self) -> Option<&VirtioShmRegion> {
+        None
+    }
+
+    /// Select a synchronous queue handler without executing it under the device lock.
+    /// Reset must invalidate outstanding handlers and wait for active executions.
+    fn sync_queue(&self, _queue_idx: u32) -> Option<Arc<dyn BusWriteAction>> {
         None
     }
 }

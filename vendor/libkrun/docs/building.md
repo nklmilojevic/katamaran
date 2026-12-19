@@ -2,13 +2,37 @@
 
 All builds go through the top-level `Makefile`, which handles feature flag configuration, platform detection, and cross-compilation toolchains.
 
+The default installation provides two libraries with independent ABIs.
+
+| Library | Linux soname | macOS install name | C header |
+| --- | --- | --- | --- |
+| VMM | `libkrun.so.2` | `libkrun.2.dylib` | [libkrun.h](../include/libkrun.h) |
+| Guest init configuration | `libkrun_init.so.0` | `libkrun_init.0.dylib` | [libkrun_init.h](../include/libkrun_init.h) |
+
+Use `pkg-config --cflags --libs libkrun` to build a C application against
+the VMM. Add `libkrun_init` to the command if you also use the guest init API.
+
+libkrun 2.0 requires **libkrunfw ABI 6** for bundled kernels, including
+SEV/TDX variants. `Payload::load_krunfw()` checks the exported
+`krunfw_get_version()` before accessing kernel data and rejects any value other
+than 6. Linux loads `libkrunfw.so.6`, `libkrunfw-sev.so.6` or
+`libkrunfw-tdx.so.6`; macOS loads `libkrunfw.6.dylib`. Windows keeps the unversioned
+`libkrunfw.dll` filename and applies the same export check. Missing libraries,
+missing version exports and ABI mismatches make `Payload::load_krunfw` fail
+with a descriptive `PayloadError::Libkrunfw`.
+There is no fallback to ABI 5 or TSIv3.
+
+External kernels bypass the firmware-library check. When using TSI, supply a
+kernel with the matching TSIv4 implementation; the loader does not infer the
+TSI version from an arbitrary kernel image.
+
 ---
 
 ## Linux
 
 ### Prerequisites
 
-- [libkrunfw](https://github.com/containers/libkrunfw)
+- [libkrunfw](https://github.com/libkrun/libkrunfw) at runtime when using the bundled kernel.
 - A working [Rust](https://www.rust-lang.org/) toolchain with the musl cross-target for the guest init binary:
   ```bash
   rustup target add x86_64-unknown-linux-musl   # on x86_64
@@ -19,10 +43,15 @@ All builds go through the top-level `Makefile`, which handles feature flag confi
 
 - `BLK=1`: Enables virtio-block support (`BlockDevice`).
 - `NET=1`: Enables virtio-net support (`NetDevice`).
-- `GPU=1`: Enables virtio-gpu support (`GpuDevice`). Requires virglrenderer development libraries.
+- `GPU=1` enables virtio-gpu with Rutabaga2D and CrossDomain.
+- `VIRGLRENDERER=1` enables virtio-gpu with virglrenderer. Requires virglrenderer development libraries.
+- `GFXSTREAM=1` enables virtio-gpu with gfxstream. Combine with `VIRGLRENDERER=1` to include both renderers.
 - `INPUT=1`: Enables virtio-input support (`InputDevice`).
 - `VHOST_USER=1`: Enables vhost-user device bridge support (`VhostUserDevice`).
 - `TIMESYNC=1`: Enables PTP time synchronization device support.
+
+Cargo uses `gpu` for the base device, `gpu-virglrenderer` for virglrenderer, and
+`gpu-gfxstream` for gfxstream. Each renderer feature enables `gpu`.
 
 ### Compiling
 
@@ -59,7 +88,7 @@ The confidential computing variants produce standalone libraries (`libkrun-sev.s
 
 ### Requirements
 
-- The corresponding variant of [libkrunfw](https://github.com/containers/libkrunfw) (`libkrunfw-sev.so` or `libkrunfw-tdx.so`).
+- The corresponding variant of [libkrunfw](https://github.com/libkrun/libkrunfw) (`libkrunfw-sev.so` or `libkrunfw-tdx.so`).
 - Rust toolchain with musl target.
 
 ### Compiling & Installing AMD SEV
@@ -87,7 +116,7 @@ sudo make TDX=1 install
 - macOS 14 (Sonoma) or newer.
 - Working Rust toolchain (`aarch64-apple-darwin`).
 - Linux guest init target: `rustup target add aarch64-unknown-linux-musl`.
-- `libkrunfw` for running guests (see [the macOS test setup](../tests/README.md#running-on-macos)).
+- `libkrunfw` for guests using the bundled kernel (see [the macOS test setup](../tests/README.md#running-on-macos)).
 - Homebrew packages:
   ```bash
   brew install lld xz

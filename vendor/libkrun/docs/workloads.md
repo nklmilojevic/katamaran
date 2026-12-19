@@ -1,8 +1,9 @@
 # Common Workload Models & Use Cases
 
-Over time, `libkrun`'s scope has grown from a specialized container isolation library into a versatile microVM engine supporting diverse virtualization workloads. With the 2.0 architecture, `libkrun` is designed to be fully modular, replacing monolithic VM context setup with explicit, composable primitives (`Payload`, `MmioDeviceManager`, `FsOverlay`, `krun_init_blob::Config`, and individual virtio device models).
-
-This allows callers to combine and configure components independently. This document describes the primary use-case patterns and downstream consumers that `libkrun` actively supports. This list is **non-exhaustive** — these building blocks can be mixed and matched to suit new or custom virtualization workloads.
+Choose the boot source and devices to suit the workload. For example, a disk
+image can supply its own kernel and init system, while a container runtime
+can combine the kernel from libkrunfw with a host directory and krun-init.
+See the [VM lifecycle guide](vm-lifecycle.md) for how to assemble a VM.
 
 ---
 
@@ -12,10 +13,10 @@ Provides virtualization-based isolation for standard OCI container workloads (e.
 
 - **Boot Source**: `Payload::load_krunfw()` (bundled Linux kernel provided by `libkrunfw`).
 - **Guest PID 1**: Statically-linked guest binary (`init/init-binary`) embedded directly in the host crate `krun-init-blob`.
-- **Configuration**: Guest parameters (argv, environment, working directory, rlimits, mounts) constructed using `krun_init_blob::Builder` or parsed directly from OCI `config.json` via `Builder::from_oci_json()`.
-- **Filesystem**: Root filesystem mapped via `FsDevice` (virtiofs) with in-memory injection of the init binary (`/init.krun`) and configuration (`/.krun_config.json`) via `FsOverlay`.
+- **Configuration**: Guest parameters (argv, environment, working directory, rlimits, mounts) constructed using `krun_init::Builder` or parsed directly from OCI `config.json` via `Builder::from_oci_json()`.
+- **Filesystem**: Root filesystem mapped via `FsDevice` (virtiofs) with in-memory injection of the init binary (`/init.krun`) and configuration (`/.krun_config`) via `FsOverlay`.
 - **Networking**: Transparent Socket Impersonation (TSI) via `VsockDevice` (zero-configuration host network sharing) or virtual network interface via `NetDevice` paired with `passt` or `gvproxy`.
-- **Running-container control (Unix hosts)**: A runtime can configure `Builder::control_socket`, apply the init configuration with `Config::apply_with_vsock`, and connect with `Controller::open`. `Controller::exec_pipes` or `exec_tty` supplies the process and terminal operations needed for `podman exec` and health checks; `Controller::signal_entrypoint` supplies the workload signal needed for `podman stop`. The runtime must retain the control socket path and wire these calls into its container lifecycle. This channel is unavailable with `KRUN_INIT_PID1=1`.
+- **Running-container control (Unix hosts)**: A runtime can configure `Builder::control_socket`, apply the init configuration with `Config::apply_with_vsock`, and connect with `Controller::open`. `Controller::exec_pipes` or `exec_tty` supplies the process and terminal operations needed for `podman exec` and health checks; `Controller::signal_entrypoint` supplies the workload signal needed for `podman stop`. The runtime must retain the control socket path and wire these calls into its container lifecycle. With `Builder::workload_as_pid1(true)`, a detached helper serves the channel after init execs the workload.
 - **Consumers**: Podman / [`crun --krun`](https://github.com/containers/crun/blob/main/krun.1.md), `examples/chroot_vm.c`.
 
 ---
@@ -79,12 +80,39 @@ The Linux kernel does not support mixed page sizes within a single kernel instan
 - **Filesystem**: Host filesystem shared into the guest via `FsDevice` (virtiofs).
 - **Consumers**: [`muvm`](https://github.com/AsahiLinux/muvm).
 
+On Linux, include `CROSS_DOMAIN` in the GPU capset mask to enable host socket forwarding.
+Host channels start unset. Call `GpuDevice::set_cross_domain_channel_path(channel, Some(path))`
+with a `CrossDomainChannel` and a socket path. Pass `None` to clear a channel.
+
+Call `GpuDevice::set_cross_domain_channel_from_env(channel)` to discover one host socket.
+
+- **Wayland** uses an absolute `WAYLAND_DISPLAY` or resolves a relative name under
+  `XDG_RUNTIME_DIR`. The default name is `wayland-0`.
+- **X11** maps local `DISPLAY` values such as `:0` and `:0.1` to `/tmp/.X11-unix/X0`.
+- **PipeWire** uses an absolute `PIPEWIRE_REMOTE` or resolves a relative name under the first
+  available directory from `PIPEWIRE_RUNTIME_DIR`, `XDG_RUNTIME_DIR`, and `USERPROFILE`.
+  The default name is `pipewire-0`.
+
+Discovery returns an error when required environment settings are missing. Set D-Bus socket
+paths explicitly.
+
+Use `GpuDevice::set_drm_render_node(Some(path))` to select a DRM render node.
+Pass `None` to clear the render node.
+
+---
+
+## Headless GPU Acceleration
+
+For workloads that need GPU compute without display output (off-screen rendering, EGL surfaceless, machine learning), attach a `GpuDevice` with its default no-op display backend. The backend exposes no scanouts and rejects display operations. Use `GpuDevice::set_display_backend()` to supply a display backend that reports displays.
+
+- **Example**: `examples/chroot_vm.c` (`--gpu` flag).
+
 ---
 
 ## Embedded GUI MicroVMs (Display & Input Backends)
 
 `libkrun` does not depend on any specific GUI toolkit. Instead, it exposes low-level display scanout and input event interfaces, allowing embedders to integrate graphical microVMs into their own UI frameworks or window managers. This can run in-process or out-of-process (where the embedder provides their own IPC mechanism to transport scanout buffers and input events).
 
-- **Display**: `DisplayBackend` is a low-level callback interface that receives raw guest framebuffer scanouts, EDID configuration, and display mode changes.
-- **Input**: `InputDevice` accepts input events either directly from host evdev descriptors (`InputDevice::new_from_fd`) or via custom event provider callbacks fed by the host UI event loop.
+- **Display** — A `DisplayBackend` reports a fixed number of display slots through `max_displays()`. Its `create_context()` method runs on the thread that will use the `DisplayContext`. The context reports which displays are connected and handles scanouts and frames. C implementations return an owned handle with `KRUN_DISPLAY_CONTEXT_TYPE_TAG`.
+- **Input** — Use `InputDevice::new_from_fd` for Linux evdev or pass one `InputBackend` to `InputDevice::new`. Configuration queries are serialized across vCPU threads. Each activation creates an `InputEventSource` on the input worker, which drops it on shutdown. The source returns `EventRx::from_fd(fd, 0, 0)` so the worker waits without consuming input. The source owns the descriptor and clears readiness in `next_event()`.
 - **Examples**: `examples/gui_vm` demonstrates in-process GTK4 embedding using the unstable helper crate in `examples/krun_gtk_display`.

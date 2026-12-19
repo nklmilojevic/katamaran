@@ -1,4 +1,7 @@
 {
+  "metadata": {
+    "version": "0.4.0"
+  },
   "prefix": "krun_init",
   "primitives_prefix": "krun",
   "type_registry": {
@@ -89,14 +92,6 @@
       },
       "bless": "object"
     },
-    "FfierObjectArray": {
-      "kind": {
-        "primitive": {
-          "c_type": "KrunObjectArray"
-        }
-      },
-      "bless": "object_array"
-    },
     "FfierResult": {
       "kind": {
         "primitive": {
@@ -116,7 +111,7 @@
     "FsOverlay": {
       "kind": {
         "foreign_handle": {
-          "foreign_crate": "::libkrun_via_libc",
+          "foreign_crate": "::libkrun_via_cdylib",
           "c_name": "KrunFsOverlay"
         }
       },
@@ -126,10 +121,18 @@
         }
       ]
     },
+    "Path": {
+      "kind": {
+        "bytes": {
+          "c_name": "KrunPath"
+        }
+      },
+      "bless": "path"
+    },
     "Payload": {
       "kind": {
         "foreign_handle": {
-          "foreign_crate": "::libkrun_via_libc",
+          "foreign_crate": "::libkrun_via_cdylib",
           "c_name": "KrunPayload"
         }
       }
@@ -159,6 +162,13 @@
       },
       "bless": "raw_fd"
     },
+    "Resource": {
+      "kind": {
+        "enum": {
+          "alias_of": "u32"
+        }
+      }
+    },
     "Self": {
       "kind": {
         "primitive": {
@@ -170,10 +180,18 @@
     "VsockDevice": {
       "kind": {
         "foreign_handle": {
-          "foreign_crate": "::libkrun_via_libc",
+          "foreign_crate": "::libkrun_via_cdylib",
           "c_name": "KrunVsockDevice"
         }
       }
+    },
+    "[u8]": {
+      "kind": {
+        "bytes": {
+          "c_name": "KrunBytes"
+        }
+      },
+      "bless": "bytes"
     },
     "bool": {
       "kind": {
@@ -223,7 +241,6 @@
     {
       "name": "Config",
       "destroy_ffi_name": "krun_init_config_destroy",
-      "is_builder_type": false,
       "methods": [
         {
           "name": "builder",
@@ -239,14 +256,33 @@
           "ffi_name": "krun_init_config_builder"
         },
         {
+          "name": "config_bytes",
+          "doc": [
+            " The serialized configuration, for a guest that does not receive it",
+            " through `apply`, such as a FreeBSD guest reading it from a config disk.",
+            " Its format is private to libkrun and the bundled init.",
+            "",
+            " The bytes are not NUL-terminated and stay valid until the `Config` is",
+            " dropped."
+          ],
+          "receiver": "ref",
+          "params": [],
+          "ret": {
+            "return_kind": "value",
+            "type": "[u8]",
+            "ref_kind": "shared"
+          },
+          "ffi_name": "krun_init_config_config_bytes"
+        },
+        {
           "name": "apply",
           "doc": [
             " Apply this init configuration to a VM's filesystem overlay and payload.",
             "",
             " Adds the init binary and associated configuration file(s) as overlay",
-            " files, and appends the init kernel command line argument to the payload.",
-            " On Unix, a configured control socket needs a vsock device; use",
-            " `apply_with_vsock` in that case.",
+            " files, enables the exit-code ioctl on the overlay, and appends the init",
+            " kernel command line argument to the payload. On Unix, a configured",
+            " control socket needs a vsock device; use `apply_with_vsock` in that case.",
             "",
             " The caller must keep this `Config` (or `KrunInitConfig`) alive for the",
             " entire lifetime of the VM; `apply` borrows data pointers that remain",
@@ -332,7 +368,6 @@
     {
       "name": "Builder",
       "destroy_ffi_name": "krun_init_builder_destroy",
-      "is_builder_type": true,
       "methods": [
         {
           "name": "from_oci_json",
@@ -367,7 +402,7 @@
           "doc": [
             " Append a single argument to argv."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "arg",
@@ -378,7 +413,8 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_arg"
         },
@@ -387,7 +423,7 @@
           "doc": [
             " Append multiple arguments to argv."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "argv",
@@ -410,7 +446,8 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_args"
         },
@@ -419,7 +456,7 @@
           "doc": [
             " Append a single environment variable (`\"KEY=value\"`)."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "var",
@@ -430,16 +467,17 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_env_var"
         },
         {
-          "name": "env",
+          "name": "env_vars",
           "doc": [
             " Append multiple environment variables."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "vars",
@@ -462,19 +500,41 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
-          "ffi_name": "krun_init_builder_env"
+          "ffi_name": "krun_init_builder_env_vars"
         },
         {
           "name": "workdir",
           "doc": [
             " Set the guest working directory."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "dir",
+              "param_kind": "regular",
+              "type": "[u8]",
+              "ref_kind": "shared"
+            }
+          ],
+          "ret": {
+            "return_kind": "value",
+            "type": "Self",
+            "ref_kind": "mut"
+          },
+          "ffi_name": "krun_init_builder_workdir"
+        },
+        {
+          "name": "hostname",
+          "doc": [
+            " Set the guest hostname. Defaults to `localhost`."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "hostname",
               "param_kind": "regular",
               "type": "str",
               "ref_kind": "shared"
@@ -482,21 +542,22 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
-          "ffi_name": "krun_init_builder_workdir"
+          "ffi_name": "krun_init_builder_hostname"
         },
         {
           "name": "mount",
           "doc": [
             " Add a mount specification."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "destination",
               "param_kind": "regular",
-              "type": "str",
+              "type": "[u8]",
               "ref_kind": "shared"
             },
             {
@@ -508,74 +569,54 @@
             {
               "name": "source",
               "param_kind": "regular",
-              "type": "str",
+              "type": "[u8]",
               "ref_kind": "shared"
             }
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_mount"
         },
         {
           "name": "rlimit",
           "doc": [
-            " Append a single resource limit (`\"id=cur:max\"`, e.g. `\"7=0:0\"`)."
+            " Append a resource limit. Use `u64::MAX` for an unlimited value.",
+            " The guest init fails to start when its OS has no such resource."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
-              "name": "limit",
+              "name": "resource",
               "param_kind": "regular",
-              "type": "str",
-              "ref_kind": "shared"
+              "type": "Resource"
+            },
+            {
+              "name": "soft",
+              "param_kind": "regular",
+              "type": "u64"
+            },
+            {
+              "name": "hard",
+              "param_kind": "regular",
+              "type": "u64"
             }
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_rlimit"
-        },
-        {
-          "name": "rlimits",
-          "doc": [
-            " Append multiple resource limits."
-          ],
-          "receiver": "value",
-          "params": [
-            {
-              "name": "limits",
-              "param_kind": "slice",
-              "element": {
-                "type": "str",
-                "ref_kind": "shared"
-              },
-              "c_params": [
-                {
-                  "name": "limits",
-                  "c_type": "const KrunStr*"
-                },
-                {
-                  "name": "limits_len",
-                  "c_type": "size_t"
-                }
-              ]
-            }
-          ],
-          "ret": {
-            "return_kind": "value",
-            "type": "Self"
-          },
-          "ffi_name": "krun_init_builder_rlimits"
         },
         {
           "name": "dhcp",
           "doc": [
             " Enable DHCP client in the guest."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "enable",
@@ -585,7 +626,8 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_dhcp"
         },
@@ -596,7 +638,7 @@
             " configuring the interface once. Intended for guests on a physical",
             " network; requires the DHCP client to be enabled."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "enable",
@@ -606,9 +648,31 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_dhcp_renew"
+        },
+        {
+          "name": "workload_as_pid1",
+          "doc": [
+            " Exec the workload as PID 1, replacing the guest init, instead of",
+            " running it as a supervised child."
+          ],
+          "receiver": "mut",
+          "params": [
+            {
+              "name": "enable",
+              "param_kind": "regular",
+              "type": "bool"
+            }
+          ],
+          "ret": {
+            "return_kind": "value",
+            "type": "Self",
+            "ref_kind": "mut"
+          },
+          "ffi_name": "krun_init_builder_workload_as_pid1"
         },
         {
           "name": "control_socket",
@@ -621,20 +685,22 @@
             " [`exec_tty`](crate::Controller::exec_tty)) and deliver signals to",
             " the workload ([`signal_entrypoint`](crate::Controller::signal_entrypoint)).",
             " [`Config::apply_with_vsock`] maps the server's vsock port to `path` on",
-            " the vsock device it is given. Not available when the workload runs as PID 1."
+            " the vsock device it is given. A detached guest helper runs the server",
+            " when the workload runs as PID 1."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "path",
               "param_kind": "regular",
-              "type": "str",
+              "type": "Path",
               "ref_kind": "shared"
             }
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_control_socket",
           "cfg": {
@@ -646,7 +712,7 @@
           "doc": [
             " Override the guest vsock port of the control server."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "port",
@@ -656,7 +722,8 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_builder_control_vsock_port",
           "cfg": {
@@ -664,16 +731,16 @@
           }
         },
         {
-          "name": "set_root_disk_remount",
+          "name": "root_disk_remount",
           "doc": [
             " Set the root disk to remount on boot."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "device",
               "param_kind": "regular",
-              "type": "str",
+              "type": "[u8]",
               "ref_kind": "shared"
             },
             {
@@ -693,9 +760,10 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
-          "ffi_name": "krun_init_builder_set_root_disk_remount"
+          "ffi_name": "krun_init_builder_root_disk_remount"
         },
         {
           "name": "build",
@@ -716,7 +784,6 @@
     {
       "name": "Controller",
       "destroy_ffi_name": "krun_init_controller_destroy",
-      "is_builder_type": false,
       "methods": [
         {
           "name": "open",
@@ -731,7 +798,7 @@
             {
               "name": "socket_path",
               "param_kind": "regular",
-              "type": "str",
+              "type": "Path",
               "ref_kind": "shared"
             },
             {
@@ -856,12 +923,14 @@
           },
           "ffi_name": "krun_init_controller_exec_tty"
         }
-      ]
+      ],
+      "cfg": {
+        "kind": "unix"
+      }
     },
     {
       "name": "ExecRequest",
       "destroy_ffi_name": "krun_init_exec_request_destroy",
-      "is_builder_type": true,
       "methods": [
         {
           "name": "new",
@@ -874,7 +943,7 @@
             {
               "name": "program",
               "param_kind": "regular",
-              "type": "str",
+              "type": "[u8]",
               "ref_kind": "shared"
             }
           ],
@@ -890,7 +959,7 @@
             " Append an argument. The first one is `argv[0]`; without any, the",
             " program path is used."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "arg",
@@ -901,7 +970,8 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_exec_request_arg"
         },
@@ -911,7 +981,7 @@
             " Append an environment variable (`\"KEY=value\"`). The process gets",
             " exactly the variables given here."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "var",
@@ -922,33 +992,35 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_exec_request_env_var"
         },
         {
-          "name": "cwd",
+          "name": "workdir",
           "doc": [
             " Set the working directory."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "dir",
               "param_kind": "regular",
-              "type": "str",
+              "type": "[u8]",
               "ref_kind": "shared"
             }
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
-          "ffi_name": "krun_init_exec_request_cwd"
+          "ffi_name": "krun_init_exec_request_workdir"
         },
         {
           "name": "uid",
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "uid",
@@ -958,13 +1030,14 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_exec_request_uid"
         },
         {
           "name": "gid",
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "gid",
@@ -974,7 +1047,8 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_exec_request_gid"
         },
@@ -983,7 +1057,7 @@
           "doc": [
             " Append a supplementary group."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "gid",
@@ -993,13 +1067,14 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_exec_request_additional_gid"
         },
         {
           "name": "umask",
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "umask",
@@ -1009,7 +1084,8 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_exec_request_umask"
         },
@@ -1019,7 +1095,7 @@
             " Give the process a pseudo-terminal of this size instead of pipes.",
             " [`Controller::exec_tty`] sets this from the terminal it is given."
           ],
-          "receiver": "value",
+          "receiver": "mut",
           "params": [
             {
               "name": "rows",
@@ -1034,16 +1110,19 @@
           ],
           "ret": {
             "return_kind": "value",
-            "type": "Self"
+            "type": "Self",
+            "ref_kind": "mut"
           },
           "ffi_name": "krun_init_exec_request_window_size"
         }
-      ]
+      ],
+      "cfg": {
+        "kind": "unix"
+      }
     },
     {
       "name": "Process",
       "destroy_ffi_name": "krun_init_process_destroy",
-      "is_builder_type": false,
       "methods": [
         {
           "name": "pid",
@@ -1091,7 +1170,10 @@
           },
           "ffi_name": "krun_init_process_wait"
         }
-      ]
+      ],
+      "cfg": {
+        "kind": "unix"
+      }
     }
   ],
   "errors": [
@@ -1107,14 +1189,25 @@
             "kind": "tuple",
             "fields": [
               {
-                "kind": "typed",
-                "type_ref": {
-                  "type": "str",
-                  "owned": true
-                }
+                "kind": "opaque"
               }
             ]
           }
+        },
+        {
+          "name": "Internal",
+          "c_name": "KRUN_INIT_ERROR_CONFIG_INTERNAL",
+          "code": 2,
+          "message": "internal error",
+          "data": {
+            "kind": "tuple",
+            "fields": [
+              {
+                "kind": "opaque"
+              }
+            ]
+          },
+          "unknown": true
         }
       ]
     },
@@ -1130,11 +1223,7 @@
             "kind": "tuple",
             "fields": [
               {
-                "kind": "typed",
-                "type_ref": {
-                  "type": "str",
-                  "owned": true
-                }
+                "kind": "opaque"
               }
             ]
           }
@@ -1159,9 +1248,23 @@
           "code": 3,
           "message": "ControlSocketWithoutVsock",
           "data": {
-            "kind": "tuple",
-            "fields": []
+            "kind": "fieldless"
           }
+        },
+        {
+          "name": "Internal",
+          "c_name": "KRUN_INIT_ERROR_APPLY_INTERNAL",
+          "code": 4,
+          "message": "internal error",
+          "data": {
+            "kind": "tuple",
+            "fields": [
+              {
+                "kind": "opaque"
+              }
+            ]
+          },
+          "unknown": true
         }
       ]
     },
@@ -1177,11 +1280,7 @@
             "kind": "tuple",
             "fields": [
               {
-                "kind": "typed",
-                "type_ref": {
-                  "type": "str",
-                  "owned": true
-                }
+                "kind": "opaque"
               }
             ]
           }
@@ -1192,42 +1291,19 @@
           "code": 2,
           "message": "Timeout",
           "data": {
-            "kind": "tuple",
-            "fields": []
-          }
-        },
-        {
-          "name": "Protocol",
-          "c_name": "KRUN_INIT_ERROR_CONTROL_PROTOCOL",
-          "code": 3,
-          "message": "Protocol",
-          "data": {
-            "kind": "tuple",
-            "fields": [
-              {
-                "kind": "typed",
-                "type_ref": {
-                  "type": "str",
-                  "owned": true
-                }
-              }
-            ]
+            "kind": "fieldless"
           }
         },
         {
           "name": "ExecutableNotFound",
           "c_name": "KRUN_INIT_ERROR_CONTROL_EXECUTABLE_NOT_FOUND",
-          "code": 4,
+          "code": 3,
           "message": "ExecutableNotFound",
           "data": {
             "kind": "tuple",
             "fields": [
               {
-                "kind": "typed",
-                "type_ref": {
-                  "type": "str",
-                  "owned": true
-                }
+                "kind": "opaque"
               }
             ]
           }
@@ -1235,17 +1311,13 @@
         {
           "name": "SpawnFailed",
           "c_name": "KRUN_INIT_ERROR_CONTROL_SPAWN_FAILED",
-          "code": 5,
+          "code": 4,
           "message": "SpawnFailed",
           "data": {
             "kind": "tuple",
             "fields": [
               {
-                "kind": "typed",
-                "type_ref": {
-                  "type": "str",
-                  "owned": true
-                }
+                "kind": "opaque"
               }
             ]
           }
@@ -1253,17 +1325,13 @@
         {
           "name": "Rejected",
           "c_name": "KRUN_INIT_ERROR_CONTROL_REJECTED",
-          "code": 6,
+          "code": 5,
           "message": "Rejected",
           "data": {
             "kind": "tuple",
             "fields": [
               {
-                "kind": "typed",
-                "type_ref": {
-                  "type": "str",
-                  "owned": true
-                }
+                "kind": "opaque"
               }
             ]
           }
@@ -1271,22 +1339,152 @@
         {
           "name": "Disconnected",
           "c_name": "KRUN_INIT_ERROR_CONTROL_DISCONNECTED",
-          "code": 7,
+          "code": 6,
           "message": "Disconnected",
           "data": {
-            "kind": "tuple",
-            "fields": []
+            "kind": "fieldless"
           }
         },
         {
           "name": "AlreadyWaited",
           "c_name": "KRUN_INIT_ERROR_CONTROL_ALREADY_WAITED",
-          "code": 8,
+          "code": 7,
           "message": "AlreadyWaited",
           "data": {
-            "kind": "tuple",
-            "fields": []
+            "kind": "fieldless"
           }
+        },
+        {
+          "name": "Internal",
+          "c_name": "KRUN_INIT_ERROR_CONTROL_INTERNAL",
+          "code": 8,
+          "message": "internal error",
+          "data": {
+            "kind": "tuple",
+            "fields": [
+              {
+                "kind": "opaque"
+              }
+            ]
+          },
+          "unknown": true
+        }
+      ]
+    }
+  ],
+  "enum_constants": [
+    {
+      "name": "Resource",
+      "variants": [
+        {
+          "name": "As",
+          "c_name": "KRUN_INIT_RESOURCE_AS",
+          "value": 0
+        },
+        {
+          "name": "Core",
+          "c_name": "KRUN_INIT_RESOURCE_CORE",
+          "value": 1
+        },
+        {
+          "name": "Cpu",
+          "c_name": "KRUN_INIT_RESOURCE_CPU",
+          "value": 2
+        },
+        {
+          "name": "Data",
+          "c_name": "KRUN_INIT_RESOURCE_DATA",
+          "value": 3
+        },
+        {
+          "name": "Fsize",
+          "c_name": "KRUN_INIT_RESOURCE_FSIZE",
+          "value": 4
+        },
+        {
+          "name": "Memlock",
+          "c_name": "KRUN_INIT_RESOURCE_MEMLOCK",
+          "value": 5
+        },
+        {
+          "name": "Nofile",
+          "c_name": "KRUN_INIT_RESOURCE_NOFILE",
+          "value": 6
+        },
+        {
+          "name": "Nproc",
+          "c_name": "KRUN_INIT_RESOURCE_NPROC",
+          "value": 7
+        },
+        {
+          "name": "Rss",
+          "c_name": "KRUN_INIT_RESOURCE_RSS",
+          "value": 8
+        },
+        {
+          "name": "Stack",
+          "c_name": "KRUN_INIT_RESOURCE_STACK",
+          "value": 9
+        },
+        {
+          "name": "Locks",
+          "c_name": "KRUN_INIT_RESOURCE_LOCKS",
+          "value": 10
+        },
+        {
+          "name": "Msgqueue",
+          "c_name": "KRUN_INIT_RESOURCE_MSGQUEUE",
+          "value": 11
+        },
+        {
+          "name": "Nice",
+          "c_name": "KRUN_INIT_RESOURCE_NICE",
+          "value": 12
+        },
+        {
+          "name": "Rtprio",
+          "c_name": "KRUN_INIT_RESOURCE_RTPRIO",
+          "value": 13
+        },
+        {
+          "name": "Rttime",
+          "c_name": "KRUN_INIT_RESOURCE_RTTIME",
+          "value": 14
+        },
+        {
+          "name": "Sigpending",
+          "c_name": "KRUN_INIT_RESOURCE_SIGPENDING",
+          "value": 15
+        },
+        {
+          "name": "Kqueues",
+          "c_name": "KRUN_INIT_RESOURCE_KQUEUES",
+          "value": 16
+        },
+        {
+          "name": "Npts",
+          "c_name": "KRUN_INIT_RESOURCE_NPTS",
+          "value": 17
+        },
+        {
+          "name": "Sbsize",
+          "c_name": "KRUN_INIT_RESOURCE_SBSIZE",
+          "value": 18
+        },
+        {
+          "name": "Swap",
+          "c_name": "KRUN_INIT_RESOURCE_SWAP",
+          "value": 19
+        },
+        {
+          "name": "Umtxp",
+          "c_name": "KRUN_INIT_RESOURCE_UMTXP",
+          "value": 20
+        },
+        {
+          "name": "Vmem",
+          "c_name": "KRUN_INIT_RESOURCE_VMEM",
+          "value": 21
         }
       ]
     }
@@ -1371,6 +1569,13 @@
         },
         {
           "name": "result",
+          "doc": [
+            " The result constant of this error: its type tag and code packed into",
+            " one value.",
+            "",
+            " # Safety",
+            " `handle` must be a live handle of this error type."
+          ],
           "receiver": "none",
           "params": [],
           "ret": {

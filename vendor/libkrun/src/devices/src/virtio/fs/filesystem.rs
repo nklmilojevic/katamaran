@@ -13,7 +13,6 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
 use std::mem;
-use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -154,6 +153,10 @@ pub trait ZeroCopyReader {
     /// an error of the kind `io::ErrorKind::WriteZero`.
     fn read_to(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize>;
 
+    /// Like `read_to`, but appends to the end of `f`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn append_to(&mut self, f: &File, count: usize) -> io::Result<usize>;
+
     /// Copies exactly `count` bytes of data from `self` into `f` at offset `off`. `off + count`
     /// must be less than `u64::MAX`.
     ///
@@ -217,6 +220,10 @@ pub trait ZeroCopyReader {
 impl<R: ZeroCopyReader> ZeroCopyReader for &mut R {
     fn read_to(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
         (**self).read_to(f, count, off)
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn append_to(&mut self, f: &File, count: usize) -> io::Result<usize> {
+        (**self).append_to(f, count)
     }
     fn read_exact_to(&mut self, f: &mut File, count: usize, off: u64) -> io::Result<()> {
         (**self).read_exact_to(f, count, off)
@@ -1221,7 +1228,6 @@ pub trait FileSystem {
         arg: u64,
         in_size: u32,
         out_size: u32,
-        exit_code: &Arc<AtomicI32>,
     ) -> io::Result<Vec<u8>> {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
     }

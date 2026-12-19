@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::device::{InterruptHandler, InterruptType, VirtioTransportState};
 use super::*;
-use crate::bus::BusDevice;
+use crate::bus::{BusDevice, BusWriteAction};
 use crate::legacy::IrqChip;
 use utils::{byte_order, eventfd::EventFd};
 use vm_memory::{GuestAddress, GuestMemoryMmap};
@@ -229,6 +229,14 @@ impl MmioTransport {
         self.state.queue_evts()
     }
 
+    /// Whether queue notifications must exit to the notifying vCPU thread.
+    pub fn queue_is_sync(&self, index: usize) -> bool {
+        self.state
+            .queue_config
+            .get(index)
+            .is_some_and(|config| config.synchronous)
+    }
+
     fn check_device_status(&self, set: u32, clr: u32) -> bool {
         self.state.device_status & (set | clr) == set
     }
@@ -240,7 +248,9 @@ impl MmioTransport {
     fn update_queue_field<F: FnOnce(&mut Queue)>(&mut self, f: F) {
         if self.check_device_status(device_status::FEATURES_OK, device_status::FAILED) {
             // FIXME: check if activated!
-            self.with_queue_mut(f);
+            if self.state.queue_max_size(self.state.queue_select) != 0 {
+                self.with_queue_mut(f);
+            }
         } else {
             warn!(
                 "update virtio queue in invalid state 0x{:x}",
@@ -261,6 +271,7 @@ impl MmioTransport {
             .state
             .set_device_status(status, self.device_interrupt.clone(), true)
         {
+            self.locked_device().set_acked_features(0);
             self.interrupt.reset_status();
         }
     }
@@ -330,7 +341,18 @@ impl BusDevice for MmioTransport {
         };
     }
 
-    fn write(&mut self, _vcpuid: u64, offset: u64, data: &[u8]) {
+    fn write(&mut self, vcpuid: u64, offset: u64, data: &[u8]) {
+        if let Some(action) = self.prepare_write(vcpuid, offset, data) {
+            action.execute();
+        }
+    }
+
+    fn prepare_write(
+        &mut self,
+        _vcpuid: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Option<Arc<dyn BusWriteAction>> {
         fn hi(v: &mut GuestAddress, x: u32) {
             *v = (*v & 0xffff_ffff) | (u64::from(x) << 32)
         }
@@ -363,6 +385,9 @@ impl BusDevice for MmioTransport {
                     0x38 => self.update_queue_field(|q| q.size = v as u16),
                     0x44 => self.update_queue_field(|q| q.ready = v == 1),
                     0x50 => {
+                        if self.queue_is_sync(v as usize) {
+                            return self.locked_device().sync_queue(v);
+                        }
                         // Queue notification: let the device handle it on this vCPU thread
                         // if it can, otherwise wake its worker through the eventfd.
                         if self.notify_inline && self.locked_device().notify_inline(v) {
@@ -407,6 +432,7 @@ impl BusDevice for MmioTransport {
                 );
             }
         }
+        None
     }
 
     fn interrupt(&self, irq_mask: u32) -> std::io::Result<()> {

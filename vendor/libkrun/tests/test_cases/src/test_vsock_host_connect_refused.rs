@@ -11,10 +11,9 @@ const READY_PORT: u32 = 1234;
 #[host]
 mod host {
     use super::*;
-    #[cfg(feature = "dynamic-linking")]
+    use crate::unix_net::{UnixListener, UnixStream};
     use krun::DeviceManager;
     use std::io::{Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use std::{mem, thread};
@@ -96,23 +95,23 @@ mod host {
             let (mut devices, payload) =
                 setup_standard_devices(&test_setup, &init_config, &stdin, &stdout, &stderr)?;
             let mut vsock = krun::VsockDevice::new(3, krun::TsiFlags::empty())
-                .map_err(|e| anyhow::anyhow!("VsockDevice: {e:?}"))?;
-            vsock.add_unix_port(READY_PORT, ready_sock.to_str().unwrap(), false);
-            vsock.add_unix_port(REFUSED_PORT, refused_sock.to_str().unwrap(), true);
+                .map_err(|e| anyhow::anyhow!("VsockDevice: {e}"))?;
+            vsock.add_unix_port(READY_PORT, &ready_sock, false);
+            vsock.add_unix_port(REFUSED_PORT, &refused_sock, true);
             devices.add(vsock);
 
-            let vmm = krun::VmmBuilder::new()
+            let mut builder = krun::VmmBuilder::new();
+            builder
                 .vcpus(1)
-                .map_err(|e| anyhow::anyhow!("vcpus: {e:?}"))?
+                .map_err(|e| anyhow::anyhow!("vcpus: {e}"))?
                 .ram_mib(1024)
-                .map_err(|e| anyhow::anyhow!("ram_mib: {e:?}"))?
+                .map_err(|e| anyhow::anyhow!("ram_mib: {e}"))?
                 .payload(payload)
-                .devices(devices)
-                .build()
-                .map_err(|e| anyhow::anyhow!("build: {e:?}"))?;
+                .devices(devices);
+            let vmm = builder.build().map_err(|e| anyhow::anyhow!("build: {e}"))?;
 
-            vmm.run();
-            unreachable!()
+            let error = vmm.run_and_exit().unwrap_err();
+            Err(anyhow::anyhow!("Vmm::run_and_exit: {error}"))
         }
 
         fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
@@ -161,11 +160,11 @@ mod host {
 mod guest {
     use super::*;
     use crate::Test;
+    use crate::unix_net::UnixStream;
     use nix::libc::VMADDR_CID_HOST;
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, VsockAddr, connect, socket};
     use std::io::Read;
     use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixStream;
 
     impl Test for TestVsockHostConnectRefused {
         fn in_guest(self: Box<Self>) {

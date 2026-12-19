@@ -106,15 +106,15 @@ where
         })
     }
 
+    /// An iterator over the values, in main-key order.
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.main.values().map(|(_, value)| value)
+    }
+
     /// Clears the map, removing all values.
     pub fn clear(&mut self) {
         self.alt.clear();
         self.main.clear()
-    }
-
-    /// The values, in the order of their main keys.
-    pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.main.values().map(|(_, v)| v)
     }
 
     pub fn len(&self) -> usize {

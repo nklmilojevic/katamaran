@@ -45,13 +45,12 @@ impl TimesyncThread {
                 .set_dst_cid(self.cid)
                 .set_src_port(TSYNC_PORT)
                 .set_dst_port(TSYNC_PORT)
-                .set_type(uapi::VSOCK_TYPE_DGRAM);
+                .set_type(uapi::VSOCK_TYPE_DGRAM)
+                .set_flags(uapi::VSOCK_DGRAM_START | uapi::VSOCK_DGRAM_EOM);
 
             pkt.write_time_sync(time);
-            pkt.set_len(pkt.buf().unwrap().len() as u32);
-            if let Err(e) =
-                queue.add_used(&self.mem, head.index, pkt.hdr().len() as u32 + pkt.len())
-            {
+            pkt.set_len(8);
+            if let Err(e) = queue.add_used(&self.mem, head.index, pkt.finish_rx().unwrap_or(0)) {
                 error!("failed to add used elements to the queue: {e:?}");
             }
             self.interrupt.signal_used_queue();

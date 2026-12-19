@@ -12,10 +12,22 @@
 #ifndef _WIN32
 #include <sys/types.h>
 #else
+#include <winsock2.h>
+#include <windows.h>
 #define ssize_t intptr_t
 #endif
 
-typedef void* KrunVmmError;
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef void* KrunConfigurationError;
+typedef void* KrunPayloadError;
+typedef void* KrunStartError;
+typedef void* KrunVmControlError;
+typedef void* KrunLogError;
+typedef void* KrunDisplayBackendError;
+typedef void* KrunInputBackendError;
 typedef void* KrunMmioDeviceManager;
 typedef void* KrunPciDeviceManager;
 typedef void* KrunFsDevice;
@@ -33,20 +45,24 @@ typedef void* KrunRtcDevice;
 typedef void* KrunVsockDevice;
 typedef void* KrunBlockDevice;
 typedef void* KrunNetDevice;
-typedef void* KrunDisplayInfoBuilder;
 typedef void* KrunVhostUserDevice;
-typedef void* KrunDisplayBackend;
 typedef void* KrunGpuDevice;
 typedef void* KrunInputDevice;
+typedef void* KrunDisplayInfoWriter;
+typedef void* KrunEventRx;
 typedef void* KrunAttachDevice; /* KrunRtcDevice | KrunFsDevice | KrunConsoleDevice | KrunBlockDevice | KrunNetDevice | KrunGpuDevice | KrunInputDevice | KrunVhostUserDevice | KrunBalloonDevice | KrunRngDevice | KrunVsockDevice */
 typedef void* KrunDeviceManager; /* KrunMmioDeviceManager | KrunPciDeviceManager */
-typedef void* KrunError; /* KrunVmmError | KrunVtableError */
+typedef void* KrunDisplayBackend; /* KrunVtableDisplayBackend */
+typedef void* KrunDisplayContext; /* KrunVtableDisplayContext */
+typedef void* KrunError; /* KrunDisplayBackendError | KrunInputBackendError | KrunConfigurationError | KrunPayloadError | KrunStartError | KrunVmControlError | KrunLogError | KrunVtableError */
+typedef void* KrunInputBackend; /* KrunVtableInputBackend */
+typedef void* KrunInputEventSource; /* KrunVtableInputEventSource */
 typedef void* KrunPushStr; /* KrunVtablePushStr */
 
 #ifndef KRUN_PRIMITIVES_DEFINED
 #define KRUN_PRIMITIVES_DEFINED
 
-typedef void* KrunObject; /* KrunVmmError | KrunMmioDeviceManager | KrunPciDeviceManager | KrunFsDevice | KrunConsoleDevice | KrunConsoleBuilder | KrunFsOverlay | KrunPayload | KrunNitroConfig | KrunVmmBuilder | KrunVmm | KrunVmmHandle | KrunBalloonDevice | KrunRngDevice | KrunRtcDevice | KrunVsockDevice | KrunBlockDevice | KrunNetDevice | KrunDisplayInfoBuilder | KrunVhostUserDevice | KrunDisplayBackend | KrunGpuDevice | KrunInputDevice */
+typedef void* KrunObject; /* KrunConfigurationError | KrunPayloadError | KrunStartError | KrunVmControlError | KrunLogError | KrunDisplayBackendError | KrunInputBackendError | KrunMmioDeviceManager | KrunPciDeviceManager | KrunFsDevice | KrunConsoleDevice | KrunConsoleBuilder | KrunFsOverlay | KrunPayload | KrunNitroConfig | KrunVmmBuilder | KrunVmm | KrunVmmHandle | KrunBalloonDevice | KrunRngDevice | KrunRtcDevice | KrunVsockDevice | KrunBlockDevice | KrunNetDevice | KrunVhostUserDevice | KrunGpuDevice | KrunInputDevice | KrunDisplayInfoWriter | KrunEventRx */
 
 typedef uint64_t KrunResult;
 #define KRUN_RESULT_SUCCESS 0
@@ -62,6 +78,23 @@ typedef struct {
     size_t len;
 } KrunBytes;
 
+/* Writable initialized bytes.
+ * For nonempty buffers, data must be non-null and valid for reads and writes.
+ * Keep the buffer valid and exclusively accessible for the call and for every
+ * active Rust borrow, including any borrow returned or retained by the API.
+ * A zero-length buffer may have a null data pointer. */
+typedef struct {
+    uint8_t* data;
+    size_t len;
+} KrunBytesMut;
+
+/* OS path, passed as OsStr's internal byte representation;
+ * UTF-8 is valid everywhere and is not re-validated.
+ * Windows: WTF-8 (a superset of UTF-8).
+ * macOS: UTF-8, which is what the OS resolves.
+ * Linux and other Unixes: arbitrary bytes except NUL. */
+typedef KrunBytes KrunPath;
+
 #define KRUN_STR(s) ((KrunStr){ .data = (s), .len = (s) ? strlen(s) : 0 })
 #if defined(__GNUC__)
 #define KRUN_BYTES(arr) ({ \
@@ -74,6 +107,11 @@ typedef struct {
 #define KRUN_BYTES(arr) \
     ((KrunBytes){ .data = (const uint8_t*)(arr), .len = sizeof(arr) })
 #endif
+
+/* Build a KrunPath from a NUL-terminated C string.
+ * Use a compound literal for a path that is not NUL-terminated or
+ * contains embedded NULs. */
+#define KRUN_PATH(s) ((KrunPath){ .data = (const uint8_t*)(s), .len = (s) ? strlen(s) : 0 })
 
 /* Count virtual method slots in the caller's vtable type, including gaps, excluding drop. */
 #define KRUN_VTABLE_LEN(T) \
@@ -106,31 +144,6 @@ typedef struct {
     ((KrunVtableHandle){ .type_tag = (tag), .metadata = 0, \
       .vtable_ptr = (vtable), .user_data = (self_data) })
 
-/**
- * Opaque 16-byte handle entry in an object array.
- * Do not access fields directly — pass &entry to typed methods.
- * Do NOT pass individual entries to destroy.
- */
-typedef struct {
-    uint32_t _tag;
-    uint32_t _meta;
-    const void* _ptr;
-} KrunObjectArrayEntry;
-
-/**
- * Contiguous array of borrowed handles.
- * Returned by methods that produce slices of handles.
- * Individual elements must NOT be passed to destroy —
- * call free_object_array() to free the entire array.
- */
-typedef struct {
-    const KrunObjectArrayEntry* items;
-    size_t len;
-} KrunObjectArray;
-
-#define KRUN_OBJECT_ARRAY_GET(arr, i) \
-    (assert((size_t)(i) < (arr).len), (KrunObject)(void*)&(arr).items[(i)])
-
 #endif /* KRUN_PRIMITIVES_DEFINED */
 
 /**
@@ -147,16 +160,97 @@ typedef struct {
 void* krun_vtable_handle_new(uint32_t type_tag, const void* vtable, const void* user_data);
 typedef void* (*krun_vtable_handle_new_fn)(uint32_t type_tag, const void* vtable, const void* user_data);
 
-/* Free an owned string returned by the library */
+/* Free an owned string this library returned. Passing one back into
+ * a function of this library instead hands it over. NULL is a no-op. */
 void krun_str_free(KrunStr s);
 typedef void (*krun_str_free_fn)(KrunStr s);
 
-/* Free an object array returned by the library */
-void krun_free_object_array(KrunObjectArray a);
-typedef void (*krun_free_object_array_fn)(KrunObjectArray a);
+/* Free an owned path this library returned. Passing one back into
+ * a function of this library instead hands it over. NULL is a no-op. */
+void krun_path_free(KrunPath p);
+typedef void (*krun_path_free_fn)(KrunPath p);
 
+/* Fixed-layout value structs */
+typedef struct {
+    uint16_t cols;
+    uint16_t rows;
+} KrunTermSize;
 
-/* KernelFormat ------------------------------------------------------ */
+typedef struct {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} KrunRect;
+
+typedef struct {
+    uint32_t stride;
+    uint32_t offset;
+} KrunDmabufPlane;
+
+typedef struct {
+    KrunDmabufPlane planes[4];
+    uint32_t width;
+    uint32_t height;
+    uint32_t fourcc;
+    uint64_t modifier;
+} KrunDmabufInfo;
+
+#if (defined(__unix__) || defined(__APPLE__))
+typedef struct {
+    uint16_t type_;
+    uint16_t code;
+    int32_t value;
+} KrunInputEvent;
+
+typedef struct {
+    uint16_t bustype;
+    uint16_t vendor;
+    uint16_t product;
+    uint16_t version;
+} KrunInputDeviceIds;
+
+typedef struct {
+    int32_t min;
+    int32_t max;
+    int32_t fuzz;
+    int32_t flat;
+    int32_t res;
+} KrunInputAbsInfo;
+#endif
+
+/* ========================================================================
+ * ResourceFormat
+ * ======================================================================== */
+
+#define KRUN_RESOURCE_FORMAT_B_G_R_A 1
+#define KRUN_RESOURCE_FORMAT_B_G_R_X 2
+#define KRUN_RESOURCE_FORMAT_A_R_G_B 3
+#define KRUN_RESOURCE_FORMAT_X_R_G_B 4
+#define KRUN_RESOURCE_FORMAT_R_G_B_A 67
+#define KRUN_RESOURCE_FORMAT_X_B_G_R 68
+#define KRUN_RESOURCE_FORMAT_A_B_G_R 121
+#define KRUN_RESOURCE_FORMAT_R_G_B_X 134
+
+#if (defined(__unix__) || defined(__APPLE__))
+/* ========================================================================
+ * InputEventType
+ * ======================================================================== */
+
+#define KRUN_INPUT_EVENT_TYPE_SYN 0
+#define KRUN_INPUT_EVENT_TYPE_KEY 1
+#define KRUN_INPUT_EVENT_TYPE_REL 2
+#define KRUN_INPUT_EVENT_TYPE_ABS 3
+#define KRUN_INPUT_EVENT_TYPE_MSC 4
+#define KRUN_INPUT_EVENT_TYPE_SW 5
+#define KRUN_INPUT_EVENT_TYPE_LED 17
+#define KRUN_INPUT_EVENT_TYPE_SND 18
+#define KRUN_INPUT_EVENT_TYPE_REP 20
+#endif
+
+/* ========================================================================
+ * KernelFormat
+ * ======================================================================== */
 
 #define KRUN_KERNEL_FORMAT_ELF 0
 #define KRUN_KERNEL_FORMAT_RAW 1
@@ -165,24 +259,44 @@ typedef void (*krun_free_object_array_fn)(KrunObjectArray a);
 #define KRUN_KERNEL_FORMAT_IMAGE_GZ 4
 #define KRUN_KERNEL_FORMAT_IMAGE_ZSTD 5
 
-/* DiskFormat -------------------------------------------------------- */
+/* ========================================================================
+ * DiskFormat
+ * ======================================================================== */
 
 #define KRUN_DISK_FORMAT_RAW 0
 #define KRUN_DISK_FORMAT_QCOW2 1
 #define KRUN_DISK_FORMAT_VMDK 2
 
-/* SyncMode ---------------------------------------------------------- */
+/* ========================================================================
+ * SyncMode
+ * ======================================================================== */
 
 #define KRUN_SYNC_MODE_NONE 0
 #define KRUN_SYNC_MODE_RELAXED 1
 #define KRUN_SYNC_MODE_FULL 2
 
-/* FreePageReportingMode --------------------------------------------- */
+#if (defined(__linux__) && !defined(__ANDROID__))
+/* ========================================================================
+ * CrossDomainChannel
+ * ======================================================================== */
+
+#define KRUN_CROSS_DOMAIN_CHANNEL_WAYLAND 1
+#define KRUN_CROSS_DOMAIN_CHANNEL_PIPE_WIRE 16
+#define KRUN_CROSS_DOMAIN_CHANNEL_X11 17
+#define KRUN_CROSS_DOMAIN_CHANNEL_DBUS_SESSION 18
+#define KRUN_CROSS_DOMAIN_CHANNEL_DBUS_SYSTEM 19
+#endif
+
+/* ========================================================================
+ * FreePageReportingMode
+ * ======================================================================== */
 
 #define KRUN_FREE_PAGE_REPORTING_MODE_DEFAULT 0
 #define KRUN_FREE_PAGE_REPORTING_MODE_REPLACE 1
 
-/* LogLevel ---------------------------------------------------------- */
+/* ========================================================================
+ * LogLevel
+ * ======================================================================== */
 
 #define KRUN_LOG_LEVEL_OFF 0
 #define KRUN_LOG_LEVEL_ERROR 1
@@ -191,80 +305,159 @@ typedef void (*krun_free_object_array_fn)(KrunObjectArray a);
 #define KRUN_LOG_LEVEL_DEBUG 4
 #define KRUN_LOG_LEVEL_TRACE 5
 
-/* LogStyle ---------------------------------------------------------- */
+/* ========================================================================
+ * LogStyle
+ * ======================================================================== */
 
 #define KRUN_LOG_STYLE_AUTO 0
 #define KRUN_LOG_STYLE_ALWAYS 1
 #define KRUN_LOG_STYLE_NEVER 2
-#if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
 
-/* PermissionSemantics ----------------------------------------------- */
+#if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
+/* ========================================================================
+ * PermissionSemantics
+ * ======================================================================== */
 
 #define KRUN_PERMISSION_SEMANTICS_LINUX_COMPLETE 0
 #define KRUN_PERMISSION_SEMANTICS_LINUX_SIMPLIFIED 1
 #define KRUN_PERMISSION_SEMANTICS_LINUX_SIMPLIFIED_FIXED_OWNER 2
-#endif
-#if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
 
-/* CachePolicy ------------------------------------------------------- */
+/* ========================================================================
+ * CachePolicy
+ * ======================================================================== */
 
 #define KRUN_CACHE_POLICY_NEVER 0
 #define KRUN_CACHE_POLICY_AUTO 1
 #define KRUN_CACHE_POLICY_ALWAYS 2
+#define KRUN_CACHE_POLICY_KEEP_UNCHANGED 3
 #endif
 
-/* LogOptions -------------------------------------------------------- */
+/* ========================================================================
+ * DisplayFeatures
+ * ======================================================================== */
+
+#define KRUN_DISPLAY_FEATURES_BASIC_FRAMEBUFFER 1
+#define KRUN_DISPLAY_FEATURES_DMABUF_FRAMEBUFFER 2
+
+/* ========================================================================
+ * LogOptions
+ * ======================================================================== */
 
 #define KRUN_LOG_OPTIONS_NO_ENV 1
 
-/* TsiFlags ---------------------------------------------------------- */
+/* ========================================================================
+ * TsiFlags
+ * ======================================================================== */
 
 #define KRUN_TSI_FLAGS_HIJACK_INET 1
 #define KRUN_TSI_FLAGS_HIJACK_UNIX 2
+#define KRUN_TSI_FLAGS_FAIL_ON_TCP_PUBLICATION_ERROR 4
 
-/* VirglRendererFlags ------------------------------------------------ */
-
-#define KRUN_VIRGL_RENDERER_FLAGS_USE_EGL 1
-#define KRUN_VIRGL_RENDERER_FLAGS_THREAD_SYNC 2
-#define KRUN_VIRGL_RENDERER_FLAGS_VENUS 64
-#define KRUN_VIRGL_RENDERER_FLAGS_USE_ASYNC_FENCE_CB 256
-#define KRUN_VIRGL_RENDERER_FLAGS_RENDER_SERVER 512
-
-/* NetFlags ---------------------------------------------------------- */
+/* ========================================================================
+ * NetFlags
+ * ======================================================================== */
 
 #define KRUN_NET_FLAGS_VFKIT 1
+#define KRUN_NET_FLAGS_VNET_HDR 2
 
-/* VmmError ---------------------------------------------------------- */
+/* ========================================================================
+ * GpuCapset
+ * ======================================================================== */
 
-#define KRUN_ERROR_VMM_INVALID_PARAM ((uint64_t)16777217 << 32 | 1)
-#define KRUN_ERROR_VMM_MISSING_CONFIG ((uint64_t)16777217 << 32 | 2)
-#define KRUN_ERROR_VMM_OUT_OF_RANGE ((uint64_t)16777217 << 32 | 3)
-#define KRUN_ERROR_VMM_FILE_NOT_FOUND ((uint64_t)16777217 << 32 | 4)
-#define KRUN_ERROR_VMM_RESOURCE_ALLOC ((uint64_t)16777217 << 32 | 5)
-#define KRUN_ERROR_VMM_BAD_FD ((uint64_t)16777217 << 32 | 6)
-#define KRUN_ERROR_VMM_FEATURE_DISABLED ((uint64_t)16777217 << 32 | 7)
-#define KRUN_ERROR_VMM_BOOT_ERROR ((uint64_t)16777217 << 32 | 8)
-#define KRUN_ERROR_VMM_INTERNAL ((uint64_t)16777217 << 32 | 9)
+#define KRUN_GPU_CAPSET_LEGACY_VIRGL 2
+#define KRUN_GPU_CAPSET_VIRGL2 4
+#define KRUN_GPU_CAPSET_VIRGL 6
+#define KRUN_GPU_CAPSET_GFXSTREAM_VULKAN 8
+#define KRUN_GPU_CAPSET_VENUS 16
+#define KRUN_GPU_CAPSET_CROSS_DOMAIN 32
+#define KRUN_GPU_CAPSET_DRM 64
+#define KRUN_GPU_CAPSET_GFXSTREAM_GLES 256
 
-/* MmioDeviceManager ------------------------------------------------- */
+/* ========================================================================
+ * ConfigurationError
+ * ======================================================================== */
+
+#define KRUN_ERROR_CONFIGURATION_INVALID_ARG ((uint64_t)16777248 << 32 | 1)
+#define KRUN_ERROR_CONFIGURATION_CONFLICTING ((uint64_t)16777248 << 32 | 3)
+#define KRUN_ERROR_CONFIGURATION_INTERNAL ((uint64_t)16777248 << 32 | 2)
+
+/* ========================================================================
+ * PayloadError
+ * ======================================================================== */
+
+#define KRUN_ERROR_PAYLOAD_FILE_IO ((uint64_t)16777249 << 32 | 1)
+#define KRUN_ERROR_PAYLOAD_LIBKRUNFW ((uint64_t)16777249 << 32 | 2)
+#define KRUN_ERROR_PAYLOAD_LIBKRUNFW_ABI_MISMATCH ((uint64_t)16777249 << 32 | 5)
+#define KRUN_ERROR_PAYLOAD_UNSUPPORTED ((uint64_t)16777249 << 32 | 3)
+#define KRUN_ERROR_PAYLOAD_INTERNAL ((uint64_t)16777249 << 32 | 4)
+
+/* ========================================================================
+ * StartError
+ * ======================================================================== */
+
+#define KRUN_ERROR_START_INTERNAL ((uint64_t)16777250 << 32 | 1)
+
+/* ========================================================================
+ * VmControlError
+ * ======================================================================== */
+
+#define KRUN_ERROR_VM_CONTROL_UNSUPPORTED ((uint64_t)16777251 << 32 | 1)
+#define KRUN_ERROR_VM_CONTROL_DISCONNECTED ((uint64_t)16777251 << 32 | 3)
+#define KRUN_ERROR_VM_CONTROL_INTERNAL ((uint64_t)16777251 << 32 | 2)
+
+/* ========================================================================
+ * LogError
+ * ======================================================================== */
+
+#define KRUN_ERROR_LOG_ALREADY_INITIALIZED ((uint64_t)16777252 << 32 | 1)
+#define KRUN_ERROR_LOG_TARGET ((uint64_t)16777252 << 32 | 2)
+#define KRUN_ERROR_LOG_INTERNAL ((uint64_t)16777252 << 32 | 3)
+
+/* ========================================================================
+ * DisplayBackendError
+ * ======================================================================== */
+
+#define KRUN_ERROR_DISPLAY_BACKEND_UNSPECIFIED_ERROR ((uint64_t)16777253 << 32 | 1)
+#define KRUN_ERROR_DISPLAY_BACKEND_METHOD_NOT_SUPPORTED ((uint64_t)16777253 << 32 | 2)
+#define KRUN_ERROR_DISPLAY_BACKEND_INVALID_SCANOUT_ID ((uint64_t)16777253 << 32 | 3)
+#define KRUN_ERROR_DISPLAY_BACKEND_INVALID_PARAM ((uint64_t)16777253 << 32 | 4)
+#define KRUN_ERROR_DISPLAY_BACKEND_OUT_OF_BUFFERS ((uint64_t)16777253 << 32 | 5)
+
+/* ========================================================================
+ * InputBackendError
+ * ======================================================================== */
+
+#define KRUN_ERROR_INPUT_BACKEND_UNSPECIFIED_ERROR ((uint64_t)16777245 << 32 | 1)
+#define KRUN_ERROR_INPUT_BACKEND_METHOD_NOT_SUPPORTED ((uint64_t)16777245 << 32 | 2)
+#define KRUN_ERROR_INPUT_BACKEND_INVALID_PARAM ((uint64_t)16777245 << 32 | 3)
+
+/* ========================================================================
+ * MmioDeviceManager
+ * ======================================================================== */
 
 /** Create an empty device manager. */
-KrunMmioDeviceManager krun_mmio_device_manager_new();
-typedef KrunMmioDeviceManager (*krun_mmio_device_manager_new_fn)();
+KrunMmioDeviceManager krun_mmio_device_manager_new(void);
+typedef KrunMmioDeviceManager (*krun_mmio_device_manager_new_fn)(void);
+
 void krun_mmio_device_manager_destroy(KrunMmioDeviceManager handle);
 typedef void (*krun_mmio_device_manager_destroy_fn)(KrunMmioDeviceManager handle);
+
 #if ((defined(__x86_64__) || defined(_M_X64)) && ((defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)))
+/* ========================================================================
+ * PciDeviceManager
+ * ======================================================================== */
 
-/* PciDeviceManager -------------------------------------------------- */
+KrunPciDeviceManager krun_pci_device_manager_new(void);
+typedef KrunPciDeviceManager (*krun_pci_device_manager_new_fn)(void);
 
-KrunPciDeviceManager krun_pci_device_manager_new();
-typedef KrunPciDeviceManager (*krun_pci_device_manager_new_fn)();
 void krun_pci_device_manager_destroy(KrunPciDeviceManager handle);
 typedef void (*krun_pci_device_manager_destroy_fn)(KrunPciDeviceManager handle);
 #endif
-#if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
 
-/* FsDevice ---------------------------------------------------------- */
+#if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
+/* ========================================================================
+ * FsDevice
+ * ======================================================================== */
 
 /**
  * Create a new virtiofs device sharing a host directory.
@@ -274,11 +467,13 @@ typedef void (*krun_pci_device_manager_destroy_fn)(KrunPciDeviceManager handle);
  * - `tag`: the filesystem tag visible to the guest (e.g. `"/dev/root"`).
  * - `host_path`: the host directory to share.
  */
-KrunFsDevice krun_fs_device_new(KrunStr tag, KrunStr host_path, KrunError* err_out);
-typedef KrunFsDevice (*krun_fs_device_new_fn)(KrunStr tag, KrunStr host_path, KrunError* err_out);
+KrunFsDevice krun_fs_device_new(KrunStr tag, KrunPath host_path, KrunError* err_out);
+typedef KrunFsDevice (*krun_fs_device_new_fn)(KrunStr tag, KrunPath host_path, KrunError* err_out);
+
 /** Create a read-only virtiofs device sharing a host directory. */
-KrunFsDevice krun_fs_device_new_read_only(KrunStr tag, KrunStr host_path, KrunError* err_out);
-typedef KrunFsDevice (*krun_fs_device_new_read_only_fn)(KrunStr tag, KrunStr host_path, KrunError* err_out);
+KrunFsDevice krun_fs_device_new_read_only(KrunStr tag, KrunPath host_path, KrunError* err_out);
+typedef KrunFsDevice (*krun_fs_device_new_read_only_fn)(KrunStr tag, KrunPath host_path, KrunError* err_out);
+
 /**
  * Create a virtiofs device with no host directory (NullFs).
  *
@@ -288,14 +483,16 @@ typedef KrunFsDevice (*krun_fs_device_new_read_only_fn)(KrunStr tag, KrunStr hos
  */
 KrunFsDevice krun_fs_device_new_null(KrunStr tag, KrunError* err_out);
 typedef KrunFsDevice (*krun_fs_device_new_null_fn)(KrunStr tag, KrunError* err_out);
+
 /**
  * Set a pre-built [`FsOverlay`] on this device.
  *
  * The overlay entries are resolved (applied to the underlying
  * virtiofs device) during [`attach`](AttachDevice::attach).
  */
-void krun_fs_device_set_overlay(KrunFsDevice handle, KrunFsOverlay overlay);
-typedef void (*krun_fs_device_set_overlay_fn)(KrunFsDevice handle, KrunFsOverlay overlay);
+void krun_fs_device_set_overlay(KrunFsDevice handle, KrunFsOverlay overlay /* consumed, also on failure */);
+typedef void (*krun_fs_device_set_overlay_fn)(KrunFsDevice handle, KrunFsOverlay overlay /* consumed, also on failure */);
+
 /**
  * Set the size of the DAX (direct access) shared memory window.
  *
@@ -305,6 +502,7 @@ typedef void (*krun_fs_device_set_overlay_fn)(KrunFsDevice handle, KrunFsOverlay
  */
 void krun_fs_device_set_dax_window_size(KrunFsDevice handle, uint64_t bytes);
 typedef void (*krun_fs_device_set_dax_window_size_fn)(KrunFsDevice handle, uint64_t bytes);
+
 /**
  * Select the permission semantics before attaching this device.
  *
@@ -313,12 +511,13 @@ typedef void (*krun_fs_device_set_dax_window_size_fn)(KrunFsDevice handle, uint6
  * `LinuxSimplifiedFixedOwner` also disables xattrs and idmaps, but keeps attribute
  * caching, and needs an owner from [`set_fixed_owner`](Self::set_fixed_owner).
  * Selecting `LinuxSimplified` on a Linux host, or `LinuxSimplifiedFixedOwner` on a host
- * other than macOS, returns `InvalidParam` without changing the device configuration.
+ * other than macOS or Linux, returns `ConfigurationError::InvalidArg` without changing the device configuration.
  * Selecting the semantics again clears the fixed owner.
- * A NullFs device has no host permission semantics and returns `InvalidParam`.
+ * A NullFs device has no host permission semantics and returns `ConfigurationError::InvalidArg`.
  */
 KrunResult krun_fs_device_set_permission_semantics(KrunFsDevice handle, uint32_t semantics, KrunError* err_out);
 typedef KrunResult (*krun_fs_device_set_permission_semantics_fn)(KrunFsDevice handle, uint32_t semantics, KrunError* err_out);
+
 /**
  * Set the owner that `LinuxSimplifiedFixedOwner` reports for every file, before attaching
  * this device.
@@ -331,34 +530,57 @@ typedef KrunResult (*krun_fs_device_set_permission_semantics_fn)(KrunFsDevice ha
  * and `gid`, so with a `uid` of 0 such a file runs as root in the guest. Mount the share
  * with `nosuid` unless the guest should allow that.
  *
- * Returns `InvalidParam` unless the permission semantics are `LinuxSimplifiedFixedOwner`.
+ * Returns `ConfigurationError::InvalidArg` unless the permission semantics are `LinuxSimplifiedFixedOwner`.
  */
 KrunResult krun_fs_device_set_fixed_owner(KrunFsDevice handle, uint32_t uid, uint32_t gid, KrunError* err_out);
 typedef KrunResult (*krun_fs_device_set_fixed_owner_fn)(KrunFsDevice handle, uint32_t uid, uint32_t gid, KrunError* err_out);
+
 /**
  * Select guest file-data caching before attaching this device.
  *
  * Defaults to `Auto`, which uses close-to-open consistency. `Never` forwards file-data
  * I/O to the server without caching it in the guest. `Always` keeps cached file data
  * across opens and should only be used when the filesystem has exclusive access to
- * the shared directory. Attribute caching is controlled by the permission semantics.
- * A NullFs device has no host-backed file data and returns `InvalidParam`.
+ * the shared directory. `KeepUnchanged` keeps cached data when the host file's mtime,
+ * ctime and size match the previous open. Writes through a host shared mapping may
+ * only become visible after the host flushes the mapping. Attribute caching is controlled
+ * by the permission semantics. A NullFs device has no host-backed file data and returns
+ * `ConfigurationError::InvalidArg`.
  */
 KrunResult krun_fs_device_set_cache_policy(KrunFsDevice handle, uint32_t policy, KrunError* err_out);
 typedef KrunResult (*krun_fs_device_set_cache_policy_fn)(KrunFsDevice handle, uint32_t policy, KrunError* err_out);
+
+/**
+ * Set how long the guest may cache lookups and attributes, before attaching this device.
+ *
+ * Both default to 5000 ms. Files changed outside the guest can look stale until the
+ * timeouts expire: a file that grew on the host is read with its old size. Use 0 for
+ * directories the host modifies while the guest uses them, at the cost of one more
+ * request to the server per lookup or attribute read. With `LinuxSimplified`
+ * attributes are never cached, and `attr_timeout_ms` applies again after switching to
+ * another mode. A NullFs device has no host-backed entries and returns `ConfigurationError::InvalidArg`.
+ */
+KrunResult krun_fs_device_set_cache_timeouts(KrunFsDevice handle, uint32_t entry_timeout_ms, uint32_t attr_timeout_ms, KrunError* err_out);
+typedef KrunResult (*krun_fs_device_set_cache_timeouts_fn)(KrunFsDevice handle, uint32_t entry_timeout_ms, uint32_t attr_timeout_ms, KrunError* err_out);
+
 void krun_fs_device_destroy(KrunFsDevice handle);
 typedef void (*krun_fs_device_destroy_fn)(KrunFsDevice handle);
 #endif
 
-/* ConsoleDevice ----------------------------------------------------- */
+/* ========================================================================
+ * ConsoleDevice
+ * ======================================================================== */
 
 /** Create a new console builder. */
-KrunConsoleBuilder krun_console_device_builder();
-typedef KrunConsoleBuilder (*krun_console_device_builder_fn)();
+KrunConsoleBuilder krun_console_device_builder(void);
+typedef KrunConsoleBuilder (*krun_console_device_builder_fn)(void);
+
 void krun_console_device_destroy(KrunConsoleDevice handle);
 typedef void (*krun_console_device_destroy_fn)(KrunConsoleDevice handle);
 
-/* ConsoleBuilder ---------------------------------------------------- */
+/* ========================================================================
+ * ConsoleBuilder
+ * ======================================================================== */
 
 #if (defined(__unix__) || defined(__APPLE__))
 /**
@@ -372,26 +594,28 @@ typedef void (*krun_console_device_destroy_fn)(KrunConsoleDevice handle);
  * - `name`: the port name visible to the guest (e.g. `"tty0"`).
  * - `tty_fd`: borrowed fd for the host TTY. It must remain open and valid
  *   until the VMM exits.
- *
- * # Returns
- *
- * The zero-based port index.
  */
-KrunResult krun_console_builder_add_tty_port(KrunConsoleBuilder handle, KrunStr name, int tty_fd, uint32_t* result, KrunError* err_out);
-typedef KrunResult (*krun_console_builder_add_tty_port_fn)(KrunConsoleBuilder handle, KrunStr name, int tty_fd, uint32_t* result, KrunError* err_out);
-#endif
-#if (defined(__unix__) || defined(__APPLE__))
+KrunResult krun_console_builder_add_tty_port(KrunConsoleBuilder handle, KrunStr name, int tty_fd, KrunError* err_out);
+typedef KrunResult (*krun_console_builder_add_tty_port_fn)(KrunConsoleBuilder handle, KrunStr name, int tty_fd, KrunError* err_out);
+
 /**
- * Add a port with separate borrowed input and output fds (no terminal
- * properties). The caller retains responsibility for the descriptors.
- * Pass `None` to disable that direction.
+ * Add a port with separate input/output fds; pass `None` to disable a direction.
+ * With `term_size`, the guest sees the port as a console (`/dev/hvcN`) with that fixed
+ * size; the guest numbers hvc devices by port add order.
+ * `name` is still reported to the guest, but a Linux guest does not link it to the hvc
+ * device and refuses to open `/dev/virtio-ports/<name>` for consoles. Without
+ * `term_size`, the port is a data port (`/dev/vportNpM`).
+ *
+ * The descriptors are borrowed and must remain open and valid until the VMM exits.
  */
-KrunResult krun_console_builder_add_inout_port(KrunConsoleBuilder handle, KrunStr name, int input_fd, int output_fd, uint32_t* result, KrunError* err_out);
-typedef KrunResult (*krun_console_builder_add_inout_port_fn)(KrunConsoleBuilder handle, KrunStr name, int input_fd, int output_fd, uint32_t* result, KrunError* err_out);
+KrunResult krun_console_builder_add_inout_port(KrunConsoleBuilder handle, KrunStr name, int input_fd, int output_fd, const KrunTermSize* term_size, KrunError* err_out);
+typedef KrunResult (*krun_console_builder_add_inout_port_fn)(KrunConsoleBuilder handle, KrunStr name, int input_fd, int output_fd, const KrunTermSize* term_size, KrunError* err_out);
 #endif
+
 /** Build the console device. At least one port must have been added. */
-KrunConsoleDevice krun_console_builder_build(KrunConsoleBuilder handle, KrunError* err_out);
-typedef KrunConsoleDevice (*krun_console_builder_build_fn)(KrunConsoleBuilder handle, KrunError* err_out);
+KrunConsoleDevice krun_console_builder_build(KrunConsoleBuilder handle /* consumed, also on failure */, KrunError* err_out);
+typedef KrunConsoleDevice (*krun_console_builder_build_fn)(KrunConsoleBuilder handle /* consumed, also on failure */, KrunError* err_out);
+
 #if (defined(__unix__) || defined(__APPLE__))
 /**
  * Set up the default console: port 0 (hvc0) plus named redirect ports.
@@ -408,117 +632,180 @@ typedef KrunConsoleDevice (*krun_console_builder_build_fn)(KrunConsoleBuilder ha
  *
  * Pass `None` to skip a stream.
  */
-KrunResult krun_console_builder_add_default_console(KrunConsoleBuilder handle, int stdin, int stdout, int stderr, KrunError* err_out);
-typedef KrunResult (*krun_console_builder_add_default_console_fn)(KrunConsoleBuilder handle, int stdin, int stdout, int stderr, KrunError* err_out);
+KrunResult krun_console_builder_add_default_console(KrunConsoleBuilder handle, int stdin_, int stdout_, int stderr_, KrunError* err_out);
+typedef KrunResult (*krun_console_builder_add_default_console_fn)(KrunConsoleBuilder handle, int stdin_, int stdout_, int stderr_, KrunError* err_out);
 #endif
+
 #if defined(_WIN32)
-KrunResult krun_console_builder_add_tty_port(KrunConsoleBuilder handle, KrunStr name, void * tty_fd, uint32_t* result, KrunError* err_out);
-typedef KrunResult (*krun_console_builder_add_tty_port_fn)(KrunConsoleBuilder handle, KrunStr name, void * tty_fd, uint32_t* result, KrunError* err_out);
+KrunResult krun_console_builder_add_tty_port(KrunConsoleBuilder handle, KrunStr name, HANDLE tty_fd, KrunError* err_out);
+typedef KrunResult (*krun_console_builder_add_tty_port_fn)(KrunConsoleBuilder handle, KrunStr name, HANDLE tty_fd, KrunError* err_out);
+
+/**
+ * Add a port with separate input/output fds; pass `None` to disable a direction.
+ * With `term_size`, the guest sees the port as a console (`/dev/hvcN`) with that fixed
+ * size; the guest numbers hvc devices by port add order.
+ * `name` is still reported to the guest, but a Linux guest does not link it to the hvc
+ * device and refuses to open `/dev/virtio-ports/<name>` for consoles. Without
+ * `term_size`, the port is a data port (`/dev/vportNpM`).
+ *
+ * The descriptors are borrowed and must remain open and valid until the VMM exits.
+ */
+KrunResult krun_console_builder_add_inout_port(KrunConsoleBuilder handle, KrunStr name, HANDLE input_fd, HANDLE output_fd, const KrunTermSize* term_size, KrunError* err_out);
+typedef KrunResult (*krun_console_builder_add_inout_port_fn)(KrunConsoleBuilder handle, KrunStr name, HANDLE input_fd, HANDLE output_fd, const KrunTermSize* term_size, KrunError* err_out);
+
+KrunResult krun_console_builder_add_default_console(KrunConsoleBuilder handle, HANDLE stdin_, HANDLE stdout_, HANDLE stderr_, KrunError* err_out);
+typedef KrunResult (*krun_console_builder_add_default_console_fn)(KrunConsoleBuilder handle, HANDLE stdin_, HANDLE stdout_, HANDLE stderr_, KrunError* err_out);
 #endif
-#if defined(_WIN32)
-KrunResult krun_console_builder_add_inout_port(KrunConsoleBuilder handle, KrunStr name, void * input_fd, void * output_fd, uint32_t* result, KrunError* err_out);
-typedef KrunResult (*krun_console_builder_add_inout_port_fn)(KrunConsoleBuilder handle, KrunStr name, void * input_fd, void * output_fd, uint32_t* result, KrunError* err_out);
-#endif
-#if defined(_WIN32)
-KrunResult krun_console_builder_add_default_console(KrunConsoleBuilder handle, void * stdin, void * stdout, void * stderr, KrunError* err_out);
-typedef KrunResult (*krun_console_builder_add_default_console_fn)(KrunConsoleBuilder handle, void * stdin, void * stdout, void * stderr, KrunError* err_out);
-#endif
+
 void krun_console_builder_destroy(KrunConsoleBuilder handle);
 typedef void (*krun_console_builder_destroy_fn)(KrunConsoleBuilder handle);
-#if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
 
-/* FsOverlay --------------------------------------------------------- */
+#if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
+/* ========================================================================
+ * FsOverlay
+ * ======================================================================== */
 
 /** Create a new empty overlay. */
-KrunFsOverlay krun_fs_overlay_new();
-typedef KrunFsOverlay (*krun_fs_overlay_new_fn)();
+KrunFsOverlay krun_fs_overlay_new(void);
+typedef KrunFsOverlay (*krun_fs_overlay_new_fn)(void);
+
 /**
  * Add a virtual directory entry.
  *
  * `path` may contain `/` separators for nested entries (e.g. `"etc/nested"`).
  * Intermediate directories must already exist in the overlay.
  */
-KrunResult krun_fs_overlay_add_dir(KrunFsOverlay handle, KrunStr path, uint32_t mode, KrunError* err_out);
-typedef KrunResult (*krun_fs_overlay_add_dir_fn)(KrunFsOverlay handle, KrunStr path, uint32_t mode, KrunError* err_out);
+KrunResult krun_fs_overlay_add_dir(KrunFsOverlay handle, KrunBytes path, uint32_t mode, KrunError* err_out);
+typedef KrunResult (*krun_fs_overlay_add_dir_fn)(KrunFsOverlay handle, KrunBytes path, uint32_t mode, KrunError* err_out);
+
 /**
  * Add a virtual file entry.
  *
  * `path` may contain `/` separators for nested entries (e.g. `"etc/nested/file.txt"`).
  * Intermediate directories must already exist in the overlay.
  */
-KrunResult krun_fs_overlay_add_file(KrunFsOverlay handle, KrunStr path, KrunBytes data, uint32_t mode, bool one_shot, KrunError* err_out);
-typedef KrunResult (*krun_fs_overlay_add_file_fn)(KrunFsOverlay handle, KrunStr path, KrunBytes data, uint32_t mode, bool one_shot, KrunError* err_out);
+KrunResult krun_fs_overlay_add_file(KrunFsOverlay handle, KrunBytes path, KrunBytes data, uint32_t mode, bool one_shot, KrunError* err_out);
+typedef KrunResult (*krun_fs_overlay_add_file_fn)(KrunFsOverlay handle, KrunBytes path, KrunBytes data, uint32_t mode, bool one_shot, KrunError* err_out);
+
+/**
+ * Enable or disable the virtiofs exit-code ioctl (`0x7602`) on this overlay.
+ *
+ * Disabled by default. When enabled, the ioctl reports the VM's exit status
+ * from the mount's root directory (`/`). It accepts guest UID 0, or guest
+ * PID 1 when FUSE omits the UID because idmapped mounts are enabled.
+ * `krun-init`'s `Config::apply` enables this automatically.
+ */
+void krun_fs_overlay_set_exit_code_ioctl(KrunFsOverlay handle, bool enabled);
+typedef void (*krun_fs_overlay_set_exit_code_ioctl_fn)(KrunFsOverlay handle, bool enabled);
+
 void krun_fs_overlay_destroy(KrunFsOverlay handle);
 typedef void (*krun_fs_overlay_destroy_fn)(KrunFsOverlay handle);
 #endif
 
-/* Payload ----------------------------------------------------------- */
+/* ========================================================================
+ * Payload
+ * ======================================================================== */
 
 KrunPayload krun_payload_load_krunfw(KrunError* err_out);
 typedef KrunPayload (*krun_payload_load_krunfw_fn)(KrunError* err_out);
-KrunPayload krun_payload_load_krunfw_tee(KrunStr tee_config_path, KrunStr firmware_path, KrunError* err_out);
-typedef KrunPayload (*krun_payload_load_krunfw_tee_fn)(KrunStr tee_config_path, KrunStr firmware_path, KrunError* err_out);
-KrunPayload krun_payload_load_external(KrunStr kernel_path, uint32_t format, KrunStr initrd_path, KrunStr cmdline, KrunError* err_out);
-typedef KrunPayload (*krun_payload_load_external_fn)(KrunStr kernel_path, uint32_t format, KrunStr initrd_path, KrunStr cmdline, KrunError* err_out);
-KrunPayload krun_payload_load_firmware(KrunStr path, KrunStr cmdline, KrunError* err_out);
-typedef KrunPayload (*krun_payload_load_firmware_fn)(KrunStr path, KrunStr cmdline, KrunError* err_out);
+
+KrunPayload krun_payload_load_krunfw_tee(KrunPath tee_config_path, KrunPath firmware_path, KrunError* err_out);
+typedef KrunPayload (*krun_payload_load_krunfw_tee_fn)(KrunPath tee_config_path, KrunPath firmware_path, KrunError* err_out);
+
+KrunPayload krun_payload_load_external(KrunPath kernel_path, uint32_t format, KrunPath initrd_path, KrunStr cmdline, KrunError* err_out);
+typedef KrunPayload (*krun_payload_load_external_fn)(KrunPath kernel_path, uint32_t format, KrunPath initrd_path, KrunStr cmdline, KrunError* err_out);
+
+KrunPayload krun_payload_load_firmware(KrunPath path, KrunStr cmdline, KrunError* err_out);
+typedef KrunPayload (*krun_payload_load_firmware_fn)(KrunPath path, KrunStr cmdline, KrunError* err_out);
+
 KrunStr krun_payload_cmdline(KrunPayload handle);
 typedef KrunStr (*krun_payload_cmdline_fn)(KrunPayload handle);
+
 void krun_payload_append_cmdline(KrunPayload handle, KrunStr extra);
 typedef void (*krun_payload_append_cmdline_fn)(KrunPayload handle, KrunStr extra);
+
 #if defined(KRUN_CFG_FEATURE_AWS_NITRO)
-KrunPayload krun_payload_nitro_enclave(KrunNitroConfig config, KrunError* err_out);
-typedef KrunPayload (*krun_payload_nitro_enclave_fn)(KrunNitroConfig config, KrunError* err_out);
+KrunPayload krun_payload_nitro_enclave(KrunNitroConfig config /* consumed, also on failure */, KrunError* err_out);
+typedef KrunPayload (*krun_payload_nitro_enclave_fn)(KrunNitroConfig config /* consumed, also on failure */, KrunError* err_out);
 #endif
+
 void krun_payload_destroy(KrunPayload handle);
 typedef void (*krun_payload_destroy_fn)(KrunPayload handle);
+
 #if defined(KRUN_CFG_FEATURE_AWS_NITRO)
+/* ========================================================================
+ * NitroConfig
+ * ======================================================================== */
 
-/* NitroConfig ------------------------------------------------------- */
+KrunNitroConfig krun_nitro_config_new(void);
+typedef KrunNitroConfig (*krun_nitro_config_new_fn)(void);
 
-KrunNitroConfig krun_nitro_config_new();
-typedef KrunNitroConfig (*krun_nitro_config_new_fn)();
-void krun_nitro_config_rootfs(KrunNitroConfig* handle, KrunStr path);
-typedef void (*krun_nitro_config_rootfs_fn)(KrunNitroConfig* handle, KrunStr path);
-void krun_nitro_config_exec_path(KrunNitroConfig* handle, KrunStr path);
-typedef void (*krun_nitro_config_exec_path_fn)(KrunNitroConfig* handle, KrunStr path);
-void krun_nitro_config_args(KrunNitroConfig* handle, KrunStr args);
-typedef void (*krun_nitro_config_args_fn)(KrunNitroConfig* handle, KrunStr args);
-void krun_nitro_config_env(KrunNitroConfig* handle, KrunStr env);
-typedef void (*krun_nitro_config_env_fn)(KrunNitroConfig* handle, KrunStr env);
-void krun_nitro_config_workdir(KrunNitroConfig* handle, KrunStr path);
-typedef void (*krun_nitro_config_workdir_fn)(KrunNitroConfig* handle, KrunStr path);
-void krun_nitro_config_rlimits(KrunNitroConfig* handle, KrunStr rlimits);
-typedef void (*krun_nitro_config_rlimits_fn)(KrunNitroConfig* handle, KrunStr rlimits);
-void krun_nitro_config_console_output(KrunNitroConfig* handle, KrunStr path);
-typedef void (*krun_nitro_config_console_output_fn)(KrunNitroConfig* handle, KrunStr path);
-void krun_nitro_config_net_fd(KrunNitroConfig* handle, int32_t fd);
-typedef void (*krun_nitro_config_net_fd_fn)(KrunNitroConfig* handle, int32_t fd);
-void krun_nitro_config_debug(KrunNitroConfig* handle, bool enable);
-typedef void (*krun_nitro_config_debug_fn)(KrunNitroConfig* handle, bool enable);
+void krun_nitro_config_rootfs(KrunNitroConfig handle, KrunPath path);
+typedef void (*krun_nitro_config_rootfs_fn)(KrunNitroConfig handle, KrunPath path);
+
+void krun_nitro_config_exec_path(KrunNitroConfig handle, KrunBytes path);
+typedef void (*krun_nitro_config_exec_path_fn)(KrunNitroConfig handle, KrunBytes path);
+
+void krun_nitro_config_args(KrunNitroConfig handle, KrunStr args);
+typedef void (*krun_nitro_config_args_fn)(KrunNitroConfig handle, KrunStr args);
+
+void krun_nitro_config_env(KrunNitroConfig handle, KrunStr env);
+typedef void (*krun_nitro_config_env_fn)(KrunNitroConfig handle, KrunStr env);
+
+void krun_nitro_config_workdir(KrunNitroConfig handle, KrunBytes path);
+typedef void (*krun_nitro_config_workdir_fn)(KrunNitroConfig handle, KrunBytes path);
+
+void krun_nitro_config_rlimits(KrunNitroConfig handle, KrunStr rlimits);
+typedef void (*krun_nitro_config_rlimits_fn)(KrunNitroConfig handle, KrunStr rlimits);
+
+void krun_nitro_config_console_output(KrunNitroConfig handle, KrunPath path);
+typedef void (*krun_nitro_config_console_output_fn)(KrunNitroConfig handle, KrunPath path);
+
+#if (defined(__unix__) || defined(__APPLE__))
+/**
+ * Set or clear the network proxy socket descriptor.
+ *
+ * Takes ownership of `fd`; replacing or clearing it closes the previous
+ * descriptor. Pass `None` (`-1` in C) to clear it.
+ */
+void krun_nitro_config_net_fd(KrunNitroConfig handle, int fd /* ownership moves to the callee, also on failure */);
+typedef void (*krun_nitro_config_net_fd_fn)(KrunNitroConfig handle, int fd /* ownership moves to the callee, also on failure */);
+#endif
+
+void krun_nitro_config_debug(KrunNitroConfig handle, bool enable);
+typedef void (*krun_nitro_config_debug_fn)(KrunNitroConfig handle, bool enable);
+
 void krun_nitro_config_destroy(KrunNitroConfig handle);
 typedef void (*krun_nitro_config_destroy_fn)(KrunNitroConfig handle);
 #endif
 
-/* VmmBuilder -------------------------------------------------------- */
+/* ========================================================================
+ * VmmBuilder
+ * ======================================================================== */
 
-KrunVmmBuilder krun_vmm_builder_new();
-typedef KrunVmmBuilder (*krun_vmm_builder_new_fn)();
-KrunResult krun_vmm_builder_vcpus(KrunVmmBuilder* handle, uint8_t count, KrunError* err_out);
-typedef KrunResult (*krun_vmm_builder_vcpus_fn)(KrunVmmBuilder* handle, uint8_t count, KrunError* err_out);
-KrunResult krun_vmm_builder_ram_mib(KrunVmmBuilder* handle, uint32_t mib, KrunError* err_out);
-typedef KrunResult (*krun_vmm_builder_ram_mib_fn)(KrunVmmBuilder* handle, uint32_t mib, KrunError* err_out);
-void krun_vmm_builder_payload(KrunVmmBuilder* handle, KrunPayload payload);
-typedef void (*krun_vmm_builder_payload_fn)(KrunVmmBuilder* handle, KrunPayload payload);
+KrunVmmBuilder krun_vmm_builder_new(void);
+typedef KrunVmmBuilder (*krun_vmm_builder_new_fn)(void);
+
+KrunResult krun_vmm_builder_vcpus(KrunVmmBuilder handle, uint8_t count, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_vcpus_fn)(KrunVmmBuilder handle, uint8_t count, KrunError* err_out);
+
+KrunResult krun_vmm_builder_ram_mib(KrunVmmBuilder handle, uint32_t mib, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_ram_mib_fn)(KrunVmmBuilder handle, uint32_t mib, KrunError* err_out);
+
+void krun_vmm_builder_payload(KrunVmmBuilder handle, KrunPayload payload /* consumed, also on failure */);
+typedef void (*krun_vmm_builder_payload_fn)(KrunVmmBuilder handle, KrunPayload payload /* consumed, also on failure */);
+
 /**
  * Add devices using their manager's transport.
  *
  * PCI devices require ACPI to be enabled with [`VmmBuilder::acpi`].
  */
-void krun_vmm_builder_devices(KrunVmmBuilder* handle, KrunDeviceManager devices /* owned callback; valid until release; Send; trait arguments: 'a */);
-typedef void (*krun_vmm_builder_devices_fn)(KrunVmmBuilder* handle, KrunDeviceManager devices /* owned callback; valid until release; Send; trait arguments: 'a */);
-void krun_vmm_builder_set_kernel_console(KrunVmmBuilder* handle, KrunStr console);
-typedef void (*krun_vmm_builder_set_kernel_console_fn)(KrunVmmBuilder* handle, KrunStr console);
+void krun_vmm_builder_devices(KrunVmmBuilder handle, KrunDeviceManager devices /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+typedef void (*krun_vmm_builder_devices_fn)(KrunVmmBuilder handle, KrunDeviceManager devices /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+
+void krun_vmm_builder_kernel_console(KrunVmmBuilder handle, KrunStr console);
+typedef void (*krun_vmm_builder_kernel_console_fn)(KrunVmmBuilder handle, KrunStr console);
+
 #if !(defined(_WIN32))
 /**
  * Add a legacy serial console device with the given input and output file descriptors.
@@ -530,11 +817,24 @@ typedef void (*krun_vmm_builder_set_kernel_console_fn)(KrunVmmBuilder* handle, K
  * The descriptors are borrowed, not duplicated. They must remain open and valid
  * until the VMM exits.
  */
-KrunResult krun_vmm_builder_add_serial_console(KrunVmmBuilder* handle, int input_fd, int output_fd, KrunError* err_out);
-typedef KrunResult (*krun_vmm_builder_add_serial_console_fn)(KrunVmmBuilder* handle, int input_fd, int output_fd, KrunError* err_out);
+KrunResult krun_vmm_builder_add_serial_console(KrunVmmBuilder handle, int input_fd, int output_fd, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_add_serial_console_fn)(KrunVmmBuilder handle, int input_fd, int output_fd, KrunError* err_out);
 #endif
-void krun_vmm_builder_nested_virt(KrunVmmBuilder* handle, bool enabled);
-typedef void (*krun_vmm_builder_nested_virt_fn)(KrunVmmBuilder* handle, bool enabled);
+
+#if defined(_WIN32)
+/**
+ * Add a legacy serial console device with the given Windows handles.
+ *
+ * Can be called multiple times to add multiple serial consoles (ttyS0, ttyS1, …).
+ * The handles are borrowed, not duplicated. They must remain valid until the VMM exits.
+ */
+KrunResult krun_vmm_builder_add_serial_console(KrunVmmBuilder handle, HANDLE input_handle, HANDLE output_handle, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_add_serial_console_fn)(KrunVmmBuilder handle, HANDLE input_handle, HANDLE output_handle, KrunError* err_out);
+#endif
+
+void krun_vmm_builder_nested_virt(KrunVmmBuilder handle, bool enabled);
+typedef void (*krun_vmm_builder_nested_virt_fn)(KrunVmmBuilder handle, bool enabled);
+
 /**
  * Exit the process with `code` when the guest resets instead of
  * powering off.
@@ -545,8 +845,9 @@ typedef void (*krun_vmm_builder_nested_virt_fn)(KrunVmmBuilder* handle, bool ena
  * the i8042 reset line on x86_64; an exit code set by the guest init
  * takes precedence.
  */
-void krun_vmm_builder_reset_exit_code(KrunVmmBuilder* handle, uint8_t code);
-typedef void (*krun_vmm_builder_reset_exit_code_fn)(KrunVmmBuilder* handle, uint8_t code);
+void krun_vmm_builder_reset_exit_code(KrunVmmBuilder handle, uint8_t code);
+typedef void (*krun_vmm_builder_reset_exit_code_fn)(KrunVmmBuilder handle, uint8_t code);
+
 /**
  * Expose the host's invariant TSC capability to x86_64 guests.
  *
@@ -554,10 +855,12 @@ typedef void (*krun_vmm_builder_reset_exit_code_fn)(KrunVmmBuilder* handle, uint
  * Enabling this preserves backend support for CPUID.80000007H:EDX[8];
  * it does not add support when the host lacks it.
  */
-KrunResult krun_vmm_builder_invariant_tsc(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
-typedef KrunResult (*krun_vmm_builder_invariant_tsc_fn)(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
-KrunResult krun_vmm_builder_split_irqchip(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
-typedef KrunResult (*krun_vmm_builder_split_irqchip_fn)(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
+KrunResult krun_vmm_builder_invariant_tsc(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_invariant_tsc_fn)(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+
+KrunResult krun_vmm_builder_split_irqchip(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_split_irqchip_fn)(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+
 /**
  * Ask for transparent huge pages for guest memory.
  *
@@ -566,8 +869,9 @@ typedef KrunResult (*krun_vmm_builder_split_irqchip_fn)(KrunVmmBuilder* handle, 
  * kernel is built without transparent huge page support. Only supported
  * on Linux.
  */
-KrunResult krun_vmm_builder_transparent_huge_pages(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
-typedef KrunResult (*krun_vmm_builder_transparent_huge_pages_fn)(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
+KrunResult krun_vmm_builder_transparent_huge_pages(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_transparent_huge_pages_fn)(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+
 /**
  * Enable ACPI table generation for x86_64 guests.
  *
@@ -575,10 +879,12 @@ typedef KrunResult (*krun_vmm_builder_transparent_huge_pages_fn)(KrunVmmBuilder*
  * command line and SMP uses the MP table. When enabled, devices and the PCI
  * host bridge are described in ACPI and the RSDP is published in boot parameters.
  */
-KrunResult krun_vmm_builder_acpi(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
-typedef KrunResult (*krun_vmm_builder_acpi_fn)(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
-void krun_vmm_builder_add_smbios_oem_string(KrunVmmBuilder* handle, KrunStr s);
-typedef void (*krun_vmm_builder_add_smbios_oem_string_fn)(KrunVmmBuilder* handle, KrunStr s);
+KrunResult krun_vmm_builder_acpi(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+typedef KrunResult (*krun_vmm_builder_acpi_fn)(KrunVmmBuilder handle, bool enabled, KrunError* err_out);
+
+void krun_vmm_builder_add_smbios_oem_string(KrunVmmBuilder handle, KrunStr s);
+typedef void (*krun_vmm_builder_add_smbios_oem_string_fn)(KrunVmmBuilder handle, KrunStr s);
+
 /**
  * Enable the optional guest shutdown device.
  *
@@ -586,34 +892,73 @@ typedef void (*krun_vmm_builder_add_smbios_oem_string_fn)(KrunVmmBuilder* handle
  * guest through the PL061 GPIO device. The device is not attached by
  * default. On other platforms, shutdown remains unsupported.
  */
-void krun_vmm_builder_shutdown_support(KrunVmmBuilder* handle, bool enabled);
-typedef void (*krun_vmm_builder_shutdown_support_fn)(KrunVmmBuilder* handle, bool enabled);
-KrunVmm krun_vmm_builder_build(KrunVmmBuilder* handle, KrunError* err_out);
-typedef KrunVmm (*krun_vmm_builder_build_fn)(KrunVmmBuilder* handle, KrunError* err_out);
+void krun_vmm_builder_shutdown_support(KrunVmmBuilder handle, bool enabled);
+typedef void (*krun_vmm_builder_shutdown_support_fn)(KrunVmmBuilder handle, bool enabled);
+
+KrunVmm krun_vmm_builder_build(KrunVmmBuilder handle /* consumed, also on failure */, KrunError* err_out);
+typedef KrunVmm (*krun_vmm_builder_build_fn)(KrunVmmBuilder handle /* consumed, also on failure */, KrunError* err_out);
+
 void krun_vmm_builder_destroy(KrunVmmBuilder handle);
 typedef void (*krun_vmm_builder_destroy_fn)(KrunVmmBuilder handle);
 
-/* Vmm --------------------------------------------------------------- */
+/* ========================================================================
+ * Vmm
+ * ======================================================================== */
 
 /**
  * Obtain a thread-safe handle to the inner VMM.
  *
- * Must be called before [`run`](Self::run) which consumes `self`.
+ * Call before [`run_and_exit`](Self::run_and_exit), which consumes `self`.
  * The handle can be moved to another thread for pause/resume.
  */
 KrunVmmHandle krun_vmm_handle(KrunVmm handle, KrunError* err_out);
 typedef KrunVmmHandle (*krun_vmm_handle_fn)(KrunVmm handle, KrunError* err_out);
-void krun_vmm_run(KrunVmm handle);
-typedef void (*krun_vmm_run_fn)(KrunVmm handle);
+
+/**
+ * Run the VM. This method returns a [`StartError`] only if the VM fails
+ * to start. A fatal event loop error runs the VM's exit observers and
+ * exits the host process with status 1.
+ *
+ * Guest termination exits the host process with the guest's exit status.
+ * The first applicable source determines that status.
+ * - The virtiofs exit-code ioctl (`0x7602` on `/`), when enabled on an
+ *   overlay via `FsOverlay::set_exit_code_ioctl(true)`
+ *   (enabled automatically by `krun-init`'s `Config::apply`).
+ * - [`VmmBuilder::reset_exit_code`], when the guest resets instead of
+ *   powering off.
+ * - The vCPU exit code (`0` for a normal shutdown, non-zero on error).
+ * Never returns unless an error has occurred.
+ */
+KrunResult krun_vmm_run_and_exit(KrunVmm handle /* consumed, also on failure */, KrunError* err_out);
+typedef KrunResult (*krun_vmm_run_and_exit_fn)(KrunVmm handle /* consumed, also on failure */, KrunError* err_out);
+
 void krun_vmm_destroy(KrunVmm handle);
 typedef void (*krun_vmm_destroy_fn)(KrunVmm handle);
 
-/* VmmHandle --------------------------------------------------------- */
+/* ========================================================================
+ * VmmHandle
+ * ======================================================================== */
 
+/**
+ * Request a VM pause. Success means the request was queued.
+ * The VMM processes it asynchronously and logs any execution failures.
+ *
+ * Returns [`VmControlError::Unsupported`] on Windows, for SEV and TDX
+ * guests, and with a split irqchip.
+ */
 KrunResult krun_vmm_handle_pause(KrunVmmHandle handle, KrunError* err_out);
 typedef KrunResult (*krun_vmm_handle_pause_fn)(KrunVmmHandle handle, KrunError* err_out);
+
+/**
+ * Request that a paused VM resume. Success means the request was queued.
+ * The VMM processes it asynchronously and logs any execution failures.
+ *
+ * Returns [`VmControlError::Unsupported`] where [`VmmHandle::pause`]
+ * does.
+ */
 KrunResult krun_vmm_handle_resume(KrunVmmHandle handle, KrunError* err_out);
 typedef KrunResult (*krun_vmm_handle_resume_fn)(KrunVmmHandle handle, KrunError* err_out);
+
 /**
  * Signal the guest to perform an orderly ACPI shutdown.
  *
@@ -621,18 +966,22 @@ typedef KrunResult (*krun_vmm_handle_resume_fn)(KrunVmmHandle handle, KrunError*
  * before building the VMM. On aarch64 macOS it writes to the GPIO
  * device's eventfd, which triggers a restart-key press in the guest. On
  * other platforms, or when support was not enabled, it returns
- * [`VmmError::FeatureDisabled`].
+ * [`VmControlError::Unsupported`].
  */
 KrunResult krun_vmm_handle_shutdown(KrunVmmHandle handle, KrunError* err_out);
 typedef KrunResult (*krun_vmm_handle_shutdown_fn)(KrunVmmHandle handle, KrunError* err_out);
+
 void krun_vmm_handle_destroy(KrunVmmHandle handle);
 typedef void (*krun_vmm_handle_destroy_fn)(KrunVmmHandle handle);
-#if !(defined(KRUN_CFG_FEATURE_TEE))
 
-/* BalloonDevice ----------------------------------------------------- */
+#if !(defined(KRUN_CFG_FEATURE_TEE))
+/* ========================================================================
+ * BalloonDevice
+ * ======================================================================== */
 
 KrunBalloonDevice krun_balloon_device_new(KrunError* err_out);
 typedef KrunBalloonDevice (*krun_balloon_device_new_fn)(KrunError* err_out);
+
 /**
  * Set how memory that the guest reports as free is given back to the host. Defaults to
  * [`FreePageReportingMode::Default`], which madvise()s it on Linux and macOS, and
@@ -649,47 +998,94 @@ typedef KrunBalloonDevice (*krun_balloon_device_new_fn)(KrunError* err_out);
  */
 void krun_balloon_device_set_free_page_reporting_mode(KrunBalloonDevice handle, uint32_t mode);
 typedef void (*krun_balloon_device_set_free_page_reporting_mode_fn)(KrunBalloonDevice handle, uint32_t mode);
+
 void krun_balloon_device_destroy(KrunBalloonDevice handle);
 typedef void (*krun_balloon_device_destroy_fn)(KrunBalloonDevice handle);
-#endif
-#if !(defined(KRUN_CFG_FEATURE_TEE))
 
-/* RngDevice --------------------------------------------------------- */
+/* ========================================================================
+ * RngDevice
+ * ======================================================================== */
 
 KrunRngDevice krun_rng_device_new(KrunError* err_out);
 typedef KrunRngDevice (*krun_rng_device_new_fn)(KrunError* err_out);
+
 void krun_rng_device_destroy(KrunRngDevice handle);
 typedef void (*krun_rng_device_destroy_fn)(KrunRngDevice handle);
 #endif
-#if (defined(__linux__) && !defined(__ANDROID__))
 
-/* RtcDevice --------------------------------------------------------- */
+#if (defined(__linux__) && !defined(__ANDROID__))
+/* ========================================================================
+ * RtcDevice
+ * ======================================================================== */
 
 KrunRtcDevice krun_rtc_device_new(KrunError* err_out);
 typedef KrunRtcDevice (*krun_rtc_device_new_fn)(KrunError* err_out);
+
 void krun_rtc_device_destroy(KrunRtcDevice handle);
 typedef void (*krun_rtc_device_destroy_fn)(KrunRtcDevice handle);
 #endif
 
-/* VsockDevice ------------------------------------------------------- */
+/* ========================================================================
+ * VsockDevice
+ * ======================================================================== */
 
 /**
  * Create a new vsock device.
  *
  * `tsi_features` is a bitmask of TSI flags ([`TsiFlags::empty`] to disable).
+ * On macOS, requesting [`TsiFlags::HIJACK_UNIX`] returns
+ * [`ConfigurationError::InvalidArg`]. Use [`TsiFlags::HIJACK_INET`] alone to
+ * preserve native guest UNIX sockets while enabling Internet networking.
  */
 KrunVsockDevice krun_vsock_device_new(uint64_t cid, uint32_t tsi_features, KrunError* err_out);
 typedef KrunVsockDevice (*krun_vsock_device_new_fn)(uint64_t cid, uint32_t tsi_features, KrunError* err_out);
-/** Add a host port forwarding: `"guest_port:host_port"`. */
-KrunResult krun_vsock_device_add_port_forward(KrunVsockDevice handle, KrunStr mapping, KrunError* err_out);
-typedef KrunResult (*krun_vsock_device_add_port_forward_fn)(KrunVsockDevice handle, KrunStr mapping, KrunError* err_out);
-/** Add a Unix socket port mapping. */
-void krun_vsock_device_add_unix_port(KrunVsockDevice handle, uint32_t port, KrunStr path, bool listen);
-typedef void (*krun_vsock_device_add_unix_port_fn)(KrunVsockDevice handle, uint32_t port, KrunStr path, bool listen);
+
+/**
+ * Add a host port forwarding from `guest_port` to `host_port`.
+ * Replaces any existing mapping for `guest_port`.
+ */
+void krun_vsock_device_add_port_forward(KrunVsockDevice handle, uint16_t guest_port, uint16_t host_port);
+typedef void (*krun_vsock_device_add_port_forward_fn)(KrunVsockDevice handle, uint16_t guest_port, uint16_t host_port);
+
+/**
+ * Add a Unix socket port mapping.
+ * Replaces any existing mapping for `port`.
+ */
+void krun_vsock_device_add_unix_port(KrunVsockDevice handle, uint32_t port, KrunPath path, bool listen);
+typedef void (*krun_vsock_device_add_unix_port_fn)(KrunVsockDevice handle, uint32_t port, KrunPath path, bool listen);
+
+/**
+ * Cap the number of simultaneously live vsock proxies.
+ *
+ * Every proxy holds a host file descriptor, so an uncooperative guest
+ * can otherwise exhaust the descriptors of the whole VMM process.
+ * The limit bounds the proxies the guest creates or requests: when the
+ * cap is reached, guest socket creation fails with `EMFILE`.
+ * Connections accepted from host peers on guest-published listeners
+ * are admitted regardless, as the guest cannot control their number.
+ * A limit of zero, the default, leaves the count unbounded.
+ */
+void krun_vsock_device_set_proxy_limit(KrunVsockDevice handle, uint32_t limit);
+typedef void (*krun_vsock_device_set_proxy_limit_fn)(KrunVsockDevice handle, uint32_t limit);
+
+/**
+ * Cap the aggregate bytes stream connections may buffer towards slow
+ * host peers, bounding guest-driven memory growth in the VMM.
+ *
+ * Each connection may legitimately queue up to its credit window, so
+ * the cap only bites when many connections are fully backlogged at
+ * once; a connection refused here is reset, like one overflowing its
+ * own queue. A budget of zero, the default, leaves it unbounded.
+ */
+void krun_vsock_device_set_send_queue_budget(KrunVsockDevice handle, uint64_t budget);
+typedef void (*krun_vsock_device_set_send_queue_budget_fn)(KrunVsockDevice handle, uint64_t budget);
+
 void krun_vsock_device_destroy(KrunVsockDevice handle);
 typedef void (*krun_vsock_device_destroy_fn)(KrunVsockDevice handle);
 
-/* BlockDevice ------------------------------------------------------- */
+/* ========================================================================
+ * BlockDevice
+ * ======================================================================== */
 
 /**
  * Create a new block device.
@@ -697,14 +1093,17 @@ typedef void (*krun_vsock_device_destroy_fn)(KrunVsockDevice handle);
  * Defaults to read-write (`read_only = false`), cached I/O (`direct_io = false`),
  * [`SyncMode::Relaxed`], and serialized reads (`parallel_reads = false`).
  */
-KrunBlockDevice krun_block_device_new(KrunStr id, KrunStr disk_image_path, uint32_t format, KrunError* err_out);
-typedef KrunBlockDevice (*krun_block_device_new_fn)(KrunStr id, KrunStr disk_image_path, uint32_t format, KrunError* err_out);
+KrunBlockDevice krun_block_device_new(KrunStr id, KrunPath disk_image_path, uint32_t format, KrunError* err_out);
+typedef KrunBlockDevice (*krun_block_device_new_fn)(KrunStr id, KrunPath disk_image_path, uint32_t format, KrunError* err_out);
+
 /** Set whether the block device is read-only. */
 void krun_block_device_set_read_only(KrunBlockDevice handle, bool read_only);
 typedef void (*krun_block_device_set_read_only_fn)(KrunBlockDevice handle, bool read_only);
+
 /** Set whether to bypass the host caches. */
 void krun_block_device_set_direct_io(KrunBlockDevice handle, bool direct_io);
 typedef void (*krun_block_device_set_direct_io_fn)(KrunBlockDevice handle, bool direct_io);
+
 /**
  * Set whether to enable VIRTIO_BLK_F_FLUSH.
  *
@@ -713,6 +1112,7 @@ typedef void (*krun_block_device_set_direct_io_fn)(KrunBlockDevice handle, bool 
  */
 void krun_block_device_set_sync_mode(KrunBlockDevice handle, uint32_t sync_mode);
 typedef void (*krun_block_device_set_sync_mode_fn)(KrunBlockDevice handle, uint32_t sync_mode);
+
 /**
  * Serve guest reads on a host thread pool with out-of-order completion.
  *
@@ -721,6 +1121,7 @@ typedef void (*krun_block_device_set_sync_mode_fn)(KrunBlockDevice handle, uint3
  */
 void krun_block_device_set_parallel_reads(KrunBlockDevice handle, bool enabled);
 typedef void (*krun_block_device_set_parallel_reads_fn)(KrunBlockDevice handle, bool enabled);
+
 /**
  * Set the requested number of worker threads for parallel reads.
  *
@@ -728,59 +1129,78 @@ typedef void (*krun_block_device_set_parallel_reads_fn)(KrunBlockDevice handle, 
  * available host parallelism, or it cannot be determined, reads remain serialized. Pass 0
  * to restore automatic pool sizing.
  */
-void krun_block_device_set_read_pool_size(KrunBlockDevice handle, size_t size);
-typedef void (*krun_block_device_set_read_pool_size_fn)(KrunBlockDevice handle, size_t size);
+void krun_block_device_set_read_pool_size(KrunBlockDevice handle, uint32_t size);
+typedef void (*krun_block_device_set_read_pool_size_fn)(KrunBlockDevice handle, uint32_t size);
+
 void krun_block_device_destroy(KrunBlockDevice handle);
 typedef void (*krun_block_device_destroy_fn)(KrunBlockDevice handle);
 
-/* NetDevice --------------------------------------------------------- */
+/* ========================================================================
+ * NetDevice
+ * ======================================================================== */
 
-/** Create a net device backed by a Unix datagram socket path. */
-KrunNetDevice krun_net_device_new_unixgram_path(KrunStr id, KrunStr path, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
-typedef KrunNetDevice (*krun_net_device_new_unixgram_path_fn)(KrunStr id, KrunStr path, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
 #if (defined(__unix__) || defined(__APPLE__))
+/**
+ * Create a net device backed by a Unix datagram socket path.
+ *
+ * Fails with `ConfigurationError::InvalidArg` if `flags` combines `VNET_HDR` and `VFKIT`.
+ */
+KrunNetDevice krun_net_device_new_unixgram_path(KrunStr id, KrunPath path, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+typedef KrunNetDevice (*krun_net_device_new_unixgram_path_fn)(KrunStr id, KrunPath path, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+
 /**
  * Create a net device backed by a Unix datagram socket fd.
  *
  * Takes ownership of `fd`; the caller must not close it after this call.
+ *
+ * libkrun doesn't change the socket buffer sizes of `fd`. On macOS the
+ * send buffer of a datagram socket limits the largest datagram, so the
+ * caller must size both ends for the largest frame: 65550 bytes by default,
+ * 65562 bytes with `VNET_HDR`, which keeps the 12-byte header in front.
  */
-KrunNetDevice krun_net_device_new_unixgram_fd(KrunStr id, int fd, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
-typedef KrunNetDevice (*krun_net_device_new_unixgram_fd_fn)(KrunStr id, int fd, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
+KrunNetDevice krun_net_device_new_unixgram_fd(KrunStr id, int fd /* ownership moves to the callee, also on failure */, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+typedef KrunNetDevice (*krun_net_device_new_unixgram_fd_fn)(KrunStr id, int fd /* ownership moves to the callee, also on failure */, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
 #endif
-/** Create a net device backed by a Unix stream socket path. */
-KrunNetDevice krun_net_device_new_unixstream_path(KrunStr id, KrunStr path, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
-typedef KrunNetDevice (*krun_net_device_new_unixstream_path_fn)(KrunStr id, KrunStr path, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
+
+/**
+ * Create a net device backed by a Unix stream socket path.
+ *
+ * Fails with `ConfigurationError::InvalidArg` if `flags` contains `VNET_HDR`.
+ */
+KrunNetDevice krun_net_device_new_unixstream_path(KrunStr id, KrunPath path, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+typedef KrunNetDevice (*krun_net_device_new_unixstream_path_fn)(KrunStr id, KrunPath path, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+
 #if (defined(__unix__) || defined(__APPLE__))
 /**
  * Create a net device backed by a Unix stream socket fd.
  *
  * Takes ownership of `fd`; the caller must not close it after this call.
+ *
+ * Fails with `ConfigurationError::InvalidArg` if `flags` contains `VNET_HDR`.
  */
-KrunNetDevice krun_net_device_new_unixstream_fd(KrunStr id, int fd, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
-typedef KrunNetDevice (*krun_net_device_new_unixstream_fd_fn)(KrunStr id, int fd, KrunBytes mac, uint32_t features, uint32_t flags, KrunError* err_out);
+KrunNetDevice krun_net_device_new_unixstream_fd(KrunStr id, int fd /* ownership moves to the callee, also on failure */, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+typedef KrunNetDevice (*krun_net_device_new_unixstream_fd_fn)(KrunStr id, int fd /* ownership moves to the callee, also on failure */, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+
+KrunNetDevice krun_net_device_new_tap(KrunStr id, KrunStr tap_name, const uint8_t mac[6], uint32_t features, KrunError* err_out);
+typedef KrunNetDevice (*krun_net_device_new_tap_fn)(KrunStr id, KrunStr tap_name, const uint8_t mac[6], uint32_t features, KrunError* err_out);
 #endif
-KrunNetDevice krun_net_device_new_tap(KrunStr id, KrunStr tap_name, KrunBytes mac, uint32_t features, KrunError* err_out);
-typedef KrunNetDevice (*krun_net_device_new_tap_fn)(KrunStr id, KrunStr tap_name, KrunBytes mac, uint32_t features, KrunError* err_out);
+
+#if defined(_WIN32)
+/**
+ * Create a net device from a connected Winsock socket. Ownership transfers
+ * to the device even if configuration fails.
+ */
+KrunNetDevice krun_net_device_new_unixstream_handle(KrunStr id, SOCKET socket /* ownership moves to the callee, also on failure */, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+typedef KrunNetDevice (*krun_net_device_new_unixstream_handle_fn)(KrunStr id, SOCKET socket /* ownership moves to the callee, also on failure */, const uint8_t mac[6], uint32_t features, uint32_t flags, KrunError* err_out);
+#endif
+
 void krun_net_device_destroy(KrunNetDevice handle);
 typedef void (*krun_net_device_destroy_fn)(KrunNetDevice handle);
 
-/* DisplayInfoBuilder ------------------------------------------------ */
-
-KrunDisplayInfoBuilder krun_display_info_builder_new(uint32_t width, uint32_t height);
-typedef KrunDisplayInfoBuilder (*krun_display_info_builder_new_fn)(uint32_t width, uint32_t height);
-void krun_display_info_builder_edid(KrunDisplayInfoBuilder* handle, KrunBytes edid);
-typedef void (*krun_display_info_builder_edid_fn)(KrunDisplayInfoBuilder* handle, KrunBytes edid);
-void krun_display_info_builder_dpi(KrunDisplayInfoBuilder* handle, uint32_t dpi);
-typedef void (*krun_display_info_builder_dpi_fn)(KrunDisplayInfoBuilder* handle, uint32_t dpi);
-void krun_display_info_builder_physical_size(KrunDisplayInfoBuilder* handle, uint16_t width_mm, uint16_t height_mm);
-typedef void (*krun_display_info_builder_physical_size_fn)(KrunDisplayInfoBuilder* handle, uint16_t width_mm, uint16_t height_mm);
-void krun_display_info_builder_refresh_rate(KrunDisplayInfoBuilder* handle, uint32_t rate);
-typedef void (*krun_display_info_builder_refresh_rate_fn)(KrunDisplayInfoBuilder* handle, uint32_t rate);
-void krun_display_info_builder_destroy(KrunDisplayInfoBuilder handle);
-typedef void (*krun_display_info_builder_destroy_fn)(KrunDisplayInfoBuilder handle);
 #if (defined(__linux__) && !defined(__ANDROID__))
-
-/* VhostUserDevice --------------------------------------------------- */
+/* ========================================================================
+ * VhostUserDevice
+ * ======================================================================== */
 
 /**
  * Create a new vhost-user device.
@@ -794,84 +1214,608 @@ typedef void (*krun_display_info_builder_destroy_fn)(KrunDisplayInfoBuilder hand
  * - `num_queues`: number of queues (0 = query backend via MQ protocol).
  * - `queue_sizes`: size for each queue (empty slice = use default of 256).
  */
-KrunVhostUserDevice krun_vhost_user_device_new(uint32_t device_type, KrunStr socket_path, KrunStr name, uint16_t num_queues, const uint16_t* queue_sizes, size_t queue_sizes_len, KrunError* err_out);
-typedef KrunVhostUserDevice (*krun_vhost_user_device_new_fn)(uint32_t device_type, KrunStr socket_path, KrunStr name, uint16_t num_queues, const uint16_t* queue_sizes, size_t queue_sizes_len, KrunError* err_out);
-/** Set the display backend for this device (for vhost-user GPU devices). */
-void krun_vhost_user_device_set_display_backend(KrunVhostUserDevice handle, KrunDisplayBackend backend);
-typedef void (*krun_vhost_user_device_set_display_backend_fn)(KrunVhostUserDevice handle, KrunDisplayBackend backend);
+KrunVhostUserDevice krun_vhost_user_device_new(uint32_t device_type, KrunPath socket_path, KrunStr name, uint16_t num_queues, const uint16_t* queue_sizes, size_t queue_sizes_len, KrunError* err_out);
+typedef KrunVhostUserDevice (*krun_vhost_user_device_new_fn)(uint32_t device_type, KrunPath socket_path, KrunStr name, uint16_t num_queues, const uint16_t* queue_sizes, size_t queue_sizes_len, KrunError* err_out);
+
+/**
+ * The vhost-user GPU takes ownership of the display backend and drops
+ * any previous backend. It creates the context on the thread that will
+ * drive it.
+ */
+void krun_vhost_user_device_set_display_backend(KrunVhostUserDevice handle, KrunDisplayBackend backend /* owned callback; valid until release; Send; value bounds: 'static */);
+typedef void (*krun_vhost_user_device_set_display_backend_fn)(KrunVhostUserDevice handle, KrunDisplayBackend backend /* owned callback; valid until release; Send; value bounds: 'static */);
+
+void krun_vhost_user_device_set_shm_size(KrunVhostUserDevice handle, uint8_t _shmid, size_t size);
+typedef void (*krun_vhost_user_device_set_shm_size_fn)(KrunVhostUserDevice handle, uint8_t _shmid, size_t size);
+
 void krun_vhost_user_device_destroy(KrunVhostUserDevice handle);
 typedef void (*krun_vhost_user_device_destroy_fn)(KrunVhostUserDevice handle);
 #endif
 
-/* DisplayBackend ---------------------------------------------------- */
+/* ========================================================================
+ * GpuDevice
+ * ======================================================================== */
 
 /**
- * Create from the opaque pre-ffier `krun_display_backend` vtable pointer.
+ * Create a GPU device with the requested guest capsets and a no-op display backend.
  *
- * # Safety
- *
- * `vtable` must point to a valid `krun_display_backend` struct of at least
- * `vtable_size` bytes. The struct is copied — the caller retains ownership
- * of the original.
+ * An empty mask selects Rutabaga's CPU-backed 2D backend.
+ * `CROSS_DOMAIN` can be used alone or with either renderer.
+ * Virglrenderer capsets require `gpu-virglrenderer`. Gfxstream capsets require
+ * `gpu-gfxstream`. Unknown bits, capsets from both renderers, or a renderer missing
+ * from the build return [`ConfigurationError::InvalidArg`].
  */
-KrunDisplayBackend krun_display_backend_new(const void* vtable, size_t vtable_size, KrunError* err_out);
-typedef KrunDisplayBackend (*krun_display_backend_new_fn)(const void* vtable, size_t vtable_size, KrunError* err_out);
-void krun_display_backend_add_display(KrunDisplayBackend handle, KrunDisplayInfoBuilder display);
-typedef void (*krun_display_backend_add_display_fn)(KrunDisplayBackend handle, KrunDisplayInfoBuilder display);
-void krun_display_backend_destroy(KrunDisplayBackend handle);
-typedef void (*krun_display_backend_destroy_fn)(KrunDisplayBackend handle);
+KrunGpuDevice krun_gpu_device_new(uint64_t capsets, KrunError* err_out);
+typedef KrunGpuDevice (*krun_gpu_device_new_fn)(uint64_t capsets, KrunError* err_out);
 
-/* GpuDevice --------------------------------------------------------- */
+/**
+ * Display output requires `DisplayFeatures::BASIC_FRAMEBUFFER`.
+ * The GPU takes ownership of the display backend and drops any previous
+ * backend. It creates the context on the thread that will drive it.
+ */
+void krun_gpu_device_set_display_backend(KrunGpuDevice handle, KrunDisplayBackend backend /* owned callback; valid until release; Send; value bounds: 'static */);
+typedef void (*krun_gpu_device_set_display_backend_fn)(KrunGpuDevice handle, KrunDisplayBackend backend /* owned callback; valid until release; Send; value bounds: 'static */);
 
-KrunGpuDevice krun_gpu_device_new(uint32_t virgl_flags, KrunDisplayBackend backend);
-typedef KrunGpuDevice (*krun_gpu_device_new_fn)(uint32_t virgl_flags, KrunDisplayBackend backend);
-void krun_gpu_device_shm_size(KrunGpuDevice* handle, size_t size);
-typedef void (*krun_gpu_device_shm_size_fn)(KrunGpuDevice* handle, size_t size);
+#if ((defined(__linux__) && !defined(__ANDROID__)) && !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO))))
+/**
+ * Let `fs` hand guest-exported host file descriptors to this GPU backend.
+ *
+ * Required for cross-domain shared memory (X11 sync fences, shared
+ * `/dev/shm`): the guest exports a file from `fs` with the `EXPORT_FD`
+ * ioctl and the backend resolves it by `(fsid, handle)` when it needs the
+ * pages the guest already mapped.
+ *
+ * Requires `CROSS_DOMAIN` in the GPU's capset mask and a host-backed
+ * `FsDevice` (returns `ConfigurationError::InvalidArg` for a NullFs).
+ * The table is created on the first call and shared with every filesystem
+ * passed here, so several filesystems can export through one GPU.
+ */
+KrunResult krun_gpu_device_share_cross_domain_fds(KrunGpuDevice handle, KrunFsDevice fs, KrunError* err_out);
+typedef KrunResult (*krun_gpu_device_share_cross_domain_fds_fn)(KrunGpuDevice handle, KrunFsDevice fs, KrunError* err_out);
+#endif
+
+/** Use EGL for the host renderer. Defaults to off. */
+void krun_gpu_device_set_use_egl(KrunGpuDevice handle, bool enable);
+typedef void (*krun_gpu_device_set_use_egl_fn)(KrunGpuDevice handle, bool enable);
+
+/**
+ * Use GLES for virglrenderer's host context.
+ * For gfxstream, the GLES capset controls GLES support.
+ */
+void krun_gpu_device_set_use_gles(KrunGpuDevice handle, bool enable);
+typedef void (*krun_gpu_device_set_use_gles_fn)(KrunGpuDevice handle, bool enable);
+
+void krun_gpu_device_set_use_surfaceless(KrunGpuDevice handle, bool enable);
+typedef void (*krun_gpu_device_set_use_surfaceless_fn)(KrunGpuDevice handle, bool enable);
+
+/** Use the virglrenderer render server. Venus always enables it. */
+void krun_gpu_device_set_render_server(KrunGpuDevice handle, bool enable);
+typedef void (*krun_gpu_device_set_render_server_fn)(KrunGpuDevice handle, bool enable);
+
+#if !(defined(_WIN32))
+/**
+ * Take ownership of a virglrenderer server descriptor and enable the server.
+ * Pass `None` to clear the descriptor.
+ */
+void krun_gpu_device_set_render_server_fd(KrunGpuDevice handle, int fd /* ownership moves to the callee, also on failure */);
+typedef void (*krun_gpu_device_set_render_server_fd_fn)(KrunGpuDevice handle, int fd /* ownership moves to the callee, also on failure */);
+#endif
+
+void krun_gpu_device_set_shm_size(KrunGpuDevice handle, uint64_t bytes);
+typedef void (*krun_gpu_device_set_shm_size_fn)(KrunGpuDevice handle, uint64_t bytes);
+
+#if (defined(__linux__) && !defined(__ANDROID__))
+/**
+ * Set or clear one host socket path. Setting a path requires `CROSS_DOMAIN`.
+ * Pass `None` (`KRUN_PATH(NULL)` in C) to clear the path.
+ */
+KrunResult krun_gpu_device_set_cross_domain_channel_path(KrunGpuDevice handle, uint32_t channel, KrunPath path, KrunError* err_out);
+typedef KrunResult (*krun_gpu_device_set_cross_domain_channel_path_fn)(KrunGpuDevice handle, uint32_t channel, KrunPath path, KrunError* err_out);
+
+/**
+ * Discover one Wayland, X11, or PipeWire socket from the host environment.
+ * Setting a path requires `CROSS_DOMAIN`.
+ */
+KrunResult krun_gpu_device_set_cross_domain_channel_from_env(KrunGpuDevice handle, uint32_t channel, KrunError* err_out);
+typedef KrunResult (*krun_gpu_device_set_cross_domain_channel_from_env_fn)(KrunGpuDevice handle, uint32_t channel, KrunError* err_out);
+
+/**
+ * Set or clear the DRM render node for virglrenderer EGL.
+ * Setting a path requires a capset mask without `CROSS_DOMAIN`.
+ */
+KrunResult krun_gpu_device_set_drm_render_node(KrunGpuDevice handle, KrunPath path, KrunError* err_out);
+typedef KrunResult (*krun_gpu_device_set_drm_render_node_fn)(KrunGpuDevice handle, KrunPath path, KrunError* err_out);
+#endif
+
 void krun_gpu_device_destroy(KrunGpuDevice handle);
 typedef void (*krun_gpu_device_destroy_fn)(KrunGpuDevice handle);
 
-/* InputDevice ------------------------------------------------------- */
+#if (defined(__unix__) || defined(__APPLE__))
+/* ========================================================================
+ * InputDevice
+ * ======================================================================== */
 
-/**
- * Create from opaque config/events backend vtables.
- *
- * # Safety
- *
- * `config_backend` must point to a valid `InputConfigBackend` struct of at
- * least `config_backend_size` bytes, and `event_provider_backend` must
- * point to a valid `InputEventProviderBackend` struct of at least
- * `event_provider_backend_size` bytes. Both structs are copied — the
- * caller retains ownership of the originals.
- */
-KrunInputDevice krun_input_device_new(const void* config_backend, size_t config_backend_size, const void* event_provider_backend, size_t event_provider_backend_size, KrunError* err_out);
-typedef KrunInputDevice (*krun_input_device_new_fn)(const void* config_backend, size_t config_backend_size, const void* event_provider_backend, size_t event_provider_backend_size, KrunError* err_out);
+/** Takes ownership of the input backend. */
+KrunInputDevice krun_input_device_new(KrunInputBackend backend /* owned callback; valid until release; Send; value bounds: 'static */);
+typedef KrunInputDevice (*krun_input_device_new_fn)(KrunInputBackend backend /* owned callback; valid until release; Send; value bounds: 'static */);
+
 #if (defined(__linux__) && !defined(__ANDROID__))
-/**
- * Create a passthrough input device from an evdev fd.
- *
- * The fd must refer to a Linux `/dev/input/eventN` device and remain open
- * for the lifetime of the returned device. The caller retains ownership.
- */
+/** Duplicates a Linux evdev descriptor and sets it to nonblocking mode. */
 KrunInputDevice krun_input_device_new_from_fd(int input_fd, KrunError* err_out);
 typedef KrunInputDevice (*krun_input_device_new_from_fd_fn)(int input_fd, KrunError* err_out);
 #endif
+
 void krun_input_device_destroy(KrunInputDevice handle);
 typedef void (*krun_input_device_destroy_fn)(KrunInputDevice handle);
+#endif
 
-/* DeviceManager (dispatch) ------------------------------------------ */
+/* ========================================================================
+ * DisplayInfoWriter
+ * ======================================================================== */
+
+/**
+ * Sets whether the guest sees the display as connected. Defaults to true.
+ * Disabling the display preserves its preferred size and EDID.
+ */
+void krun_display_info_writer_enabled(KrunDisplayInfoWriter handle, bool enabled);
+typedef void (*krun_display_info_writer_enabled_fn)(KrunDisplayInfoWriter handle, bool enabled);
+
+/**
+ * Sets the preferred width and height in pixels without changing whether
+ * the display is enabled.
+ */
+void krun_display_info_writer_size(KrunDisplayInfoWriter handle, uint32_t width, uint32_t height);
+typedef void (*krun_display_info_writer_size_fn)(KrunDisplayInfoWriter handle, uint32_t width, uint32_t height);
+
+/**
+ * Copies the supplied EDID bytes to replace the generated EDID.
+ * Supply one to eight complete 128-byte blocks (1024 bytes maximum).
+ * Any other length returns InvalidParam and leaves the EDID unchanged.
+ * The caller is responsible for the contents, including extension counts
+ * and checksums.
+ *
+ * Set the preferred size separately. Once a raw EDID is supplied,
+ * changes to the generated EDID parameters have no effect.
+ */
+KrunResult krun_display_info_writer_edid(KrunDisplayInfoWriter handle, KrunBytes edid, KrunError* err_out);
+typedef KrunResult (*krun_display_info_writer_edid_fn)(KrunDisplayInfoWriter handle, KrunBytes edid, KrunError* err_out);
+
+/**
+ * Sets the pixel density in dots per inch for the generated EDID.
+ * This replaces any physical dimensions set in millimeters.
+ */
+void krun_display_info_writer_dpi(KrunDisplayInfoWriter handle, uint32_t dpi);
+typedef void (*krun_display_info_writer_dpi_fn)(KrunDisplayInfoWriter handle, uint32_t dpi);
+
+/**
+ * Sets physical dimensions in millimeters for the generated EDID.
+ * This replaces any previously supplied pixel density.
+ */
+void krun_display_info_writer_physical_size(KrunDisplayInfoWriter handle, uint16_t width_mm, uint16_t height_mm);
+typedef void (*krun_display_info_writer_physical_size_fn)(KrunDisplayInfoWriter handle, uint16_t width_mm, uint16_t height_mm);
+
+/** Sets the refresh rate in hertz for the generated EDID. Defaults to 60. */
+void krun_display_info_writer_refresh_rate(KrunDisplayInfoWriter handle, uint32_t rate);
+typedef void (*krun_display_info_writer_refresh_rate_fn)(KrunDisplayInfoWriter handle, uint32_t rate);
+
+/**
+ * Sets the PNP manufacturer ID and product name of the generated EDID.
+ *
+ * `manufacturer` must be exactly 3 ASCII uppercase letters and
+ * `display_name` must be 1 to 13 bytes. The writer validates both
+ * arguments even when a raw EDID overrides these settings.
+ */
+KrunResult krun_display_info_writer_edid_name(KrunDisplayInfoWriter handle, KrunStr manufacturer, KrunStr display_name, KrunError* err_out);
+typedef KrunResult (*krun_display_info_writer_edid_name_fn)(KrunDisplayInfoWriter handle, KrunStr manufacturer, KrunStr display_name, KrunError* err_out);
+
+void krun_display_info_writer_destroy(KrunDisplayInfoWriter handle);
+typedef void (*krun_display_info_writer_destroy_fn)(KrunDisplayInfoWriter handle);
+
+#if (defined(__unix__) || defined(__APPLE__))
+/* ========================================================================
+ * EventRx
+ * ======================================================================== */
+
+/**
+ * Wraps a descriptor that becomes readable when the event fires.
+ *
+ * The caller retains ownership and keeps the descriptor open while the
+ * returned value is in use. A positive `read_size` gives the number of
+ * bytes to request per read when draining (8 for an eventfd) and requires
+ * the descriptor to remain nonblocking. With `read_size` set to 0, the
+ * consumer only waits for readiness and the caller resets the descriptor.
+ * `flags` is reserved and must be 0.
+ *
+ * # Panics
+ *
+ * Panics if `flags` is nonzero or `read_size` exceeds 8.
+ */
+KrunEventRx krun_event_rx_from_fd(int fd, size_t read_size, uint64_t flags);
+typedef KrunEventRx (*krun_event_rx_from_fd_fn)(int fd, size_t read_size, uint64_t flags);
+
+void krun_event_rx_destroy(KrunEventRx handle);
+typedef void (*krun_event_rx_destroy_fn)(KrunEventRx handle);
+#endif
+
+/* ========================================================================
+ * DeviceManager (dispatch)
+ * ======================================================================== */
 
 /** Add a device to this manager, preserving the order devices are added. */
-void krun_device_manager_add(KrunDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'a */);
-typedef void (*krun_device_manager_add_fn)(KrunDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'a */);
+void krun_device_manager_add(KrunDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+typedef void (*krun_device_manager_add_fn)(KrunDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+
 void krun_device_manager_destroy(KrunDeviceManager handle);
 typedef void (*krun_device_manager_destroy_fn)(KrunDeviceManager handle);
 
-/* AttachDevice (dispatch) ------------------------------------------- */
+/* ========================================================================
+ * KrunDisplayBackendVtable
+ * ======================================================================== */
+
+#define KRUN_DISPLAY_BACKEND_TYPE_TAG 16777254
+
+typedef struct {
+    uint16_t _num_slots; /* number of virtual method slots (excluding drop), including reserved gaps */
+    uint16_t _reserved1; /* must be zero */
+    uint32_t _reserved2; /* must be zero */
+    /* Releases transferred user_data exactly once; never called for borrowed parameters. */
+    void (*drop)(void* self_data);
+    uint32_t (*max_displays)(void* self_data);
+    uint64_t (*features)(void* self_data);
+    /* Self::Context: the library takes ownership of the returned KrunDisplayContext.
+     * Create it with krun_vtable_handle_new(KRUN_DISPLAY_CONTEXT_TYPE_TAG, ...);
+     * any other handle aborts.
+     * On success, return an owned handle and leave *err_out NULL.
+     * On error, return NULL and store an owned KrunDisplayBackendError in *err_out. */
+    KrunDisplayContext (*create_context)(void* self_data, KrunError* err_out);
+} KrunDisplayBackendVtable;
+
+/* ========================================================================
+ * DisplayBackend (dispatch)
+ * ======================================================================== */
+
+/**
+ * Returns the fixed number of display slots, from 0 to 16. Zero means
+ * headless. Individual slots may be disconnected.
+ */
+uint32_t krun_display_backend_max_displays(KrunDisplayBackend handle);
+typedef uint32_t (*krun_display_backend_max_displays_fn)(KrunDisplayBackend handle);
+
+/**
+ * Returns the supported scanout paths. The built-in GPU requires
+ * `BASIC_FRAMEBUFFER` for non-headless displays. A vhost-user GPU can
+ * use either path. Headless backends may return an empty set.
+ */
+uint64_t krun_display_backend_features(KrunDisplayBackend handle);
+typedef uint64_t (*krun_display_backend_features_fn)(KrunDisplayBackend handle);
+
+void krun_display_backend_destroy(KrunDisplayBackend handle);
+typedef void (*krun_display_backend_destroy_fn)(KrunDisplayBackend handle);
+
+/* ========================================================================
+ * KrunDisplayContextVtable
+ * ======================================================================== */
+
+#define KRUN_DISPLAY_CONTEXT_TYPE_TAG 16777255
+
+typedef struct {
+    uint16_t _num_slots; /* number of virtual method slots (excluding drop), including reserved gaps */
+    uint16_t _reserved1; /* must be zero */
+    uint32_t _reserved2; /* must be zero */
+    /* Releases transferred user_data exactly once; never called for borrowed parameters. */
+    void (*drop)(void* self_data);
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*display_info)(void* self_data, uint32_t index, KrunDisplayInfoWriter info /* consumed, also on failure */, KrunError* err_out);
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*configure_scanout_frame)(void* self_data, uint32_t scanout_id, uint32_t width, uint32_t height, uint32_t format, KrunError* err_out);
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*disable_scanout)(void* self_data, uint32_t scanout_id, KrunError* err_out);
+    /* On success, return 0, write *result, and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*alloc_frame)(void* self_data, uint32_t scanout_id, uint32_t* result, KrunError* err_out);
+    /* On success, return 0, write *result, and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*frame_buffer)(void* self_data, uint32_t frame_id, KrunBytesMut* result, KrunError* err_out);
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*present_frame)(void* self_data, uint32_t scanout_id, uint32_t frame_id, const KrunRect* damage_area, KrunError* err_out);
+    void (*release_frame)(void* self_data, uint32_t _frame_id);
+#if (defined(__unix__) || defined(__APPLE__))
+    /* On success, return 0, write *result, and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*import_dmabuf)(void* self_data, const int fds[4] /* each element: ownership moves to the callee, also on failure */, KrunDmabufInfo dmabuf_info, uint32_t* result, KrunError* err_out);
+#endif
+#if !((defined(__unix__) || defined(__APPLE__)))
+    void (*__reserved_7)(void); /* reserved slot 7 */
+#endif
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*release_dmabuf)(void* self_data, uint32_t dmabuf_id, KrunError* err_out);
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*configure_scanout_dmabuf)(void* self_data, uint32_t scanout_id, uint32_t dmabuf_id, const KrunRect* src_rect, KrunError* err_out);
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunDisplayBackendError result constants and either
+     * store an owned KrunDisplayBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*present_dmabuf)(void* self_data, uint32_t scanout_id, const KrunRect* damage_area, KrunError* err_out);
+} KrunDisplayContextVtable;
+
+/* ========================================================================
+ * DisplayContext (dispatch)
+ * ======================================================================== */
+
+/**
+ * Describes the display at zero-based `index` through `info`.
+ * Displays default to enabled. Use the writer's `enabled` setter to
+ * report a disconnected display. If this call fails, the device discards
+ * the supplied properties and reports the display as disconnected.
+ *
+ * The backend may use the writer only during this call. A C backend
+ * must call `krun_display_info_writer_destroy(info)` exactly once before
+ * returning, including on error. Rust drops the writer automatically.
+ */
+KrunResult krun_display_context_display_info(KrunDisplayContext handle, uint32_t index, KrunDisplayInfoWriter info /* consumed, also on failure */, KrunError* err_out);
+typedef KrunResult (*krun_display_context_display_info_fn)(KrunDisplayContext handle, uint32_t index, KrunDisplayInfoWriter info /* consumed, also on failure */, KrunError* err_out);
+
+/**
+ * Configures a writable framebuffer for `scanout_id`.
+ *
+ * Use `width` and `height` in pixels for the frame layout. The preferred
+ * display size reported by `display_info` may differ.
+ * `format` specifies the order of the four bytes in each pixel.
+ */
+KrunResult krun_display_context_configure_scanout_frame(KrunDisplayContext handle, uint32_t scanout_id, uint32_t width, uint32_t height, uint32_t format, KrunError* err_out);
+typedef KrunResult (*krun_display_context_configure_scanout_frame_fn)(KrunDisplayContext handle, uint32_t scanout_id, uint32_t width, uint32_t height, uint32_t format, KrunError* err_out);
+
+/**
+ * Stops displaying `scanout_id` and releases its scanout state.
+ * Imported DMA-BUF IDs have a separate lifetime managed by `release_dmabuf`.
+ */
+KrunResult krun_display_context_disable_scanout(KrunDisplayContext handle, uint32_t scanout_id, KrunError* err_out);
+typedef KrunResult (*krun_display_context_disable_scanout_fn)(KrunDisplayContext handle, uint32_t scanout_id, KrunError* err_out);
+
+/**
+ * Allocates a writable frame for `scanout_id`. Return an ID distinct
+ * from all other live frame IDs. The device uses this ID to access
+ * the buffer and to present or release the frame.
+ *
+ * A backend with no free frames can return `OutOfBuffers`.
+ */
+KrunResult krun_display_context_alloc_frame(KrunDisplayContext handle, uint32_t scanout_id, uint32_t* result, KrunError* err_out);
+typedef KrunResult (*krun_display_context_alloc_frame_fn)(KrunDisplayContext handle, uint32_t scanout_id, uint32_t* result, KrunError* err_out);
+
+/**
+ * Lends the device exclusive write access to the pixels of `frame_id`.
+ * The backend owns the storage. The device must finish using the buffer
+ * before calling the backend again. C callers must never free it.
+ *
+ * Provide at least `width * height * 4` bytes in the configured format,
+ * with tightly packed rows of `width * 4` bytes. A partial update writes
+ * only the affected pixels. For partial updates, the backend must
+ * preserve the previous image outside the updated region.
+ */
+KrunResult krun_display_context_frame_buffer(KrunDisplayContext handle, uint32_t frame_id, KrunBytesMut* result, KrunError* err_out);
+typedef KrunResult (*krun_display_context_frame_buffer_fn)(KrunDisplayContext handle, uint32_t frame_id, KrunBytesMut* result, KrunError* err_out);
+
+/**
+ * Presents `frame_id` on the scanout for which it was allocated.
+ * The call consumes the frame ID even if presentation fails. The backend
+ * can recycle the storage once it finishes reading the frame.
+ *
+ * `damage_area` is an optional hint in pixels. Without a hint, refresh
+ * the whole frame. Copy the rectangle if needed after the call.
+ */
+KrunResult krun_display_context_present_frame(KrunDisplayContext handle, uint32_t scanout_id, uint32_t frame_id, const KrunRect* damage_area, KrunError* err_out);
+typedef KrunResult (*krun_display_context_present_frame_fn)(KrunDisplayContext handle, uint32_t scanout_id, uint32_t frame_id, const KrunRect* damage_area, KrunError* err_out);
+
+/**
+ * Releases a frame ID without presenting its pixels.
+ *
+ * Implement this callback if an abandoned frame would keep a buffer
+ * or an allocation slot in use. The default does nothing.
+ */
+void krun_display_context_release_frame(KrunDisplayContext handle, uint32_t _frame_id);
+typedef void (*krun_display_context_release_frame_fn)(KrunDisplayContext handle, uint32_t _frame_id);
+
+#if (defined(__unix__) || defined(__APPLE__))
+/**
+ * Imports a DMA-BUF. Return an ID distinct from all other live imports.
+ * The device can present the same import repeatedly until `release_dmabuf`.
+ *
+ * The backend takes ownership of all supplied descriptors and must close
+ * them when no longer needed, including on import failure.
+ *
+ * Supply one to four independently owned descriptors in plane order,
+ * starting at index zero with no gaps. Fill remaining slots with `None`
+ * (-1 in C). All four slots may be occupied.
+ *
+ * A C backend can iterate the active planes with
+ * `for (int i = 0; i < 4 && fds[i] != -1; ++i)`.
+ */
+KrunResult krun_display_context_import_dmabuf(KrunDisplayContext handle, const int fds[4] /* each element: ownership moves to the callee, also on failure */, KrunDmabufInfo dmabuf_info, uint32_t* result, KrunError* err_out);
+typedef KrunResult (*krun_display_context_import_dmabuf_fn)(KrunDisplayContext handle, const int fds[4] /* each element: ownership moves to the callee, also on failure */, KrunDmabufInfo dmabuf_info, uint32_t* result, KrunError* err_out);
+#endif
+
+/**
+ * Releases the device's reference to `dmabuf_id`. The backend must
+ * keep any resources needed by pending presentations alive until those
+ * presentations finish.
+ */
+KrunResult krun_display_context_release_dmabuf(KrunDisplayContext handle, uint32_t dmabuf_id, KrunError* err_out);
+typedef KrunResult (*krun_display_context_release_dmabuf_fn)(KrunDisplayContext handle, uint32_t dmabuf_id, KrunError* err_out);
+
+/**
+ * Attaches an existing import to `scanout_id`. `src_rect` selects a
+ * region of the imported image in pixels. If omitted, use the whole image.
+ *
+ * Copy the rectangle if needed after the call. Attaching an import
+ * does not consume its ID.
+ */
+KrunResult krun_display_context_configure_scanout_dmabuf(KrunDisplayContext handle, uint32_t scanout_id, uint32_t dmabuf_id, const KrunRect* src_rect, KrunError* err_out);
+typedef KrunResult (*krun_display_context_configure_scanout_dmabuf_fn)(KrunDisplayContext handle, uint32_t scanout_id, uint32_t dmabuf_id, const KrunRect* src_rect, KrunError* err_out);
+
+/**
+ * Presents the DMA-BUF attached to `scanout_id` without releasing it.
+ * `damage_area` is an optional hint in pixels. Without a hint, refresh
+ * the whole image. Copy the rectangle if needed after the call.
+ */
+KrunResult krun_display_context_present_dmabuf(KrunDisplayContext handle, uint32_t scanout_id, const KrunRect* damage_area, KrunError* err_out);
+typedef KrunResult (*krun_display_context_present_dmabuf_fn)(KrunDisplayContext handle, uint32_t scanout_id, const KrunRect* damage_area, KrunError* err_out);
+
+void krun_display_context_destroy(KrunDisplayContext handle);
+typedef void (*krun_display_context_destroy_fn)(KrunDisplayContext handle);
+
+#if (defined(__unix__) || defined(__APPLE__))
+/* ========================================================================
+ * KrunInputBackendVtable
+ * ======================================================================== */
+
+#define KRUN_INPUT_BACKEND_TYPE_TAG 16777246
+
+typedef struct {
+    uint16_t _num_slots; /* number of virtual method slots (excluding drop), including reserved gaps */
+    uint16_t _reserved1; /* must be zero */
+    uint32_t _reserved2; /* must be zero */
+    /* Releases transferred user_data exactly once; never called for borrowed parameters. */
+    void (*drop)(void* self_data);
+    /* On success, return 0, write *result, and leave *err_out NULL.
+     * On error, return one of the KrunInputBackendError result constants and either
+     * store an owned KrunInputBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*device_name)(void* self_data, KrunBytesMut name_buf, uint8_t* result, KrunError* err_out);
+    /* On success, return 0, write *result, and leave *err_out NULL.
+     * On error, return one of the KrunInputBackendError result constants and either
+     * store an owned KrunInputBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*serial_number)(void* self_data, KrunBytesMut name_buf, uint8_t* result, KrunError* err_out);
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunInputBackendError result constants and either
+     * store an owned KrunInputBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*device_ids)(void* self_data, KrunInputDeviceIds* ids, KrunError* err_out);
+    /* On success, return 0, write *result, and leave *err_out NULL.
+     * On error, return one of the KrunInputBackendError result constants and either
+     * store an owned KrunInputBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*event_capabilities)(void* self_data, uint8_t event_type, KrunBytesMut bitmap_buf, uint8_t* result, KrunError* err_out);
+    /* On success, return 0 and leave *err_out NULL.
+     * On error, return one of the KrunInputBackendError result constants and either
+     * store an owned KrunInputBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*abs_info)(void* self_data, uint8_t abs_axis, KrunInputAbsInfo* abs_info, KrunError* err_out);
+    /* On success, return 0, write *result, and leave *err_out NULL.
+     * On error, return one of the KrunInputBackendError result constants and either
+     * store an owned KrunInputBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*properties)(void* self_data, KrunBytesMut properties, uint8_t* result, KrunError* err_out);
+    /* Self::EventSource: the library takes ownership of the returned KrunInputEventSource.
+     * Create it with krun_vtable_handle_new(KRUN_INPUT_EVENT_SOURCE_TYPE_TAG, ...);
+     * any other handle aborts.
+     * On success, return an owned handle and leave *err_out NULL.
+     * On error, return NULL and store an owned KrunInputBackendError in *err_out. */
+    KrunInputEventSource (*create_event_source)(void* self_data, KrunError* err_out);
+} KrunInputBackendVtable;
+
+/* ========================================================================
+ * InputBackend (dispatch)
+ * ======================================================================== */
+
+KrunResult krun_input_backend_device_name(KrunInputBackend handle, KrunBytesMut name_buf, uint8_t* result, KrunError* err_out);
+typedef KrunResult (*krun_input_backend_device_name_fn)(KrunInputBackend handle, KrunBytesMut name_buf, uint8_t* result, KrunError* err_out);
+
+KrunResult krun_input_backend_serial_number(KrunInputBackend handle, KrunBytesMut name_buf, uint8_t* result, KrunError* err_out);
+typedef KrunResult (*krun_input_backend_serial_number_fn)(KrunInputBackend handle, KrunBytesMut name_buf, uint8_t* result, KrunError* err_out);
+
+KrunResult krun_input_backend_device_ids(KrunInputBackend handle, KrunInputDeviceIds* ids, KrunError* err_out);
+typedef KrunResult (*krun_input_backend_device_ids_fn)(KrunInputBackend handle, KrunInputDeviceIds* ids, KrunError* err_out);
+
+KrunResult krun_input_backend_event_capabilities(KrunInputBackend handle, uint8_t event_type, KrunBytesMut bitmap_buf, uint8_t* result, KrunError* err_out);
+typedef KrunResult (*krun_input_backend_event_capabilities_fn)(KrunInputBackend handle, uint8_t event_type, KrunBytesMut bitmap_buf, uint8_t* result, KrunError* err_out);
+
+KrunResult krun_input_backend_abs_info(KrunInputBackend handle, uint8_t abs_axis, KrunInputAbsInfo* abs_info, KrunError* err_out);
+typedef KrunResult (*krun_input_backend_abs_info_fn)(KrunInputBackend handle, uint8_t abs_axis, KrunInputAbsInfo* abs_info, KrunError* err_out);
+
+KrunResult krun_input_backend_properties(KrunInputBackend handle, KrunBytesMut properties, uint8_t* result, KrunError* err_out);
+typedef KrunResult (*krun_input_backend_properties_fn)(KrunInputBackend handle, KrunBytesMut properties, uint8_t* result, KrunError* err_out);
+
+void krun_input_backend_destroy(KrunInputBackend handle);
+typedef void (*krun_input_backend_destroy_fn)(KrunInputBackend handle);
+
+/* ========================================================================
+ * KrunInputEventSourceVtable
+ * ======================================================================== */
+
+#define KRUN_INPUT_EVENT_SOURCE_TYPE_TAG 16777247
+
+typedef struct {
+    uint16_t _num_slots; /* number of virtual method slots (excluding drop), including reserved gaps */
+    uint16_t _reserved1; /* must be zero */
+    uint32_t _reserved2; /* must be zero */
+    /* Releases transferred user_data exactly once; never called for borrowed parameters. */
+    void (*drop)(void* self_data);
+    /* On success, return an owned handle and leave *err_out NULL.
+     * On error, return NULL and store an owned KrunInputBackendError in *err_out. */
+    KrunEventRx (*notification_event)(void* self_data, KrunError* err_out);
+    /* On success, return 0, set *result_is_some, write *result when
+     * present, and leave *err_out NULL.
+     * On error, return one of the KrunInputBackendError result constants and either
+     * store an owned KrunInputBackendError for that result in *err_out or, for a
+     * payload-free error, leave *err_out NULL. */
+    KrunResult (*next_event)(void* self_data, bool* result_is_some, KrunInputEvent* result, KrunError* err_out);
+} KrunInputEventSourceVtable;
+
+/* ========================================================================
+ * InputEventSource (dispatch)
+ * ======================================================================== */
+
+/**
+ * Return a readiness-only event (read_size = 0). The descriptor must
+ * remain valid until the source is dropped. The source clears readiness
+ * as events are consumed.
+ */
+KrunEventRx krun_input_event_source_notification_event(KrunInputEventSource handle, KrunError* err_out);
+typedef KrunEventRx (*krun_input_event_source_notification_event_fn)(KrunInputEventSource handle, KrunError* err_out);
+
+/** Returns immediately, with None when no events are available. */
+KrunResult krun_input_event_source_next_event(KrunInputEventSource handle, bool* result_is_some, KrunInputEvent* result, KrunError* err_out);
+typedef KrunResult (*krun_input_event_source_next_event_fn)(KrunInputEventSource handle, bool* result_is_some, KrunInputEvent* result, KrunError* err_out);
+
+void krun_input_event_source_destroy(KrunInputEventSource handle);
+typedef void (*krun_input_event_source_destroy_fn)(KrunInputEventSource handle);
+#endif
+
+/* ========================================================================
+ * AttachDevice (dispatch)
+ * ======================================================================== */
 
 void krun_attach_device_destroy(KrunAttachDevice handle);
 typedef void (*krun_attach_device_destroy_fn)(KrunAttachDevice handle);
 
-/* KrunPushStrVtable ------------------------------------------------- */
+/* ========================================================================
+ * KrunPushStrVtable
+ * ======================================================================== */
 
 #define KRUN_PUSH_STR_TYPE_TAG 16777228
 
@@ -884,14 +1828,19 @@ typedef struct {
     bool (*push)(void* self_data, KrunStr s);
 } KrunPushStrVtable;
 
-/* PushStr (dispatch) ------------------------------------------------ */
+/* ========================================================================
+ * PushStr (dispatch)
+ * ======================================================================== */
 
 bool krun_push_str_push(KrunPushStr handle, KrunStr s);
 typedef bool (*krun_push_str_push_fn)(KrunPushStr handle, KrunStr s);
+
 void krun_push_str_destroy(KrunPushStr handle);
 typedef void (*krun_push_str_destroy_fn)(KrunPushStr handle);
 
-/* KrunErrorVtable --------------------------------------------------- */
+/* ========================================================================
+ * KrunErrorVtable
+ * ======================================================================== */
 
 #define KRUN_ERROR_TYPE_TAG 16777229
 
@@ -906,65 +1855,135 @@ typedef struct {
     uint64_t (*result)(void* self_data);
 } KrunErrorVtable;
 
-/* Error (dispatch) -------------------------------------------------- */
+/* ========================================================================
+ * Error (dispatch)
+ * ======================================================================== */
 
 uint32_t krun_error_code(KrunError handle);
 typedef uint32_t (*krun_error_code_fn)(KrunError handle);
+
 void krun_error_message(KrunError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
 typedef void (*krun_error_message_fn)(KrunError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+
+/**
+ * The result constant of this error: its type tag and code packed into
+ * one value.
+ *
+ * # Safety
+ * `handle` must be a live handle of this error type.
+ */
 uint64_t krun_error_result(KrunError handle);
 typedef uint64_t (*krun_error_result_fn)(KrunError handle);
+
 void krun_error_destroy(KrunError handle);
 typedef void (*krun_error_destroy_fn)(KrunError handle);
-void krun_mmio_device_manager_add(KrunMmioDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'a */);
-typedef void (*krun_mmio_device_manager_add_fn)(KrunMmioDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'a */);
-#if ((defined(__x86_64__) || defined(_M_X64)) && ((defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)))
-void krun_pci_device_manager_add(KrunPciDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'a */);
-typedef void (*krun_pci_device_manager_add_fn)(KrunPciDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'a */);
-#endif
-#if (defined(__linux__) && !defined(__ANDROID__))
-#endif
-#if !((defined(KRUN_CFG_FEATURE_TEE) || defined(KRUN_CFG_FEATURE_AWS_NITRO)))
-#endif
-#if (defined(__linux__) && !defined(__ANDROID__))
-#endif
-#if !(defined(KRUN_CFG_FEATURE_TEE))
-#endif
-#if !(defined(KRUN_CFG_FEATURE_TEE))
-#endif
-uint32_t krun_vmm_error_code(KrunVmmError handle);
-typedef uint32_t (*krun_vmm_error_code_fn)(KrunVmmError handle);
-void krun_vmm_error_message(KrunVmmError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
-typedef void (*krun_vmm_error_message_fn)(KrunVmmError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
 
-/* Free functions ---------------------------------------------------- */
+void krun_mmio_device_manager_add(KrunMmioDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+typedef void (*krun_mmio_device_manager_add_fn)(KrunMmioDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+
+#if ((defined(__x86_64__) || defined(_M_X64)) && ((defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)))
+void krun_pci_device_manager_add(KrunPciDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+typedef void (*krun_pci_device_manager_add_fn)(KrunPciDeviceManager handle, KrunAttachDevice device /* owned callback; valid until release; Send; trait arguments: 'vmm */);
+#endif
+
+uint32_t krun_display_backend_error_code(KrunDisplayBackendError handle);
+typedef uint32_t (*krun_display_backend_error_code_fn)(KrunDisplayBackendError handle);
+
+void krun_display_backend_error_message(KrunDisplayBackendError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+typedef void (*krun_display_backend_error_message_fn)(KrunDisplayBackendError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+
+uint32_t krun_input_backend_error_code(KrunInputBackendError handle);
+typedef uint32_t (*krun_input_backend_error_code_fn)(KrunInputBackendError handle);
+
+void krun_input_backend_error_message(KrunInputBackendError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+typedef void (*krun_input_backend_error_message_fn)(KrunInputBackendError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+
+uint32_t krun_configuration_error_code(KrunConfigurationError handle);
+typedef uint32_t (*krun_configuration_error_code_fn)(KrunConfigurationError handle);
+
+void krun_configuration_error_message(KrunConfigurationError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+typedef void (*krun_configuration_error_message_fn)(KrunConfigurationError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+
+uint32_t krun_payload_error_code(KrunPayloadError handle);
+typedef uint32_t (*krun_payload_error_code_fn)(KrunPayloadError handle);
+
+void krun_payload_error_message(KrunPayloadError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+typedef void (*krun_payload_error_message_fn)(KrunPayloadError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+
+uint32_t krun_start_error_code(KrunStartError handle);
+typedef uint32_t (*krun_start_error_code_fn)(KrunStartError handle);
+
+void krun_start_error_message(KrunStartError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+typedef void (*krun_start_error_message_fn)(KrunStartError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+
+uint32_t krun_vm_control_error_code(KrunVmControlError handle);
+typedef uint32_t (*krun_vm_control_error_code_fn)(KrunVmControlError handle);
+
+void krun_vm_control_error_message(KrunVmControlError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+typedef void (*krun_vm_control_error_message_fn)(KrunVmControlError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+
+uint32_t krun_log_error_code(KrunLogError handle);
+typedef uint32_t (*krun_log_error_code_fn)(KrunLogError handle);
+
+void krun_log_error_message(KrunLogError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+typedef void (*krun_log_error_message_fn)(KrunLogError handle, KrunPushStr writer /* mutable borrowed callback; call-scoped */);
+
+/* ========================================================================
+ * Free functions
+ * ======================================================================== */
+
+#if defined(_WIN32)
+/**
+ * Build an owned path from UTF-16 code units: a Windows `wchar_t` string.
+ *
+ * A `&Path` parameter takes the path's encoded `OsStr` bytes, which a C caller
+ * on Windows cannot produce from a wide string itself. A library registers
+ * this function (`fn ffier::builtins::path_from_wide`) so its C callers can
+ * convert one; the returned path is passed to the library's functions taking
+ * `&Path` and freed with `{prefix}_path_free`.
+ */
+KrunPath krun_path_from_wide(const uint16_t* units, size_t units_len);
+typedef KrunPath (*krun_path_from_wide_fn)(const uint16_t* units, size_t units_len);
+#endif
 
 #if (defined(__unix__) || defined(__APPLE__))
 KrunResult krun_init_log(int target, uint32_t level, uint32_t style, uint32_t options, KrunError* err_out);
 typedef KrunResult (*krun_init_log_fn)(int target, uint32_t level, uint32_t style, uint32_t options, KrunError* err_out);
 #endif
+
 #if defined(_WIN32)
-KrunResult krun_init_log(void * target, uint32_t level, uint32_t style, uint32_t options, KrunError* err_out);
-typedef KrunResult (*krun_init_log_fn)(void * target, uint32_t level, uint32_t style, uint32_t options, KrunError* err_out);
+KrunResult krun_init_log(HANDLE target, uint32_t level, uint32_t style, uint32_t options, KrunError* err_out);
+typedef KrunResult (*krun_init_log_fn)(HANDLE target, uint32_t level, uint32_t style, uint32_t options, KrunError* err_out);
 #endif
+
 bool krun_check_nested_virt(void);
 typedef bool (*krun_check_nested_virt_fn)(void);
+
 /* Create an owned fieldless error; returns NULL for payload variants or unknown codes.
  * Destroy once with error_destroy or transfer ownership to a callback caller. */
 void* krun_error_new(KrunResult r);
 typedef void* (*krun_error_new_fn)(KrunResult r);
+
 /* Borrow a field by native tuple index. Invalid/opaque indices and undersized buffers abort.
  * Returned data must not outlive the error handle. */
 void krun_error_payload(const void* handle, size_t index, void* out_buf, size_t buf_size);
 typedef void (*krun_error_payload_fn)(const void* handle, size_t index, void* out_buf, size_t buf_size);
+
 /* Raw variant name, independent of the static message or native Display. */
 KrunStr krun_result_name(KrunResult r);
 typedef KrunStr (*krun_result_name_fn)(KrunResult r);
+
+/* The same name as a NUL-terminated string, valid while the library is loaded. */
 const char* krun_result_name_cstr(KrunResult r);
 typedef const char* (*krun_result_name_cstr_fn)(KrunResult r);
+
 /* Static message or raw variant name when omitted. No payload or error handle is needed.
  * Returned strings remain valid while the library is loaded. */
 KrunStr krun_result_message(KrunResult r);
 typedef KrunStr (*krun_result_message_fn)(KrunResult r);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* LIBKRUN_H */
