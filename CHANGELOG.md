@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.13.2 - 2026-12-29
+
+This release updates the virtual machine engine to the libkrun v2.0.0 release. It also updates the dependencies.
+
+### Other changes
+
+- Rebase the vendored libkrun onto the tagged v2.0.0 release. Katamaran keeps its own changes for the virtual machine, and it drops the changes that libkrun v2.0.0 now includes.
+- Update the Rust crates, the Rust toolchain, the Alpine base image, and the documentation site packages. These updates keep the project current.
+
 ## v0.13.1 - 2026-12-09
 
 This release updates the YAML parser and improves the documentation. It has no changes that need action from you.
