@@ -135,10 +135,14 @@ pub fn configure_ksm_merge(cmd: &mut Command) {
     if !KSM_ENABLED.load(Ordering::Acquire) {
         return;
     }
-    // SAFETY: the closure only performs an atomic load and async-signal-safe prctl(2).
+    // SAFETY: the closure only calls async-signal-safe prctl(2) and write(2) with static data.
     unsafe {
         cmd.pre_exec(|| {
-            let _ = libc::prctl(libc::PR_SET_MEMORY_MERGE, 1, 0, 0, 0);
+            if libc::prctl(libc::PR_SET_MEMORY_MERGE, 1, 0, 0, 0) < 0 {
+                const MSG: &[u8] =
+                    b"kat-init: prctl(PR_SET_MEMORY_MERGE) failed; KSM will not merge this service\n";
+                let _ = libc::write(2, MSG.as_ptr().cast(), MSG.len());
+            }
             Ok(())
         });
     }
