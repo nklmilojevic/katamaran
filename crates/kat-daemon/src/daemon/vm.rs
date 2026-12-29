@@ -525,6 +525,9 @@ pub(super) fn guest_cmdline(cfg: &Config) -> String {
     if cfg.kubernetes {
         c.push_str(" kat.k8s=1");
     }
+    if cfg.ksm {
+        c.push_str(" kat.ksm=1");
+    }
     if !cfg.sysctls.is_empty() {
         let encoded = kat_proto::sysctl::encode_cmdline(&cfg.sysctls);
         if !encoded.is_empty() {

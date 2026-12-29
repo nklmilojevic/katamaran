@@ -403,6 +403,160 @@ fn guest_raises_default_inotify_limits_and_persists_configured_sysctls() {
     assert!(status_json(&home).get("error").is_none());
 }
 
+fn vm_sh(home: &Path, script: &str) -> String {
+    ok(
+        &cli(home, None, &["vm", "exec", "-n", "--", "sh", "-c", script]),
+        &format!("vm exec sh -c {script}"),
+    )
+    .trim()
+    .to_string()
+}
+
+struct ContainerGuard {
+    socket: PathBuf,
+    names: Vec<String>,
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        let mut cmd = Command::new("docker");
+        cmd.env("DOCKER_HOST", format!("unix://{}", self.socket.display()))
+            .env_remove("DOCKER_CONTEXT")
+            .args(["rm", "-f"]);
+        for name in &self.names {
+            cmd.arg(name);
+        }
+        let _ = cmd.output();
+    }
+}
+
+#[test]
+#[ignore = "boots the system VM; run with `cargo xtask test-vm`"]
+fn ksm_is_off_by_default_and_merges_container_pages_when_enabled() {
+    let pid = std::process::id();
+    let home = root().join(format!("target/tdk-{pid}"));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    ok(
+        &cli(
+            &home,
+            None,
+            &["config", "set", "cpus=2", "memory=2G", "mount=off"],
+        ),
+        "config set",
+    );
+    let _daemon = Daemon::spawn(&home);
+    ok(&cli(&home, None, &["start"]), "start");
+
+    assert_eq!(
+        vm_sh(&home, "zcat /proc/config.gz | grep -x CONFIG_KSM=y"),
+        "CONFIG_KSM=y"
+    );
+    assert_eq!(vm_sh(&home, "cat /sys/kernel/mm/ksm/run"), "0");
+    assert_eq!(
+        vm_sh(
+            &home,
+            "grep '^ksm_merge_any:' /proc/$(pidof containerd | awk '{print $1}')/ksm_stat"
+        ),
+        "ksm_merge_any: no"
+    );
+
+    ok(
+        &cli(&home, None, &["config", "set", "ksm=true"]),
+        "config set ksm=true",
+    );
+    ok(&cli(&home, None, &["restart"]), "restart with ksm");
+
+    let st = status_json(&home);
+    assert!(st.get("error").is_none(), "{st}");
+    assert_eq!(st["ksm"], true, "{st}");
+    assert!(st["config"].get("ksm").is_none(), "{st}");
+    assert_eq!(vm_sh(&home, "cat /sys/kernel/mm/ksm/run"), "1");
+    assert_eq!(
+        vm_sh(&home, "cat /sys/kernel/mm/ksm/sleep_millisecs"),
+        "200"
+    );
+    assert_eq!(
+        vm_sh(
+            &home,
+            "grep '^ksm_merge_any:' /proc/$(pidof containerd | awk '{print $1}')/ksm_stat"
+        ),
+        "ksm_merge_any: yes"
+    );
+
+    let sock = PathBuf::from(st["docker"]["socket"].as_str().unwrap());
+    let merge_flag = ok(
+        &Command::new("docker")
+            .env("DOCKER_HOST", format!("unix://{}", sock.display()))
+            .env_remove("DOCKER_CONTEXT")
+            .args([
+                "run",
+                "--rm",
+                "alpine:3.24.4",
+                "grep",
+                "^ksm_merge_any:",
+                "/proc/self/ksm_stat",
+            ])
+            .output()
+            .expect("run docker ksm_stat"),
+        "docker run ksm_stat",
+    );
+    assert_eq!(merge_flag.trim(), "ksm_merge_any: yes");
+
+    let mut guard = ContainerGuard {
+        socket: sock.clone(),
+        names: Vec::new(),
+    };
+    let awk_script = "BEGIN { s=\"katamaran-ksm-page-pattern-0123456789abcdef\"; for (i=0; i<17; i++) s=s s; t=s \"1\"; print \"ready\"; fflush(); system(\"sleep 180\") }";
+    for idx in [1, 2] {
+        let name = format!("kat-ksm-test-{pid}-{idx}");
+        ok(
+            &Command::new("docker")
+                .env("DOCKER_HOST", format!("unix://{}", sock.display()))
+                .env_remove("DOCKER_CONTEXT")
+                .args([
+                    "run",
+                    "-d",
+                    "--name",
+                    &name,
+                    "alpine:3.24.4",
+                    "awk",
+                    awk_script,
+                ])
+                .output()
+                .expect("run docker ksm filler"),
+            &format!("docker run {name}"),
+        );
+        guard.names.push(name);
+    }
+
+    wait_until("KSM pages_sharing > 0", Duration::from_secs(120), || {
+        vm_sh(&home, "cat /sys/kernel/mm/ksm/pages_sharing")
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0)
+    });
+    drop(guard);
+
+    ok(
+        &cli(&home, None, &["config", "set", "ksm=false"]),
+        "config set ksm=false",
+    );
+    let saved = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    assert!(!saved.contains("ksm"), "{saved}");
+    ok(&cli(&home, None, &["restart"]), "restart with ksm=false");
+    assert_eq!(vm_sh(&home, "cat /sys/kernel/mm/ksm/run"), "0");
+    assert_eq!(
+        vm_sh(
+            &home,
+            "grep '^ksm_merge_any:' /proc/$(pidof containerd | awk '{print $1}')/ksm_stat"
+        ),
+        "ksm_merge_any: no"
+    );
+}
+
 struct Installed {
     home: PathBuf,
     user_home: PathBuf,

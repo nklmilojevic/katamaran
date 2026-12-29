@@ -680,6 +680,7 @@ mod tests {
             },
             disk_gib: Some(64),
             disk_target_gib: None,
+            ksm: false,
             sysctls: std::collections::BTreeMap::new(),
             vm: Some(VmInfo {
                 cpus: 4,
@@ -979,6 +980,7 @@ mod tests {
             config: WireConfig::from(&cfg),
             disk_gib: None,
             disk_target_gib: None,
+            ksm: false,
             sysctls: std::collections::BTreeMap::new(),
             path: "/tmp/config.toml".into(),
             restart_required: false,

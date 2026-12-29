@@ -474,6 +474,10 @@ fn serve_inner(
     raise_nofile(&cmdline);
     start_network(&notifier);
     memory::tune();
+    if let Err(error) = memory::tune_ksm(&cmdline) {
+        log(&format!("memory: {error}"));
+        notifier.failed("ksm", error);
+    }
     apply_sysctls(&cmdline, &notifier);
     memory::start();
 

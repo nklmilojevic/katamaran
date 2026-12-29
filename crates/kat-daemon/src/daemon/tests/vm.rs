@@ -1008,6 +1008,77 @@ fn sysctls_config_rpc_triggers_restart_flows_to_cmdline_and_surfaces_guest_error
 }
 
 #[test]
+fn ksm_config_rpc_triggers_restart_flows_to_cmdline_and_surfaces_guest_errors() {
+    let home = temp("ksm-rpc");
+    let img = home.join("data/data.img");
+    fs::create_dir_all(img.parent().unwrap()).unwrap();
+    fs::write(&img, b"").unwrap();
+    let d = Daemon::new(home.clone());
+
+    let start_capturing_cmdline = || {
+        let (tx, rx) = mpsc::channel();
+        let img = img.clone();
+        d.start_with(
+            |cfg| Ok(test_run_args(cfg, &img)),
+            move |daemon, generation, args, ctrl_rx, disk_lock| {
+                let cmdline = args.cmdline.clone();
+                thread::spawn(move || {
+                    drop(disk_lock);
+                    daemon.on_event(generation, Event::ServiceReady("docker".into()));
+                    let _ = tx.send((generation, cmdline));
+                    let _ = ctrl_rx.recv();
+                    daemon.on_exit(generation, Ok(()));
+                });
+                Ok(())
+            },
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+
+    let (_gen1, cmdline1) = start_capturing_cmdline();
+    assert!(!cmdline1.contains("kat.ksm="), "{cmdline1}");
+    assert!(!d.config_view().unwrap().restart_required);
+
+    let mut vals = BTreeMap::new();
+    vals.insert("ksm".into(), "true".into());
+    let view_val = d.handle(&Call::ConfigSet(vals)).unwrap();
+    assert_eq!(view_val["restart_required"], true);
+    assert_eq!(view_val["ksm"], true);
+    assert!(view_val["config"].get("ksm").is_none());
+
+    let status_val = serde_json::to_value(d.status()).unwrap();
+    assert_eq!(status_val["ksm"], true);
+    assert!(status_val["config"].get("ksm").is_none());
+
+    d.stop(true).unwrap();
+    let (gen2, cmdline2) = start_capturing_cmdline();
+    assert!(
+        cmdline2.split_whitespace().any(|t| t == "kat.ksm=1"),
+        "{cmdline2}"
+    );
+    assert!(!d.config_view().unwrap().restart_required);
+
+    d.on_event(
+        gen2,
+        Event::ServiceFailed(
+            "ksm".into(),
+            "/sys/kernel/mm/ksm/run missing (CONFIG_KSM not enabled in guest kernel)".into(),
+        ),
+    );
+    let st = d.status();
+    assert_eq!(st.state, VmState::Running);
+    assert_eq!(st.docker.state, DockerState::Ready);
+    assert_eq!(
+        st.error.as_deref(),
+        Some("ksm: /sys/kernel/mm/ksm/run missing (CONFIG_KSM not enabled in guest kernel)")
+    );
+
+    d.stop(true).unwrap();
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
 fn start_with_hands_off_held_disk_lock() {
     let home = temp("disk-lock-handoff");
     let img = home.join("data/data.img");

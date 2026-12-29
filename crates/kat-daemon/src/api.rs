@@ -420,6 +420,8 @@ pub struct ConfigView {
     pub disk_gib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_target_gib: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ksm: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sysctls: BTreeMap<String, String>,
     pub path: PathBuf,
@@ -436,7 +438,7 @@ impl ConfigView {
         });
         self.config
             .clone()
-            .into_config(explicit, self.sysctls.clone())
+            .into_config(explicit, self.ksm, self.sysctls.clone())
     }
 }
 
@@ -463,6 +465,8 @@ pub struct Status {
     pub disk_gib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_target_gib: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ksm: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sysctls: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -964,6 +968,7 @@ mod tests {
             config: WireConfig::default(),
             disk_gib: Some(crate::config::DEFAULT_DISK_GIB),
             disk_target_gib: None,
+            ksm: false,
             sysctls: BTreeMap::new(),
             vm: Some(VmInfo {
                 cpus: 4,
@@ -1088,6 +1093,7 @@ mod tests {
             }
             let cfg = Config {
                 disk_gib: explicit_target,
+                ksm: explicit_target == Some(500),
                 sysctls: sysctls.clone(),
                 ..Config::default()
             };
@@ -1122,6 +1128,7 @@ mod tests {
                 config: WireConfig::from(&cfg),
                 disk_gib: Some(display_gib),
                 disk_target_gib: cfg.disk_gib,
+                ksm: cfg.ksm,
                 sysctls: cfg.sysctls.clone(),
                 vm: Some(VmInfo {
                     cpus: cfg.cpus,
@@ -1152,8 +1159,14 @@ mod tests {
             };
             let status_json = serde_json::to_value(&status).unwrap();
             assert!(status_json["config"].get("disk_gib").is_none());
+            assert!(status_json["config"].get("ksm").is_none());
             assert!(status_json["config"].get("sysctls").is_none());
             assert_eq!(status_json["disk_gib"], display_gib);
+            if cfg.ksm {
+                assert_eq!(status_json["ksm"], true);
+            } else {
+                assert!(status_json.get("ksm").is_none());
+            }
             if cfg.sysctls.is_empty() {
                 assert!(status_json.get("sysctls").is_none());
             } else {
@@ -1168,6 +1181,7 @@ mod tests {
                 config: WireConfig::from(&cfg),
                 disk_gib: Some(display_gib),
                 disk_target_gib: cfg.disk_gib,
+                ksm: cfg.ksm,
                 sysctls: cfg.sysctls.clone(),
                 path: "/tmp/h/config.toml".into(),
                 restart_required: explicit_target == Some(500),
@@ -1175,13 +1189,20 @@ mod tests {
             };
             let view_json = serde_json::to_value(&view).unwrap();
             assert!(view_json["config"].get("disk_gib").is_none());
+            assert!(view_json["config"].get("ksm").is_none());
             assert!(view_json["config"].get("sysctls").is_none());
             assert_eq!(view_json["disk_gib"], display_gib);
+            if cfg.ksm {
+                assert_eq!(view_json["ksm"], true);
+            } else {
+                assert!(view_json.get("ksm").is_none());
+            }
             let old_view: PreDiskConfigView = serde_json::from_value(view_json).unwrap();
             assert_eq!(old_view.config, expected_legacy);
             assert_eq!(old_view.restart_required, view.restart_required);
             assert_eq!(view.resolved_config().disk_gib, explicit_target);
             assert_eq!(view.resolved_config().disk_gib(), display_gib);
+            assert_eq!(view.resolved_config().ksm, cfg.ksm);
             assert_eq!(view.resolved_config().sysctls, cfg.sysctls);
         }
     }
