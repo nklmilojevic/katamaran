@@ -1242,16 +1242,15 @@ impl russh::server::Handler for Handler {
 }
 
 fn proxy_config(key: PrivateKey) -> Arc<russh::server::Config> {
-    Arc::new(russh::server::Config {
-        methods: MethodSet::from(&[MethodKind::None][..]),
-        auth_rejection_time: std::time::Duration::ZERO,
-        auth_rejection_time_initial: Some(std::time::Duration::ZERO),
-        inactivity_timeout: None,
-        keys: vec![key],
-        nodelay: true,
-        window_size: 512 * 1024,
-        ..Default::default()
-    })
+    let mut cfg = russh::server::Config::default();
+    cfg.methods = MethodSet::from(&[MethodKind::None][..]);
+    cfg.auth_rejection_time = std::time::Duration::ZERO;
+    cfg.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+    cfg.inactivity_timeout = None;
+    cfg.keys = vec![key];
+    cfg.nodelay = true;
+    cfg.window_size = 512 * 1024;
+    Arc::new(cfg)
 }
 
 pub fn proxy() -> anyhow::Result<()> {
@@ -1842,15 +1841,14 @@ mod tests {
     }
 
     fn default_test_server_config() -> Arc<russh::server::Config> {
-        Arc::new(russh::server::Config {
-            methods: MethodSet::from(&[MethodKind::None][..]),
-            auth_rejection_time: std::time::Duration::ZERO,
-            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
-            inactivity_timeout: None,
-            keys: vec![test_host_key()],
-            nodelay: true,
-            ..Default::default()
-        })
+        let mut cfg = russh::server::Config::default();
+        cfg.methods = MethodSet::from(&[MethodKind::None][..]);
+        cfg.auth_rejection_time = std::time::Duration::ZERO;
+        cfg.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+        cfg.inactivity_timeout = None;
+        cfg.keys = vec![test_host_key()];
+        cfg.nodelay = true;
+        Arc::new(cfg)
     }
 
     struct TestSshEnv {
@@ -1912,11 +1910,10 @@ mod tests {
             user: String::new(),
             chans,
         };
-        let cli_cfg = Arc::new(russh::client::Config {
-            inactivity_timeout: None,
-            nodelay: true,
-            ..Default::default()
-        });
+        let mut cli_cfg = russh::client::Config::default();
+        cli_cfg.inactivity_timeout = None;
+        cli_cfg.nodelay = true;
+        let cli_cfg = Arc::new(cli_cfg);
         let (srv_res, cli_res) = tokio::join!(
             russh::server::run_stream(srv_cfg, srv_stream, handler),
             russh::client::connect_stream(cli_cfg, cli_stream, TestClientHandler),
@@ -2705,11 +2702,10 @@ mod tests {
                 user: String::new(),
                 chans,
             };
-            let cli_cfg = Arc::new(russh::client::Config {
-                inactivity_timeout: None,
-                nodelay: true,
-                ..Default::default()
-            });
+            let mut cli_cfg = russh::client::Config::default();
+            cli_cfg.inactivity_timeout = None;
+            cli_cfg.nodelay = true;
+            let cli_cfg = Arc::new(cli_cfg);
             let (srv_res, cli_res) = tokio::join!(
                 russh::server::run_stream(proxy_config(test_host_key()), srv_stream, handler),
                 russh::client::connect_stream(cli_cfg, cli_stream, TestClientHandler),
