@@ -79,6 +79,7 @@ fn lxc(tool: &str, name: &str) -> Command {
 pub fn start(reaper: &Reaper, name: &str) -> io::Result<()> {
     let mut c = lxc("lxc-start", name);
     c.arg("-d");
+    super::super::memory::configure_ksm_merge(&mut c);
     let prog = c.get_program().to_os_string();
     reaper
         .run_bounded(&mut c, RunBoundedOpts::combined(START_TIMEOUT))?

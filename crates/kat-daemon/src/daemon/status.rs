@@ -135,6 +135,7 @@ impl Daemon {
             port_errors,
             disk_gib: Some(saved.disk_gib()),
             disk_target_gib: saved.disk_gib,
+            ksm: saved.ksm,
             sysctls: saved.sysctls.clone(),
             config: WireConfig::from(saved),
         }
@@ -153,6 +154,7 @@ impl Daemon {
             path: Config::path(&self.home),
             disk_gib: Some(config.disk_gib()),
             disk_target_gib: config.disk_gib,
+            ksm: config.ksm,
             sysctls: config.sysctls.clone(),
             config: WireConfig::from(config),
         })

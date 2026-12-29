@@ -110,6 +110,7 @@ impl Service {
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log);
+        super::memory::configure_ksm_merge(&mut cmd);
         let (target, status_rx) = reaper.spawn_pidfd(&mut cmd)?;
         let exit = Arc::new(ExitState::new());
         let (exit2, exits) = (exit.clone(), exits.clone());

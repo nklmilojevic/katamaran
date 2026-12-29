@@ -194,6 +194,7 @@ impl K8s {
             return Err(e);
         }
         ACTIVE.store(true, Ordering::SeqCst);
+        crate::linux::memory::configure_ksm_merge(&mut cmd);
         let (target, pgrp, status_rx) = match self.reaper.spawn_pidfd_pgrp(&mut cmd) {
             Ok(v) => v,
             Err(e) => {

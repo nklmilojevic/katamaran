@@ -32,6 +32,8 @@ pub struct Config {
     pub forward_addresses: Vec<Ipv4Addr>,
     pub amd64: Emulation,
     pub kubernetes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ksm: bool,
     #[serde(skip_serializing_if = "is_default_nofile")]
     pub nofile: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +64,7 @@ impl Default for Config {
             forward_addresses: default_forward_addresses(),
             amd64: Emulation::default(),
             kubernetes: false,
+            ksm: false,
             nofile: DEFAULT_NOFILE,
             k8s_version: None,
             k8s_disable: Vec::new(),
@@ -145,7 +148,12 @@ impl From<Config> for WireConfig {
 }
 
 impl WireConfig {
-    pub fn into_config(self, disk_gib: Option<u32>, sysctls: BTreeMap<String, String>) -> Config {
+    pub fn into_config(
+        self,
+        disk_gib: Option<u32>,
+        ksm: bool,
+        sysctls: BTreeMap<String, String>,
+    ) -> Config {
         Config {
             cpus: self.cpus,
             memory_mib: self.memory_mib,
@@ -158,6 +166,7 @@ impl WireConfig {
             forward_addresses: self.forward_addresses,
             amd64: self.amd64,
             kubernetes: self.kubernetes,
+            ksm,
             nofile: self.nofile,
             k8s_version: self.k8s_version,
             k8s_disable: self.k8s_disable,
@@ -167,7 +176,7 @@ impl WireConfig {
     }
 }
 
-pub const KEYS: [&str; 16] = [
+pub const KEYS: [&str; 17] = [
     "cpus",
     "memory_mib",
     "disk_gib",
@@ -179,6 +188,7 @@ pub const KEYS: [&str; 16] = [
     "forward_addresses",
     "amd64",
     "kubernetes",
+    "ksm",
     "nofile",
     "k8s_version",
     "k8s_disable",
@@ -343,6 +353,7 @@ impl Config {
                 .join(","),
             "amd64" => self.amd64.to_string(),
             "kubernetes" => self.kubernetes.to_string(),
+            "ksm" => self.ksm.to_string(),
             "nofile" => self.nofile.to_string(),
             "k8s_version" => self.k8s_version.clone().unwrap_or_default(),
             "k8s_disable" => self.k8s_disable.join(","),
@@ -375,6 +386,7 @@ impl Config {
             "forward_addresses" => next.forward_addresses = parse_addresses(value)?,
             "amd64" => next.amd64 = value.parse()?,
             "kubernetes" => next.kubernetes = parse_bool(value)?,
+            "ksm" => next.ksm = parse_bool(value)?,
             "nofile" => {
                 next.nofile = value
                     .parse()
@@ -1815,6 +1827,32 @@ vm.max_map_count = "524288"
     }
 
     #[test]
+    fn ksm_defaults_false_omitted_and_requires_restart() {
+        let mut cfg = Config::parse("").unwrap();
+        assert!(!cfg.ksm);
+        assert_eq!(cfg.get("ksm").unwrap(), "false");
+        assert!(!toml::to_string(&cfg).unwrap().contains("ksm"));
+
+        let started = cfg.clone();
+        cfg.set("ksm", "true", &HOST).unwrap();
+        assert!(cfg.ksm);
+        assert_eq!(cfg.get("ksm").unwrap(), "true");
+        assert!(started.needs_restart_for(&cfg));
+        let text = toml::to_string(&cfg).unwrap();
+        assert!(text.contains("ksm = true"), "{text}");
+        assert_eq!(Config::parse(&text).unwrap(), cfg);
+
+        cfg.set("ksm", "false", &HOST).unwrap();
+        assert!(!cfg.ksm);
+        cfg.set("ksm", "on", &HOST).unwrap();
+        assert!(cfg.ksm);
+        cfg.set("ksm", "off", &HOST).unwrap();
+        assert!(!cfg.ksm);
+        assert!(!toml::to_string(&cfg).unwrap().contains("ksm"));
+        assert!(cfg.set("ksm", "maybe", &HOST).is_err());
+    }
+
+    #[test]
     fn save_and_load_with_all_fields_non_default_avoids_value_after_table() {
         let home = temp_home("all-fields");
         let mut cfg = Config::default();
@@ -1830,6 +1868,7 @@ vm.max_map_count = "524288"
             .unwrap();
         cfg.set("amd64", "qemu", &HOST).unwrap();
         cfg.set("kubernetes", "on", &HOST).unwrap();
+        cfg.set("ksm", "true", &HOST).unwrap();
         cfg.set("nofile", "65536", &HOST).unwrap();
         cfg.set("k8s_version", "v1.32.5+k3s1", &HOST).unwrap();
         cfg.set("k8s_disable", "traefik", &HOST).unwrap();

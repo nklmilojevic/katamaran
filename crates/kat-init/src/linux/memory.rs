@@ -1,7 +1,10 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,6 +12,10 @@ const MIB: u64 = 1 << 20;
 const TICK: Duration = Duration::from_secs(2);
 const REPORTING_ORDER: usize = 4;
 const PAGE: u64 = 4096;
+
+const KSM_SYSFS: &str = "/sys/kernel/mm/ksm";
+const KSM_SLEEP_MS: &str = "200";
+static KSM_ENABLED: AtomicBool = AtomicBool::new(false);
 
 const ZRAM_DEV: &str = "/dev/zram0";
 const ZRAM_SYSFS: &str = "/sys/block/zram0";
@@ -49,6 +56,91 @@ pub fn tune() {
         }
         Ok(None) => {}
         Err(e) => super::log(&format!("memory: zram swap not enabled: {e}")),
+    }
+}
+
+pub fn ksm_enabled(cmdline: &str) -> bool {
+    let mut enabled = false;
+    for arg in cmdline.split_whitespace() {
+        if let Some(value) = arg.strip_prefix("kat.ksm=") {
+            match value {
+                "1" => enabled = true,
+                "0" => enabled = false,
+                _ => {}
+            }
+        }
+    }
+    enabled
+}
+
+pub fn tune_ksm(cmdline: &str) -> Result<(), String> {
+    tune_ksm_in(cmdline, Path::new(KSM_SYSFS), &KSM_ENABLED, || {
+        // SAFETY: prctl(PR_GET_MEMORY_MERGE, 0, 0, 0, 0) takes no pointers and only queries the calling process's merge flag.
+        let rc = unsafe { libc::prctl(libc::PR_GET_MEMORY_MERGE, 0, 0, 0, 0) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc)
+        }
+    })
+}
+
+fn tune_ksm_in(
+    cmdline: &str,
+    sysfs: &Path,
+    enabled: &AtomicBool,
+    get_memory_merge: impl FnOnce() -> io::Result<libc::c_int>,
+) -> Result<(), String> {
+    tune_ksm_with(
+        cmdline,
+        sysfs,
+        enabled,
+        |path, value| fs::write(path, value),
+        get_memory_merge,
+    )
+}
+
+fn tune_ksm_with(
+    cmdline: &str,
+    sysfs: &Path,
+    enabled: &AtomicBool,
+    mut write_file: impl FnMut(&Path, &str) -> io::Result<()>,
+    get_memory_merge: impl FnOnce() -> io::Result<libc::c_int>,
+) -> Result<(), String> {
+    if !ksm_enabled(cmdline) {
+        return Ok(());
+    }
+    let run_path = sysfs.join("run");
+    if !run_path.exists() {
+        return Err(format!(
+            "{} missing (CONFIG_KSM not enabled in guest kernel)",
+            run_path.display()
+        ));
+    }
+    get_memory_merge().map_err(|e| format!("prctl(PR_GET_MEMORY_MERGE): {e}"))?;
+    let sleep_path = sysfs.join("sleep_millisecs");
+    if let Err(e) = write_file(&sleep_path, KSM_SLEEP_MS) {
+        super::log(&format!(
+            "memory: {} = {KSM_SLEEP_MS}: {e}",
+            sleep_path.display()
+        ));
+    }
+    write_file(&run_path, "1").map_err(|e| format!("write {}: {e}", run_path.display()))?;
+    enabled.store(true, Ordering::Release);
+    super::log("memory: enabled KSM (sleep_millisecs=200, run=1, PR_SET_MEMORY_MERGE)");
+    Ok(())
+}
+
+pub fn configure_ksm_merge(cmd: &mut Command) {
+    if !KSM_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: the closure only performs an atomic load and async-signal-safe prctl(2).
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::prctl(libc::PR_SET_MEMORY_MERGE, 1, 0, 0, 0);
+            Ok(())
+        });
     }
 }
 
@@ -568,6 +660,105 @@ mod tests {
         );
         assert!(!sysfs.join("reset").exists());
         assert_eq!(fs::read(&file_dev).unwrap().len(), PAGE as usize);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ksm_enabled_parses_cmdline_last_wins() {
+        assert!(!ksm_enabled(""));
+        assert!(!ksm_enabled("console=hvc0 kat.nofile=1048576"));
+        assert!(ksm_enabled("kat.ksm=1"));
+        assert!(ksm_enabled("console=hvc0 kat.ksm=0 kat.ksm=1"));
+        assert!(!ksm_enabled("kat.ksm=1 kat.ksm=0"));
+        assert!(ksm_enabled("kat.ksm=1 kat.ksm=invalid"));
+        assert!(!ksm_enabled("kat.ksm=yes"));
+        assert!(!ksm_enabled("kat.ksm=10"));
+    }
+
+    #[test]
+    fn tune_ksm_handles_disabled_missing_ordering_and_prctl_failure() {
+        let base = std::env::temp_dir().join(format!("kat-ksm-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sysfs = base.join("ksm");
+        fs::create_dir_all(&sysfs).unwrap();
+
+        let flag = AtomicBool::new(false);
+        let mut probed = false;
+        tune_ksm_in("kat.ksm=1 kat.ksm=0", &base.join("missing"), &flag, || {
+            probed = true;
+            Ok(0)
+        })
+        .unwrap();
+        assert!(!probed);
+        assert!(!flag.load(Ordering::Acquire));
+
+        let err = tune_ksm_in("kat.ksm=1", &sysfs, &flag, || {
+            probed = true;
+            Ok(0)
+        })
+        .unwrap_err();
+        assert!(err.contains("CONFIG_KSM"), "{err}");
+        assert!(!probed);
+        assert!(!flag.load(Ordering::Acquire));
+
+        fs::write(sysfs.join("run"), "0\n").unwrap();
+        fs::write(sysfs.join("sleep_millisecs"), "20\n").unwrap();
+
+        let mut writes = Vec::new();
+        let err = tune_ksm_with(
+            "kat.ksm=1",
+            &sysfs,
+            &flag,
+            |path, val| {
+                writes.push((
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    val.to_string(),
+                ));
+                fs::write(path, val)
+            },
+            || Err(io::Error::from_raw_os_error(libc::EINVAL)),
+        )
+        .unwrap_err();
+        assert!(err.contains("PR_GET_MEMORY_MERGE"), "{err}");
+        assert!(writes.is_empty(), "{writes:?}");
+        assert!(!flag.load(Ordering::Acquire));
+
+        writes.clear();
+        tune_ksm_with(
+            "kat.ksm=1",
+            &sysfs,
+            &flag,
+            |path, val| {
+                writes.push((
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    val.to_string(),
+                ));
+                if path.file_name().and_then(|n| n.to_str()) == Some("sleep_millisecs") {
+                    return Err(io::Error::from_raw_os_error(libc::EACCES));
+                }
+                fs::write(path, val)
+            },
+            || Ok(0),
+        )
+        .unwrap();
+        assert_eq!(
+            writes,
+            vec![
+                ("sleep_millisecs".to_string(), "200".to_string()),
+                ("run".to_string(), "1".to_string()),
+            ]
+        );
+        assert!(flag.load(Ordering::Acquire));
+
+        let ok_flag = AtomicBool::new(false);
+        tune_ksm_in("kat.ksm=1", &sysfs, &ok_flag, || Ok(0)).unwrap();
+        assert_eq!(
+            fs::read_to_string(sysfs.join("sleep_millisecs")).unwrap(),
+            "200"
+        );
+        assert_eq!(fs::read_to_string(sysfs.join("run")).unwrap(), "1");
+        assert!(ok_flag.load(Ordering::Acquire));
 
         let _ = fs::remove_dir_all(&base);
     }
