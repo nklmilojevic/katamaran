@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.14.0 - 2026-12-29
+
+This release adds opt-in Kernel Samepage Merging (KSM). It can reduce guest memory use when many containers run identical data.
+
+### New features
+
+- Add the `ksm` setting, which is off by default. Set it with `kat config set ksm=true` or in `config.toml` to merge identical memory pages in `containerd`, `dockerd`, `k3s`, and `lxc-start` and in the containers they start. This reduces memory use in dense container and pod setups.
+- Enable `CONFIG_KSM` in the guest kernel. KSM stays off until you turn on the `ksm` setting.
+
 ## v0.13.2 - 2026-12-29
 
 This release updates the virtual machine engine to the libkrun v2.0.0 release. It also updates the dependencies.
