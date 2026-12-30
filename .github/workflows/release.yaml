@@ -60,7 +60,7 @@ jobs:
   build:
     name: Build, sign, and notarize (macOS arm64)
     needs: [guest]
-    runs-on: [self-hosted, macOS, ARM64, knossos-release]
+    runs-on: [self-hosted, macOS, ARM64, home-arm64]
     environment: release
     # Apple's notary service can take over 30 minutes per submission (app and DMG).
     timeout-minutes: 180
