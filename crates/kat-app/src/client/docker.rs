@@ -28,8 +28,25 @@ pub fn list(section: &str) -> Result<Vec<Row>> {
         .iter()
         .map(|v| resource(section, v))
         .collect::<Result<Vec<_>>>()?;
+    if section == "images" && !rows.is_empty() {
+        mark_used_images(&mut rows, &api.get("/containers/json?all=1")?)?;
+    }
     rows.sort_by_cached_key(|r| r.title.to_lowercase());
     Ok(rows)
+}
+
+fn mark_used_images(rows: &mut [Row], containers: &Value) -> Result<()> {
+    let used = resources(containers)?
+        .iter()
+        .filter_map(|container| container["ImageID"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    for row in rows {
+        if used.contains(row.id.as_str()) {
+            row.actions.retain(|action| action != "Delete");
+            row.subtitle.push_str(" · In use");
+        }
+    }
+    Ok(())
 }
 
 fn short_id(id: &str) -> String {
@@ -132,8 +149,10 @@ fn endpoint(section: &str, id: &str, action: &str) -> Result<(Method, String)> {
         ("containers", "Start") => (Method::POST, format!("/containers/{id}/start")),
         ("containers", "Stop") => (Method::POST, format!("/containers/{id}/stop?t=5")),
         ("containers", "Restart") => (Method::POST, format!("/containers/{id}/restart?t=5")),
-        ("containers" | "images", "Delete") => (Method::DELETE, format!("/{section}/{id}?force=1")),
-        ("networks" | "volumes", "Delete") => (Method::DELETE, format!("/{section}/{id}")),
+        ("containers", "Delete") => (Method::DELETE, format!("/{section}/{id}?force=1")),
+        ("images" | "networks" | "volumes", "Delete") => {
+            (Method::DELETE, format!("/{section}/{id}"))
+        }
         _ => bail!("Unknown Docker action"),
     })
 }
@@ -456,6 +475,21 @@ mod tests {
             "/containers/abc?force=1"
         );
         assert!(endpoint("volumes", "cache", "Start").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_containers_keep_images_in_use() -> Result<()> {
+        let mut rows = [
+            resource("images", &json!({"Id":"sha256:abc"}))?,
+            resource("images", &json!({"Id":"sha256:abcd"}))?,
+        ];
+        mark_used_images(
+            &mut rows,
+            &json!([{"State":"exited","ImageID":"sha256:abc"}]),
+        )?;
+        assert!(rows[0].actions.is_empty());
+        assert_eq!(rows[1].actions, ["Delete"]);
         Ok(())
     }
 

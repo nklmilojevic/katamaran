@@ -52,10 +52,7 @@ fn prepare(dir: &Path, name: &str, cli: &str, home: &str) -> Result<PathBuf> {
 }
 
 pub fn open(name: &str) -> Result<()> {
-    let cli = env::var_os("KATAMARAN_BIN")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(env::current_exe()?.with_file_name("katamaran"));
+    let cli = crate::daemon::cli_path()?;
     let home = env::var("KATAMARAN_HOME").unwrap_or_default();
     let dir = tempfile::Builder::new()
         .prefix("katamaran-shell-")
