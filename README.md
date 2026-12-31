@@ -1,6 +1,6 @@
 # katamaran
 
-katamaran runs Docker containers and Linux machines on Apple silicon Macs inside one lightweight Linux virtual machine. It includes a native macOS app built with Swift and AppKit, a command-line tool (`katamaran`, symlinked as `kat`), and an optional single-node Kubernetes (`k3s`) cluster that stays off by default with zero overhead.
+katamaran runs Docker containers and Linux machines on Apple silicon Macs inside one lightweight Linux virtual machine. It includes a native macOS app built with Rust and AppKit, a command-line tool (`katamaran`, symlinked as `kat`), and an optional single-node Kubernetes (`k3s`) cluster that stays off by default with zero overhead.
 
 katamaran is free software licensed under the GNU Affero General Public License, version 3 or later (AGPL-3.0).
 
@@ -336,7 +336,7 @@ Local builds created with `cargo xtask app` and `cargo xtask dmg` are ad-hoc sig
 | `crates/kat-nfs` | In-guest NFSv3 server exporting container, volume, and machine files to macOS |
 | `crates/kat-proto` | Wire protocol shared between macOS and the guest |
 | `crates/kat-term` | Terminal library wrapping `libghostty-vt` for container shells in the app |
-| `app` | Native macOS menu-bar and management app (Swift and AppKit) |
+| `crates/kat-app` | Native macOS menu-bar and management app (Rust and AppKit) |
 | `xtask` | Workspace build commands (`cargo xtask ...`) |
 | `guest` | Reproducible build scripts, kernel config, and kernel patches |
 | `vendor/libkrun` | Patched libkrun tree (patch series in `vendor/patches`) |

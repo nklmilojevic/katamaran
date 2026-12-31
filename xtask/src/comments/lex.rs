@@ -23,8 +23,6 @@ pub(super) fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
     let mut i = 0usize;
     let mut line = 1usize;
     let mut line_has_code = false;
-    let mut prev_non_ws: Option<u8> = None;
-    let mut prev_word = String::new();
     let mut out = Vec::new();
 
     while i < n {
@@ -32,8 +30,6 @@ pub(super) fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
         if b == b'\n' {
             line += 1;
             line_has_code = false;
-            prev_non_ws = None;
-            prev_word.clear();
             i += 1;
             continue;
         }
@@ -46,61 +42,25 @@ pub(super) fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
             if let Some((next_i, added_lines)) = try_skip_rust_raw_string(bytes, i) {
                 line_has_code = true;
                 line += added_lines;
-                prev_non_ws = Some(b'"');
-                prev_word.clear();
                 i = next_i;
                 continue;
             }
             if b == b'\'' {
                 if let Some(next_i) = try_skip_rust_char_literal(src, i) {
                     line_has_code = true;
-                    prev_non_ws = Some(b'\'');
-                    prev_word.clear();
                     i = next_i;
                     continue;
                 }
                 line_has_code = true;
-                prev_non_ws = Some(b'\'');
-                prev_word.clear();
                 i += 1;
                 continue;
             }
         }
 
-        if lang == Lang::Swift {
-            if let Some((next_i, new_line)) = try_skip_swift_extended_regex(bytes, i, line) {
-                line_has_code = true;
-                line = new_line;
-                prev_non_ws = Some(b'#');
-                prev_word.clear();
-                i = next_i;
-                continue;
-            }
-            if let Some((next_i, new_line)) = try_skip_swift_string(src, i, line, &mut out) {
-                line_has_code = true;
-                line = new_line;
-                prev_non_ws = Some(b'"');
-                prev_word.clear();
-                i = next_i;
-                continue;
-            }
-            if b == b'/'
-                && let Some(next_i) = try_skip_swift_bare_regex(bytes, i, prev_non_ws, &prev_word)
-            {
-                line_has_code = true;
-                prev_non_ws = Some(b'/');
-                prev_word.clear();
-                i = next_i;
-                continue;
-            }
-        }
-
-        if lang != Lang::Swift && b == b'"' {
+        if b == b'"' {
             line_has_code = true;
             let (next_i, added_lines) = skip_quoted_string(bytes, i);
             line += added_lines;
-            prev_non_ws = Some(b'"');
-            prev_word.clear();
             i = next_i;
             continue;
         }
@@ -109,8 +69,6 @@ pub(super) fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
             line_has_code = true;
             let (next_i, added_lines) = skip_c_char_literal(bytes, i);
             line += added_lines;
-            prev_non_ws = Some(b'\'');
-            prev_word.clear();
             i = next_i;
             continue;
         }
@@ -172,18 +130,6 @@ pub(super) fn scan_comments(src: &str, lang: Lang) -> Vec<CommentToken> {
         }
 
         line_has_code = true;
-        prev_non_ws = Some(b);
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            prev_word.clear();
-            prev_word.push_str(&src[start..i]);
-            prev_non_ws = Some(bytes[i - 1]);
-            continue;
-        }
-        prev_word.clear();
         i += 1;
     }
 
@@ -408,260 +354,4 @@ fn skip_c_char_literal(bytes: &[u8], mut i: usize) -> (usize, usize) {
         i += 1;
     }
     (n, added_lines)
-}
-
-fn try_skip_swift_bare_regex(
-    bytes: &[u8],
-    i: usize,
-    prev_non_ws: Option<u8>,
-    prev_word: &str,
-) -> Option<usize> {
-    let n = bytes.len();
-    if i + 1 >= n || bytes[i] != b'/' {
-        return None;
-    }
-    let next = bytes[i + 1];
-    if matches!(
-        next,
-        b'/' | b'*' | b' ' | b'\t' | b'\r' | b'\n' | b')' | b',' | b';' | b']' | b'}'
-    ) {
-        return None;
-    }
-    let after_keyword = matches!(
-        prev_word,
-        "return" | "throw" | "case" | "in" | "where" | "try" | "await" | "yield" | "do"
-    );
-    let can_start_regex = after_keyword
-        || match prev_non_ws {
-            None => true,
-            Some(b) => matches!(
-                b,
-                b'=' | b'(' | b',' | b':' | b'[' | b'{' | b'?' | b'~' | b';' | b'&' | b'|'
-            ),
-        };
-    if !can_start_regex {
-        return None;
-    }
-    let mut j = i + 1;
-    while j < n {
-        let b = bytes[j];
-        if b == b'\n' || b == b'\r' {
-            return None;
-        }
-        if b == b'\\' && j + 1 < n && bytes[j + 1] != b'\n' {
-            j += 2;
-            continue;
-        }
-        if b == b'/' {
-            return if matches!(bytes[j - 1], b' ' | b'\t') {
-                None
-            } else {
-                Some(j + 1)
-            };
-        }
-        j += 1;
-    }
-    None
-}
-
-fn try_skip_swift_extended_regex(
-    bytes: &[u8],
-    i: usize,
-    mut line: usize,
-) -> Option<(usize, usize)> {
-    let n = bytes.len();
-    let mut j = i;
-    let mut hashes = 0usize;
-    while j < n && bytes[j] == b'#' {
-        hashes += 1;
-        j += 1;
-    }
-    if hashes == 0 || j >= n || bytes[j] != b'/' {
-        return None;
-    }
-    j += 1;
-    while j < n {
-        if bytes[j] == b'\\' && j + 1 < n {
-            if bytes[j + 1] == b'\n' {
-                line += 1;
-            }
-            j += 2;
-            continue;
-        }
-        if bytes[j] == b'\n' {
-            line += 1;
-            j += 1;
-            continue;
-        }
-        if bytes[j] == b'/' && has_n_hashes(bytes, j + 1, hashes) {
-            return Some((j + 1 + hashes, line));
-        }
-        j += 1;
-    }
-    Some((n, line))
-}
-
-fn try_skip_swift_string(
-    src: &str,
-    i: usize,
-    mut line: usize,
-    out: &mut Vec<CommentToken>,
-) -> Option<(usize, usize)> {
-    let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut j = i;
-    let mut hashes = 0usize;
-    while j < n && bytes[j] == b'#' {
-        hashes += 1;
-        j += 1;
-    }
-    if j >= n || bytes[j] != b'"' {
-        return None;
-    }
-    let multiline = j + 2 < n && bytes[j + 1] == b'"' && bytes[j + 2] == b'"';
-    j += if multiline { 3 } else { 1 };
-
-    while j < n {
-        if bytes[j] == b'\\' {
-            let mut k = 0usize;
-            while k < hashes && j + 1 + k < n && bytes[j + 1 + k] == b'#' {
-                k += 1;
-            }
-            if k == hashes && j + 1 + hashes < n {
-                let after = j + 1 + hashes;
-                if bytes[after] == b'(' {
-                    let (next_j, next_line) = scan_swift_interpolation(src, after + 1, line, out);
-                    line = next_line;
-                    j = next_j;
-                    continue;
-                }
-                if bytes[after] == b'\n' {
-                    line += 1;
-                }
-                j = after + 1;
-                continue;
-            }
-        }
-        if bytes[j] == b'\n' {
-            line += 1;
-            j += 1;
-            continue;
-        }
-        if multiline {
-            if j + 2 < n
-                && bytes[j] == b'"'
-                && bytes[j + 1] == b'"'
-                && bytes[j + 2] == b'"'
-                && has_n_hashes(bytes, j + 3, hashes)
-            {
-                return Some((j + 3 + hashes, line));
-            }
-        } else if bytes[j] == b'"' && has_n_hashes(bytes, j + 1, hashes) {
-            return Some((j + 1 + hashes, line));
-        }
-        j += 1;
-    }
-
-    Some((n, line))
-}
-
-fn scan_swift_interpolation(
-    src: &str,
-    mut i: usize,
-    mut line: usize,
-    out: &mut Vec<CommentToken>,
-) -> (usize, usize) {
-    let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut depth = 1usize;
-    let mut line_has_code = true;
-    let mut prev_non_ws: Option<u8> = Some(b'(');
-    let mut prev_word = String::new();
-    while i < n && depth > 0 {
-        if let Some((next_i, next_line)) = try_skip_swift_extended_regex(bytes, i, line) {
-            line_has_code = true;
-            line = next_line;
-            prev_non_ws = Some(b'#');
-            prev_word.clear();
-            i = next_i;
-            continue;
-        }
-        if let Some((next_i, next_line)) = try_skip_swift_string(src, i, line, out) {
-            line_has_code = true;
-            line = next_line;
-            prev_non_ws = Some(b'"');
-            prev_word.clear();
-            i = next_i;
-            continue;
-        }
-        if bytes[i] == b'/'
-            && let Some(next_i) = try_skip_swift_bare_regex(bytes, i, prev_non_ws, &prev_word)
-        {
-            line_has_code = true;
-            prev_non_ws = Some(b'/');
-            prev_word.clear();
-            i = next_i;
-            continue;
-        }
-        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            let start = i;
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
-            }
-            push_line_comment(&src[start..i], line, line_has_code, out);
-            continue;
-        }
-        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            let (next_i, next_line) = consume_block_comment(src, i, line, true, line_has_code, out);
-            line = next_line;
-            i = next_i;
-            continue;
-        }
-        match bytes[i] {
-            b'(' => {
-                depth += 1;
-                line_has_code = true;
-                prev_non_ws = Some(b'(');
-                prev_word.clear();
-            }
-            b')' => {
-                depth -= 1;
-                line_has_code = true;
-                prev_non_ws = Some(b')');
-                prev_word.clear();
-            }
-            b'\n' => {
-                line += 1;
-                line_has_code = false;
-                prev_non_ws = None;
-                prev_word.clear();
-            }
-            b' ' | b'\t' | b'\r' => {}
-            b if b.is_ascii_alphabetic() || b == b'_' => {
-                let start = i;
-                while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                line_has_code = true;
-                prev_word.clear();
-                prev_word.push_str(&src[start..i]);
-                prev_non_ws = Some(bytes[i - 1]);
-                continue;
-            }
-            b => {
-                line_has_code = true;
-                prev_non_ws = Some(b);
-                prev_word.clear();
-            }
-        }
-        i += 1;
-    }
-    (i, line)
-}
-
-fn has_n_hashes(bytes: &[u8], start: usize, count: usize) -> bool {
-    if start + count > bytes.len() {
-        return false;
-    }
-    bytes[start..start + count].iter().all(|&b| b == b'#')
 }

@@ -8,9 +8,7 @@
 /guest/out
 /guest/kernel/build
 
-# macOS Swift app (SwiftPM / Xcode)
-/app/.build
-/app/.swiftpm
+# Xcode
 *.xcodeproj
 *.xcworkspace
 xcuserdata/

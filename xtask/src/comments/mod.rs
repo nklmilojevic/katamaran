@@ -15,20 +15,18 @@ use clap::{find_clap_doc_lines, is_clap_crate};
 use lex::scan_comments;
 use rust_scope::{PublicLibScope, compute_public_lib_files, find_public_lib_doc_lines};
 
-const SCAN_DIRS: &[&str] = &["crates", "app", "xtask"];
+const SCAN_DIRS: &[&str] = &["crates", "xtask"];
 pub(super) const PUBLIC_LIB_PREFIXES: &[&str] = &[
     "crates/kat-proto/src/",
     "crates/kat-term/src/",
     "crates/kat-vmm/src/",
     "crates/kat-nfs/src/",
 ];
-const PUBLIC_C_HEADERS: &[&str] = &["crates/kat-term/include/kat_term.h"];
 pub(super) const CLAP_CRATE_PREFIXES: &[&str] = &["crates/kat-daemon/src/", "xtask/src/"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lang {
     Rust,
-    Swift,
     C,
 }
 
@@ -42,7 +40,6 @@ pub(super) enum CommentKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineCommentHead {
-    SingleLineDirective,
     BlockHead,
     Disallowed,
 }
@@ -97,7 +94,7 @@ pub fn check(root: &Path) -> anyhow::Result<()> {
             "{} comment violation(s) found.\n\
              Delete unnecessary comments and make the code self-documenting.\n\
              Only `// SAFETY: ...`, `// EXTERNAL: ...`, `// HOLD: ...`, license headers, \
-             SwiftPM directives, Clap `--help` docstrings, public C API headers, and public library API docs are allowed.",
+             Clap `--help` docstrings, and public library API docs are allowed.",
             violations.len()
         );
     }
@@ -112,8 +109,6 @@ pub fn check(root: &Path) -> anyhow::Result<()> {
 fn lang_for_path(rel: &str) -> Option<Lang> {
     if rel.ends_with(".rs") {
         Some(Lang::Rust)
-    } else if rel.ends_with(".swift") {
-        Some(Lang::Swift)
     } else if rel.ends_with(".h") || rel.ends_with(".c") {
         Some(Lang::C)
     } else {
@@ -196,10 +191,6 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn is_public_c_header(rel: &str) -> bool {
-    PUBLIC_C_HEADERS.contains(&rel)
-}
-
 #[cfg(test)]
 fn check_source(rel: &str, lang: Lang, src: &str) -> Vec<Violation> {
     let scope = rust_scope::is_public_lib_path_eligible(rel).then_some(PublicLibScope::Full);
@@ -230,13 +221,11 @@ fn check_source_with_visibility(
         match tok.kind {
             CommentKind::Block => {
                 active_line_block_end = None;
-                if !is_public_c_header(rel) {
-                    violations.push(Violation {
+                violations.push(Violation {
                         path: PathBuf::from(rel),
                         line: tok.line,
                         message: "block comments (`/* ... */`) are not allowed; delete or use `// EXTERNAL:` / `// SAFETY:`".into(),
                     });
-                }
             }
             CommentKind::OuterDoc | CommentKind::InnerDoc => {
                 active_line_block_end = None;
@@ -278,12 +267,9 @@ fn check_source_with_visibility(
                     active_line_block_end = Some(tok.line);
                     continue;
                 }
-                match classify_line_comment_head(rel, tok.line, header_end_line, &tok.text) {
+                match classify_line_comment_head(tok.line, header_end_line, &tok.text) {
                     LineCommentHead::BlockHead => {
                         active_line_block_end = Some(tok.line);
-                    }
-                    LineCommentHead::SingleLineDirective => {
-                        active_line_block_end = None;
                     }
                     LineCommentHead::Disallowed => {
                         active_line_block_end = None;
@@ -325,16 +311,8 @@ fn starts_with_comment_tag(raw: &str) -> bool {
         .any(|prefix| body.starts_with(prefix))
 }
 
-fn classify_line_comment_head(
-    rel: &str,
-    line: usize,
-    header_end_line: usize,
-    raw: &str,
-) -> LineCommentHead {
+fn classify_line_comment_head(line: usize, header_end_line: usize, raw: &str) -> LineCommentHead {
     let body = raw.strip_prefix("//").unwrap_or("").trim();
-    if rel == "app/Package.swift" && line == 1 && body.starts_with("swift-tools-version:") {
-        return LineCommentHead::SingleLineDirective;
-    }
     for prefix in ["SAFETY:", "EXTERNAL:", "HOLD:"] {
         if let Some(rest) = body.strip_prefix(prefix) {
             return if rest.trim().is_empty() {

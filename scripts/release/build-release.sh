@@ -118,32 +118,17 @@ ZIP_NAME="Katamaran-$VERSION.zip"
 log "Creating Sparkle update archive ($ZIP_NAME)"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$DIST/$ZIP_NAME"
 
-SIGN_UPDATE="$(find "$ROOT/app/.build/artifacts" -path '*/bin/sign_update' -type f -print -quit)"
-[[ -x "$SIGN_UPDATE" ]] || die "sign_update not found under app/.build/artifacts"
-SIGNATURE="$("$SIGN_UPDATE" --ed-key-file "$SPARKLE_KEY_FILE" -p "$DIST/$ZIP_NAME")"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+cargo --locked xtask sparkle-tools -- "$WORK/tools"
+SIGN_UPDATE="$WORK/tools/sign_update"
+SIGNATURE="$("$SIGN_UPDATE" --ed-key-file "$SPARKLE_KEY_FILE" -p -- "$DIST/$ZIP_NAME")"
 [[ -n "$SIGNATURE" ]] || die "sign_update produced no signature"
 PLIST_PUBKEY="$(/usr/libexec/PlistBuddy -c 'Print SUPublicEDKey' "$APP/Contents/Info.plist" 2>/dev/null || true)"
 [[ "$PLIST_PUBKEY" == "$KATAMARAN_SPARKLE_PUBLIC_KEY" ]] \
     || die "Info.plist SUPublicEDKey does not match KATAMARAN_SPARKLE_PUBLIC_KEY"
-SPARKLE_PUBKEY="$PLIST_PUBKEY" SPARKLE_SIG="$SIGNATURE" SPARKLE_ZIP="$DIST/$ZIP_NAME" swift -e '
-import CryptoKit
-import Foundation
-let env = ProcessInfo.processInfo.environment
-guard let pubB64 = env["SPARKLE_PUBKEY"],
-      let sigB64 = env["SPARKLE_SIG"],
-      let zipPath = env["SPARKLE_ZIP"],
-      let pubData = Data(base64Encoded: pubB64),
-      let sigData = Data(base64Encoded: sigB64) else {
-    fputs("error: invalid base64 Sparkle public key or signature\n", stderr)
-    exit(1)
-}
-let pubKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubData)
-let zipData = try Data(contentsOf: URL(fileURLWithPath: zipPath), options: .mappedIfSafe)
-guard pubKey.isValidSignature(sigData, for: zipData) else {
-    fputs("error: Sparkle Ed25519 signature verification failed against Info.plist SUPublicEDKey\n", stderr)
-    exit(1)
-}
-' || die "Sparkle signature verification failed"
+SPARKLE_PUBKEY="$PLIST_PUBKEY" SPARKLE_SIG="$SIGNATURE" \
+    cargo --locked xtask verify-update -- "$DIST/$ZIP_NAME" || die "Sparkle signature verification failed"
 LENGTH="$(stat -f %z "$DIST/$ZIP_NAME")"
 MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
 
@@ -172,8 +157,6 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
 EOF
 
 log "Creating signed and notarized DMG"
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/stage"
 ditto "$APP" "$WORK/stage/Katamaran.app"
 ln -s /Applications "$WORK/stage/Applications"

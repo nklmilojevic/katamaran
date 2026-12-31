@@ -24,7 +24,7 @@ fn bar() {}
 }
 
 #[test]
-fn allows_tagged_blocks_clap_docs_public_lib_docs_and_directives() {
+fn allows_tagged_blocks_clap_docs_public_lib_docs_only() {
     let daemon = r#"
 // EXTERNAL: macOS XNU ignores MSG_DONTWAIT on AF_UNIX SOCK_STREAM.
 // Continuation line stays part of the EXTERNAL block.
@@ -42,14 +42,10 @@ unsafe fn ok() {}
     let lib = "/// Public API doc.\npub fn api() {}\n";
     let v = check_source("crates/kat-proto/src/lib.rs", Lang::Rust, lib);
     assert!(v.is_empty(), "unexpected violations: {v:#?}");
-
-    let pkg = "// swift-tools-version:6.0\nimport PackageDescription\n";
-    let v = check_source("app/Package.swift", Lang::Swift, pkg);
-    assert!(v.is_empty(), "unexpected violations: {v:#?}");
 }
 
 #[test]
-fn rejects_empty_tag_stubs_even_after_allowed_comment_and_directive() {
+fn rejects_empty_tag_stubs_even_after_allowed_comment() {
     let src = "// EXTERNAL:\n// SAFETY:   \n";
     let v = check_source("crates/kat-init/src/foo.rs", Lang::Rust, src);
     assert_eq!(v.len(), 2, "got: {v:#?}");
@@ -58,32 +54,19 @@ fn rejects_empty_tag_stubs_even_after_allowed_comment_and_directive() {
     let v = check_source("crates/kat-init/src/foo.rs", Lang::Rust, chained);
     assert_eq!(v.len(), 1, "got: {v:#?}");
     assert_eq!(v[0].line, 2);
-
-    let after_directive = "// swift-tools-version:6.0\n// stray comment\n";
-    let v = check_source("app/Package.swift", Lang::Swift, after_directive);
-    assert_eq!(v.len(), 1, "got: {v:#?}");
-    assert_eq!(v[0].line, 2);
 }
 
 #[test]
 fn requires_real_top_of_file_license_header() {
-    let ok = "// Adapted from Thurm (https://github.com/nklmilojevic/thurm), Apache-2.0.\nimport Foundation\n";
-    assert!(check_source("app/Sources/KatamaranApp/A.swift", Lang::Swift, ok).is_empty());
+    let ok = "// Adapted from Thurm (https://github.com/nklmilojevic/thurm), Apache-2.0.\nuse std::fmt;\n";
+    assert!(check_source("crates/kat-app/src/app.rs", Lang::Rust, ok).is_empty());
 
-    let fake_after_code = "import Foundation\n// TODO: check Apache-2.0 stuff\n";
-    let v = check_source(
-        "app/Sources/KatamaranApp/A.swift",
-        Lang::Swift,
-        fake_after_code,
-    );
+    let fake_after_code = "use std::fmt;\n// TODO: check Apache-2.0 stuff\n";
+    let v = check_source("crates/kat-app/src/app.rs", Lang::Rust, fake_after_code);
     assert_eq!(v.len(), 1, "got: {v:#?}");
 
-    let fake_top_todo = "// TODO: fix Apache-2.0 license\nimport Foundation\n";
-    let v = check_source(
-        "app/Sources/KatamaranApp/A.swift",
-        Lang::Swift,
-        fake_top_todo,
-    );
+    let fake_top_todo = "// TODO: fix Apache-2.0 license\nuse std::fmt;\n";
+    let v = check_source("crates/kat-app/src/app.rs", Lang::Rust, fake_top_todo);
     assert_eq!(v.len(), 1, "got: {v:#?}");
 }
 
@@ -92,9 +75,6 @@ fn rejects_ordinary_c_block_comments_and_handles_c_line_splicing() {
     let src = "/* ordinary comment */\nint x = 0;\n";
     let v = check_source("crates/kat-term/src/helper.c", Lang::C, src);
     assert_eq!(v.len(), 1, "got: {v:#?}");
-
-    let v = check_source("crates/kat-term/include/kat_term.h", Lang::C, src);
-    assert!(v.is_empty(), "unexpected violations: {v:#?}");
 
     let spliced = "/\\\n/ spliced comment\nint y = 1;\n";
     let v = check_source("crates/kat-term/src/helper.c", Lang::C, spliced);
@@ -397,7 +377,7 @@ fn handles_escaped_quote_and_backslash_char_literals() {
 }
 
 #[test]
-fn handles_swift_bare_and_extended_regexes_and_interpolations() {
+fn ignores_comment_markers_in_rust_literals() {
     let rust = r##"
 const A: &str = "https://example.com // not a comment";
 const B: &str = r#"/* still not a comment */ // nope"#;
@@ -405,65 +385,6 @@ const C: char = '/';
 "##;
     let v = check_source("crates/kat-daemon/src/s.rs", Lang::Rust, rust);
     assert!(v.is_empty(), "unexpected violations: {v:#?}");
-
-    let swift = r####"
-let url = "\(foo("http://" + sock))"
-let raw = #"{"url":"https://github.com/a/b"}"#
-let rx1 = #/https://example\.com\/#still-regex/*not a comment*/#
-let rx2 = /https:\/\/example\.com\/\*not-a-comment\*\//
-let multi = """
-// inside multiline string
-/* also inside */
-"""
-"####;
-    let v = check_source("app/Sources/KatamaranApp/S.swift", Lang::Swift, swift);
-    assert!(v.is_empty(), "unexpected violations: {v:#?}");
-
-    let swift_interp_comment = "let s = \"\\(1 /* hidden comment */ + 2)\"\n";
-    let v = check_source(
-        "app/Sources/KatamaranApp/S.swift",
-        Lang::Swift,
-        swift_interp_comment,
-    );
-    assert_eq!(v.len(), 1, "got: {v:#?}");
-    assert_eq!(v[0].line, 1);
-
-    let swift_return_rx = "func f() -> Any { return /https:\\/\\/a\\/\\/b/ }\n";
-    assert!(
-        check_source(
-            "app/Sources/KatamaranApp/S.swift",
-            Lang::Swift,
-            swift_return_rx
-        )
-        .is_empty()
-    );
-
-    let swift_slash_op = "let f: (Int, Int) -> Int = (/) // trailing comment\n";
-    let v = check_source(
-        "app/Sources/KatamaranApp/S.swift",
-        Lang::Swift,
-        swift_slash_op,
-    );
-    assert_eq!(v.len(), 1, "got: {v:#?}");
-    assert_eq!(v[0].line, 1);
-
-    let swift_bang_div_line = "let r = opt!/2 // trailing comment\n";
-    let v = check_source(
-        "app/Sources/KatamaranApp/S.swift",
-        Lang::Swift,
-        swift_bang_div_line,
-    );
-    assert_eq!(v.len(), 1, "got: {v:#?}");
-    assert_eq!(v[0].line, 1);
-
-    let swift_bang_div_block = "let r = opt!/2/* block */\n";
-    let v = check_source(
-        "app/Sources/KatamaranApp/S.swift",
-        Lang::Swift,
-        swift_bang_div_block,
-    );
-    assert_eq!(v.len(), 1, "got: {v:#?}");
-    assert_eq!(v[0].line, 1);
 }
 
 #[test]

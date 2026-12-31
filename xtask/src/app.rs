@@ -1,4 +1,6 @@
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -10,49 +12,18 @@ const MIN_MACOS: &str = "15.0";
 const BUNDLE_ID: &str = "dev.katamaran.app";
 const APP_EXE: &str = "KatamaranApp";
 
-pub fn build_term(root: &Path) -> anyhow::Result<()> {
-    crate::run(
-        Command::new(crate::cargo())
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "--package",
-                "kat-term",
-                "--target",
-                "aarch64-apple-darwin",
-            ])
-            .current_dir(root),
-    )
-}
-
 pub fn build(root: &Path) -> anyhow::Result<PathBuf> {
     build_at(root, &root.join(BUNDLE))
 }
 
-pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
-    let package = root.join("app");
-    build_term(root)?;
+fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
     crate::run(
-        Command::new("swift")
-            .args(["build", "-c", "release", "--package-path"])
-            .arg(&package),
+        Command::new(crate::cargo())
+            .env("MACOSX_DEPLOYMENT_TARGET", MIN_MACOS)
+            .args(["build", "--locked", "--release", "--package", "kat-app"])
+            .current_dir(root),
     )?;
-    let bin_dir = String::from_utf8(
-        Command::new("swift")
-            .args([
-                "build",
-                "-c",
-                "release",
-                "--show-bin-path",
-                "--package-path",
-            ])
-            .arg(&package)
-            .output()?
-            .stdout,
-    )?;
-    let app_bin = PathBuf::from(bin_dir.trim()).join(APP_EXE);
-
+    let app_bin = root.join("target/release/kat-app");
     let bundle = bundle.to_path_buf();
     if bundle.exists() {
         fs::remove_dir_all(&bundle)?;
@@ -69,23 +40,11 @@ pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
     for b in ["katamaran", "katamaran-vm", "gvproxy", "libgvproxy.dylib"] {
         copy(&release.join(b), &macos.join(b))?;
     }
-    let sparkle_src = find_sparkle_framework(&package)?;
     let sparkle_dst = frameworks.join("Sparkle.framework");
-    crate::run(Command::new("ditto").arg(&sparkle_src).arg(&sparkle_dst))?;
-    let iconset = root.join("target/icon/Katamaran.iconset");
-    if iconset.exists() {
-        fs::remove_dir_all(&iconset)?;
-    }
-    crate::run(
-        Command::new("swift")
-            .arg(package.join("Icon/make-icon.swift"))
-            .arg(&iconset),
-    )?;
-    crate::run(
-        Command::new("iconutil")
-            .args(["-c", "icns", "-o"])
-            .arg(bundle.join("Contents/Resources/Katamaran.icns"))
-            .arg(&iconset),
+    crate::sparkle::install_framework(&root.join("target"), &sparkle_dst)?;
+    copy(
+        &root.join("crates/kat-app/Katamaran.icns"),
+        &bundle.join("Contents/Resources/Katamaran.icns"),
     )?;
     let out = root.join("guest/out");
     for f in ["Image", "initramfs.cpio", "rootfs.erofs"] {
@@ -105,14 +64,20 @@ pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
         non_empty_env("KATAMARAN_FEED_URL"),
         non_empty_env("KATAMARAN_SPARKLE_PUBLIC_KEY"),
     )?;
-    fs::write(
-        bundle.join("Contents/Info.plist"),
+    let mut plist = tempfile::NamedTempFile::new_in(bundle.join("Contents"))?;
+    plist.write_all(
         info_plist_full(
             &ver,
             &build_number,
             sparkle.as_ref().map(|(f, k)| (f.as_str(), k.as_str())),
-        ),
+        )
+        .as_bytes(),
     )?;
+    plist
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    plist.as_file().sync_all()?;
+    plist.persist(bundle.join("Contents/Info.plist"))?;
 
     // EXTERNAL: macOS `codesign` requires inside-out signing (Sparkle components, nested binaries, `katamaran-vm` with entitlements, then app bundle without `--deep`).
     sign_sparkle(&sparkle_dst)?;
@@ -134,10 +99,6 @@ pub fn build_at(root: &Path, bundle: &Path) -> anyhow::Result<PathBuf> {
     Ok(bundle)
 }
 
-// EXTERNAL: SwiftPM links with an explicit `-target macos15.0` and no SDKROOT, so
-// clang records the deployment target as the SDK version too. AppKit then
-// treats the app as built against macOS 15 and draws the old design (a
-// legacy vibrant sidebar with a black divider). Record the real SDK.
 fn stamp_sdk(bin: &Path) -> anyhow::Result<()> {
     let sdk = Command::new("xcrun")
         .args(["--sdk", "macosx", "--show-sdk-version"])
@@ -170,28 +131,6 @@ fn non_empty_env(name: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn find_sparkle_framework(package: &Path) -> anyhow::Result<PathBuf> {
-    let out = Command::new("find")
-        .arg(package.join(".build/artifacts"))
-        .args([
-            "-path",
-            "*Sparkle.xcframework/macos-*/Sparkle.framework",
-            "-maxdepth",
-            "6",
-            "-type",
-            "d",
-        ])
-        .output()
-        .context("locate Sparkle.framework under app/.build/artifacts")?;
-    let found = String::from_utf8(out.stdout)?
-        .lines()
-        .next()
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .context("Sparkle.framework not found under app/.build/artifacts")?;
-    Ok(found)
 }
 
 fn sign_identity() -> Option<String> {
@@ -471,6 +410,23 @@ pub fn dmg(root: &Path) -> anyhow::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "downloads Sparkle and uses macOS codesign"]
+    fn bundled_sparkle_validates() {
+        let target = crate::workspace_root().join("target");
+        let stage = tempfile::tempdir_in(&target).unwrap();
+        let destination = stage.path().join("Sparkle.framework");
+        crate::sparkle::install_framework(&target, &destination).unwrap();
+        super::sign_sparkle(&destination).unwrap();
+        crate::run(
+            std::process::Command::new("codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&destination),
+        )
+        .unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     fn assert_plutil_lint(name: &str, plist: &str) {
         let dir = std::env::temp_dir().join(format!("xtask-plist-{name}-{}", std::process::id()));

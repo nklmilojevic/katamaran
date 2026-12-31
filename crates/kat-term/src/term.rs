@@ -6,7 +6,7 @@ use ghostty_vt_rs_sys as ffi;
 use crate::keys::{self, Encoders, KeyEvent, MouseButton, MouseEvent, MouseKind, mods};
 use crate::vt::{self, Render, Vt};
 
-/// Cell flags (`KAT_CELL_*`).
+/// Cell flags.
 pub mod cf {
     pub const BOLD: u16 = 1 << 0;
     pub const ITALIC: u16 = 1 << 1;
@@ -24,7 +24,7 @@ pub mod cf {
     pub const DIM: u16 = 1 << 14;
 }
 
-/// Mode bits (`KAT_MODE_*`).
+/// Mode bits.
 pub mod tm {
     pub const SHOW_CURSOR: u32 = 1;
     pub const APP_CURSOR: u32 = 1 << 1;
@@ -37,7 +37,7 @@ pub mod tm {
     pub const MOUSE_ANY: u32 = MOUSE_REPORT_CLICK | MOUSE_MOTION | MOUSE_DRAG;
 }
 
-/// Cursor shapes (`KAT_CURSOR_*`).
+/// Cursor shapes.
 pub mod cursor {
     pub const BLOCK: u8 = 0;
     pub const UNDERLINE: u8 = 1;
@@ -49,9 +49,7 @@ pub mod cursor {
 /// Underline color "use the text color".
 pub const NO_COLOR: u32 = 0xFF00_0000;
 
-/// One grid cell with its colors resolved (`kat_cell`; the same layout as Thurm's
-/// `thurm_cell`).
-#[repr(C)]
+/// One grid cell with its colors resolved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
     /// Unicode scalar; 0 or ' ' = blank.
@@ -65,8 +63,7 @@ pub struct Cell {
     pub link: u16,
 }
 
-/// What the grid shows besides its cells (`kat_grid_info`).
-#[repr(C)]
+/// What the grid shows besides its cells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GridInfo {
     pub cols: u16,
@@ -90,8 +87,7 @@ pub struct GridInfo {
     pub generation: u64,
 }
 
-/// Colors the app picks (light or dark appearance) (`kat_theme`).
-#[repr(C)]
+/// Colors the app picks (light or dark appearance).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub foreground: u32,
@@ -123,7 +119,7 @@ impl Default for Theme {
     }
 }
 
-/// What a mouse event did (`KAT_MOUSE_*` outcomes).
+/// What a mouse event did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseOutcome {
     None = 0,
@@ -134,7 +130,7 @@ pub enum MouseOutcome {
     SelectionDone = 3,
 }
 
-/// Scrolling the viewport (`KAT_SCROLL_*`).
+/// Scrolling the viewport.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scroll {
     /// Lines towards older output (negative: newer).
@@ -680,30 +676,4 @@ fn convert(c: &vt::RenderCell, colors: &vt::RenderColors) -> Cell {
         flags,
         link: 0,
     }
-}
-
-/// Wraps a key description from the C side.
-pub fn key_event(
-    kind: u32,
-    code: u32,
-    m: u8,
-    action: u8,
-    text: &str,
-    base_layout: u32,
-) -> Option<KeyEvent> {
-    let key = match kind {
-        0 => keys::Key::Char(char::from_u32(code)?),
-        _ => keys::Key::Named(code),
-    };
-    Some(KeyEvent {
-        key,
-        mods: m,
-        action: match action {
-            1 => keys::KeyAction::Repeat,
-            2 => keys::KeyAction::Release,
-            _ => keys::KeyAction::Press,
-        },
-        text: text.to_owned(),
-        base_layout: char::from_u32(base_layout).filter(|_| base_layout != 0),
-    })
 }
