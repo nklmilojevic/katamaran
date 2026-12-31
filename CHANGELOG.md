@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.14.2 - 2026-12-31
+
+This release restores the native look of the app resource lists and gives clearer Compose service details.
+
+### Fixes
+
+- The app again shows tinted SF Symbol tiles, health indicators, and native font weights for resources. Running and stopped containers are in separate groups, and projects can open and close.
+- Compose details now show services as selectable links with the status on a second line. Before, the details were a monospaced text dump.
+
 ## v0.14.1 - 2026-12-31
 
 This release rebuilds the macOS app in Rust. The app keeps its native AppKit interface.
