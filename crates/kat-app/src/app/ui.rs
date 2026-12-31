@@ -74,6 +74,9 @@ fn table(m: MainThreadMarker, sidebar: bool) -> Retained<NSTableView> {
     let col = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(m), &ns("name"));
     col.setWidth(if sidebar { 190. } else { 380. });
     t.addTableColumn(&col);
+    t.setColumnAutoresizingStyle(
+        NSTableViewColumnAutoresizingStyle::LastColumnOnlyAutoresizingStyle,
+    );
     t
 }
 pub fn scroll(m: MainThreadMarker, v: &NSView, frame: NSRect) -> Retained<NSScrollView> {
@@ -114,6 +117,7 @@ pub struct Ui {
     pub middle: Retained<NSScrollView>,
     pub vm: Retained<NSTextField>,
     pub limits: Retained<NSTextField>,
+    pub boat: Retained<NSImageView>,
     pub power: Retained<NSButton>,
     pub window: Retained<NSWindow>,
     pub sidebar: Retained<NSTableView>,
@@ -197,8 +201,10 @@ impl Ui {
         let bounds = detail.bounds().size;
         let actions = NSStackView::initWithFrame(
             NSStackView::alloc(m),
-            rect(16., bounds.height - 46., bounds.width - 32., 34.),
+            rect(16., bounds.height - 50., bounds.width - 32., 38.),
         );
+        actions.setSpacing(8.);
+        actions.setDistribution(NSStackViewDistribution::Fill);
         actions.setAutoresizingMask(Mask::ViewWidthSizable | Mask::ViewMinYMargin);
         detail.addSubview(&actions);
         let text = NSTextView::initWithFrame(
@@ -236,6 +242,7 @@ impl Ui {
             empty,
             middle,
             vm,
+            boat,
             power,
             limits,
             window,
@@ -283,38 +290,34 @@ impl Ui {
 
 pub fn side_cell(m: MainThreadMarker, i: usize) -> Option<Retained<NSView>> {
     let &(name, symbol) = SIDEBAR.get(i)?;
-    let cell = NSView::initWithFrame(NSView::alloc(m), rect(0., 0., 170., 28.));
+    let cell = NSTableCellView::initWithFrame(NSTableCellView::alloc(m), rect(0., 0., 170., 28.));
     if symbol.is_empty() {
         let field = label(m, name, rect(4., 3., 155., 17.), 11.);
         field.setFont(Some(&NSFont::boldSystemFontOfSize(11.)));
         field.setTextColor(Some(&NSColor::secondaryLabelColor()));
         cell.addSubview(&field);
+        unsafe { cell.setTextField(Some(&field)) };
     } else {
-        let icon = NSImageView::initWithFrame(NSImageView::alloc(m), rect(1., 4., 23., 23.));
+        let icon = NSImageView::initWithFrame(NSImageView::alloc(m), rect(4., 5., 20., 20.));
         icon.setSymbolConfiguration(Some(
-            &NSImageSymbolConfiguration::configurationWithPointSize_weight(16., 0.),
+            &NSImageSymbolConfiguration::configurationWithPointSize_weight(14., 0.),
         ));
         icon.setImage(
-            NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(symbol), None)
-                .as_deref(),
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &ns(symbol),
+                Some(&ns(name)),
+            )
+            .as_deref(),
         );
-        icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
+        let field = label(m, name, rect(30., 5., 138., 20.), 13.);
         cell.addSubview(&icon);
-        cell.addSubview(&label(m, name, rect(30., 4., 138., 20.), 13.));
+        cell.addSubview(&field);
+        unsafe {
+            cell.setImageView(Some(&icon));
+            cell.setTextField(Some(&field));
+        }
     }
-    Some(cell)
-}
-
-pub fn resource_cell(m: MainThreadMarker, row: &client::Row) -> Retained<NSView> {
-    let cell = NSView::initWithFrame(NSView::alloc(m), rect(0., 0., 300., 48.));
-    let offset = if row.project.is_some() { 24. } else { 8. };
-    let name = label(m, &row.title, rect(offset, 23., 292. - offset, 19.), 13.);
-    name.setFont(Some(&NSFont::boldSystemFontOfSize(13.)));
-    cell.addSubview(&name);
-    let sub = label(m, &row.subtitle, rect(offset, 5., 292. - offset, 17.), 11.);
-    sub.setTextColor(Some(&NSColor::secondaryLabelColor()));
-    cell.addSubview(&sub);
-    cell
+    Some(cell.into_super())
 }
 
 fn centered(v: &NSView) {
@@ -402,6 +405,20 @@ impl Delegate {
         };
         ui.limits.setStringValue(&ns(&limits));
         let running = phase == "Running";
+        let (symbol, color) = match state {
+            "running" => ("sailboat.fill", NSColor::systemGreenColor()),
+            "starting" | "stopping" => ("sailboat.circle", NSColor::systemOrangeColor()),
+            "error" => ("exclamationmark.triangle", NSColor::systemRedColor()),
+            _ => ("sailboat", NSColor::secondaryLabelColor()),
+        };
+        ui.boat.setImage(
+            NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &ns(symbol),
+                Some(&ns(phase)),
+            )
+            .as_deref(),
+        );
+        ui.boat.setContentTintColor(Some(&color));
         ui.power.setImage(
             NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 &ns(if running {
@@ -440,6 +457,8 @@ impl Delegate {
         if s.action.borrow().is_none() {
             ui.window.setSubtitle(&ns(if blocked {
                 phase.into()
+            } else if section == "containers" {
+                resources::summary(&s.rows.borrow())
             } else {
                 match s.filtered.borrow().len() {
                     1 => "1 item".into(),

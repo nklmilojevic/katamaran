@@ -4,12 +4,22 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
 const PROJECT: &str = "com.docker.compose.project";
-const SERVICE: &str = "com.docker.compose.service";
+pub(super) const SERVICE: &str = "com.docker.compose.service";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Member {
     id: String,
     running: bool,
+}
+
+impl Row {
+    pub fn running_count(&self) -> usize {
+        self.members.iter().filter(|m| m.running).count()
+    }
+
+    pub fn member_count(&self) -> usize {
+        self.members.len()
+    }
 }
 
 pub fn list(values: &[Value]) -> Result<Vec<Row>> {
@@ -39,7 +49,6 @@ pub fn list(values: &[Value]) -> Result<Vec<Row>> {
         });
         let mut children = Vec::new();
         let mut members = Vec::new();
-        let mut summary = String::new();
         for value in &values {
             let mut child = docker::resource("containers", value)?;
             child.project = Some(name.to_string());
@@ -47,40 +56,37 @@ pub fn list(values: &[Value]) -> Result<Vec<Row>> {
                 id: child.id.clone(),
                 running: value["State"] == "running",
             });
-            let service = text(&value["Labels"][SERVICE]);
-            summary.push_str(&format!(
-                "{}    {}    {}\n",
-                service, child.title, child.subtitle
-            ));
             children.push(child);
         }
-        let running = members.iter().filter(|m| m.running).count();
-        let mut actions = Vec::new();
-        if running < members.len() {
-            actions.push("Start");
+        let mut project = Row::new(&format!("project/{name}"), name, "", String::new(), &[]);
+        project.members = members;
+        let running = project.running_count();
+        let count = project.member_count();
+        project.subtitle = format!("{count} service{}", if count == 1 { "" } else { "s" });
+        if running < count {
+            project.actions.push("Start".into());
         }
         if running > 0 {
-            actions.extend(["Stop", "Restart"]);
+            project.subtitle.push_str(&format!(" · {running} running"));
+            project.actions.extend(["Stop".into(), "Restart".into()]);
         }
-        actions.push("Delete");
-        let subtitle = format!("{running} of {} running", members.len());
-        let mut detail = format!("{name}\n{subtitle}\n\nContainers\n{summary}");
+        project.actions.push("Delete".into());
         for (label, key) in [
             ("Directory", "com.docker.compose.project.working_dir"),
             ("Compose file", "com.docker.compose.project.config_files"),
         ] {
-            if let Some(path) = values.iter().find_map(|v| v["Labels"][key].as_str()) {
-                detail.push_str(&format!("\n{label}    {path}"));
+            if let Some(path) = values
+                .iter()
+                .find_map(|v| v["Labels"][key].as_str().filter(|s| !s.is_empty()))
+            {
+                let path = if label == "Compose file" {
+                    path.replace(',', "\n")
+                } else {
+                    path.to_owned()
+                };
+                project.project_paths.push((label.to_owned(), path));
             }
         }
-        let mut project = Row::new(
-            &format!("project/{name}"),
-            name,
-            &subtitle,
-            detail,
-            &actions,
-        );
-        project.members = members;
         children.insert(0, project);
         groups.push((running == 0, name.to_lowercase(), children));
     }
@@ -134,7 +140,11 @@ mod tests {
         let rows = list(values.as_array().unwrap())?;
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0].id, "project/foo");
-        assert_eq!(rows[0].subtitle, "1 of 2 running");
+        assert_eq!(rows[0].subtitle, "2 services · 1 running");
+        assert_eq!(rows[0].member_count(), 2);
+        assert_eq!(rows[0].running_count(), 1);
+        assert_eq!(rows[1].title, "foo-db-1");
+        assert_eq!(rows[1].container.as_ref().unwrap().service, "db");
         assert_eq!(rows[1].project.as_deref(), Some("foo"));
         assert_eq!(rows[1].id, "two");
         assert_eq!(rows[3].id, "three");
@@ -144,6 +154,29 @@ mod tests {
             targets(&rows[0], "Delete").collect::<Vec<_>>(),
             ["two", "one"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_project_keeps_paths_separate_from_service_data() -> Result<()> {
+        let rows = list(&[
+            json!({"Id":"abc","Names":["/demo-api-1"],"State":"exited","Labels":{
+            (PROJECT):"demo","com.docker.compose.project.working_dir":"/dev/foo,bar",
+            "com.docker.compose.project.config_files":"/dev/foo.yml,/dev/bar.yml"}}),
+        ])?;
+        assert_eq!(rows[0].subtitle, "1 service");
+        assert_eq!(rows[0].actions, ["Start", "Delete"]);
+        assert_eq!(
+            rows[0].project_paths,
+            [
+                ("Directory".to_owned(), "/dev/foo,bar".to_owned()),
+                (
+                    "Compose file".to_owned(),
+                    "/dev/foo.yml\n/dev/bar.yml".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(rows[1].container.as_ref().unwrap().service, "demo-api-1");
         Ok(())
     }
 

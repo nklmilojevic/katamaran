@@ -25,6 +25,23 @@ use reqwest::Method;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    Running,
+    Transitional,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Container {
+    pub image: String,
+    pub service: String,
+    pub status: String,
+    pub state: String,
+    pub health: Health,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub id: String,
@@ -33,6 +50,8 @@ pub struct Row {
     pub detail: String,
     pub actions: Vec<String>,
     pub project: Option<String>,
+    pub container: Option<Container>,
+    pub project_paths: Vec<(String, String)>,
     pub pod_containers: Vec<String>,
     pub service_ports: Vec<u16>,
     members: Vec<compose::Member>,
@@ -45,6 +64,8 @@ impl Row {
     fn new(id: &str, title: &str, subtitle: &str, detail: String, actions: &[&str]) -> Self {
         Self {
             project: None,
+            container: None,
+            project_paths: Vec::new(),
             pod_containers: Vec::new(),
             service_ports: Vec::new(),
             members: Vec::new(),

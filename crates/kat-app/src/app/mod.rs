@@ -18,9 +18,12 @@ mod files;
 mod info;
 mod logs;
 mod menu;
+mod project;
+mod resources;
 mod settings;
 pub(crate) mod snapshot;
 mod status;
+mod tiles;
 mod ui;
 use ui::*;
 
@@ -35,7 +38,8 @@ struct State {
     settings: RefCell<Option<settings::Settings>>,
     section: Cell<usize>,
     rows: RefCell<Vec<client::Row>>,
-    filtered: RefCell<Vec<usize>>,
+    filtered: RefCell<Vec<resources::Item>>,
+    collapsed: RefCell<std::collections::HashSet<String>>,
     selected: RefCell<Option<String>>,
     filter: RefCell<String>,
     changing: Cell<bool>,
@@ -107,14 +111,18 @@ define_class!(
         fn cell(&self,t:&NSTableView,_:Option<&NSTableColumn>,row:isize)->Option<Retained<NSView>>{
             let s=self.ivars();
             if t==&*s.ui.sidebar{side_cell(self.mtm(),row as usize)}else{
-            s.filtered.borrow().get(row as usize).and_then(|i|s.rows.borrow().get(*i).map(|r|resource_cell(self.mtm(),r)))}
+            self.list_cell(row as usize)}
         }
         #[unsafe(method(tableView:isGroupRow:))]
         fn group(&self,t:&NSTableView,row:isize)->bool{
-            t==&*self.ivars().ui.sidebar && SIDEBAR.get(row as usize).is_some_and(|r|r.1.is_empty())
+            self.is_group(t,row)
         }
         #[unsafe(method(tableView:shouldSelectRow:))]
-        fn selectable(&self,t:&NSTableView,row:isize)->bool{t!=&*self.ivars().ui.sidebar || SIDEBAR.get(row as usize).is_some_and(|r|!r.1.is_empty())}
+        fn selectable(&self,t:&NSTableView,row:isize)->bool{!self.is_group(t,row)}
+        #[unsafe(method(tableView:heightOfRow:))]
+        fn height(&self,t:&NSTableView,row:isize)->f64{
+            if t==&*self.ivars().ui.sidebar{31.}else if self.is_group(t,row){30.}else{46.}
+        }
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn changed(&self,_:&NSNotification){self.selection_changed()}
     }
@@ -156,6 +164,10 @@ define_class!(
                 self.ivars().pod_container.replace(name.to_string());self.invalidate();
             }
         }
+        #[unsafe(method(toggleProject:))]
+        fn toggle(&self,b:&NSButton){self.toggle_project(b)}
+        #[unsafe(method(selectService:))]
+        fn select_service(&self,b:&NSButton){self.open_service(b)}
         #[unsafe(method(openPort:))]
         fn port(&self,b:&NSButton){self.open_port(b)}
         #[unsafe(method(setting:))]
@@ -311,7 +323,7 @@ impl Delegate {
             .filtered
             .borrow()
             .get(s.ui.list.selectedRow() as usize)
-            .and_then(|i| s.rows.borrow().get(*i).map(|r| r.id.clone()));
+            .and_then(|i| i.row(&s.rows.borrow()).map(|r| r.id.clone()));
         if next != *s.selected.borrow() {
             s.selected.replace(next);
             s.ui.tabs.setSelectedSegment(0);
@@ -323,27 +335,14 @@ impl Delegate {
         let q = s.ui.search.stringValue().to_string().to_lowercase();
         let hide_system =
             !s.namespace_filter.get() && matches!(self.section().as_str(), "pods" | "services");
-        let matches: Vec<_> = s
-            .rows
-            .borrow()
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| !hide_system || !system_namespace(&r.id))
-            .filter(|(_, r)| {
-                q.is_empty()
-                    || r.title.to_lowercase().contains(&q)
-                    || r.subtitle.to_lowercase().contains(&q)
-                    || r.id.to_lowercase().contains(&q)
-                    || r.project
-                        .as_ref()
-                        .is_some_and(|v| v.to_lowercase().contains(&q))
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let rows = s.rows.borrow();
+        let matches = resources::items(&rows, &q, hide_system, &s.collapsed.borrow());
+        drop(rows);
         s.filter.replace(q);
-        let selected = matches
-            .iter()
-            .position(|i| Some(&s.rows.borrow()[*i].id) == s.selected.borrow().as_ref());
+        let selected = matches.iter().position(|i| {
+            i.row(&s.rows.borrow())
+                .is_some_and(|r| Some(&r.id) == s.selected.borrow().as_ref())
+        });
         s.filtered.replace(matches);
         s.changing.set(true);
         s.ui.list.reloadData();
@@ -381,14 +380,12 @@ impl Delegate {
         if let Some(v) = s.terminal.take() {
             v.removeFromSuperview()
         }
-        if s.info.take().is_some() {
+        s.info.take();
+        if s.ui.body.documentView().as_deref() != Some(&*s.ui.text as &NSView) {
             s.ui.body.setDocumentView(Some(&s.ui.text))
         }
         s.ui.body.setHidden(s.selected.borrow().is_none());
         s.ui.placeholder.setHidden(s.selected.borrow().is_some());
-        for v in s.ui.actions.arrangedSubviews().iter() {
-            v.removeFromSuperview()
-        }
         for i in 1..s.ui.tabs.segmentCount() {
             let enabled = self.current().is_some_and(|r| {
                 !r.is_project()
@@ -401,45 +398,13 @@ impl Delegate {
                 s.ui.tabs.setSelectedSegment(0)
             }
         }
-        if let Some(row) = self.current() {
-            let heading = label(self.mtm(), &row.title, rect(0., 0., 130., 24.), 16.);
-            heading.setFont(Some(&NSFont::boldSystemFontOfSize(16.)));
-            heading.setToolTip(Some(&ns(&row.title)));
-            s.ui.actions.addArrangedSubview(&heading);
-            self.browser_controls();
-            if self.section() == "pods"
-                && self.tab_name() == "Logs"
-                && !row.pod_containers.is_empty()
-            {
-                let picker = NSPopUpButton::initWithFrame_pullsDown(
-                    NSPopUpButton::alloc(self.mtm()),
-                    rect(0., 0., 160., 26.),
-                    false,
-                );
-                for name in &row.pod_containers {
-                    picker.addItemWithTitle(&ns(name))
-                }
-                if row.pod_containers.contains(&s.pod_container.borrow()) {
-                    picker.selectItemWithTitle(&ns(&s.pod_container.borrow()));
-                } else {
-                    s.pod_container.replace(row.pod_containers[0].clone());
-                }
-                unsafe {
-                    picker.setTarget(Some(self));
-                    picker.setAction(Some(sel!(podContainer:)))
-                }
-                s.ui.actions.addArrangedSubview(&picker)
-            }
-            if self.section() == "services" {
-                for port in info::service_links(&s.status.borrow(), &row.service_ports) {
-                    let link = button(self, &format!("Open {port}"), sel!(openPort:));
-                    link.setTag(port as isize);
-                    s.ui.actions.addArrangedSubview(&link);
-                }
-            }
-            for title in &row.actions {
-                s.ui.actions
-                    .addArrangedSubview(&button(self, title, sel!(resource:)));
+        let current = self.current();
+        s.ui.body
+            .setDrawsBackground(!current.as_ref().is_some_and(client::Row::is_project));
+        self.update_actions(current.as_ref());
+        if let Some(row) = current {
+            if row.is_project() {
+                self.show_project(&row, false);
             }
             s.ui.text.setString(&ns(if self.tab_name() == "Info" {
                 &row.detail
@@ -597,17 +562,32 @@ impl Delegate {
             s.logs.borrow_mut().refresh_containers(running.clone());
             terminal::retain_containers(running);
         }
-        if *s.rows.borrow() != rows {
+        let rows_changed = *s.rows.borrow() != rows;
+        if rows_changed {
             let old = self.current();
+            if self.section() == "containers" {
+                let names = rows
+                    .iter()
+                    .filter(|r| r.is_project())
+                    .map(|r| r.title.as_str())
+                    .collect::<std::collections::HashSet<_>>();
+                s.collapsed
+                    .borrow_mut()
+                    .retain(|p| names.contains(p.as_str()));
+            }
             s.rows.replace(rows);
             self.filter();
-            if old.as_ref().map(|r| (&r.actions, &r.service_ports))
-                != self
-                    .current()
-                    .as_ref()
-                    .map(|r| (&r.actions, &r.service_ports))
-            {
-                self.display()
+            let current = self.current();
+            if let (Some(old), Some(current)) = (&old, &current) {
+                if old.actions != current.actions || old.service_ports != current.service_ports {
+                    self.display()
+                } else if old.title != current.title
+                    || old.subtitle != current.subtitle
+                    || old.container != current.container
+                    || old.pod_containers != current.pod_containers
+                {
+                    self.update_actions(Some(current));
+                }
             }
         }
         if matches!(self.section().as_str(), "logs" | "activity")
@@ -625,7 +605,7 @@ impl Delegate {
                 .filtered
                 .borrow()
                 .iter()
-                .position(|i| s.rows.borrow()[*i].title == name);
+                .position(|i| i.row(&s.rows.borrow()).is_some_and(|r| r.title == name));
             if let Some(i) = idx {
                 s.auto_selected.set(true);
                 s.ui.list.selectRowIndexes_byExtendingSelection(
@@ -653,7 +633,11 @@ impl Delegate {
             return;
         }
         if let Some(row) = self.current() {
-            if let Some(groups) = snap.info {
+            if row.is_project() {
+                if rows_changed {
+                    self.show_project(&row, true);
+                }
+            } else if let Some(groups) = snap.info {
                 self.show_info(groups)
             } else if let Some(socket) = snap.socket {
                 match socket {
@@ -701,6 +685,7 @@ pub fn run() {
         section: Cell::new(0),
         rows: RefCell::default(),
         filtered: RefCell::default(),
+        collapsed: RefCell::default(),
         selected: RefCell::default(),
         filter: RefCell::default(),
         changing: Cell::default(),
