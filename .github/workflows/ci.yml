@@ -17,8 +17,12 @@ env:
 
 jobs:
   macos:
-    name: Rust & Swift (macOS arm64)
-    runs-on: macos-26
+    name: Rust (macOS arm64)
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      fromJSON('["self-hosted","macOS","ARM64","home-arm64"]') ||
+      fromJSON('["macos-26"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -44,7 +48,7 @@ jobs:
       # gvproxy binary and the default in-process libgvproxy.dylib with an
       # lo0 alias on regular and privileged ports; require both so that
       # coverage cannot silently skip. setup-go and `cargo --locked xtask gvproxy`
-      # match the macos-26 release job, which builds the same gvproxy.
+      # match the release job, which builds the same gvproxy.
       - name: Build gvproxy
         run: |
           go version
@@ -76,10 +80,10 @@ jobs:
           cargo test --doc --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked
           cargo nextest run --locked --profile ci -p kat-proto -p kat-nfs --test fuzz_smoke
           cargo check --manifest-path fuzz/Cargo.toml --bins --locked
-      - name: Swift app tests
+      - name: Build the Rust AppKit executable and verify Sparkle packaging
         run: |
-          cargo build --locked -p kat-term
-          KAT_TERM_LIB_DIR="$PWD/target/debug" swift test --package-path app
+          cargo build --locked -p kat-app
+          cargo test --locked -p xtask bundled_sparkle_validates -- --ignored
 
   linux:
     name: Guest init & netperf (Linux arm64)

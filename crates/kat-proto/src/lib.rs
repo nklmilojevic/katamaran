@@ -17,6 +17,7 @@ pub mod sysctl;
 pub mod vm_exec;
 
 pub const PROTOCOL_VERSION: u32 = 5;
+pub const MAX_DAEMON_LOG_CHUNK: u64 = 512 << 10;
 /// Deadline in seconds the host daemon waits for guest shutdown before killing the VM.
 pub const HOST_SHUTDOWN_DEADLINE_SECS: u64 = 45;
 /// Minimum explicit data-disk size in GiB accepted by the host daemon and guest `kat.disk_gib`.

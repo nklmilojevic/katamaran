@@ -127,9 +127,8 @@ fetch_text "$NOTARY_ID_REF" | gh secret set NOTARY_API_KEY_ID --env release --re
 fetch_text "$NOTARY_ISSUER_REF" | gh secret set NOTARY_API_KEY_ISSUER_ID --env release --repo "$REPO"
 
 log "Sparkle update signing key"
-(cd "$ROOT/app" && swift package resolve >/dev/null)
-GENERATE_KEYS="$(find "$ROOT/app/.build/artifacts" -path '*/bin/generate_keys' -type f -print -quit)"
-[[ -x "$GENERATE_KEYS" ]] || die "generate_keys not found under app/.build/artifacts"
+(cd "$ROOT" && cargo --locked xtask sparkle-tools -- "$WORK/tools")
+GENERATE_KEYS="$WORK/tools/generate_keys"
 "$GENERATE_KEYS" --account katamaran >/dev/null
 PUBLIC="$("$GENERATE_KEYS" --account katamaran -p)"
 [[ -n "$PUBLIC" ]] || die "generate_keys printed no public key"

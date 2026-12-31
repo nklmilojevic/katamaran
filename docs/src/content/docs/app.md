@@ -3,7 +3,7 @@ title: macOS app
 description: Manage containers, images, volumes, builds, networks, Kubernetes pods and services, Linux machines, logs, and settings from the native macOS app.
 ---
 
-`Katamaran.app` is a native Swift and AppKit application that lives in the macOS menu bar and opens a full management window on demand. It communicates with `katamaran daemon` and the guest Docker socket directly over Unix sockets.
+`Katamaran.app` is a native Rust and AppKit application that lives in the macOS menu bar and opens a full management window on demand. It communicates with `katamaran daemon` and the guest Docker socket directly over Unix sockets.
 
 ## Menu bar controls
 

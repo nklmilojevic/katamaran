@@ -1,14 +1,10 @@
 [package]
 name = "kat-term"
-description = "Terminal engine for the Mac app's container shells: libghostty-vt behind a C ABI (include/kat_term.h)"
+description = "Terminal engine for container shells backed by libghostty-vt"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
 publish.workspace = true
-
-[lib]
-name = "kat_term"
-crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 ghostty-vt-rs-sys.workspace = true

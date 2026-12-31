@@ -9,7 +9,7 @@ use ghostty_vt_rs_sys as ffi;
 use crate::vt::{self, Vt};
 
 /// Modifier bits (the kitty protocol's: shift 1, alt 2, ctrl 4, super 8, caps lock 64, num
-/// lock 128); `KAT_MOD_*` in kat_term.h.
+/// lock 128).
 pub mod mods {
     pub const SHIFT: u8 = 1;
     pub const ALT: u8 = 2;
@@ -26,8 +26,7 @@ pub enum KeyAction {
     Release,
 }
 
-/// A key: a character (its unshifted lowercase codepoint: 'a' for Shift+A) or a named key
-/// (`KAT_KEY_*`).
+/// A key: a character (its unshifted lowercase codepoint: 'a' for Shift+A) or a named key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -45,7 +44,7 @@ pub struct KeyEvent {
     pub base_layout: Option<char>,
 }
 
-/// Named keys (`KAT_KEY_*`).
+/// Named keys.
 pub mod named {
     pub const ESCAPE: u32 = 1;
     pub const ENTER: u32 = 2;
@@ -130,8 +129,8 @@ pub struct Encoders {
     mouse_event: ffi::MouseEvent,
 }
 
-// SAFETY: Encoders exclusively owns its Ghostty encoder and event handles; callers serialize access
-// through KatTerm's mutex, and Drop frees all handles.
+// SAFETY: Encoders exclusively owns its Ghostty encoder and event handles; access requires an
+// exclusive borrow, and Drop frees all handles.
 unsafe impl Send for Encoders {}
 
 impl Drop for Encoders {

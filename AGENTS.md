@@ -1,6 +1,6 @@
 # AGENTS.md — Engineering Rules & Task Workflow for Katamaran
 
-Katamaran is a macOS Linux VM, Docker, Kubernetes, and LXC runtime built across Rust (`kat-daemon`, `kat-vmm`, `kat-init`, `kat-nfs`, `kat-proto`, `kat-term`, `xtask`), Swift/AppKit (`app/`), and out-of-tree patches to Linux 6.18 (`guest/kernel/patches/`), `libkrun` (`vendor/patches/`), and `gvproxy` (`vendor/patches/gvproxy/`).
+Katamaran is a macOS Linux VM, Docker, Kubernetes, and LXC runtime built across Rust (`kat-daemon`, `kat-vmm`, `kat-init`, `kat-nfs`, `kat-proto`, `kat-term`, `kat-app` with objc2/AppKit, `xtask`), and out-of-tree patches to Linux 6.18 (`guest/kernel/patches/`), `libkrun` (`vendor/patches/`), and `gvproxy` (`vendor/patches/gvproxy/`).
 
 Every rule below is hard-won from real bugs and security audits in this codebase. Follow them strictly.
 
@@ -53,7 +53,7 @@ This repository tracks all work in Vikunja (`KAT-*`) via the `veans` CLI. **Neve
 
 ## 2. Threat Model & Security Boundaries (Non-Negotiable)
 
-Containers routinely execute untrusted third-party code. The host VMM (`katamaran-vm`), `kat-daemon`, `kat-nfs`, `kat-term`, and the Swift macOS app form the hard security boundary.
+Containers routinely execute untrusted third-party code. The host VMM (`katamaran-vm`), `kat-daemon`, `kat-nfs`, `kat-term`, and the Rust macOS app form the hard security boundary.
 
 ### Guest & container inputs are adversarial
 - Treat every byte from guest RAM, virtqueue descriptors, SMCCC hypercalls (`KAT_FS_DIRECT`), `AF_VSOCK`, `kat-nfs` RPC/XDR, Docker labels/container/volume names, container stdout/stderr, and rootfs tarballs as untrusted network input.
@@ -73,7 +73,7 @@ Containers routinely execute untrusted third-party code. The host VMM (`katamara
 - **IPv4 vs IPv6 port boundaries:** Host `forward_addresses` and `LoopbackTcpListener` are strictly IPv4 (`127.0.0.1` + `lo0` IPv4 aliases, rejecting `::1` and `::ffff:*`); guest `kat-init` normalizes IPv4-mapped IPv6 (`::ffff:*`), suppresses `IPV6_V6ONLY=1` root wildcards unless an IPv4/dual-stack listener shares the port, and falls back to `[::1]` in `machines/exec` (`ssh -L` `::1`).
 - **Downloads & verification:** Always pass `--proto =https --proto-redir =https --tlsv1.2 --globoff --` to `curl`, compute SHA-256 in-process (`sha2`, not `/usr/bin/shasum`), and verify SHA-256 on cache hits as well as fresh downloads.
 - **Subprocess & config safety:** Always pass `--` before positional arguments (`ssh`, `buildx`, `mount_nfs`, `shasum`, `curl`). Invoke `/usr/bin/sudo` by absolute path without shell redirection. In OpenSSH `ProxyCommand` / `UserKnownHostsFile`, escape `%` as `%%` and reject `\n`, `\r`, `"`, and NUL.
-- **macOS App (`app/`):** Never call `NSWorkspace.shared.open` on `file://` URLs to show files/folders in Finder—use `NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath:)` or `activateFileViewerSelecting`. Reject `\r`/`\n`/control bytes in HTTP request lines and percent-encode every path segment (ASCII RFC 3986, rejecting `.`/`..`), including IDs returned in JSON.
+- **macOS App (`crates/kat-app/`):** Never call `NSWorkspace.shared.open` on `file://` URLs to show files/folders in Finder—use `NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath:)` or `activateFileViewerSelecting`. Reject `\r`/`\n`/control bytes in HTTP request lines and percent-encode every path segment (ASCII RFC 3986, rejecting `.`/`..`), including IDs returned in JSON.
 
 ---
 
@@ -104,7 +104,7 @@ Never leave an unsafe sibling API next to a hardened one—future edits will acc
 - **System registers (e.g. `ACTLR_EL1`):** Always read-modify-write via `hv_vcpu_get_sys_reg`; never blindly overwrite unrelated implementation-defined bits, and probe the actual feature bit you depend on.
 - **Rust ↔ C FFI (`kat-term`, `kat-vmm`, `power.rs`):** Wrap every `extern "C"` entry point and C callback in `std::panic::catch_unwind`. Clear borrowed pointers stored in long-lived C structs immediately after the FFI call. Never form `&mut T` over C structs whose `bool` fields may be uninitialized. Zero-initialize out-parameters before early returns.
 - **Go / CGO (`gvproxy`):** Check `iov != nil && iovcnt > 0` before `unsafe.Slice`. Inside `rawConn.Control(func(fd uintptr) { ... })`, always assign inner errors to a *separate* `var ctrlErr error` so `Control`'s return value never overwrites it.
-- **Swift / AppKit (`app/`):** Never perform synchronous filesystem/NFS/socket I/O on `@MainActor`. Never publish an upgraded socket before the `HTTP 101` handshake finishes. Gate concurrent async refreshes with monotonic per-kind sequence counters. Never block a GCD concurrent queue thread with `sem.wait()`/`group.wait()` waiting on work dispatched to the *same* queue. Set `tolerance` on repeating timers and pause background polling/streams when no window is open.
+- **Rust / AppKit (`crates/kat-app/`):** Never perform synchronous filesystem/NFS/socket I/O on the AppKit main thread. Never publish an upgraded socket before the `HTTP 101` handshake finishes. Gate concurrent async refreshes with monotonic per-kind sequence counters. Never block a GCD concurrent queue thread with `sem.wait()`/`group.wait()` waiting on work dispatched to the *same* queue. Set `tolerance` on repeating timers and pause background polling/streams when no window is open.
 
 ### Atomic persistence
 - Write config files, SSH keys/config, plists, images, and lockfiles via unique `create_new(true)` temp files in the target directory with restrictive permissions + `sync_all()` + `rename()`. Never write to a fixed `.tmp` sibling or truncate in place.
@@ -123,8 +123,8 @@ If a mechanism requires **more than 3 consecutive bugfix commits** to plug edge 
 
 ### Comments (Enforced by Linter)
 - **Do not use comments.** Express intent through clear names, small functions, and strong types instead of narration, section banners, workaround justifications, or commented-out code.
-- Enforced by `cargo --locked xtask check-comments` (`xtask/src/comments/`) in CI across all `.rs`, `.swift`, `.c`, and `.h` files under `crates/`, `app/`, and `xtask/`. It rejects all `/* ... */` block comments (except standalone and inline block comments in the public C FFI header `crates/kat-term/include/kat_term.h`), all inline trailing `//` comments, all untagged `//` comments, and all `///`/`//!` doc comments outside public library crate APIs (`kat-proto`, `kat-term`, `kat-vmm`, `kat-nfs`, excluding binary/test/example targets) and Clap CLI `--help` structs/enums (`kat-daemon`, `xtask`).
-- Only these narrow exceptions are allowed: `// SAFETY: <invariant>` for `unsafe` soundness, `// EXTERNAL: <rule>` for non-obvious behavior forced by an external OS/kernel/dependency/vendor/protocol that cannot be reshaped, `// HOLD: <rule>` for an unverified external rule pending upstream confirmation (any of these tagged notes may continue onto consecutive `//` lines until a blank/code line or a fresh tag), legal/license/attribution headers starting before any code and within the first ten lines, the first-line `// swift-tools-version:` directive in `app/Package.swift` (single line only), and public C FFI header comments in `crates/kat-term/include/kat_term.h`.
+- Enforced by `cargo --locked xtask check-comments` (`xtask/src/comments/`) in CI across all `.rs`, `.c`, and `.h` files under `crates/` and `xtask/`. It rejects all `/* ... */` block comments, all inline trailing `//` comments, all untagged `//` comments, and all `///`/`//!` doc comments outside public library crate APIs (`kat-proto`, `kat-term`, `kat-vmm`, `kat-nfs`, excluding binary/test/example targets) and Clap CLI `--help` structs/enums (`kat-daemon`, `xtask`).
+- Only these narrow exceptions are allowed: `// SAFETY: <invariant>` for `unsafe` soundness, `// EXTERNAL: <rule>` for non-obvious behavior forced by an external OS/kernel/dependency/vendor/protocol that cannot be reshaped, `// HOLD: <rule>` for an unverified external rule pending upstream confirmation (any of these tagged notes may continue onto consecutive `//` lines until a blank/code line or a fresh tag), and legal/license/attribution headers starting before any code and within the first ten lines.
 
 ### Vendor patches, fuzzing & CI/release hygiene
 - **Zero patch drift:** Any change under `vendor/libkrun/` must update the corresponding patch in `vendor/patches/` in the same commit/PR (`cargo --locked xtask check-patches`). Keep the out-of-tree patch surface minimal and prefer public macOS/POSIX APIs over private XNU internals.
@@ -142,7 +142,7 @@ If a mechanism requires **more than 3 consecutive bugfix commits** to plug edge 
 - Verify vendor patches, comments & build `gvproxy`: `cargo --locked xtask check-patches`, `cargo --locked xtask check-comments`, `cargo --locked xtask gvproxy`
 - Run `vendor/libkrun` & fuzz smoke tests: `cargo nextest run --manifest-path vendor/libkrun/Cargo.toml -p krun-hvf -p krun-devices --locked --config-file .config/nextest.toml`, `cargo nextest run --manifest-path vendor/libkrun/Cargo.toml -p krun-devices --features fuzz --locked --config-file .config/nextest.toml fuzz_smoke`, `cargo nextest run --locked -p kat-proto -p kat-nfs --test fuzz_smoke`
 - Check guest `kat-init` Linux cross-build: `cargo check --locked -p kat-init --target aarch64-unknown-linux-musl`
-- Run Swift app tests: `cargo build --locked -p kat-term && KAT_TERM_LIB_DIR="$PWD/target/debug" swift test --package-path app`
+- Run native app tests: `cargo test --locked -p kat-app -p kat-term`
 - Build host + guest binaries: `cargo --locked xtask build`
 - Build guest images: `cargo --locked xtask kernel`, `cargo --locked xtask rootfs`, `cargo --locked xtask disk`
 - Build macOS app & DMG: `cargo --locked xtask app`, `cargo --locked xtask dmg`

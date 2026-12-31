@@ -10,7 +10,7 @@ Every build task runs through `cargo xtask`. Host binaries build directly on mac
 - macOS 15 or later on Apple silicon
 - Rust via `rustup` (`rust-toolchain.toml` pins the Rust toolchain and the `aarch64-unknown-linux-musl` target)
 - Go (required for `gvproxy` and `libgvproxy.dylib` with cgo)
-- Xcode command-line tools (for Swift, `codesign`, and cgo)
+- Xcode command-line tools (for the macOS SDK, `codesign`, and cgo)
 - A running Docker engine (for building the Linux kernel, rootfs, and data disk)
 
 ## Build host binaries and initramfs
@@ -53,16 +53,17 @@ KATAMARAN_BUILD_CONTEXT=desktop-linux cargo xtask kernel
 
 ## Build the macOS app and DMG
 
-Build `target/Katamaran.app` (Swift AppKit binary, generated `.icns` icon, `katamaran`, `katamaran-vm`, `libgvproxy.dylib`, and guest images, ad-hoc signed):
+Build `target/Katamaran.app` (Rust AppKit binary, bundled `.icns` icon, `katamaran`, `katamaran-vm`, `libgvproxy.dylib`, and guest images, ad-hoc signed):
 
 ```sh
 cargo xtask app
 ```
 
-`cargo xtask app` builds `kat-term` first for `aarch64-apple-darwin` in release mode, because `app/Package.swift` looks for the Rust static library in `target/aarch64-apple-darwin/release` relative to the repository root by default. To invoke SwiftPM directly (for example, running tests against a debug Rust build), build `kat-term` first and override the search path with `KAT_TERM_LIB_DIR`:
+Cargo builds the AppKit executable and links `kat-term` directly. To test the app and terminal without building the VM images, run the following command.
 
 ```sh
-cargo build --locked -p kat-term && KAT_TERM_LIB_DIR="$PWD/target/debug" swift test --package-path app
+cargo test --locked -p kat-app -p kat-term
+
 ```
 
 Build a distributable disk image at `target/dist/Katamaran-<version>.dmg`:
@@ -170,7 +171,7 @@ The macOS app (`Katamaran.app/Contents/MacOS/KatamaranApp`) supports headless an
 | `crates/kat-nfs` | In-guest NFSv3 server exporting Linux files to macOS |
 | `crates/kat-proto` | Wire protocol shared between host and guest |
 | `crates/kat-term` | Terminal library wrapping `libghostty-vt` for the macOS app |
-| `app` | Swift and AppKit macOS app and icon generator |
+| `crates/kat-app` | Native macOS app using Rust and `objc2` AppKit bindings |
 | `xtask` | Workspace build commands (`cargo xtask ...`) |
 | `guest` | Build scripts, kernel config, and kernel patches |
 | `vendor/libkrun` | Patched libkrun tree (patch series in `vendor/patches`) |
