@@ -1,4 +1,4 @@
-use super::{Api, Row, component, resources, rpc, segment, text};
+use super::{Api, Container, Health, Row, component, resources, rpc, segment, text};
 use anyhow::{Result, bail};
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -72,6 +72,76 @@ pub(super) fn container_name(v: &Value) -> String {
     }
 }
 
+fn health(state: &str, status: &str) -> Health {
+    match state {
+        "running" if status.contains("(unhealthy)") => Health::Failed,
+        "running" => Health::Running,
+        "paused" | "restarting" | "created" | "removing" => Health::Transitional,
+        "dead" => Health::Failed,
+        _ => match status
+            .strip_prefix("Exited (")
+            .and_then(|s| s.split_once(')'))
+            .and_then(|(code, _)| code.parse::<i32>().ok())
+        {
+            Some(0 | 137 | 143) | None => Health::Stopped,
+            Some(_) => Health::Failed,
+        },
+    }
+}
+
+fn container_row(id: &str, v: &Value) -> Row {
+    let title = container_name(v);
+    let state = text(&v["State"]);
+    let running = state == "running";
+    let status = v["Status"].as_str().unwrap_or(state);
+    let image = text(&v["Image"]);
+    let service = v["Labels"][super::compose::SERVICE]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&title);
+    let mut subtitle = if image.starts_with("sha256:") {
+        short_id(image)
+    } else {
+        image.to_owned()
+    };
+    let ports = v["Ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["Type"] == "tcp")
+        .filter_map(|p| u16::try_from(p["PublicPort"].as_u64()?).ok())
+        .collect::<std::collections::BTreeSet<_>>();
+    if let Some(port) = ports.first() {
+        subtitle.push_str(&format!(" · :{port}"));
+        if ports.len() > 1 {
+            subtitle.push_str(&format!(" +{}", ports.len() - 1));
+        }
+    }
+    if !running {
+        subtitle.push_str(&format!(" · {status}"));
+    }
+    let actions: &[&str] = if running {
+        &["Stop", "Restart", "Delete"]
+    } else {
+        &["Start", "Delete"]
+    };
+    let mut row = Row::new(
+        id,
+        &title,
+        &subtitle,
+        super::info::docker("containers", v),
+        actions,
+    );
+    row.container = Some(Container {
+        image: image.to_owned(),
+        service: service.to_owned(),
+        status: status.to_owned(),
+        state: state.to_owned(),
+        health: health(state, status),
+    });
+    row
+}
+
 pub(super) fn resource(section: &str, v: &Value) -> Result<Row> {
     let name = text(&v["Name"]);
     let id = if section == "volumes" {
@@ -82,19 +152,7 @@ pub(super) fn resource(section: &str, v: &Value) -> Result<Row> {
     component(id)?;
     let mut actions: &[&str] = &["Delete"];
     let (title, subtitle) = match section {
-        "containers" => {
-            let running = v["State"] == "running";
-            actions = if running {
-                &["Stop", "Restart", "Delete"]
-            } else {
-                &["Start", "Delete"]
-            };
-            let status = v["Status"].as_str().unwrap_or_else(|| text(&v["State"]));
-            (
-                container_name(v),
-                format!("{status} · {}", text(&v["Image"])),
-            )
-        }
+        "containers" => return Ok(container_row(id, v)),
         "images" => {
             let title = v["RepoTags"]
                 .as_array()
@@ -452,9 +510,39 @@ mod tests {
             &json!({"Id":"abc","Names":["/one","/two"],"State":"running","Status":"Up","Image":"alpine"}),
         )?;
         assert_eq!(row.title, "one");
-        assert_eq!(row.subtitle, "Up · alpine");
+        assert_eq!(row.subtitle, "alpine");
+        assert_eq!(row.container.as_ref().unwrap().status, "Up");
         assert_eq!(row.actions, ["Stop", "Restart", "Delete"]);
         Ok(())
+    }
+
+    #[test]
+    fn container_subtitles_show_unique_sorted_tcp_ports_and_short_image_ids() -> Result<()> {
+        let row = resource(
+            "containers",
+            &json!({
+                "Id":"abc","State":"exited","Status":"Exited (2)","Image":"sha256:1234567890abcdef",
+                "Ports":[{"Type":"tcp","PublicPort":8080},{"Type":"udp","PublicPort":53},
+                    {"Type":"tcp","PublicPort":80},{"Type":"tcp","PublicPort":80},{"Type":"tcp","PublicPort":65536}]
+            }),
+        )?;
+        assert_eq!(row.subtitle, "1234567890ab · :80 +1 · Exited (2)");
+        assert_eq!(row.container.unwrap().health, Health::Failed);
+        Ok(())
+    }
+
+    #[test]
+    fn health_distinguishes_normal_shutdown_from_failure() {
+        for code in [0, 137, 143] {
+            assert_eq!(
+                health("exited", &format!("Exited ({code}) yesterday")),
+                Health::Stopped
+            );
+        }
+        assert_eq!(health("running", "Up (unhealthy)"), Health::Failed);
+        assert_eq!(health("running", "Up"), Health::Running);
+        assert_eq!(health("restarting", ""), Health::Transitional);
+        assert_eq!(health("dead", ""), Health::Failed);
     }
 
     #[test]

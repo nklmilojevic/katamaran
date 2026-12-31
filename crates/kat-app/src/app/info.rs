@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 define_class!(
     #[unsafe(super=NSView)]
     #[thread_kind=MainThreadOnly]
-    struct Document;
+    pub(super) struct Document;
     impl Document{
         #[unsafe(method(isFlipped))]
         fn flipped(&self)->bool{true}
@@ -62,6 +62,19 @@ fn host(status: &Value, port: u16) -> Option<String> {
         .filter_map(|s| s.parse::<Ipv4Addr>().ok())
         .find(|ip| !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
         .map(|ip| ip.to_string())
+}
+
+pub(super) fn panel(m: MainThreadMarker, y: f64, w: f64, h: f64) -> Retained<NSBox> {
+    let panel = NSBox::initWithFrame(NSBox::alloc(m), rect(0., y, w, h));
+    panel.setBoxType(NSBoxType::Custom);
+    panel.setTitlePosition(NSTitlePosition::NoTitle);
+    panel.setContentViewMargins(NSSize::new(0., 0.));
+    panel.setBorderWidth(1.);
+    panel.setBorderColor(&NSColor::separatorColor());
+    panel.setCornerRadius(10.);
+    panel.setFillColor(&NSColor::controlBackgroundColor());
+    panel.setAutoresizingMask(Mask::ViewWidthSizable);
+    panel
 }
 
 impl Delegate {
@@ -123,15 +136,7 @@ impl Delegate {
             y += 26.;
             let count = group.rows.len().min(128);
             let h = 34. * count as f64 + 8.;
-            let panel = NSBox::initWithFrame(NSBox::alloc(m), rect(0., y, w, h));
-            panel.setBoxType(NSBoxType::Custom);
-            panel.setTitlePosition(NSTitlePosition::NoTitle);
-            panel.setContentViewMargins(NSSize::new(0., 0.));
-            panel.setBorderWidth(1.);
-            panel.setBorderColor(&NSColor::separatorColor());
-            panel.setCornerRadius(10.);
-            panel.setFillColor(&NSColor::controlBackgroundColor());
-            panel.setAutoresizingMask(Mask::ViewWidthSizable);
+            let panel = panel(m, y, w, h);
             doc.addSubview(&panel);
             let Some(content) = panel.contentView() else {
                 continue;

@@ -168,7 +168,7 @@ fn step(d: &Delegate, step: &str) {
                 .filtered
                 .borrow()
                 .iter()
-                .position(|i| s.rows.borrow()[*i].title == arg);
+                .position(|i| i.row(&s.rows.borrow()).is_some_and(|r| r.title == arg));
             if let Some(i) = i {
                 ui.list
                     .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(i), false)
