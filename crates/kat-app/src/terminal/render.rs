@@ -157,14 +157,14 @@ impl Renderer {
         {
             gpu.hidden(false);
             gpu.begin(view.bounds());
-            if self
+            let presented = self
                 .draw_grid(term, view.bounds(), focused, blink, Some(&mut gpu))
                 .is_some()
                 && gpu
                     .present(term.info().background, self.sample.take())
-                    .is_some()
-            {
-                self.gpu = Some(gpu);
+                    .is_some();
+            self.gpu = Some(gpu);
+            if presented {
                 return;
             }
         }

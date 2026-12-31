@@ -312,10 +312,7 @@ impl Delegate {
                     format!("Prune unused {section}?")
                 };
                 if self.confirm(&title, "Continue") {
-                    self.perform(move || {
-                        let n = client::prune(&section)?;
-                        Ok(format!("Reclaimed {n} bytes."))
-                    })
+                    self.perform(move || client::prune(&section))
                 }
             }
         }

@@ -157,6 +157,9 @@ impl Metal {
                 y += height;
             }
             if y + height > SIDE || self.glyphs[style].len() >= 8192 {
+                self.atlas = atlas(&self.device)?;
+                self.glyphs = Default::default();
+                self.next = [0, 0];
                 return None;
             }
             let rep = unsafe {

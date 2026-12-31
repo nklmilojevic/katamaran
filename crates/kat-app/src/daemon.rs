@@ -79,10 +79,10 @@ async fn response(reader: impl AsyncRead + Unpin) -> Result<Value> {
 }
 
 pub fn cli(args: &[&str]) -> Result<()> {
-    let binary = std::env::var_os("KATAMARAN_BIN")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(std::env::current_exe()?.with_file_name("katamaran"));
+    let binary = match std::env::var_os("KATAMARAN_BIN").filter(|s| !s.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => std::env::current_exe()?.with_file_name("katamaran"),
+    };
     runtime()?.block_on(async {
         let mut child = tokio::process::Command::new(binary)
             .args(args)

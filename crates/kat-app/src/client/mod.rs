@@ -158,12 +158,13 @@ pub fn inspect(section: &str, id: &str) -> Result<String> {
     }
 }
 
-pub fn prune(section: &str) -> Result<u64> {
+pub fn prune(section: &str) -> Result<String> {
     if section == "builds" {
         builds::clear()?;
-        return Ok(0);
+        return Ok(String::new());
     }
-    docker::prune(section)
+    let bytes = docker::prune(section)?;
+    Ok(format!("Reclaimed {}.", docker::size(&json!(bytes))))
 }
 
 pub fn create_machine(name: &str, distro: &str, release: Option<&str>) -> Result<()> {
