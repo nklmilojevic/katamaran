@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.14.1 - 2026-12-31
+
+This release rebuilds the macOS app in Rust. The app keeps its native AppKit interface.
+
+### Other changes
+
+- The native app now uses Rust and `objc2` instead of Swift. The app builds with Cargo and links `kat-term` directly. The daemon and guest protocols do not change.
+- Some behavior in the app differs from the Swift version. Logs refresh at intervals, and folder navigation uses a picker and an Up button.
+- The release build for macOS now runs on a self-hosted runner.
+
 ## v0.14.0 - 2026-12-29
 
 This release adds opt-in Kernel Samepage Merging (KSM). It can reduce guest memory use when many containers run identical data.

@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "kat-app"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "kat-daemon"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "kat-init"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "kat-nfs",
  "kat-proto",
@@ -1445,14 +1445,14 @@ version = "0.0.0"
 
 [[package]]
 name = "kat-term"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "ghostty-vt-rs-sys",
 ]
 
 [[package]]
 name = "kat-vmm"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -3553,7 +3553,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "anyhow",
  "base64",
