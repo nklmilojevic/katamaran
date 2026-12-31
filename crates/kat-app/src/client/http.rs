@@ -10,7 +10,7 @@ const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
-const BODY_LIMIT: u64 = 16 * 1024 * 1024;
+pub(super) const BODY_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub fn segment(value: &str) -> Result<String> {
     ensure!(

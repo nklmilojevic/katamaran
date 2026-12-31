@@ -15,6 +15,10 @@ pub fn home() -> Result<PathBuf> {
 }
 
 pub fn rpc(method: &str, params: Value, timeout_s: u64) -> Result<Value> {
+    runtime()?.block_on(rpc_async(method, params, timeout_s))
+}
+
+pub async fn rpc_async(method: &str, params: Value, timeout_s: u64) -> Result<Value> {
     if let Some(result) = crate::app::snapshot::fake_rpc(method) {
         return result;
     }
@@ -23,18 +27,16 @@ pub fn rpc(method: &str, params: Value, timeout_s: u64) -> Result<Value> {
     if !params.is_null() {
         request["params"] = params;
     }
-    runtime()?.block_on(async {
-        tokio::time::timeout(Duration::from_secs(timeout_s), async {
-            let mut connection = UnixStream::connect(path)
-                .await
-                .context("Katamaran daemon is unavailable")?;
-            let mut bytes = serde_json::to_vec(&request)?;
-            bytes.push(b'\n');
-            connection.write_all(&bytes).await?;
-            response(connection).await
-        })
-        .await?
+    tokio::time::timeout(Duration::from_secs(timeout_s), async {
+        let mut connection = UnixStream::connect(path)
+            .await
+            .context("Katamaran daemon is unavailable")?;
+        let mut bytes = serde_json::to_vec(&request)?;
+        bytes.push(b'\n');
+        connection.write_all(&bytes).await?;
+        response(connection).await
     })
+    .await?
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {

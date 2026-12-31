@@ -89,23 +89,17 @@ define_class!(
             unsafe {
                 let _: () = msg_send![super(self), viewDidMoveToWindow];
             }
-            if let Some(timer) = self.ivars().timer.take() {
-                timer.invalidate();
-            }
             if let Some(window) = self.window() {
                 window.setAcceptsMouseMovedEvents(true);
                 self.configure();
-                self.schedule(1. / 60.);
                 if self.ivars().session.borrow().is_none() {
                     self.start();
                 }
                 window.makeFirstResponder(Some(self));
             } else {
                 self.ivars().renderer.borrow_mut().detach();
-                if self.ivars().session.borrow().is_some() {
-                    self.schedule(0.2);
-                }
             }
+            self.sync_timer();
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
@@ -334,6 +328,7 @@ define_class!(
 );
 
 thread_local! {
+    static VISIBLE: Cell<bool> = const { Cell::new(true) };
     static SESSIONS: RefCell<Vec<Retained<TerminalView>>> = const {RefCell::new(Vec::new())};
 }
 
@@ -361,6 +356,16 @@ pub fn terminate() -> NSApplicationTerminateReply {
         run_loop.addTimer_forMode(&timer, NSModalPanelRunLoopMode);
     }
     NSApplicationTerminateReply::TerminateLater
+}
+
+pub fn set_visible(visible: bool) {
+    if VISIBLE.replace(visible) != visible {
+        SESSIONS.with_borrow(|views| {
+            for view in views {
+                view.sync_timer();
+            }
+        });
+    }
 }
 
 pub fn close_all() {
@@ -460,7 +465,20 @@ impl TerminalView {
         }
     }
 
-    fn schedule(&self, interval: f64) {
+    fn sync_timer(&self) {
+        if let Some(timer) = self.ivars().timer.take() {
+            timer.invalidate();
+        }
+        if !VISIBLE.get() {
+            return;
+        }
+        let interval = if self.window().is_some() {
+            1. / 60.
+        } else if self.ivars().session.borrow().is_some() {
+            0.2
+        } else {
+            return;
+        };
         let weak = Weak::new(self);
         let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSTimer>| {
             if let Some(view) = weak.load() {

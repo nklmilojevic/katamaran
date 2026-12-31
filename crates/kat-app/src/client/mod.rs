@@ -6,6 +6,7 @@ mod files;
 mod http;
 mod info;
 mod kubernetes;
+pub mod logs;
 mod progress;
 mod shell;
 
@@ -94,6 +95,10 @@ impl std::io::Write for BoundedWriter<'_> {
 
 pub fn docker_socket() -> Result<PathBuf> {
     let status = rpc("status", json!({}), 3)?;
+    docker_path(&status)
+}
+
+fn docker_path(status: &Value) -> Result<PathBuf> {
     let path = status["docker"]["socket"]
         .as_str()
         .context("Docker is not available")?;
@@ -101,11 +106,11 @@ pub fn docker_socket() -> Result<PathBuf> {
     Ok(path.into())
 }
 
-pub fn list(section: &str) -> Result<Vec<Row>> {
+pub fn list(section: &str, selected: Option<&str>) -> Result<Vec<Row>> {
     match section {
         "containers" | "volumes" | "images" | "networks" => docker::list(section),
         "builds" => builds::list(),
-        "pods" | "services" => kubernetes::list(section),
+        "pods" | "services" => kubernetes::list(section, selected),
         "machines" => resources(&rpc("machine.list", json!({}), 10)?)?
             .iter()
             .map(machine)
@@ -141,7 +146,6 @@ fn act(section: &str, id: &str, action: &str) -> Result<()> {
 
 pub fn logs(section: &str, id: &str) -> Result<String> {
     match section {
-        "containers" => docker::logs(id),
         "pods" => kubernetes::logs(id),
         "builds" => builds::logs(id),
         _ => bail!("No logs for this resource"),
@@ -215,14 +219,7 @@ fn system_logs() -> Vec<Row> {
         ("gvproxy", "Network"),
     ]
     .into_iter()
-    .map(|(id, title)| {
-        let log = rpc("logs", json!({"source":id,"lines":1000,"follow":false}), 3);
-        let data = match log {
-            Ok(value) => text(&value["data"]).to_string(),
-            Err(err) => format!("No log available\n{err}"),
-        };
-        Row::new(id, title, "", data, &[])
-    })
+    .map(|(id, title)| Row::new(id, title, "", String::new(), &[]))
     .collect()
 }
 

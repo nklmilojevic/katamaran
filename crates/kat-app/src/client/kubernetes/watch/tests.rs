@@ -133,11 +133,12 @@ fn watch_resumes_after_bookmark_and_cancels_on_hide() -> Result<()> {
         )?;
         Ok(resumed)
     });
-    assert!(list_at(&slot, "pods", &path)?.is_empty());
+    let data = cache_at(&slot, "pods", &path)?;
     wait_for(|| server.is_finished());
     let mut resumed = server.join().unwrap()?;
     assert!(lock(&slot).interest(true));
-    assert_eq!(list_at(&slot, "pods", &path)?[0].id, "default/web");
+    assert!(Arc::ptr_eq(&data, &cache_at(&slot, "pods", &path)?));
+    assert_eq!(lock(&data).rows()[0].id, "default/web");
     lock(&slot).interest(false);
     assert_eq!(resumed.read(&mut [0])?, 0);
     Ok(())
@@ -173,7 +174,8 @@ fn expired_or_broken_watch_relists_on_next_refresh() -> Result<()> {
         Ok(())
     });
     for rv in ["1", "2", "3", "4"] {
-        assert_eq!(list_at(&slot, "services", &path)?[0].title, rv);
+        let data = cache_at(&slot, "services", &path)?;
+        assert_eq!(lock(&data).rows()[0].title, rv);
         wait_for(|| {
             lock(&slot)
                 .stream
@@ -236,5 +238,66 @@ async fn watch_limits_lines_and_times_out_unresponsive_streams() -> Result<()> {
             .is_some_and(reqwest::Error::is_timeout)
     );
     tokio::task::spawn_blocking(move || server.join().unwrap()).await??;
+    Ok(())
+}
+
+#[test]
+fn service_details_follow_pod_labels_in_the_same_namespace() -> Result<()> {
+    let mut services = Cache::default();
+    for name in ["api", "other"] {
+        services.update(
+            "services",
+            &json!({
+                "metadata":{"name":name},
+                "spec":{"selector":{"app":"web","tier":"api"}}
+            }),
+            false,
+        )?;
+    }
+    services.update(
+        "services",
+        &json!({"metadata":{"name":"manual"},"spec":{"selector":{}}}),
+        false,
+    )?;
+    let mut pods = Cache::default();
+    for (ns, name, tier) in [
+        ("other", "foreign", "api"),
+        ("default", "worker", "job"),
+        ("default", "web-2", "api"),
+        ("default", "web-1", "api"),
+    ] {
+        pods.update("pods",&json!({"metadata":{"name":name,"namespace":ns,"labels":{"app":"web","tier":tier,"extra":"ok"}}}),false)?;
+    }
+    let rows = services.service_rows(Some("default/api"), Some(&pods));
+    assert!(
+        rows[0]
+            .detail
+            .ends_with("Pods              web-1\n                  web-2\n"),
+        "{}",
+        rows[0].detail
+    );
+    assert!(!rows[2].detail.contains("Pods"));
+    assert!(
+        !services.service_rows(Some("default/manual"), Some(&pods))[1]
+            .detail
+            .contains("Pods")
+    );
+    for name in ["web-1", "web-2"] {
+        pods.update(
+            "pods",
+            &json!({"metadata":{"name":name,"labels":{"app":"web"}}}),
+            false,
+        )?;
+    }
+    assert!(
+        services.service_rows(Some("default/api"), Some(&pods))[0]
+            .detail
+            .ends_with("Pods              None\n")
+    );
+    assert!(
+        services.service_rows(Some("default/api"), None)[0]
+            .detail
+            .ends_with("Pods              Unavailable\n")
+    );
     Ok(())
 }

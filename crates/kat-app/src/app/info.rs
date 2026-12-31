@@ -13,13 +13,20 @@ define_class!(
     }
 );
 
-pub(super) fn forwarded(status: &Value, port: u16) -> bool {
-    status["ports"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|entry| entry["port"] == port && entry["proto"] == "tcp")
-        && host(status, port).is_some()
+pub(super) fn service_links(status: &Value, ports: &[u16]) -> Vec<u16> {
+    ports
+        .iter()
+        .copied()
+        .filter(|port| {
+            status["ports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|entry| entry["port"] == *port && entry["proto"] == "tcp")
+                && host(status, *port).is_some()
+        })
+        .take(3)
+        .collect()
 }
 fn host(status: &Value, port: u16) -> Option<String> {
     let record = |v: &&Value| {
@@ -62,7 +69,26 @@ impl Delegate {
         let Ok(port) = u16::try_from(button.tag()) else {
             return;
         };
-        if let Some(host) = host(&self.ivars().status.borrow(), port)
+        let status = self.ivars().status.borrow();
+        let valid = match self.section().as_str() {
+            "services" => self
+                .current()
+                .is_some_and(|row| service_links(&status, &row.service_ports).contains(&port)),
+            "containers" => self
+                .ivars()
+                .info
+                .borrow()
+                .as_ref()
+                .is_some_and(|(groups, _, _)| {
+                    groups
+                        .iter()
+                        .flat_map(|group| &group.rows)
+                        .any(|row| row.port == Some(port))
+                }),
+            _ => false,
+        };
+        if valid
+            && let Some(host) = host(&status, port)
             && let Some(url) = NSURL::URLWithString(&ns(&format!("http://{host}:{port}/")))
         {
             NSWorkspace::sharedWorkspace().openURL(&url);
@@ -160,6 +186,16 @@ impl Delegate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn service_links_require_a_current_forward_without_errors() {
+        let mut status = json!({"ports":[{"proto":"tcp","port":30001}]});
+        assert_eq!(service_links(&status, &[30001]), [30001]);
+        assert!(service_links(&status, &[30002]).is_empty());
+        status["port_errors"] = status["ports"].clone();
+        assert!(service_links(&status, &[30001]).is_empty());
+        assert!(service_links(&json!({}), &[30001]).is_empty());
+    }
+
     #[test]
     fn links_prefer_localhost_and_accept_daemon_aliases() {
         let mut v =

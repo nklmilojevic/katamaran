@@ -109,17 +109,16 @@ impl Delegate {
             info("CFBundleVersion").map_or_else(|| version.clone(), |n| format!("{version} ({n})"));
         let done =
             defaults.boolForKey(&ns("firstRunSetupDone")) && stamp.as_deref() == Some(&current);
-        self.perform(move || {
-            if done {
+        if done {
+            self.ivars().pending_upgrade.replace(Some(version));
+            self.perform(|| {
                 let _ = daemon::cli(&["use-context"]);
-                if !rpc("status", Value::Null, 3).is_ok_and(|v| {
-                    v["versions"]["katamaran"]
-                        .as_str()
-                        .is_some_and(|s| s != version)
-                }) {
-                    return Ok(String::new());
-                }
-            }
+                Ok(String::new())
+            });
+            self.poll_status(true);
+            return;
+        }
+        self.perform(move || {
             daemon::cli(&["setup", "--default"])?;
             let defaults = NSUserDefaults::standardUserDefaults();
             defaults.setBool_forKey(true, &ns("firstRunSetupDone"));

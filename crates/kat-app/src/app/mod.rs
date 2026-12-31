@@ -16,6 +16,7 @@ use std::{
 };
 mod files;
 mod info;
+mod logs;
 mod menu;
 mod settings;
 pub(crate) mod snapshot;
@@ -26,6 +27,7 @@ use ui::*;
 struct State {
     ui: Ui,
     browser: files::Browser,
+    logs: RefCell<logs::Logs>,
     pod_container: RefCell<String>,
     info: RefCell<Option<(Vec<client::InfoGroup>, Value, Value)>>,
     auto_selected: Cell<bool>,
@@ -43,6 +45,7 @@ struct State {
     menu_open: Cell<bool>,
     status_refresh: Cell<Instant>,
     status_request: RefCell<Option<Receiver<Value>>>,
+    pending_upgrade: RefCell<Option<String>>,
     action: RefCell<Option<Receiver<anyhow::Result<String>>>>,
     terminal: RefCell<Option<Retained<NSView>>>,
     status: RefCell<Value>,
@@ -84,6 +87,10 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn closing(&self,_:&NSNotification){
             NSApplication::sharedApplication(self.mtm()).setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+            if let Some(view) = self.ivars().terminal.take() {
+                view.removeFromSuperview()
+            }
+            self.invalidate();
             terminal::close_all()
         }
     }
@@ -370,6 +377,7 @@ impl Delegate {
     }
     fn display(&self) {
         let s = self.ivars();
+        s.logs.borrow_mut().stop();
         if let Some(v) = s.terminal.take() {
             v.removeFromSuperview()
         }
@@ -423,14 +431,9 @@ impl Delegate {
                 s.ui.actions.addArrangedSubview(&picker)
             }
             if self.section() == "services" {
-                for port in row
-                    .service_ports
-                    .iter()
-                    .filter(|port| info::forwarded(&s.status.borrow(), **port))
-                    .take(3)
-                {
+                for port in info::service_links(&s.status.borrow(), &row.service_ports) {
                     let link = button(self, &format!("Open {port}"), sel!(openPort:));
-                    link.setTag(*port as isize);
+                    link.setTag(port as isize);
                     s.ui.actions.addArrangedSubview(&link);
                 }
             }
@@ -447,6 +450,16 @@ impl Delegate {
             s.ui.text.setString(&ns("No Selection"))
         }
         self.invalidate()
+    }
+    fn log_source(&self, section: &str) -> Option<client::logs::Source> {
+        let id = self.ivars().selected.borrow();
+        match section {
+            "logs" => Some(client::logs::Source::System(id.clone()?)),
+            "containers" if self.tab_name() == "Logs" => {
+                Some(client::logs::Source::Container(id.clone()?))
+            }
+            _ => None,
+        }
     }
     fn invalidate(&self) {
         let s = self.ivars();
@@ -477,15 +490,16 @@ impl Delegate {
         } else {
             String::new()
         };
+        if let Some(source) = self.log_source(&interest) {
+            s.logs.borrow_mut().poll(source, &s.ui.text)
+        } else {
+            s.logs.borrow_mut().stop()
+        }
         if client::kubernetes_interest(&interest) {
             s.refresh.set(Instant::now())
         }
+        terminal::set_visible(visible);
         if !visible {
-            terminal::close_all();
-            if let Some(v) = s.terminal.take() {
-                v.removeFromSuperview();
-                self.invalidate()
-            }
             return;
         }
         if s.ui.search.stringValue().to_string().to_lowercase() != *s.filter.borrow() {
@@ -519,7 +533,7 @@ impl Delegate {
         if Instant::now() < s.refresh.get() {
             return;
         }
-        let interval = if self.section() == "logs" || self.tab_name() == "Logs" {
+        let interval = if self.tab_name() == "Logs" && self.section() != "containers" {
             1
         } else {
             3
@@ -537,14 +551,14 @@ impl Delegate {
         s.requests.borrow_mut().push((
             generation,
             background(move || {
-                let rows = client::list(&section);
+                let rows = client::list(&section, selected.as_deref());
                 let detail = selected.as_ref().and_then(|id| match tab.as_str() {
                     "Stats" => Some(client::stats(id)),
                     "Files" => Some(client::files(&section, &title, &subdirs)),
                     "Logs" if section == "pods" && !pod.is_empty() => {
                         Some(client::pod_logs(id, &pod))
                     }
-                    "Logs" => Some(client::logs(&section, id)),
+                    "Logs" if section != "containers" => Some(client::logs(&section, id)),
                     "Inspect" => Some(client::inspect(&section, id)),
                     _ => None,
                 });
@@ -576,17 +590,23 @@ impl Delegate {
             }
         };
         if self.section() == "containers" {
-            terminal::retain_containers(
-                rows.iter()
-                    .filter(|r| !r.is_project() && r.actions.iter().any(|a| a == "Stop"))
-                    .map(|r| r.id.as_str()),
-            );
+            let running = rows
+                .iter()
+                .filter(|r| !r.is_project() && r.actions.iter().any(|a| a == "Stop"))
+                .map(|r| r.id.as_str());
+            s.logs.borrow_mut().refresh_containers(running.clone());
+            terminal::retain_containers(running);
         }
         if *s.rows.borrow() != rows {
             let old = self.current();
             s.rows.replace(rows);
             self.filter();
-            if old.as_ref().map(|r| &r.actions) != self.current().as_ref().map(|r| &r.actions) {
+            if old.as_ref().map(|r| (&r.actions, &r.service_ports))
+                != self
+                    .current()
+                    .as_ref()
+                    .map(|r| (&r.actions, &r.service_ports))
+            {
                 self.display()
             }
         }
@@ -629,6 +649,9 @@ impl Delegate {
                 return;
             }
         }
+        if snap.generation != s.generation.get() {
+            return;
+        }
         if let Some(row) = self.current() {
             if let Some(groups) = snap.info {
                 self.show_info(groups)
@@ -645,7 +668,10 @@ impl Delegate {
                     }
                     Err(e) => s.ui.text.setString(&ns(&e.to_string())),
                 }
-            } else if self.tab_name() != "Terminal" && s.info.borrow().is_none() {
+            } else if self.tab_name() != "Terminal"
+                && s.info.borrow().is_none()
+                && self.log_source(&self.section()).is_none()
+            {
                 let text = snap
                     .detail
                     .unwrap_or(Ok(row.detail))
@@ -664,6 +690,7 @@ pub fn run() {
     let state = State {
         ui: Ui::new(m),
         browser: Default::default(),
+        logs: Default::default(),
         pod_container: RefCell::default(),
         info: RefCell::default(),
         namespace_filter: Cell::new(
@@ -683,6 +710,7 @@ pub fn run() {
         menu_open: Cell::default(),
         status_refresh: Cell::new(Instant::now()),
         status_request: RefCell::default(),
+        pending_upgrade: RefCell::default(),
         action: RefCell::default(),
         terminal: RefCell::default(),
         status: RefCell::default(),

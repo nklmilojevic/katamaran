@@ -25,6 +25,7 @@ struct Cache {
 
 struct Entry {
     uid: String,
+    labels: BTreeMap<String, String>,
     row: Row,
     created: Option<jiff::Timestamp>,
 }
@@ -32,6 +33,11 @@ struct Entry {
 impl Entry {
     fn size(&self) -> usize {
         self.uid.len()
+            + self
+                .labels
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + size_of::<(String, String)>())
+                .sum::<usize>()
             + 2 * self.row.id.len()
             + self.row.title.len()
             + self.row.subtitle.len()
@@ -62,11 +68,31 @@ impl Cache {
             }
             return Ok(false);
         }
-        if old.is_some_and(|old| old.uid == uid && old.row == row) {
+        let source = if section == "pods" {
+            &item["metadata"]["labels"]
+        } else {
+            &item["spec"]["selector"]
+        };
+        let mut labels = BTreeMap::new();
+        if let Some(map) = source.as_object() {
+            ensure!(map.len() <= 1024, "Too many Kubernetes labels");
+            for (key, value) in map {
+                let Some(value) = value.as_str() else {
+                    bail!("Invalid Kubernetes label")
+                };
+                ensure!(
+                    key.len() <= 4096 && value.len() <= 4096,
+                    "Kubernetes label too long"
+                );
+                labels.insert(key.clone(), value.to_owned());
+            }
+        }
+        if old.is_some_and(|old| old.uid == uid && old.row == row && old.labels == labels) {
             return Ok(false);
         }
         let entry = Entry {
             uid: uid.into(),
+            labels,
             created: text(&item["metadata"]["creationTimestamp"]).parse().ok(),
             row,
         };
@@ -78,6 +104,46 @@ impl Cache {
         self.bytes = bytes;
         self.entries.insert(entry.row.id.clone(), entry);
         Ok(true)
+    }
+
+    fn service_rows(&self, selected: Option<&str>, pods: Option<&Cache>) -> Vec<Row> {
+        let mut rows = self.rows();
+        if let Some(id) = selected
+            && let Some(service) = self.entries.get(id)
+            && !service.labels.is_empty()
+            && let Some(row) = rows.iter_mut().find(|row| row.id == id)
+            && let Some((namespace, _)) = id.split_once('/')
+        {
+            row.detail.push_str("\nPods              ");
+            if let Some(pods) = pods {
+                let prefix = format!("{namespace}/");
+                let mut names = pods
+                    .entries
+                    .range(prefix.clone()..)
+                    .take_while(|(key, _)| key.starts_with(&prefix))
+                    .filter(|(_, pod)| {
+                        service
+                            .labels
+                            .iter()
+                            .all(|(key, value)| pod.labels.get(key) == Some(value))
+                    })
+                    .map(|(_, pod)| pod.row.title.as_str());
+                row.detail.push_str(names.next().unwrap_or("None"));
+                let indent = "\n                  ";
+                for name in names {
+                    if row.detail.len() + name.len() + indent.len() > 128 * 1024 {
+                        row.detail.push_str("\n                  …");
+                        break;
+                    }
+                    row.detail.push_str(indent);
+                    row.detail.push_str(name);
+                }
+            } else {
+                row.detail.push_str("Unavailable");
+            }
+            row.detail.push('\n');
+        }
+        rows
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -145,12 +211,12 @@ pub fn kubernetes_interest(section: &str) -> bool {
     let services = lock(&SERVICES).interest(section == "services");
     match section {
         "pods" => pods,
-        "services" => services,
+        "services" => services || pods,
         _ => false,
     }
 }
 
-pub fn list(section: &str) -> Result<Vec<Row>> {
+pub fn list(section: &str, selected: Option<&str>) -> Result<Vec<Row>> {
     let (slot, section) = match section {
         "pods" => (&*PODS, "pods"),
         "services" => (&*SERVICES, "services"),
@@ -160,19 +226,23 @@ pub fn list(section: &str) -> Result<Vec<Row>> {
         lock(&PODS).reset();
         lock(&SERVICES).reset();
     })?;
-    list_at(slot, section, &socket)
+    let data = cache_at(slot, section, &socket)?;
+    if section == "services" {
+        let pods = cache_at(&PODS, "pods", &socket).ok();
+        let pods = pods.as_ref().map(|cache| lock(cache));
+        return Ok(lock(&data).service_rows(selected, pods.as_deref()));
+    }
+    Ok(lock(&data).rows())
 }
 
-fn list_at(slot: &Mutex<Slot>, section: &'static str, socket: &Path) -> Result<Vec<Row>> {
+fn cache_at(slot: &Mutex<Slot>, section: &'static str, socket: &Path) -> Result<Arc<Mutex<Cache>>> {
     let generation = {
         let mut state = lock(slot);
         if let Some(stream) = &state.stream
             && stream.socket == socket
             && !stream.cancel.is_closed()
         {
-            let data = stream.data.clone();
-            drop(state);
-            return Ok(lock(&data).rows());
+            return Ok(stream.data.clone());
         }
         state.reset();
         state.generation
@@ -182,19 +252,18 @@ fn list_at(slot: &Mutex<Slot>, section: &'static str, socket: &Path) -> Result<V
     for item in resources(&response["items"])? {
         cache.update(section, item, false)?;
     }
-    let rows = cache.rows();
+    let data = Arc::new(Mutex::new(cache));
     let version = text(&response["metadata"]["resourceVersion"]);
     if version.is_empty() {
-        return Ok(rows);
+        return Ok(data);
     }
     super::super::segment(version)?;
     let (cancel, stop) = oneshot::channel();
-    let data = Arc::new(Mutex::new(cache));
     let dirty = Arc::new(AtomicBool::new(false));
     {
         let mut state = lock(slot);
         if generation != state.generation || !state.wanted {
-            return Ok(rows);
+            return Ok(data);
         }
         state.stream = Some(Stream {
             socket: socket.to_owned(),
@@ -203,6 +272,7 @@ fn list_at(slot: &Mutex<Slot>, section: &'static str, socket: &Path) -> Result<V
             dirty: dirty.clone(),
         });
     }
+    let watch_data = data.clone();
     let socket = socket.to_owned();
     let version = version.to_owned();
     std::thread::Builder::new()
@@ -216,12 +286,12 @@ fn list_at(slot: &Mutex<Slot>, section: &'static str, socket: &Path) -> Result<V
                     tokio::select! {
                         biased;
                         _ = stop => {}
-                        _ = follow(&socket, section, version, &data, &dirty, WATCH_TIMEOUT) => {}
+                        _ = follow(&socket, section, version, &watch_data, &dirty, WATCH_TIMEOUT) => {}
                     }
                 });
             }
         })?;
-    Ok(rows)
+    Ok(data)
 }
 
 fn watch_path(section: &str, version: &str) -> Result<String> {

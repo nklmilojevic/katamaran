@@ -17,6 +17,16 @@ pub fn login_launch() -> bool {
     })
 }
 
+fn take_upgrade(pending: &mut Option<String>, status: &Value) -> bool {
+    let Some(version) = status["versions"]["katamaran"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    pending.take().is_some_and(|app| version != app)
+}
+
 impl Delegate {
     pub(super) fn schedule(&self) {
         let timer = unsafe {
@@ -42,8 +52,15 @@ impl Delegate {
             let value = result.unwrap_or_default();
             let changed = s.status.borrow()["docker"] != value["docker"]
                 || s.status.borrow()["state"] != value["state"];
+            let links_changed = self.section() == "services"
+                && self.current().is_some_and(|row| {
+                    info::service_links(&s.status.borrow(), &row.service_ports)
+                        != info::service_links(&value, &row.service_ports)
+                });
             s.status.replace(value);
-            if changed {
+            if links_changed {
+                self.display()
+            } else if changed {
                 self.invalidate()
             }
             if s.action.borrow().is_none()
@@ -55,6 +72,14 @@ impl Delegate {
             if visible && changed {
                 self.refresh_status(None)
             }
+        }
+        if s.action.borrow().is_none()
+            && take_upgrade(&mut s.pending_upgrade.borrow_mut(), &s.status.borrow())
+        {
+            self.perform(|| {
+                daemon::cli(&["setup", "--default"])?;
+                Ok(String::new())
+            });
         }
         let settings = s
             .settings
@@ -138,5 +163,24 @@ impl Delegate {
             item.setTitle(&ns(&updater::menu_title()));
             item.setEnabled(updater::can_check());
         }
+    }
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_waits_for_a_version_and_runs_once() {
+        let mut pending = Some("1.2".to_owned());
+        for status in [Value::Null, json!({}), json!({"versions":{"katamaran":""}})] {
+            assert!(!take_upgrade(&mut pending, &status));
+        }
+        let old = json!({"versions":{"katamaran":"1.1"}});
+        assert!(take_upgrade(&mut pending, &old));
+        assert!(!take_upgrade(&mut pending, &old));
+        let mut matched = Some("1.1".to_owned());
+        assert!(!take_upgrade(&mut matched, &old));
+        assert!(matched.is_none());
     }
 }

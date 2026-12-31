@@ -322,7 +322,7 @@ pub(super) fn client_gone(s: &UnixStream, timeout: Duration) -> bool {
     n > 0 && pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
 }
 
-pub(super) const MAX_CHUNK: u64 = 512 << 10;
+pub(super) use kat_proto::MAX_DAEMON_LOG_CHUNK as MAX_CHUNK;
 
 pub fn read_log(path: &Path, p: &LogsParams) -> anyhow::Result<LogChunk> {
     let mut f = match File::open(path) {

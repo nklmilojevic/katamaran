@@ -1,5 +1,5 @@
 use super::{Api, Row, component, resources, rpc, segment, text};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -177,41 +177,6 @@ pub fn prune(section: &str) -> Result<u64> {
     let bytes = Api::docker()?.request(Method::POST, &path, None, 300)?;
     let result: Value = serde_json::from_slice(&bytes)?;
     Ok(result["SpaceReclaimed"].as_u64().unwrap_or(0))
-}
-
-fn demux(mut input: &[u8]) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
-    while !input.is_empty() {
-        let header = input.get(..8).context("Incomplete Docker stream header")?;
-        ensure!(
-            matches!(header[0], 0..=3) && header[1..4] == [0; 3],
-            "Invalid Docker stream header"
-        );
-        let length = u32::from_be_bytes(header[4..8].try_into()?) as usize;
-        input = &input[8..];
-        let (payload, rest) = input
-            .split_at_checked(length)
-            .context("Incomplete Docker log frame")?;
-        output.extend_from_slice(payload);
-        input = rest;
-    }
-    Ok(output)
-}
-
-pub fn logs(id: &str) -> Result<String> {
-    let api = Api::docker()?;
-    let path = format!("/containers/{}", component(id)?);
-    let tty = api.get(&format!("{path}/json"))?["Config"]["Tty"]
-        .as_bool()
-        .unwrap_or(false);
-    let bytes = api.request(
-        Method::GET,
-        &format!("{path}/logs?stdout=1&stderr=1&tail=2000"),
-        None,
-        15,
-    )?;
-    let output = if tty { bytes } else { demux(&bytes)? };
-    Ok(String::from_utf8_lossy(&output).into_owned())
 }
 
 fn memory_usage(sample: &Value) -> u64 {
@@ -447,19 +412,6 @@ pub fn activity() -> Result<Vec<Row>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stream_frames_are_checked_before_copying() -> Result<()> {
-        let frames = b"\x01\0\0\0\0\0\0\x03out\x02\0\0\0\0\0\0\x03err";
-        assert_eq!(demux(frames)?, b"outerr");
-        for length in 1..frames.len() {
-            if length != 11 {
-                assert!(demux(&frames[..length]).is_err());
-            }
-        }
-        assert!(demux(b"\x01\0\0\0\xff\xff\xff\xff").is_err());
-        Ok(())
-    }
 
     #[test]
     fn destructive_actions_require_valid_ids() -> Result<()> {
