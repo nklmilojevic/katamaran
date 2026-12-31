@@ -18,7 +18,11 @@ env:
 jobs:
   macos:
     name: Rust (macOS arm64)
-    runs-on: macos-26
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      fromJSON('["self-hosted","macOS","ARM64","home-arm64"]') ||
+      fromJSON('["macos-26"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -44,7 +48,7 @@ jobs:
       # gvproxy binary and the default in-process libgvproxy.dylib with an
       # lo0 alias on regular and privileged ports; require both so that
       # coverage cannot silently skip. setup-go and `cargo --locked xtask gvproxy`
-      # match the macos-26 release job, which builds the same gvproxy.
+      # match the release job, which builds the same gvproxy.
       - name: Build gvproxy
         run: |
           go version
