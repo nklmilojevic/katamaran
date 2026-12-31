@@ -449,7 +449,11 @@ mod tests {
         }
         assert_eq!(
             endpoint("images", "sha256:aa", "Delete")?.1,
-            "/images/sha256%3Aaa?force=1"
+            "/images/sha256%3Aaa"
+        );
+        assert_eq!(
+            endpoint("containers", "abc", "Delete")?.1,
+            "/containers/abc?force=1"
         );
         assert!(endpoint("volumes", "cache", "Start").is_err());
         Ok(())
